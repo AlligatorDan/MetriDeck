@@ -48,6 +48,7 @@ The entries below are from the review of 2026-12-19 and apply to the fixes on th
 | K18 | Supply and load drivers from plugins are not under the output engine | Only YAML profiles get one controller, the Safe State latch and the clean-up of a failed program | Found by reading the code |
 | K19 | Closing MetriDeck does not hold other programs back while it asks | A script can switch an output on after the question listed what was on. That output can stay on after MetriDeck closes; only the script's own clean-up (if it crashes or is interrupted) then switches it off | Found by reading the code |
 | K20 | Removing a supply or load from the deck only says what it leaves on | It does not offer to switch it off, as closing does | Found by reading the code |
+| K21 | An Override that could not confirm everything off does not keep the instrument for whoever asked | Once the open output is confirmed off, the first program to change something takes control, which may be the script that was overridden | By design, for now |
 
 ## Not checked on a real instrument
 

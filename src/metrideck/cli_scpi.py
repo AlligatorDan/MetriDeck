@@ -320,6 +320,18 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
     return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}", None
 
 
+def _read_switch(drv: Any, ch: str) -> tuple[dict[str, Any], str, str | None]:
+    """A switch-only output (CH3 of an SPD3303X) is never read back: what is known of it, and why not more."""
+    state = getattr(drv, "output_state", None)
+    on, may_be_on = None, True
+    if state is not None:
+        known = state(ch)
+        on, may_be_on = known.on, known.may_be_on
+    said = "may be ON" if on is None and may_be_on else _state_text(on)
+    return ({"output_on": on, "may_be_on": bool(may_be_on), "reportable": False},
+            f"{ch}: {said}  (it cannot report itself: look at it)", None)
+
+
 @psu.command(name="status")
 @click.argument("target")
 @_channel_option(default=None, help="Single channel to read (default: all channels).")
@@ -328,8 +340,15 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
 def psu_status(ctx: click.Context, target, channel, address, fake):
     """Read voltage, current, power, and output state of a DC power supply."""
     with _exit_codes(ctx), _supply_or_load(ctx, target, ("power_stimulus",), address=address, fake=fake) as drv:
-        chs = [channel] if channel else list(drv.channels or ("CH1",))
-        rows = {ch: _read_supply(drv, ch) for ch in chs}
+        profile = getattr(drv, "profile", None)
+        switch_only = set(getattr(profile, "switch_only_channels", ()))
+        every = list(profile.switches) if profile is not None else list(drv.channels or ("CH1",))
+        named = {c.casefold(): c for c in every}
+        chs = [named.get(channel.strip().casefold(), channel)] if channel else every
+        if switch_only & set(chs):
+            with contextlib.suppress(Exception):
+                drv.view()                              # what the engine knows now, for the switch-only ones
+        rows = {ch: _read_switch(drv, ch) if ch in switch_only else _read_supply(drv, ch) for ch in chs}
         _emit(ctx, {"instrument": target, "channels": {ch: data for ch, (data, _line, _error) in rows.items()}},
               "\n".join(line for _data, line, _error in rows.values()))
         failed = [f"{ch}: {error}" for ch, (_data, _line, error) in rows.items() if error is not None]

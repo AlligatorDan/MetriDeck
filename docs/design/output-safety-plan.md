@@ -212,3 +212,16 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
   be a single query; a live change stops if the setting that must go down does not; a retired slot's engine
   must have stopped before another is made for that instrument. Tests: `tests/outputs/test_control_and_ends.py`
   and service tests.
+- Batch 3 (driver, desktop, Mediums, docs): the panel carries a decision over only the epoch change its own OFF
+  or release made, as the engine reports it (`transition`), never one somebody else made meanwhile (H2). The
+  panel's Override message says "NOT taken from …" and names what is to be confirmed when control was not
+  handed over (H4). An OFF the driver could not confirm leaves that output "may be ON" in `output_state()`
+  until it is looked at again (H9). The panel adopts what the service publishes, newest view first by `seq`,
+  and an assessment that could not reach the service leaves the outputs "may be ON (it can no longer be looked
+  at)" (H10). Safe State runs on a thread pool of its own, and closing a connection goes to a worker thread
+  (H11). `preserved()` counts a block as having changed something if it switched an output off or left one owed
+  off (M4), and refuses to switch an output back on whose saved settings are empty (M3). Docs: registration
+  before opening, CH3 confirmation after every Safe State, `OverrideResult.granted`, the latch across restarts,
+  waited decisions; `psu status` lists switch-only outputs (L1). K21 records that a failed Override does not
+  reserve the instrument for whoever asked. Tests: `tests/desk/test_output_safety.py` (review findings),
+  `tests/outputs/test_preserve.py`, `tests/outputs/test_driver.py`, `tests/drivers/test_cli_datalog_desk.py`.

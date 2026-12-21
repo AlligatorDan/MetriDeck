@@ -202,3 +202,42 @@ def test_a_snapshot_over_the_profile_limit_is_refused(bench):
         bench.engine.begin_preserve(s, bench.auth(s))
     bench.engine.apply(s, bench.auth(s), "CH1", volts=3.0)
     assert bench.writes("CH1:VOLTage 98.0000") == 0
+
+
+def test_an_explicit_off_in_the_block_stays_off_even_if_it_was_switched_on_again(bench):
+    s = bench.session()
+    _setup(bench, s)
+    handle = bench.engine.begin_preserve(s, bench.auth(s))
+    bench.engine.apply(s, bench.auth(s), "CH1", on=False)
+    bench.engine.apply(s, bench.auth(s), "CH1", on=True)         # settings as before, and ON again
+    report = bench.engine.finish_preserve(s, handle, normal=True)
+    assert not bench.sim.is_on("CH1") and any("stays off" in n for n in report.notes)
+
+
+def test_an_output_whose_settings_cannot_be_read_back_is_not_switched_back_on():
+    import yaml
+
+    from metrideck.drivers import loader
+    from metrideck.drivers.scpi_profile import parse_profile_dict
+    from metrideck.outputs.engine import OutputEngine
+    from metrideck.outputs.profile import compiled
+    from metrideck.outputs.sim import SimInstrument
+
+    from .test_engine import Clock
+
+    data = yaml.safe_load((loader._BUNDLED_PROFILES_DIR / "siglent_spd3303x.yaml").read_text(encoding="utf-8"))
+    del data["commands"]["set_current"]["query"]
+    data["commands"]["set_current"]["readback_verify"] = False
+    profile = parse_profile_dict(data, source="test")
+    sim, clock = SimInstrument(profile), Clock()
+    engine = OutputEngine(compiled(profile), sim.connect, instrument_id="bench", clock=clock, sleep=clock.sleep)
+    try:
+        s = engine.open_session("script", pid=1)
+        engine.apply(s, engine.auth(s), "CH1", volts=1.0, on=True)
+        handle = engine.begin_preserve(s, engine.auth(s))
+        engine.apply(s, engine.auth(s), "CH1", volts=15.0)
+        engine.apply(s, engine.auth(s), "CH2", on=True)
+        report = engine.finish_preserve(s, handle, normal=True)
+        assert not sim.is_on("CH1") and any("cannot be read back" in e for e in report.errors)
+    finally:
+        engine.close()

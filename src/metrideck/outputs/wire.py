@@ -49,8 +49,9 @@ def status_from(d: dict) -> EngineStatus:
 
 
 def apply_from(d: dict) -> ApplyResult:
+    moved = d.get("moved")
     return ApplyResult(str(d["channel"]), auth_from(d["auth"]), output_from(d["output"]),
-                       bool(d.get("duplicate", False)))
+                       bool(d.get("duplicate", False)), None if not moved else (int(moved[0]), int(moved[1])))
 
 
 def preserve_from(d: dict) -> PreserveReport:

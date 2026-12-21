@@ -180,3 +180,35 @@ def test_metrideck_status_says_who_controls_a_supply_and_what_needs_attention():
         assert "after a Safe State" in line and "CH1" not in line
     finally:
         drv.close()
+
+
+def test_output_state_after_a_failed_on_is_not_the_old_off():
+    psu = _open()
+    try:
+        psu.status()
+        assert psu.output_state("CH1").on is False
+        psu.sim.fail("OUTPut CH1,ON", when="after", exc=OSError("cable"))
+        with pytest.raises(DsoError):
+            psu.set_output("CH1", True)
+        state = psu.output_state("CH1")
+        assert state.on is None and state.may_be_on
+    finally:
+        psu.close(clean=False)
+
+
+def test_output_state_is_unknown_when_the_failure_cannot_even_be_looked_at():
+    psu = _open()
+    try:
+        psu.status()
+        psu.sim.fail("OUTPut CH1,ON", when="after", exc=OSError("cable"))
+
+        def gone():
+            raise DsoError("the service is gone")
+        psu._backend.view = gone
+        with pytest.raises(DsoError):
+            psu.set_output("CH1", True)
+        state = psu.output_state("CH1")
+        assert state.on is None and state.may_be_on
+    finally:
+        del psu._backend.view
+        psu.close(clean=False)

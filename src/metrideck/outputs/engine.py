@@ -119,6 +119,7 @@ class EngineStatus:
     last_stop: StopResult | None = None
     blocked: str | None = None
     controller_pid: int = 0
+    seq: int = 0                        # views of one incarnation in the order they were taken
 
     def output(self, channel: str) -> OutputView:
         for o in self.outputs:
@@ -129,10 +130,14 @@ class EngineStatus:
 
 @dataclass(frozen=True)
 class ApplyResult:
+    """`moved`: the epoch change this very operation made (an OFF: `(before, after)`), so that its caller can
+    tell its own step from anybody else's."""
+
     channel: str
     auth: Auth
     output: OutputView
     duplicate: bool = False
+    moved: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +205,7 @@ class _Job:
     session: str | None = None
     auth: Auth | None = None            # a sensitive job is cut short once this is not current any more
     readonly: bool = False              # a status read: gives way to a waiting Safe State
+    moved: tuple[int, int] | None = None    # the epoch change its admission made
 
 
 @dataclass
@@ -271,6 +277,7 @@ class OutputEngine:
         self._snapshot: _Snapshot | None = None
         self._sent_obligations: list[dict] | None = None
         self._listeners: list[Callable[[EngineStatus], None]] = []
+        self._view_seq = itertools.count(1)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._closed = False
         self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
@@ -296,17 +303,23 @@ class OutputEngine:
     def release(self, session: str) -> bool:
         """Give up control while staying connected, so another program may change the instrument. False (and
         control is kept): something this session switched on may still be on."""
+        return self.release_control(session)[0]
+
+    def release_control(self, session: str) -> tuple[bool, tuple[int, int] | None]:
+        """`release`, and the epoch change it made (None if it made none: it did not control it)."""
         with self._lock:
             s = self._session(session)
             if self._controller != session:
-                return True
+                return True, None
             if any(o.responsible == session and o.answered() for o in self._outputs.values()):
-                return False
+                return False, None
             self._controller = None
+            before = self._epoch
             self._invalidate(f"{s.name} let go of it")
             self._disrupt(f"{s.name} let go of it")
+            moved = (before, self._epoch)
         self._publish()
-        return True
+        return True, moved
 
     def session_alive(self, session: str, *, pid: int, key: str) -> bool:
         """For a second connection of a session: only with the key its first one was given."""
@@ -345,7 +358,8 @@ class OutputEngine:
                 controller_name=None if controller is None else self._sessions[controller].name,
                 outputs=outputs, link_open=open_, link_generation=gen, identity=self.link.identity,
                 error=error if error is not None else self._error, last_stop=self._last_stop,
-                blocked=self._blocked, controller_pid=0 if controller is None else self._sessions[controller].pid)
+                blocked=self._blocked, controller_pid=0 if controller is None else self._sessions[controller].pid,
+                seq=next(self._view_seq))
 
     def _output_view(self, o: _Output, gen: int, open_: bool) -> OutputView:
         fresh = o.state is not None and open_ and o.evidence_gen == gen
@@ -592,7 +606,9 @@ class OutputEngine:
                 go = settings and refused is None
                 what = "the input" if ch == LOAD_INPUT else ch
                 why = f"{s.name} switched {what} off"
+                before = self._epoch
                 self._invalidate(why)
+                moved: tuple[int, int] | None = (before, self._epoch)
                 if self._controller != session:
                     self._revoke(why)
                 elif self._snapshot is not None and self._snapshot.session == session:
@@ -602,8 +618,8 @@ class OutputEngine:
                 priority = OFF
             else:
                 self._admit(session, auth, renew=renew)
-                go, job_auth, priority = True, Auth(session, self._epoch), NORMAL
-            job = _Job(priority, "apply", lambda j: run(j, go), Future(), session, job_auth)
+                go, job_auth, priority, moved = True, Auth(session, self._epoch), NORMAL, None
+            job = _Job(priority, "apply", lambda j: run(j, go), Future(), session, job_auth, moved=moved)
             future = self._submit(job)
             if refused is not None:
                 future = self._then_raise(future, refused)
@@ -1295,7 +1311,7 @@ class OutputEngine:
     def _result(self, job: _Job, ch: str) -> ApplyResult:
         with self._lock:
             view = self._output_view(self._outputs[ch], self.link.generation, self.link.is_open)
-            return ApplyResult(ch, Auth(job.session, self._epoch), view)
+            return ApplyResult(ch, Auth(job.session, self._epoch), view, moved=job.moved)
 
     def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None) -> ApplyResult:
         self._ensure_link()
@@ -1438,7 +1454,9 @@ class OutputEngine:
                 except ProtocolError as exc:
                     self.link.drop(str(exc))
                     now[ch] = {"on": None, "settings": {}}
-            changed = not normal or bool(energised_unreportable) or any(
+            with self._lock:
+                owed = any(o.needs_off for o in self._outputs.values())
+            changed = not normal or bool(energised_unreportable) or bool(snap.switched_off) or owed or any(
                 now[ch]["on"] != snap.saved[ch]["on"] or self._differs(ch, snap.saved[ch]["settings"],
                                                                      now[ch]["settings"])
                 for ch in now)
@@ -1479,6 +1497,10 @@ class OutputEngine:
                     continue
                 if ch in snap.switched_off:
                     notes.append(f"{ch} was switched off in the block, so it stays off")
+                    continue
+                if ch in p.settable and not snap.saved[ch]["settings"]:
+                    errors.append(f"{ch} was not switched back on: its settings cannot be read back, so they "
+                                  "could not be restored")
                     continue
                 self._checkpoint(job)
                 try:

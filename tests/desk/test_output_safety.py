@@ -17,11 +17,11 @@ from PySide6.QtWidgets import QMessageBox  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
 from metrideck.desk.config import DeskConfig  # noqa: E402
-from metrideck.desk.scpi_panel import ScpiInstrumentPanel  # noqa: E402
+from metrideck.desk.scpi_panel import ScpiInstrumentPanel, urgent_pool  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402
-from metrideck.errors import DsoError, ServiceGone  # noqa: E402
+from metrideck.errors import ControlEnded, DsoError, ServiceGone, StaleDecision  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver, _VirtualClock  # noqa: E402
@@ -146,7 +146,7 @@ def panel(qtbot, spd):
     if spd.gate is not None:
         spd.gate[2].set()
     panel.shutdown()
-    assert QThreadPool.globalInstance().waitForDone(10_000)
+    assert QThreadPool.globalInstance().waitForDone(10_000) and urgent_pool().waitForDone(10_000)
 
 
 def _state(panel, ch: str = "CH1") -> str:
@@ -222,7 +222,8 @@ def test_losing_the_connection_shows_unknown_and_the_next_click_connects_again(q
     assert _state(panel).startswith("UNKNOWN (was ON at ")
     assert "5" not in panel._psu_controls["CH1"]["readout"].text()
     assert readings[-1]["CH1.voltage"][0] is None
-    assert panel.outputs_left_on() == ["CH1 may be ON"]
+    unseen = "may be ON (it can no longer be looked at)"
+    assert panel.outputs_left_on() == [f"CH1 {unseen}", f"CH2 {unseen}", f"CH3 {unseen}"]
 
     _read(qtbot, panel, "CH1")
     assert _state(panel) == "ON", "the next click connects again"
@@ -399,7 +400,7 @@ def load(qtbot, monkeypatch):
     if sdl.gate is not None:
         sdl.gate[2].set()
     sdl.panel.shutdown()
-    assert QThreadPool.globalInstance().waitForDone(10_000)
+    assert QThreadPool.globalInstance().waitForDone(10_000) and urgent_pool().waitForDone(10_000)
     sdl.engine.close()
 
 
@@ -763,3 +764,84 @@ def test_the_status_bars_buttons_reach_the_program_in_control(qtbot, spd, window
     else:
         assert spd.on("CH2")
         assert any("python (PID 4120) controls it" in m for _t, m in window.messages)
+
+
+# ---- review findings (Astra, 2026-12-20) ---------------------------------------------------------------
+
+def test_an_off_by_another_program_inside_the_panels_own_letting_go_still_makes_its_view_stale(qtbot, spd, panel):
+    """H2: only the epoch change the panel's own operation made carries its decision over."""
+    _on(qtbot, panel, "CH1")
+    _on(qtbot, panel, "CH2")
+    decided = panel._decided()                          # the person looks: CH1 and CH2 ON
+    drv, script = panel._driver, spd.script()
+    own = drv.release_control
+
+    def letting_go():                                   # another program's OFF lands while the panel lets go
+        script.set_output("CH1", False)
+        return own()                                    # refused: CH2 is still on, so it moves nothing itself
+
+    drv.release_control = letting_go
+    panel._let_others_in(drv)
+    with pytest.raises((StaleDecision, ControlEnded)):
+        drv.apply_output("CH1", on=True, **panel._as_decided(drv, decided))
+    assert not spd.on("CH1"), "a click on the view from before the other program's OFF is not carried out"
+
+
+def test_an_override_whose_off_is_not_confirmed_says_it_was_not_taken(qtbot, spd, panel):
+    """H4: control follows only once what the other program left on is confirmed off."""
+    spd.script().set_output("CH1", True)
+    _read(qtbot, panel)
+    spd.sim.ignore("OUTPut CH1,OFF", count=4)
+    panel.override()
+    _settled(qtbot, panel)
+    assert spd.on("CH1")
+    said = [m for m in panel.heard if "python (PID 4120)" in m]
+    assert any("NOT taken from python (PID 4120)" in m and "CH1 may still be ON" in m for m in said), said
+    assert not any("switched off" in m for m in said)
+
+
+def _published(spd) -> dict:
+    return {"id": "siglent-spd3303x", "model": "siglent-spd3303x", "port": "tcp://192.168.1.50:5025",
+            "state": "open", "error": None, "identity": "x", "holder": None, "since": None, "waiting": [],
+            "retiring": False, "outputs": to_wire(spd.engine.view())}
+
+
+def test_what_another_program_switched_on_is_shown_from_what_the_service_publishes(qtbot, spd, panel):
+    """H10: the panel does not keep showing OFF until its own next look."""
+    _read(qtbot, panel)
+    assert _state(panel) == "OFF"
+    spd.script().set_output("CH1", True)
+    panel.set_status(_published(spd), os.getpid())
+    assert _state(panel) == "ON"
+
+
+def test_an_older_published_view_does_not_replace_a_newer_one(qtbot, spd, panel):
+    _read(qtbot, panel)
+    old = _published(spd)
+    _on(qtbot, panel)
+    panel.set_status(old, os.getpid())
+    assert _state(panel) == "ON"
+
+
+def test_a_look_that_cannot_reach_the_service_leaves_the_outputs_may_be_on(qtbot, spd, panel, monkeypatch):
+    """H10: an assessment that could not look does not leave the last view standing as if it were current."""
+    _on(qtbot, panel)
+    with panel._driver_lock:
+        panel._close_driver_locked()
+    spd.cannot_open = ServiceGone("lost connection to the scope service")
+    monkeypatch.setattr(panel, "_can_look_without_starting", lambda: True)
+    panel.assess()
+    _settled(qtbot, panel)
+    assert "CH1 may be ON (it can no longer be looked at)" in panel.outputs_left_on()
+
+
+def test_safe_state_runs_on_threads_of_its_own(qtbot, spd, panel, monkeypatch):
+    """H11: a Safe State does not wait behind other panels' work in the shared pool."""
+    _on(qtbot, panel)
+    pool, started = urgent_pool(), []
+    real = pool.start
+    monkeypatch.setattr(pool, "start", lambda task: (started.append(task), real(task))[1])
+    panel.request_safe_state()
+    qtbot.waitUntil(lambda: not spd.on("CH1"), timeout=5000)
+    _settled(qtbot, panel)
+    assert started

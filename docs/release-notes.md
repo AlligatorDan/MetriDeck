@@ -21,8 +21,11 @@ Power supplies and electronic loads: MetriDeck now shows an output as OFF only o
 - **`metrideck psu confirm-off --ch CH3`**, `acknowledge_off()` and the panel's **Confirm OFF** record, once you have looked, that an output which cannot report itself is off.
 - **`metrideck status`** shows who controls each supply and load, what is on or may be on, a Safe State in force, and what waits for `confirm-off`.
 - `metrideck` exports `ControlDenied`, `StaleDecision`, `SafeStateLatched`, `Interrupted`, `UncertainExecution`, `VerificationFailed`, `SupplyDriver` and `LoadDriver`.
-- **Siglent SPD3303X CH3** can be switched, and Safe State switches it off. The supply does not report its state, so MetriDeck shows it as UNKNOWN with what it last sent, until you confirm it is off.
+- **Siglent SPD3303X CH3** can be switched, and Safe State switches it off. The supply does not report its state, so MetriDeck shows it as UNKNOWN with what it last sent, also after you confirm it is off. After every Safe State it has to be confirmed off before anything is switched on or changed again. `metrideck psu status` lists it with the other outputs.
 - `apply_output()` and `apply_input()` change a live output in a safe order.
+- **Override takes over only once what the other program had on is confirmed off.** `OverrideResult.granted` and `.open` say whether it did, and the panel says "NOT taken from …" with the output to confirm if it did not.
+- **A Safe State stays in force across a restart of the service,** and one that was under way is done again once the instrument is recognised.
+- **The panel shows what other programs switch on and off** from what the service publishes, without waiting for its own next look. A panel that can no longer look shows its outputs as "may be ON".
 - **Imports:** Teledyne LeCroy `.trc` files, Rigol `RG03` files and the MSO5000's own variant of `RG01`.
 
 ### Fixed

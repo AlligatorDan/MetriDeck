@@ -185,6 +185,18 @@ def test_cli_psu_status_says_unknown_when_the_supply_cannot_be_read(monkeypatch)
     assert row["output_on"] is None and "no answer" in row["error"]
 
 
+def test_cli_psu_status_names_the_output_that_cannot_report_itself(monkeypatch):
+    """L1: every output Safe State switches off is in the status, CH3 too, which is never read back."""
+    _sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
+    res = run("psu", "status", "siglent-spd3303x")
+    assert res.exit_code == 0, res.output
+    channels = json.loads(res.output.splitlines()[0])["channels"]
+    assert list(channels) == ["CH1", "CH2", "CH3"]
+    assert channels["CH3"]["reportable"] is False and channels["CH3"]["output_on"] is None
+    one = json.loads(run("psu", "status", "siglent-spd3303x", "--ch", "ch3").output.splitlines()[0])
+    assert list(one["channels"]) == ["CH3"] and one["channels"]["CH3"]["reportable"] is False
+
+
 def test_cli_psu_set_switches_off_again_when_it_fails_after_switching_on(monkeypatch):
     sim, run = _sim_cli(monkeypatch, "siglent-spd3303x")
     sim.fail("MEASure:VOLTage? CH1", when="before", exc=DsoError("no answer"), count=100)

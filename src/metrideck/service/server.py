@@ -1464,7 +1464,8 @@ class ScopeService:
         return {"ok": True, "result": to_wire(stop)}, b""
 
     def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
-        return {"ok": True, "released": self._engine_of(conn).release(conn.out_session)}, b""
+        released, moved = self._engine_of(conn).release_control(conn.out_session)
+        return {"ok": True, "released": released, "moved": None if moved is None else list(moved)}, b""
 
     def _op_out_keep(self, conn: _Conn, h: dict, payload: bytes):
         self._engine_of(conn).set_keep_outputs_on(conn.out_session, h.get("keep") is True)

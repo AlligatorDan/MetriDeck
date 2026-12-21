@@ -65,7 +65,11 @@ class LocalBackend:
         self.auth = Auth(self.session, self.last_view.epoch)
         self.client_id: int | None = None
         self.lost = False
+        self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
         self._closed = False
+
+    def _moved(self, moved) -> None:
+        self.transition = None if not moved else (self.engine.incarnation, moved[0], moved[1])
 
     def _auth(self, auth: Auth | str | None) -> Auth:
         if auth == NOW:
@@ -87,13 +91,17 @@ class LocalBackend:
         return self.engine.query(self.session, cmd)
 
     def apply(self, channel: str, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
+        self.transition = None
         result = self.engine.apply(self.session, self._auth(auth), channel, **kw)
         self.auth = result.auth
+        self._moved(result.moved)
         return result
 
     def apply_load(self, *, auth: Auth | str | None = None, **kw: Any) -> ApplyResult:
+        self.transition = None
         result = self.engine.apply_load(self.session, self._auth(auth), **kw)
         self.auth = result.auth
+        self._moved(result.moved)
         return result
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
@@ -109,7 +117,9 @@ class LocalBackend:
         self.engine.acknowledge_off(self.session, channel)
 
     def release(self) -> bool:
-        return self.engine.release(self.session)
+        released, moved = self.engine.release_control(self.session)
+        self._moved(moved)
+        return released
 
     def set_keep_outputs_on(self, keep: bool) -> None:
         self.engine.set_keep_outputs_on(self.session, keep)
@@ -157,6 +167,7 @@ class OutputDriver:
         self._renew = False                         # see `regain_control`
         self._keep = False
         self._closed = False
+        self._unsure: set[str] = set()              # outputs whose last look may be out of date (a failed change)
         self.last_stop: StopResult | None = None
         self.identity: str = self._backend.last_view.identity or ""
         self.reading_fields: tuple[str, ...] = profile.to_model_description().readings
@@ -176,6 +187,11 @@ class OutputDriver:
         return self._backend
 
     @property
+    def transition(self) -> tuple[str, int, int] | None:
+        """`(incarnation, before, after)`: the epoch change this driver's last OFF or release made itself."""
+        return getattr(self._backend, "transition", None)
+
+    @property
     def link_lost(self) -> bool:
         """The connection to the service is gone: `reconnect()` opens a new session."""
         return bool(self._backend.lost)
@@ -192,7 +208,17 @@ class OutputDriver:
 
     def view(self) -> EngineStatus:
         """What the service knows now, without asking the instrument."""
-        return self._backend.view()
+        view = self._backend.view()
+        self._unsure.clear()
+        return view
+
+    def _look_after(self, channels: Iterable[str]) -> None:
+        """After a change: what the engine knows now. If that cannot be had, the last look at these outputs no
+        longer counts (`output_state` says they may be on)."""
+        try:
+            self.view()
+        except Exception:  # noqa: BLE001 - the change's own outcome is what the caller gets
+            self._unsure.update(channels)
 
     @property
     def last_view(self) -> EngineStatus:
@@ -201,7 +227,9 @@ class OutputDriver:
 
     def status(self, *, measure: bool = True) -> EngineStatus:
         """Ask the instrument: output states and (with `measure`) settings and readings."""
-        return self._backend.status(measure=measure)
+        status = self._backend.status(measure=measure)
+        self._unsure.clear()
+        return status
 
     def _read(self, channel: str) -> OutputView:
         """Ask the instrument; an error in doing so is raised (what is known stays in `output_state`)."""
@@ -216,6 +244,8 @@ class OutputDriver:
     def output_state(self, channel: str = LOAD_INPUT) -> OutputState:
         """What is known of one output from the last look (`view()`, `status()` or an operation)."""
         o = self._output(channel)
+        if o.channel in self._unsure:
+            return OutputState(on=None, confirmed_at=None, last_on=None, may_be_on=True)
         on = {"on": True, "off": False}.get(o.state)
         may_be_on = on is not False and (o.last_command is True or o.needs_off or o.uncertain)
         return OutputState(on=on, confirmed_at=None, last_on=on, may_be_on=bool(may_be_on))
@@ -369,8 +399,13 @@ class OutputDriver:
                     log.warning("%s: %s", self.profile.display_name, error)
             except Exception:  # noqa: BLE001 - the block's own exception is what the caller gets
                 log.exception("%s: restoring after the block failed", self.profile.display_name)
+            finally:
+                self._look_after(self.protected.outputs)
             raise
-        report = self._backend.finish_preserve(handle, normal=True)
+        try:
+            report = self._backend.finish_preserve(handle, normal=True)
+        finally:
+            self._look_after(self.protected.outputs)
         if report.errors:
             raise DsoError(f"{self.profile.display_name}: " + "; ".join(report.errors))
 
@@ -421,9 +456,11 @@ class SupplyDriver(OutputDriver):
                      on: bool | None = None, auth: Auth | None = None, renew: bool | None = None) -> ApplyResult:
         """Settings and switch together, in an order that is safe while the output is live. `auth`: decided on
         what was known then (refused if anything changed since); `renew`: a new decision after losing control."""
-        result = self._backend.apply(self._channel(channel), volts=volts, amps=amps, on=on,
-                                     **self._decision(on, auth, renew))
-        self._backend.view()                    # what is known now, for `output_state`
+        ch = self._channel(channel)
+        try:
+            result = self._backend.apply(ch, volts=volts, amps=amps, on=on, **self._decision(on, auth, renew))
+        finally:
+            self._look_after([ch])              # what is known now, for `output_state`, whatever came of it
         return result
 
     def set_voltage(self, channel: str, volts: float) -> None:
@@ -456,8 +493,10 @@ class LoadDriver(OutputDriver):
         """Mode, level and switch together, in an order that is safe while the input is live. `expected_mode`: a
         level alone is meant for this mode, and refused if the load is in another."""
         kw: dict[str, Any] = {} if expected_mode is None else {"expected_mode": expected_mode}
-        result = self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
-        self._backend.view()
+        try:
+            result = self._backend.apply_load(mode=mode, level=level, on=on, **kw, **self._decision(on, auth, renew))
+        finally:
+            self._look_after([LOAD_INPUT])
         return result
 
     def set_mode(self, mode: str) -> None:

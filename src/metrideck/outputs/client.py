@@ -51,6 +51,7 @@ class OutputClient:
         self.engine_incarnation: str = hello["engine_incarnation"]
         self.last_view: EngineStatus = status_from(hello["view"])
         self.auth = Auth(self.session, self.last_view.epoch)
+        self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
         self._closed = False
 
     @classmethod
@@ -117,18 +118,25 @@ class OutputClient:
     def apply(self, channel: str, *, volts: float | None = None, amps: float | None = None,
               on: bool | None = None, auth: Auth | str | None = None, op_id: str | None = None,
               renew: bool = False) -> ApplyResult:
+        self.transition = None
         result = apply_from(self._call("out_apply", channel=channel, volts=volts, amps=amps, on=on,
                                        epoch=self._epoch(auth), op_id=op_id, renew=renew)["result"])
         self.auth = result.auth
+        self._moved(result.moved)
         return result
+
+    def _moved(self, moved) -> None:
+        self.transition = None if not moved else (self.engine_incarnation, int(moved[0]), int(moved[1]))
 
     def apply_load(self, *, mode: str | None = None, level: float | None = None, on: bool | None = None,
                    expected_mode: str | None = None, auth: Auth | str | None = None, op_id: str | None = None,
                    renew: bool = False) -> ApplyResult:
+        self.transition = None
         result = apply_from(self._call("out_apply_load", mode=mode, level=level, on=on,
                                        expected_mode=expected_mode, epoch=self._epoch(auth), op_id=op_id,
                                        renew=renew)["result"])
         self.auth = result.auth
+        self._moved(result.moved)
         return result
 
     def safe_state(self, *, request_id: str | None = None) -> StopResult:
@@ -158,7 +166,10 @@ class OutputClient:
 
     def release(self) -> bool:
         """Give up control, staying connected. False: something this session switched on may be on."""
-        return bool(self._call("out_release")["released"])
+        self.transition = None
+        reply = self._call("out_release")
+        self._moved(reply.get("moved"))
+        return bool(reply["released"])
 
     def set_keep_outputs_on(self, keep: bool) -> None:
         self._call("out_keep", keep=bool(keep))

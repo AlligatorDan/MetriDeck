@@ -75,7 +75,11 @@ MetriDeck treats an output as OFF only once the instrument has reported it. Each
 
 "Switched off" means that OFF is sent, checked where the instrument can report it, and tried once more on a new connection. If that fails too, the output may still be on: the log says so, `metrideck status` shows it, and nobody else may change the instrument until the output is confirmed off.
 
-To keep outputs on in all of these cases, for a long soak test for example, opt out. Override and Safe State still switch them off:
+To keep outputs on in all of these cases, for a long soak test for example, opt out. Override and Safe State still switch them off. The instrument is registered once first, then opened by its id:
+
+```bash
+metrideck instruments add siglent-spd3303x --address tcp://192.168.1.50:5025
+```
 
 ```python
 from metrideck import open_instrument
@@ -85,6 +89,7 @@ with open_instrument("siglent-spd3303x", options={"keep_outputs_on": True}) as p
     print(psu.read_output("CH1"), psu.output_state("CH1"))   # .on is True, False or None (unknown)
     psu.safe_state()                                         # one result per output; SafeStateError if one may be on
     psu.rearm()                                              # needed before anything is switched on again
+    psu.acknowledge_off("CH3")                               # after looking: CH3 cannot report itself
 ```
 
 **One program at a time controls a supply or load.** The first one to change something takes control. Others can read the instrument and switch its outputs off, but a change raises `metrideck.ControlDenied`. A program lets go when it closes, or with `release_control()` while nothing it switched on is on.
@@ -98,7 +103,10 @@ with open_instrument("siglent-spd3303x", options={"keep_outputs_on": True}) as p
 All three are subclasses of `metrideck.NotInControl`.
 
 - `safe_state()` goes ahead of anything queued, on a connection of its own, and returns `confirmed`, `unconfirmed` (the instrument cannot report that output) or raises `metrideck.SafeStateError` with the results. `emergency_off()` is the same.
-- **An output that cannot report itself** stays UNKNOWN after OFF. Once a person has looked at it, `acknowledge_off("CH3")` (or `metrideck psu confirm-off --ch CH3`, or **Confirm OFF** in the panel) records that it is off. Until then nobody else may take control.
+- **An output that cannot report itself** stays UNKNOWN after OFF, and after it is confirmed too: only a person can see it. Once a person has looked at it, `acknowledge_off("CH3")` (or `metrideck psu confirm-off --ch CH3`, or **Confirm OFF** in the panel) records that it is off. Until then nobody else may take control. This holds after every Safe State as well: nothing is switched on or changed until CH3 has been confirmed off, also after `rearm()` (`metrideck psu rearm` and `psu safe` name what is to be confirmed).
+- **Override hands over control only once everything the other program had on is confirmed off.** `override()` returns an `OverrideResult`: `granted` is False if an output could not be confirmed off, and `open` names those outputs. Until they are confirmed off (or acknowledged, for one that cannot report itself) nobody can change the instrument.
+- **A Safe State outlives the service.** It is recorded with what may still be on, so after a restart the latch is still in force, a Safe State that was under way is done again, and `rearm()` is still needed.
+- **A decision that waited is checked as of when it was made.** A request that waited behind another one of the same program, for example while a long change ran, is refused with `StaleDecision` if anything changed meanwhile. A setting whose write failed after it went out may still take effect: for a few seconds changes and ON are refused with `UncertainExecution`, then with `StaleDecision` until the program looks again.
 - **`preserved()`** restores what the block changed: it switches the outputs involved off, restores and checks every setting, and only then switches back on what was on before. An output switched off inside the block stays off. After a Safe State, or if another program took over meanwhile, nothing is restored. Blocks do not nest.
 - **An ON whose connection failed before the answer** may still take effect. It is never sent again, the output shows as possibly on, and a Safe State waits a few seconds (`late_command_window_ms` in the profile, default 3000) before it reports it as off.
 - Raw SCPI to a supply or load is limited to the profile's own queries. Writes are refused, so nothing can switch an output without the engine knowing.

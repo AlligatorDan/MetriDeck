@@ -60,6 +60,16 @@ from .status import instrument_view
 log = logging.getLogger(__name__)
 
 _IN_FLIGHT: set[QRunnable] = set()
+_URGENT_POOL: QThreadPool | None = None
+
+
+def urgent_pool() -> QThreadPool:
+    """Threads for Safe State alone: never waiting behind other panels' work in the global pool."""
+    global _URGENT_POOL
+    if _URGENT_POOL is None:
+        _URGENT_POOL = QThreadPool()
+        _URGENT_POOL.setMaxThreadCount(4)
+    return _URGENT_POOL
 _LOAD_UNIT_SUFFIX: dict[str, str] = {"CC": " A", "CV": " V", "CR": " Ω", "CP": " W"}
 
 
@@ -74,6 +84,19 @@ def _needs_word(v: OutputView) -> bool:
     after a Safe State): a person has to look."""
     return (not v.reportable and v.last_command is False and not v.uncertain
             and (v.responsible is not None or v.needs_off))
+
+
+def _override_text(result: Any, who: str) -> str:
+    """What an override did, output by output: control only follows once all of it is confirmed off."""
+    said = {"confirmed": "switched off", "unconfirmed": "sent OFF (look at it, then click Confirm OFF)",
+            "failed": "may still be ON"}
+    parts = [f"{r.channel} {said.get(r.outcome, r.outcome)}" for r in getattr(result, "results", ())]
+    done = "; ".join(parts)
+    if getattr(result, "granted", True):
+        return f"taken from {who}" + (f": {done}" if done else "")
+    still = ", ".join(getattr(result, "open", ()))
+    return (f"NOT taken from {who}: {done or 'nothing could be switched off'}. {still} must be confirmed off "
+            "first; until then nobody can change it")
 
 
 def _who(v: OutputView) -> str:
@@ -137,7 +160,9 @@ class _Output:
             return None
         if self.shown_on:
             return "is ON"
-        if not self.stale and _needs_word(v):
+        if self.stale:
+            return "may be ON (it can no longer be looked at)"
+        if _needs_word(v):
             return "OFF sent, not confirmed"
         return "may be ON" if _may_be_on(v) else None
 
@@ -243,6 +268,7 @@ class ScpiInstrumentPanel(QWidget):
         self._public: EngineStatus | None = None    # ... and as the service last published it
         self._sessions: frozenset[str] = frozenset()    # this panel's sessions with the engine, old ones too
         self._rebase: dict[tuple[str, int], int] = {}   # epochs moved on by this panel alone (see `_bumping`)
+        self._adopt_lock = threading.Lock()
         self._fenced = False               # closing: nothing but OFF, Confirm OFF and looking
         self._unsure: set[str] = set()     # (GUI thread) an OFF was asked for and did not get there, as far as
                                            # anybody knows: "may be ON" until it is seen off
@@ -719,8 +745,10 @@ class ScpiInstrumentPanel(QWidget):
         switching_off = kind in ("off", "assess")       # these still run once the panel is closed
         with self._driver_lock:
             drv = None
+            skipped = False
             try:
                 if kind == "assess" and self._driver is None and not self._can_look_without_starting():
+                    skipped = True
                     return None                         # nothing runs that could know more than this panel does
                 drv = self._ensure_driver_locked(allow_closed=switching_off)
                 if self._closed and not switching_off:  # closed since: `shutdown` may not have seen this driver
@@ -737,7 +765,7 @@ class ScpiInstrumentPanel(QWidget):
                     if kind in ("change", "off") and not any(q.kind == "change" for q in self._op_queue):
                         self._let_others_in(drv)
                     self._look(drv)
-                elif drv is None and kind != "assess":
+                elif drv is None and not skipped:
                     self._mark_stale()
                 self._close_if_done_locked(switching_off)
 
@@ -750,14 +778,15 @@ class ScpiInstrumentPanel(QWidget):
         return launch.find_service() is not None
 
     def _bumping(self, drv: OutputDriver, fn: Callable[[], Any]) -> Any:
-        """Run `fn`, which moves the engine's epoch on by exactly one step itself (an OFF, letting go). A decision
-        this panel took just before still stands then, if nothing else moved the epoch meanwhile."""
-        before = drv.view()
-        result = fn()
-        after = drv.view()
-        if after.incarnation == before.incarnation and after.epoch == before.epoch + 1:
-            self._rebase = {**self._rebase, (before.incarnation, before.epoch): after.epoch}
-        return result
+        """Run `fn` (an OFF, letting go). A decision this panel took just before still stands after the epoch
+        change that very operation made, as the engine reports it; never after anybody else's."""
+        try:
+            return fn()
+        finally:
+            moved = drv.transition
+            if moved is not None:
+                incarnation, before, after = moved
+                self._rebase = {**self._rebase, (incarnation, before): after}
 
     def _let_others_in(self, drv: OutputDriver) -> None:
         try:
@@ -776,11 +805,18 @@ class ScpiInstrumentPanel(QWidget):
         self._sessions = self._sessions | {drv.session}
         self._adopt(drv.last_view)
 
-    def _adopt(self, view: EngineStatus) -> None:
-        now = time.time()
-        by = {o.channel: o for o in view.outputs}
-        self._outputs = {ch: _Output(by[ch], now) if ch in by else out for ch, out in self._outputs.items()}
-        self._status = view
+    def _adopt(self, view: EngineStatus) -> bool:
+        """Show `view` unless a later one of the same engine is shown already (views from the panel's own
+        operations and from what the service publishes come in any order). True if it was taken."""
+        with self._adopt_lock:
+            shown = self._status
+            if shown is not None and shown.incarnation == view.incarnation and view.seq and view.seq <= shown.seq:
+                return False
+            now = time.time()
+            by = {o.channel: o for o in view.outputs}
+            self._outputs = {ch: _Output(by[ch], now) if ch in by else out for ch, out in self._outputs.items()}
+            self._status = view
+            return True
 
     def _mark_stale(self) -> None:
         """No connection: nothing is known any more, but what was is kept for whoever has to decide."""
@@ -911,7 +947,8 @@ class ScpiInstrumentPanel(QWidget):
         self._status_label.setText("Working…")
         self._start_task(fn, on_done, self._on_task_finished)
 
-    def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any) -> None:
+    def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any, *,
+                    pool: QThreadPool | None = None) -> None:
         self._in_flight_count += 1
         token = object()
         task = _ScpiTask(token, fn)
@@ -919,7 +956,14 @@ class ScpiInstrumentPanel(QWidget):
         self._active_callbacks[token] = (task, on_done)
         # Connected to a QObject @Slot on `self` so Qt always queues delivery onto the GUI thread.
         task.reports.done.connect(finished, Qt.QueuedConnection)
-        QThreadPool.globalInstance().start(task)
+        (pool or QThreadPool.globalInstance()).start(task)
+
+    def _close_driver_in_background_locked(self) -> None:
+        """From the GUI thread: closing a connection to the service is a request, so it goes on a worker."""
+        if self._driver is None or not self._owns_driver:
+            return
+        drv, self._driver = self._driver, None
+        self._start_task(lambda: drv.close(), lambda _r, _e: None, self._on_aside_finished)
 
     @Slot(object, object, str)
     def _on_aside_finished(self, token: object, result: Any, error: str) -> None:
@@ -944,7 +988,7 @@ class ScpiInstrumentPanel(QWidget):
         self._on_safe_state_done(results, error)
         if self._closed and not self._busy and not self._safe_asides and self._driver_lock.acquire(blocking=False):
             try:
-                self._close_driver_locked()
+                self._close_driver_in_background_locked()
             finally:
                 self._driver_lock.release()
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
@@ -1342,7 +1386,7 @@ class ScpiInstrumentPanel(QWidget):
         if isinstance(driver, OutputDriver) and not driver.link_lost:
             self._safe_asides += 1
             self._start_task(lambda d=driver: self._safe_state_on(d), lambda _r, _e: None,
-                             self._on_safe_aside_finished)
+                             self._on_safe_aside_finished, pool=urgent_pool())
         else:
             self._pending_safe_state = True
             self._pump_queue()
@@ -1371,32 +1415,37 @@ class ScpiInstrumentPanel(QWidget):
         if by_outcome["unconfirmed"]:
             parts.append(f"{by_outcome['unconfirmed']} sent OFF (it cannot report itself: look at it, then click "
                          "Confirm OFF)")
+        then = " and Confirm OFF" if by_outcome["unconfirmed"] else ""
         self.message.emit(f"{self._display_name}: safe state: {'; '.join(parts) or 'OFF sent'}. Nothing is switched "
-                          "on until you click Enable outputs again.")
+                          f"on until you click Enable outputs again{then}.")
 
     def request_rearm(self) -> None:
         """Enable it again after the Safe State the panel shows (refused if there has been another since)."""
         status = self._status
         if status is None or not status.latched:
             return
-        revision = status.stop_revision
+        revision, incarnation = status.stop_revision, status.incarnation
 
         def done(_result: Any, error: str) -> None:
             if not error:
-                self.message.emit(f"{self._display_name}: enabled again after the Safe State")
+                waiting = self.outputs_to_confirm()
+                self.message.emit(f"{self._display_name}: enabled again after the Safe State" + (
+                    f"; {', '.join(waiting)} cannot report {'itself' if len(waiting) == 1 else 'themselves'}: look, "
+                    "then click Confirm OFF before anything is switched on" if waiting else ""))
 
-        self._enqueue("change", lambda drv: drv.rearm(revision), done)
+        self._enqueue("change", lambda drv: drv.rearm(revision, incarnation=incarnation), done)
 
     # ---- the program that controls or holds the instrument ------------------------------------------
-    def _controller_seen(self) -> tuple[str, int, str] | None:
-        """(session, epoch, "name (PID n)") of another program in control, as last seen; None: nobody else."""
+    def _controller_seen(self) -> tuple[str, int, str, str] | None:
+        """(session, epoch, "name (PID n)", incarnation) of another program in control, as last seen; None: nobody
+        else."""
         for view in (self._public, self._status):
             if view is not None and view.controller is not None:
                 if view.controller in self._sessions:
                     return None
                 who = f"{view.controller_name} (PID {view.controller_pid})" if view.controller_pid else \
                     str(view.controller_name)
-                return view.controller, view.epoch, who
+                return view.controller, view.epoch, who, view.incarnation
         return None
 
     def ask_release(self) -> None:
@@ -1425,16 +1474,14 @@ class ScpiInstrumentPanel(QWidget):
             if other is None:
                 self.message.emit(f"{self._display_name}: no other program controls it")
                 return
-            controller, epoch, who = other
+            controller, epoch, who, incarnation = other
 
             def taken(result: Any, error: str) -> None:
                 if not error:
-                    off = ", ".join(r.channel for r in getattr(result, "results", ()))
-                    self.message.emit(f"{self._display_name}: taken from {who}" + (f"; {off} switched off" if off
-                                                                                   else ""))
+                    self.message.emit(f"{self._display_name}: {_override_text(result, who)}")
 
-            self._enqueue("change", lambda drv: drv.override(expected_controller=controller, expected_epoch=epoch),
-                          taken)
+            self._enqueue("change", lambda drv: drv.override(expected_controller=controller, expected_epoch=epoch,
+                                                             incarnation=incarnation), taken)
             return
 
         def done(ended: Any, error: str) -> None:
@@ -1577,6 +1624,9 @@ class ScpiInstrumentPanel(QWidget):
                 self._public = status_from(public["outputs"])
             except (KeyError, TypeError, ValueError) as exc:
                 log.debug("%s: unreadable outputs status: %s", self._display_name, exc)
+            else:
+                if self._status is not None and self._adopt(self._public):   # what another program did, too
+                    self._paint_outputs()
             self._paint_control(self._status, self._status is not None and (
                 self._status.latched or self._status.pending_stops > 0))
 
@@ -1599,7 +1649,7 @@ class ScpiInstrumentPanel(QWidget):
         # task currently holds `_driver_lock`, its `finally` sees `_closed` and closes `_driver`.
         if self._driver_lock.acquire(blocking=False):
             try:
-                self._close_driver_locked()
+                self._close_driver_in_background_locked()
             finally:
                 self._driver_lock.release()
         return self._in_flight_count == 0
