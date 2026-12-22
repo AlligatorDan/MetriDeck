@@ -366,7 +366,9 @@ class _Snapshot:
     stop_rev: int
     saved: dict[str, dict[str, Any]]
     # explicitly switched off by its own program in the block, and switched on by it in the block: output -> the
-    # activation (`gen`) it was about (of the OFF: the one answered for then; of the ON: the last such ON)
+    # activation (`gen`) it was about (of the OFF: the one answered for then; of the ON: the last such ON). An output
+    # that was on before it and is switched on in it was switched off in between, by whomever: it is the block's now.
+    # Not one that was found on as it was before it, nor one a change of mode only switched back on.
     switched_off: dict[str, int] = field(default_factory=dict)
     energised: dict[str, int] = field(default_factory=dict)
 
@@ -1403,15 +1405,9 @@ class OutputEngine:
             return job.outcome
 
     def _block_switched_on(self, snap: _Snapshot) -> dict[str, int]:
-        """Under the lock: what the block switched on (that was not on before it), and what it switched off (and
-        maybe on again): each with the activation it is about. Not whatever its program switched on since."""
-        out: dict[str, int] = {}
-        for ch in self._outputs:
-            if ch in snap.energised and (ch in snap.switched_off or snap.saved[ch]["on"] is not True):
-                out[ch] = snap.energised[ch]
-            elif ch in snap.switched_off:
-                out[ch] = snap.switched_off[ch]
-        return out
+        """Under the lock: what the block switched on, and what it switched off (and maybe on again): each with the
+        activation it is about. Not whatever its program switched on since."""
+        return {**snap.switched_off, **snap.energised}
 
     @staticmethod
     def _still_answers(o: _Output, session: str, gen: Any) -> bool:
@@ -1640,12 +1636,14 @@ class OutputEngine:
             else:
                 r.snap.energised[ch] = r.energised
 
-    def _reserve_on(self, job: _Job, ch: str) -> tuple[float | None, bool, _Reserved]:
+    def _reserve_on(self, job: _Job, ch: str, back: bool) -> tuple[float | None, bool, _Reserved]:
         """Just before ON goes out: still authorized, with no setting in doubt? Then the session answers for it,
         for this ON (a new activation), and it counts as possibly on (pending, and on record as such) until a read
-        after it went out shows that it landed. Then a last look (an output that already reads ON is not sent ON,
-        and stays the ON it was). Returns the doubt that was there before, if any, whether it already reads ON,
-        and what to put back if it is not sent after all (the last check is the link's, right before the
+        after it went out shows that it landed. Then a last look: an output that already reads ON is not sent ON,
+        and stays the ON it was, unless an OFF of it is owed. Then this takes that OFF back (`_commit`), which is an
+        ON of its own: that its program acknowledged the one before does not cover it. `back`: this only puts back
+        what the job itself switched off. Returns the doubt that was there before, if any, whether it already reads
+        ON, and what to put back if it is not sent after all (the last check is the link's, right before the
         write)."""
         self._settings_settled(ch)
         with self._lock:
@@ -1659,7 +1657,7 @@ class OutputEngine:
             r = _Reserved(mine, was, o.state, o.last_command, o.last_off, snap if counted else None,
                           snap.energised.get(ch) if counted else None)
             o.last_off = None                   # from now on it may be on because somebody wants it on
-            if counted:
+            if counted and (not back or ch in snap.energised):
                 snap.energised[ch] = mine.gen
             o.state, o.last_command = None, None
             o.unmeasured()
@@ -1673,12 +1671,12 @@ class OutputEngine:
                 with self._lock:
                     self._checkpoint_locked(job)
                     o.on_pending, o.last_command = False, True
-                    if was is not None and was.owner == job.session:
+                    if o.off is None and was is not None and was.owner == job.session:
                         o.activation = was      # the ON it answered for already: still that one
-                    if r.snap is not None and r.snap.saved[ch]["on"] is not True:
-                        r.snap.energised[ch] = o.activation.gen     # to be off before the block, and wanted on in it
-                    else:
+                    if o.off is None and (r.snap is None or r.snap.saved[ch]["on"] is True):
                         self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
+                    elif r.snap is not None:        # it was to be off, before the block or in it, and is wanted on now
+                        r.snap.energised[ch] = o.activation.gen
                     job.switched_on[ch] = o.activation
         except BaseException:
             self._unreserve(job, o, r)          # nothing was sent
@@ -1696,18 +1694,19 @@ class OutputEngine:
                             "contradicted": o.contradicted, "settings_uncertain": o.settings_doubt()})
         return out
 
-    def _switch(self, job: _Job | None, ch: str, on: bool) -> bool | None:
-        """Switch and read it back. None: nothing it reports can confirm it (it cannot report itself, or its
-        report contradicted an ON). ON is sent once (not at all to an output that already reads ON, so that the
-        read after it is evidence of this ON); OFF once more if the output still reads ON. An ON that is not seen
-        to land may still take effect: for the window after it went out, and until an OFF sent after that."""
+    def _switch(self, job: _Job | None, ch: str, on: bool, *, back: bool = False) -> bool | None:
+        """Switch and read it back (`back`: see `_reserve_on`). None: nothing it reports can confirm it (it cannot
+        report itself, or its report contradicted an ON). ON is sent once (not at all to an output that already reads
+        ON, so that the read after it is evidence of this ON); OFF once more if the output still reads ON. An ON that
+        is not seen to land may still take effect: for the window after it went out, and until an OFF sent after
+        that."""
         o = self._outputs[ch]
         cmd = self.profile.switch_command(ch, on)
         prior = None
         window = self.profile.late_command_window_s
         if on:
             assert job is not None
-            prior, already, reserved = self._reserve_on(job, ch)
+            prior, already, reserved = self._reserve_on(job, ch, back)
             if already:
                 return True
         else:
@@ -2408,11 +2407,12 @@ class OutputEngine:
                 raise type(exc)(f"{exc} (the input was left OFF)") from exc
             raise
         # an explicit OFF is never undone here, nor its program's earlier one that had not worked until this step
-        if on or (changing and was_on and on is not False and not to_be_off):
+        back = changing and was_on and not to_be_off
+        if on or (back and on is not False):
             self._checkpoint(job)
             if on and expect_level is not None:
                 self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
-            self._switch(job, LOAD_INPUT, True)
+            self._switch(job, LOAD_INPUT, True, back=back)
         return self._commit(job, LOAD_INPUT)
 
     def _read_saved(self, ch: str) -> dict[str, Any]:
@@ -2644,9 +2644,8 @@ class OutputEngine:
         return self._off_again_first(ch) if seen else None
 
     def _run_preserve_cleanup(self, snap: _Snapshot) -> list[str]:
-        """What the block switched on (that was not on before it), and what it switched off and then on again,
-        goes off if its program still answers for that very ON. No setting is touched, nobody else's decision, and
-        no later ON of its program."""
+        """What the block switched on, and what it switched off and then on again, goes off if its program still
+        answers for that very ON. No setting is touched, nobody else's decision, and no later ON of its program."""
         with self._lock:
             mine = self._block_switched_on(snap)
         return self._off_where_still_mine(snap.session, mine, "switched on in the block")
@@ -2676,11 +2675,11 @@ class OutputEngine:
 
     def _off_after_failed_restore(self, snap: _Snapshot) -> list[str]:
         """Restoring failed before every output was off: what the block switched on goes off now (a Safe State
-        under way does that itself). Nothing that was on before the block is touched."""
+        under way does that itself). Nothing that has been on since before the block is touched."""
         with self._lock:
             mine = [ch for ch, o in self._outputs.items()
                     if o.responsible == snap.session and snap.saved[ch]["on"] is not True
-                    or ch in snap.switched_off or ch in snap.energised and snap.saved[ch]["on"] is not True]
+                    or ch in snap.switched_off or ch in snap.energised]
         return self._off_where_still_mine(snap.session, mine, "switched on in the block")
 
     def _within_limits(self, ch: str, settings: dict[str, Any], consequence: str) -> None:
@@ -2853,8 +2852,7 @@ class OutputEngine:
             told = {} if s is None else s.told
             # a block it never finished: what that switched on goes off, whatever kind of end this is; and so does
             # what a restoration it no longer waited for switches back on: not complete
-            in_block = set() if snap is None else {ch for ch in self._outputs if ch in snap.switched_off
-                                                   or ch in snap.energised and snap.saved[ch]["on"] is not True}
+            in_block = set() if snap is None else {*snap.switched_off, *snap.energised}
             if rsnap is not None:
                 in_block |= {ch for ch in self._outputs if rsnap.saved[ch]["on"] is True or ch in rsnap.switched_off
                              or ch in rsnap.energised}

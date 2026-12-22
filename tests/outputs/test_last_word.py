@@ -10,7 +10,7 @@ from metrideck.errors import DsoError
 from metrideck.outputs.engine import OutputEngine
 from metrideck.outputs.profile import compiled
 
-from .test_acknowledged import Raw
+from .test_acknowledged import ENDS, Raw
 from .test_control_and_ends import _catch
 from .test_engine import Bench
 
@@ -27,6 +27,20 @@ def bench():
 @pytest.fixture
 def load():
     b = Bench("siglent-sdl1020x")
+    yield b
+    b.engine.close()
+
+
+@pytest.fixture
+def raw():
+    b = Raw()
+    yield b
+    b.engine.close()
+
+
+@pytest.fixture
+def raw_load():
+    b = Raw("siglent-sdl1020x")
     yield b
     b.engine.close()
 
@@ -132,17 +146,47 @@ def test_a_setting_does_not_take_it_back(bench):
     assert not bench.sim.is_on("CH1")
 
 
-def test_nor_an_on_that_its_program_was_not_told():
+def test_nor_an_on_that_its_program_was_not_told(raw):
     """Whoever asked for the ON stopped waiting: the OFF is still its last word."""
-    raw = Raw()
-    try:
-        a = raw.session("A")
-        raw.told(a, raw.apply(a, on=True))
-        _off_fails(raw, a, "ignored")
-        raw.times_out(a, on=True)
-        assert raw.engine.view().output("CH1").needs_off
-    finally:
-        raw.engine.close()
+    a = raw.session("A")
+    raw.told(a, raw.apply(a, on=True))
+    _off_fails(raw, a, "ignored")
+    raw.times_out(a, on=True)
+    assert raw.engine.view().output("CH1").needs_off
+
+
+@pytest.mark.parametrize("how", HOWS)
+@pytest.mark.parametrize("keep, clean", ENDS)
+def test_nor_one_whose_answer_was_lost(raw, how, keep, clean):
+    """It finds the output on, as the OFF before had not worked. That is an ON of its own all the same: that its program
+    acknowledged the one before does not say that it knows of this one."""
+    a = raw.session("A", keep_outputs_on=keep)
+    first = raw.apply(a, on=True)
+    raw.told(a, first)
+    _off_fails(raw, a, how)
+    assert raw.apply(a, on=True).output.state == "on"           # (this answer never gets there)
+    raw.told(a, first)                                          # (an old one that is acknowledged again)
+    assert [r.channel for r in raw.engine.end_session(a, clean=clean)] == ["CH1"]
+    assert not raw.sim.is_on("CH1") and raw.records[-1] == []
+
+
+@pytest.mark.parametrize("keep, clean", ENDS)
+def test_nor_one_of_a_load(raw_load, keep, clean):
+    e, a = raw_load.engine, raw_load.session("A", keep_outputs_on=keep)
+    raw_load.told(a, e.apply_load(a, e.auth(a), on=True, mode="CC", level=0.5))
+    _off_fails(raw_load, a, "ignored")
+    assert e.apply_load(a, e.auth(a), on=True).output.state == "on"
+    e.end_session(a, clean=clean)
+    assert not raw_load.sim.is_on(LOAD_INPUT)
+
+
+@pytest.mark.parametrize("keep, clean", ENDS)
+def test_one_that_its_program_acknowledged_is_left_on(raw, keep, clean):
+    a = raw.session("A", keep_outputs_on=keep)
+    raw.told(a, raw.apply(a, on=True))
+    _off_fails(raw, a, "ignored")
+    raw.told(a, raw.apply(a, on=True))
+    assert raw.engine.end_session(a, clean=clean) == [] and raw.sim.is_on("CH1")
 
 
 def test_nor_an_off_that_somebody_else_asked_for_too(bench):
@@ -240,12 +284,17 @@ def _switched_off_by_b(b, _a) -> None:
 
 @pytest.mark.parametrize("cut", [_stopped, _switched_off_by_b])
 @pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
-def test_also_after_somebody_else_cut_the_block_off(bench, cut, finish):
+@pytest.mark.parametrize("on_before", [True, False], ids=["on-before", "off-before"])
+def test_also_after_somebody_else_cut_the_block_off(bench, cut, finish, on_before):
     """Then nothing is restored; but what its program switched on inside it still goes off with it, whichever way it
-    ends, also what it switched on after that."""
+    ends, also what it switched on after that, and also where the output was on before the block: somebody has
+    switched it off since."""
     e, a = bench.engine, bench.session("A")
+    if on_before:
+        bench.on(a)
     h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
+    if not on_before:
+        bench.on(a)
     cut(bench, a)
     bench.on(a, renew=True)
     if finish:
@@ -253,3 +302,36 @@ def test_also_after_somebody_else_cut_the_block_off(bench, cut, finish):
         assert not bench.sim.is_on("CH1")
     e.end_session(a, clean=True)
     assert bench.sim.on_history("CH1") == [True, False, True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+def test_what_stayed_on_all_through_a_block_that_was_cut_off_is_left_on(bench, finish):
+    """Asked for again in the block, it was found on: it is as it was before."""
+    e, a = bench.engine, bench.session("A")
+    bench.on(a)
+    h = e.begin_preserve(a, bench.auth(a))
+    e.apply(bench.session("B"), None, "CH2", on=False)
+    bench.on(a, renew=True)
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert bench.sim.on_history("CH1") == [True]
+
+
+def test_a_change_of_mode_in_a_block_does_not_make_a_live_load_the_blocks(load):
+    """It switches the input off and on again for that by itself: the load was on before the block, and stays on."""
+    e, a = load.engine, load.session("A")
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    e.begin_preserve(a, load.auth(a))
+    e.apply_load(a, load.auth(a), mode="CR", level=10)
+    e.end_session(a, clean=True)
+    assert load.sim.on_history(LOAD_INPUT) == [True, False, True]
+
+
+def test_but_one_that_the_block_switched_on_stays_the_blocks(load):
+    e, a = load.engine, load.session("A")
+    e.begin_preserve(a, load.auth(a))
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    e.apply_load(a, load.auth(a), mode="CR", level=10)
+    e.end_session(a, clean=True)
+    assert load.sim.on_history(LOAD_INPUT) == [True, False, True, False]
