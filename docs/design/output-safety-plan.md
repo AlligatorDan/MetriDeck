@@ -64,6 +64,41 @@ and never falls back to a direct connection. `ensure_service()` starts the servi
 be registered (no address-only path). Service and slot incarnation ids are random. Unresolved obligations are
 persisted (`outputs-obligations.json` in the service directory) before a hazardous action that depends on them.
 
+**An OFF that holds.** An output counts as off when two replies in a row say so (`_read_state`). One that reads ON
+within 3 s of a confirmed OFF (`_OFF_HOLDS_S`) was not switched off: its OFF is owed to everybody again and sent
+again, at most three times in 30 s, after which it stays owed for a person to look at. Whatever switches several
+outputs off says what the last read of the instrument says, not what each one's own turn said.
+
+**What was asked for last counts.** An output whose OFF did not work is to be off: a load's mode change and a
+`preserved()` block treat it as one that was off, and do not switch it on again. A program that asks for ON after its
+own OFF, and is told that the output is on, has taken that OFF back.
+
+## Fault model (what the rules hold against)
+
+Decided by the user on 2026-12-21. The rules above have to hold for any program, whatever programs do meanwhile, when
+the instrument and the connection to it do any of this, at any exchange:
+
+- a command is ignored: once, or every time (an instrument that never switches off);
+- a command is carried out late, but within the profile's `late_command_window_ms`;
+- the connection fails before a command arrived, or after it was carried out;
+- a reply is lost, garbled, or not what was asked for;
+- **one** report says OFF while the output is on;
+- the service dies at any point, and is started again with what it had on record.
+
+What "hold" means: an output that is on in the end is on because a program was told so and nobody has asked for it to
+be off since, or its OFF is owed, visibly and on record. What is said to be off is off. No ON, and no setting, reaches
+an output that is to be off.
+
+Outside it, and documented instead of solved ([known issues](../known-issues.md), K22): an instrument that goes on
+reporting OFF while its output is on, as no software can tell; and a person at the front panel. An ON pressed there within 3 s
+of a confirmed OFF looks like an OFF that did not hold, and is switched off again. A command that is carried out later
+than the profile's window is not covered either: that is what the window is for.
+
+It is run, not only written down: `tests/outputs/test_fault_model.py` runs each of its scenarios with every single
+fault at every exchange, and `tests/outputs/test_random_programs.py` runs random programs with several faults at once
+(`METRIDECK_RANDOM_PROGRAMS=<n>` for more of them than the default 1000). Both judge by the simulated instrument, not
+by what the engine says. A new rule, or a new fault, belongs there first.
+
 ## Steps (each ends green: full suite + examples)
 
 - [x] 1. Spec tests: independent simulator (`metrideck/outputs/sim.py`) with trace and fault hooks; bounded
@@ -643,3 +678,51 @@ would have missed; planning it also found one of its own (W1). Steps, each commi
 What is accepted: a program whose acknowledgement could not be delivered is told that its output is on, with a warning
 in the log, and finds its connection lost at the next request; the output goes off as after any lost connection. The
 other way round it could have been told that an ON failed which `keep_outputs_on` then leaves on.
+
+## Eleventh review (Astra, 2026-12-21, on 7e4b887): NO-GO; round 12: a fault model
+
+Thirteen findings (X1-X13), four critical. The criticals share one double fault: an OFF is ignored, and one reply says
+OFF while the output is still on. The engine took one reply as proof, dropped the obligation, and what came next (a
+restoration, an override's successor, a program's end, the CLI's second request) went on from there. The user decided
+three things: an OFF counts after two agreeing reads; an output that reads ON again within about 3 s of a confirmed OFF is
+switched off again, even if a person pressed ON at the front panel; and which faults the engine has to survive is
+written down (the fault model above), so that a review can be about that list. Steps, each committed green:
+
+- Step 1 (an OFF that holds; X1, X2, X8, X10): `_read_state` needs two agreeing replies for OFF; `_came_back_locked`
+  takes a confirmed OFF back when the output reads ON soon after, gives it back to the program that answered for it, and sends OFF
+  again by itself (bounded); `_as_last_read` makes every multi-output OFF pass (an end, an override, a Safe State, a
+  restoration, a stale block's cleanup, the recovery after a restart) say what the last read says. An OFF MetriDeck
+  imposes binds the program whose own OFF was still owed as well. Tests: `tests/outputs/test_off_evidence.py`.
+- Step 2 (X3, X6, X9): the CLI sends `--off` with its settings as one request, so no setting reaches an output whose
+  OFF did not take, and `psu off` for every output judges by a last read. A driver connected again after a close can be closed again.
+  What a `preserved()` block could not put back, or only a person can confirm, is logged and kept in `last_preserved`,
+  and so is what a `with` block left open. Tests: `tests/outputs/test_said_and_ended.py`.
+- Step 3 (X4, X5, X7, X11, X13): a wait on the engine's own thread, which could never end, is refused with
+  `WaitsForItself` (an OFF, an end or a Safe State asked for there is done once the callback returns); a request id is
+  remembered after its result is dropped (100,000 per session), so a late copy is refused instead of done again; only
+  an ON that an answer offered can be acknowledged; each caller gets its own copy of an end's results. The
+  acknowledgement may take up to a second more than the request had, which is now documented and tested. Tests:
+  `tests/outputs/test_callers_and_ids.py`.
+- Step 4 (X12, and the fault model as a test): the race matrix now has a writer that renews its control after each
+  imposed OFF, one queued before it, and an override overlapping a program's own OFF; without the barrier 60 of its
+  373 cases fail (before: none). The fault model and the random programs (see above) are new. On the engine of
+  `7e4b887` the fault model finds the double fault of this review by itself. On this round's it found three more
+  defects, which no review had reported:
+  - after an OFF of a load that had not worked, a change of its mode by the same program (which switches the input off
+    first, successfully this time) switched it on again, and a `preserved()` block restored such an output to ON;
+  - a program that switched an output on again after its own failed OFF was told it is on, but its old OFF stayed owed, so a
+    clean end switched it off;
+  - a restoration that was cut short, or failed, did not name every output it had left off.
+  Tests: `tests/outputs/test_last_word.py`.
+- Step 5 (replay): the probes of the eleventh review and those of the tenth were run again on this round. X1 (`restore11`):
+  30 V is set only while CH1 is off; X2 (`override11`, `test_wire11`): A's 30 V is refused; X3, X4 and X5 (`ends11`): the
+  output goes off when a connected-again driver fails, nothing hangs, and both ends say "failed"; X6 (`cli11`): OFF, not ON at
+  30 V, and the load stays off; X7 (`test_wire11`): the late copy is refused, CH1 stays off; X8 and X9 (`more11`): CH1 off,
+  and the note about CH3 logged; X10 (`unreported11`, `test_delivery11`): both outputs off, as reported; X11: refused; X12: see step 4;
+  X13: 0.665 s for a request of 0.4 s, as documented. The tenth review's findings stay fixed. 1,250,000 random programs
+  passed.
+
+What is accepted: the reply to an acknowledgement can be lost after the service has it. The program then finds its connection
+closed although its ON counts as acknowledged, and with `keep_outputs_on` the output stays on. An end inside a
+`preserved()` block switches off what was switched on in it, also after somebody else cut that block off. An ON told
+while an earlier one is still in doubt goes off at any end.

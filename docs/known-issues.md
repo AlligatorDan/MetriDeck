@@ -49,6 +49,8 @@ The entries below are from the review of 2026-12-19 and apply to the fixes on th
 | K19 | Closing MetriDeck does not hold other programs back while it asks | A script can switch an output on after the question listed what was on. That output can stay on after MetriDeck closes; only the script's own clean-up (if it crashes or is interrupted) then switches it off | Found by reading the code |
 | K20 | Removing a supply or load from the deck only says what it leaves on | It does not offer to switch it off, as closing does | Found by reading the code |
 | K21 | An Override that could not confirm everything off does not keep the instrument for whoever asked | Once the open output is confirmed off, the first program to change something takes control, which may be the script that was overridden | By design, for now |
+| K22 | An instrument that goes on reporting OFF while its output is on is believed | One false report is caught (an OFF counts after two agreeing reads, and an output that reads ON again within 3 s is switched off again). If every report is false, MetriDeck shows OFF, and other programs may change the settings of the live output. No software can tell: use a hardware cut-off | By design: outside the [fault model](design/output-safety-plan.md#fault-model-what-the-rules-hold-against) |
+| K23 | An output switched on at the front panel within 3 s of a confirmed OFF is switched off again | It looks the same as an OFF that did not hold. Wait 3 s, or switch it on from MetriDeck. After three times within 30 s MetriDeck stops sending OFF, and shows the output as still to be switched off | By design |
 
 ## Not checked on a real instrument
 
