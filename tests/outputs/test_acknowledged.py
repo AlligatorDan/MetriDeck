@@ -10,6 +10,7 @@ import pytest
 from metrideck.drivers.loader import REGISTRY
 from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import Interrupted, UncertainExecution, VerificationFailed
+from metrideck.outputs import engine as engine_module
 from metrideck.outputs.driver import LocalBackend
 from metrideck.outputs.engine import OutputEngine
 from metrideck.outputs.profile import compiled
@@ -163,6 +164,22 @@ def test_a_late_acknowledgement_does_not_undo_a_newer_one(raw):
     raw.told(a, first)
     raw.engine.end_session(a, clean=True)
     assert raw.sim.is_on("CH1")
+
+
+def test_what_can_be_acknowledged_does_not_grow_without_end(raw, monkeypatch):
+    """A program that switches all day: only its latest ONs can still be acknowledged."""
+    monkeypatch.setattr(engine_module, "_IDS_KEPT", 3)
+    a = raw.session()
+    answers = []
+    for _ in range(6):
+        answers.append(raw.apply(a, on=True))
+        raw.apply(a, on=False)
+    answers.append(raw.apply(a, on=True))
+    assert isinstance(_catch(lambda: raw.told(a, answers[0])), ValueError)
+    raw.told(a, answers[-2])
+    raw.told(a, answers[-1])
+    assert len(raw.engine._sessions[a].offered) == 3
+    assert raw.engine.end_session(a, clean=True) == [] and raw.sim.is_on("CH1")
 
 
 def test_one_program_cannot_acknowledge_anothers_on(raw):

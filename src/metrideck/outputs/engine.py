@@ -11,9 +11,10 @@ Safe State ahead of everything else. The rules are in docs/design/output-safety-
 * **Reservation**: just before an ON is written the engine checks the authorization again and records who
   answers for the output. The executor then keeps the conversation until the operation ends or reaches a
   checkpoint, so a Safe State's OFF always comes after it on the same link.
-* **Evidence**: an output is ON or OFF only from a strictly parsed reply on the current link generation, and OFF only
-  from two in a row (`_read_state`): one false "OFF" ends nothing and lets nothing go out. An output that reads ON
-  again within `_OFF_HOLDS_S` of a confirmed OFF was not switched off after all: it is owed again, by everybody, and
+* **Evidence**: an output is ON or OFF only from a strictly parsed reply on the current link generation. One reply may
+  be wrong and look right, so whatever an ON or a finished OFF depends on (a state, a setting, a load's mode, which
+  instrument answers) is asked until two replies in a row agree (`ProtectedLink.agreed`); one that only says what was
+  known already is enough for a look on which nothing is decided. An output that reads ON again within `_OFF_HOLDS_S` of a confirmed OFF was not switched off after all: it is owed again, by everybody, and
   sent again (`_came_back_locked`). What switches several outputs off says what the last read says (`_as_last_read`).
   An ON whose link failed before its outcome was read may still take effect (`uncertain`): only an OFF read
   `late_command_window_s` after the old link closed clears it, and it is never sent again by itself.
@@ -215,8 +216,9 @@ class _Session:
     restoring: Any = None               # (job, snapshot) of the restoration it last asked for
     used: dict[str, None] = field(default_factory=dict)     # its op ids, oldest first, also those whose result is
                                                 # no longer kept (`_IDS_KEPT`)
-    offered: set[tuple[str, int]] = field(default_factory=set)  # the ONs (output, `_Activation.gen`) an answer to its
-                                                # program has told of: only those can be acknowledged
+    offered: dict[tuple[str, int], None] = field(default_factory=dict)  # the ONs (output, `_Activation.gen`) an
+                                                # answer to its program has told of, oldest first: only those can be
+                                                # acknowledged (`_IDS_KEPT` of them)
     told: dict[str, int] = field(default_factory=dict)  # output -> the latest ON of it (`_Activation.gen`) that its
                                                 # program acknowledged: only that one may be left on
     key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
@@ -1566,18 +1568,14 @@ class OutputEngine:
             raise
 
     def _read_state(self, ch: str, *, sure: bool = False) -> bool:
-        """Ask the instrument whether `ch` is on. OFF counts only if two replies in a row say so (one alone may be
-        false: it ends nothing, and nothing is decided on it), so it is asked again, unless `ch` was already known to
-        be off on this link and this is only another look. `sure`: something is about to be changed because it is off,
+        """Ask the instrument whether `ch` is on: until two replies in a row agree, unless the first one only says what
+        was known already on this link, of every output it is about. `sure`: something is about to be decided on it,
         so what was known does not count."""
-        states = self._ask_states(ch)
-        with self._lock:
-            gen = self.link.generation
-            unproven = [c for c, on in states.items() if not on and (
-                sure and c == ch or self._outputs[c].state is not False or self._outputs[c].evidence_gen != gen)]
-        if unproven:
-            second = self._ask_states(ch)
-            states = {c: on or second[c] for c, on in states.items()}
+        def as_known(states: dict[str, bool]) -> bool:
+            with self._lock:
+                return not sure and all(self._outputs[c].state is on and self._outputs[c].evidence_gen
+                                        == self.link.generation for c, on in states.items())
+        states = self.link.agreed(lambda: self._ask_states(ch), f"whether {ch} is on", enough=as_known)
         now, gen = self._clock(), self.link.generation
         with self._lock:
             for c, on in states.items():
@@ -1788,7 +1786,7 @@ class OutputEngine:
                     self.link.write(cmd)
                     sent_at = self._clock()
                     self.link.settle(self.profile.switch_settle_s())
-                state = self._read_state(ch)
+                state = self._read_state(ch, sure=True)
         except LinkLost as exc:
             if on:
                 with self._lock:
@@ -2138,7 +2136,7 @@ class OutputEngine:
                     self._keep_readings(ch, r, switches)
             else:
                 switches = self._outputs[LOAD_INPUT].switches
-                r = {"mode": self._read_mode()}
+                r = {"mode": self._read_mode(look=True)}
                 q = p.setpoint_query(p.level_command(r["mode"]))
                 name = p.level_command(r["mode"])
                 r["level"] = None if q is None else p.parse_setpoint(name, self.link.query(q), identity=ident)
@@ -2161,22 +2159,43 @@ class OutputEngine:
                 r = {**r, "v_meas": None, "i_meas": None, "p_meas": None}
             o.readings = {k: None for k in r} if o.settings_doubt() else r
 
-    def _read_mode(self) -> str:
+    def _read_mode(self, *, look: bool = False) -> str:
+        """The load's mode, twice in a row the same (`look`: only to show it, so once will do)."""
         q = self.profile.setpoint_query("set_mode")
         if q is None:
             raise DsoError(f"{self.profile.name} cannot report its mode")
-        reply = self.link.query(q)
-        try:
-            return self.profile.parse_mode(reply)
-        except ProtocolError:
-            self.link.drop(f"{q!r} was answered with {reply!r}")
-            raise
+
+        def ask() -> str:
+            reply = self.link.query(q)
+            try:
+                return self.profile.parse_mode(reply)
+            except ProtocolError:
+                self.link.drop(f"{q!r} was answered with {reply!r}")
+                raise
+        return self.link.agreed(ask, repr(q), enough=lambda _mode: look)
+
+    def _setpoint(self, name: str, ch: str | None, *, enough: Callable[[float], bool] | None = None) -> float:
+        """One setting as the instrument says it is, twice in a row the same (`ProtectedLink.agreed`). `ProtocolError`:
+        it cannot say, or said something else (then the link is dropped)."""
+        q = self.profile.setpoint_query(name, ch)
+        if q is None:
+            raise ProtocolError(f"{self.profile.name} cannot report its {name.removeprefix('set_')}")
+
+        def ask() -> float:
+            reply = self.link.query(q)
+            try:
+                return self.profile.parse_setpoint(name, reply, identity=self.link.identity)
+            except ProtocolError as exc:
+                self.link.drop(f"{q!r}: {exc}")
+                raise
+        return self.link.agreed(ask, repr(q), enough=enough)
 
     def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
         """Write one setting and check its readback: below by up to one step, above by at most half of one. One
-        that already has the value is not written: its readback could not show that the write took effect, and
-        a late one could undo a later change. For the same reason a write whose readback did not move from what
-        was there before stays in doubt. The write is on record as possibly taking effect before it goes out."""
+        that already has the value (two replies say so) is not written: its readback could not show that the write
+        took effect, and a late one could undo a later change. For the same reason a write whose readback did not move
+        from what was there before stays in doubt. The write is on record as possibly taking effect before it goes
+        out."""
         p = self.profile
         self._checkpoint(job)
         key = ch or LOAD_INPUT
@@ -2186,9 +2205,8 @@ class OutputEngine:
         current: float | None = None
         if q is not None and not doubt:
             try:
-                current = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+                current = self._setpoint(name, ch, enough=lambda has: abs(has - value) > _SAME)
             except ProtocolError as exc:
-                self.link.drop(f"{q!r}: {exc}")
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
             if abs(current - value) <= _SAME:
                 return current
@@ -2197,14 +2215,12 @@ class OutputEngine:
             self.link.write(p.setpoint_write(name, ch, value), before=self._last_check(
                 job, f"{ch + ' ' if ch else ''}{name.removeprefix('set_')} {value:g}"))
             self.link.settle(p.settle_s(name))
-            q = p.setpoint_query(name, ch)
             if q is None:
                 self._doubt_settings(key)   # nothing shows that it took effect, nor that it cannot any more
                 return value
             try:
-                got = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+                got = self._setpoint(name, ch)
             except ProtocolError as exc:
-                self.link.drop(f"{q!r}: {exc}")
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
             step = p.tolerance(name)
             low = step if below_ok else step / 2
@@ -2263,7 +2279,10 @@ class OutputEngine:
         acknowledge from now on."""
         on = tuple((ch, a.gen) for ch, a in job.switched_on.items())
         if on:
-            self._sessions[job.session].offered.update(on)
+            offered = self._sessions[job.session].offered
+            offered.update(dict.fromkeys(on))
+            while len(offered) > _IDS_KEPT:
+                del offered[next(iter(offered))]
         return on
 
     def _commit(self, job: _Job, ch: str) -> ApplyResult:
@@ -2311,14 +2330,12 @@ class OutputEngine:
         p, key = self.profile, None if ch == LOAD_INPUT else ch
         have: dict[str, float] = {}
         for name in expect:
-            q = p.setpoint_query(name, key)
-            if q is None:
+            if p.setpoint_query(name, key) is None:
                 raise DsoError(f"{self.instrument_id} {ch} cannot report its {name.removeprefix('set_')}, so an ON "
                                "decided on it cannot be checked: nothing was switched on")
             try:
-                have[name] = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
+                have[name] = self._setpoint(name, key)
             except ProtocolError as exc:
-                self.link.drop(f"{q!r}: {exc}")
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
         unit = {"set_voltage": " V", "set_current": " A"}
         # exactly, not at the profile's tolerance (a write's check) nor at what is shown: what the desktop sends is
@@ -2337,19 +2354,9 @@ class OutputEngine:
         """A load found in another mode than the one decided on: that mode and its level, for whoever looks again
         (a level that cannot be read is not known; the refusal is raised anyway)."""
         self._note_setting(LOAD_INPUT, "set_mode", mode)
-        p = self.profile
-        name = p.level_command(mode)
-        q = p.setpoint_query(name)
-        if q is None:
-            return
-        try:
-            level = p.parse_setpoint(name, self.link.query(q), identity=self.link.identity)
-        except ProtocolError as exc:
-            self.link.drop(f"{q!r}: {exc}")
-            return
-        except Exception:  # noqa: BLE001 - what was decided on is refused all the same
-            return
-        self._note_setting(LOAD_INPUT, name, level)
+        name = self.profile.level_command(mode)
+        with contextlib.suppress(Exception):    # what was decided on is refused all the same
+            self._note_setting(LOAD_INPUT, name, self._setpoint(name, None))
 
     def _run_apply(self, job: _Job, ch: str, v: float | None, a: float | None, on: bool | None,
                    expect: dict[str, float] | None = None) -> ApplyResult:
@@ -2368,17 +2375,13 @@ class OutputEngine:
                     raise UncertainExecution(f"{self.instrument_id}: {ch} read OFF after its OFF, but now it reads "
                                              "ON again (or an ON may still land): nothing else was changed, and "
                                              f"{self._answered_again(job, ch)}")
-                p = self.profile
                 try:
-                    v_now = p.parse_setpoint("set_voltage", self.link.query(p.setpoint_query("set_voltage", ch)))
-                    i_now = p.parse_setpoint("set_current", self.link.query(p.setpoint_query("set_current", ch)))
-                except (ProtocolError, TypeError) as exc:
-                    self.link.drop(f"settings unreadable: {exc}")
+                    now_of = {name: self._setpoint(name, ch) for name, _value in steps}
+                except ProtocolError as exc:
                     raise DsoError(f"{self.instrument_id} {ch} may be on and its present settings cannot be read, "
                                    "so there is no safe order to change them in: switch it off first") from exc
-                if v >= v_now:      # the current limit first; if it rises too, the order does not matter
+                if v >= now_of["set_voltage"]:  # the current limit first; if it rises too, the order does not matter
                     steps.reverse()
-                now_of = {"set_voltage": v_now, "set_current": i_now}
                 first, value = steps[0]
                 if value < now_of[first]:   # the one that must go down: seen to go down before the other rises
                     got = self._set(job, first, ch, value)
@@ -2453,16 +2456,16 @@ class OutputEngine:
         return self._commit(job, LOAD_INPUT)
 
     def _read_saved(self, ch: str) -> dict[str, Any]:
-        """The settings of one output as they are now, strictly read. Empty if it has none to restore."""
-        p, ident = self.profile, self.link.identity
+        """The settings of one output as they are now, each read until two replies agree. Empty if it has none to
+        restore."""
+        p = self.profile
         if not p.restorable(ch):
             return {}
         if p.kind == "supply":
-            return {name: p.parse_setpoint(name, self.link.query(p.setpoint_query(name, ch)), identity=ident)
-                    for name in ("set_voltage", "set_current")}
+            return {name: self._setpoint(name, ch) for name in ("set_voltage", "set_current")}
         mode = self._read_mode()
         name = p.level_command(mode)
-        return {"mode": mode, name: p.parse_setpoint(name, self.link.query(p.setpoint_query(name)), identity=ident)}
+        return {"mode": mode, name: self._setpoint(name, None)}
 
     def _differs(self, ch: str, saved: dict[str, Any], now: dict[str, Any]) -> bool:
         for key, value in saved.items():
@@ -2479,7 +2482,7 @@ class OutputEngine:
         try:
             for ch, o in self._outputs.items():
                 self._checkpoint(job)
-                on = self._read_state(ch) if o.reportable else o.last_command
+                on = self._read_state(ch, sure=True) if o.reportable else o.last_command
                 with self._lock:
                     on = on and not o.needs_off     # (its program's OFF of it has not worked yet: it is to be off)
                 saved[ch] = {"on": on, "settings": self._read_saved(ch)}
@@ -2552,7 +2555,7 @@ class OutputEngine:
                         energised_unreportable.append(ch)
                     continue
                 try:
-                    now[ch] = {"on": self._read_state(ch), "settings": self._read_saved(ch)}
+                    now[ch] = {"on": self._read_state(ch, sure=True), "settings": self._read_saved(ch)}
                 except ProtocolError as exc:
                     self.link.drop(str(exc))
                     now[ch] = {"on": None, "settings": {}}

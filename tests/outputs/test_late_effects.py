@@ -48,7 +48,7 @@ def test_safe_state_does_not_confirm_off_while_an_unseen_on_may_still_land(bench
 
 def test_a_slow_relay_that_fails_the_check_still_answers_for_the_output(bench):
     s = bench.session("A")
-    bench.sim.lag("CH1", reads=2)
+    bench.sim.lag("CH1", reads=4)       # (looked at twice, and asked twice each time)
     with pytest.raises(VerificationFailed, match="may still go on"):
         bench.on(s)
     assert bench.sim.is_on("CH1")

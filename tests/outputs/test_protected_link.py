@@ -171,11 +171,11 @@ def _server(replies: dict[str, str], *, close_after: int):
 
 
 def test_a_tcp_instrument_that_hangs_up_is_not_called_back_behind_the_engines_back():
-    srv, accepted = _server({"*IDN?": "Siglent Technologies,SPD3303X-E,SIM-001,1"}, close_after=1)
+    srv, accepted = _server({"*IDN?": "Siglent Technologies,SPD3303X-E,SIM-001,1"}, close_after=2)
     try:
         address = f"127.0.0.1:{srv.getsockname()[1]}"
         link = ProtectedLink(lambda: TcpSocketTransport.open(address, timeout_ms=500), compiled(SPD))
-        link.open()
+        link.open()                     # (asks twice who it is, the first time)
         with pytest.raises(LinkLost):
             link.query("SYSTem:STATus?")
         with pytest.raises(LinkLost):

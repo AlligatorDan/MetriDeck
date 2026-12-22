@@ -6,6 +6,7 @@ model is not the same instrument). Any doubt about the conversation (a timeout, 
 that may still be on its way) drops the whole transport; nothing reconnects behind the engine's back, and a late
 reply can only ever reach a connection that nobody uses any more. `LinkLost.may_have_arrived` says whether the
 command that failed may still have reached the instrument, which the engine treats as an uncertain execution.
+One reply may be wrong and look right: what something is decided on is asked until two in a row agree (`agreed`).
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from typing import TypeVar
 
 from ..errors import DsoError, InstrumentMismatch, ScopeTimeout
 from ..transport import Transport
@@ -22,6 +24,9 @@ from .profile import ProtectedProfile
 log = logging.getLogger(__name__)
 
 _RESYNC_TRIES = 3
+ASKED_AT_MOST = 6           # how often one question is asked until two answers in a row are the same
+
+T = TypeVar("T")
 
 
 class LinkLost(DsoError):
@@ -82,7 +87,8 @@ class ProtectedLink:
         self.generation += 1
         self._last_io = None
         try:
-            idn = self._in_step()
+            idn = self.agreed(self._in_step, "*IDN?", enough=lambda said: self.bound_identity is not None
+                              and _normal_idn(said) == _normal_idn(self.bound_identity))
         except BaseException:
             self._close_transport()
             raise
@@ -172,6 +178,23 @@ class ProtectedLink:
             raise
         finally:
             self._last_io = self._clock()
+
+    def agreed(self, ask: Callable[[], T], what: str, *, enough: Callable[[T], bool] | None = None) -> T:
+        """`ask()` until two answers in a row are the same: one alone may be wrong and look right. `enough(answer)`:
+        the first one will do, as nothing new is decided on it. An instrument that does not agree with itself says
+        nothing: the link is dropped (`LinkLost`)."""
+        last = ask()
+        if enough is not None and enough(last):
+            return last
+        for _ in range(ASKED_AT_MOST - 1):
+            answer = ask()
+            if answer == last:
+                return answer
+            log.warning("%s: %s was answered with %r, and then with %r", self.profile.name, what, last, answer)
+            last = answer
+        self.drop(f"{what}: {ASKED_AT_MOST} answers, and no two in a row the same")
+        raise LinkLost(f"{self.profile.name}: {what} was asked {ASKED_AT_MOST} times, and no two answers in a row were "
+                       "the same")
 
     def settle(self, seconds: float) -> None:
         if seconds > 0:

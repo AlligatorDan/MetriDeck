@@ -130,7 +130,12 @@ def test_one_reply_saying_off_after_one_saying_on_is_still_one(bench):
     bench.engine.status(a, measure=False)
     bench.sim.press("CH2", False)
     replies = iter(["0x10", "0x00"])
-    bench.sim.hook = lambda cmd, _conn: bench.sim.reply(STATE, next(replies)) if cmd == STATE else None
+
+    def hook(cmd: str, _conn) -> None:
+        reply = next(replies, None) if cmd == STATE else None
+        if reply is not None:
+            bench.sim.reply(STATE, reply)
+    bench.sim.hook = hook
     seen = bench.engine.status(a, measure=False)
     assert (seen.output("CH1").state, seen.output("CH2").state) == ("on", "off")
 

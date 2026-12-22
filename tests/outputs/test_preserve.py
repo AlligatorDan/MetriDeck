@@ -197,7 +197,7 @@ def test_a_block_that_changed_nothing_writes_nothing(bench):
 def test_a_snapshot_over_the_profile_limit_is_refused(bench):
     s = bench.session()
     _setup(bench, s)
-    bench.sim.reply("CH1:VOLTage?", "98.0000")      # it says 98 V: a 32 V supply that cannot be restored to that
+    bench.sim.reply("CH1:VOLTage?", "98.0000", 2)   # it says 98 V: a 32 V supply that cannot be restored to that
     with pytest.raises(DsoError, match="could not be restored safely"):
         bench.engine.begin_preserve(s, bench.auth(s))
     bench.engine.apply(s, bench.auth(s), "CH1", volts=3.0)
