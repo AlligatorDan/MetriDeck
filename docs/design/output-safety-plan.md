@@ -64,10 +64,22 @@ and never falls back to a direct connection. `ensure_service()` starts the servi
 be registered (no address-only path). Service and slot incarnation ids are random. Unresolved obligations are
 persisted (`outputs-obligations.json` in the service directory) before a hazardous action that depends on them.
 
+**Two replies that agree.** Whatever an ON or a finished OFF depends on (a state, a setting, a load's mode, which
+instrument it is) is asked until two replies in a row are the same (`ProtectedLink.agreed`), six times at most; then the
+link is dropped. That includes what a setting was before it is written: a write that was not needed reads back as asked
+whether it has arrived or not, and one that is late undoes the next change. Only a look on which nothing is decided asks
+once, while it finds everything as it was. The cost: one more query for each ON and for each setting it is decided on,
+and two for each setting that is written.
+
+**An OFF is on record before it goes out** (`_first_on_record`), also one of an output nobody answers for. It waits for
+the record a quarter of a second at most: a disk that hangs does not hold it up.
+
 **An OFF that holds.** An output counts as off when two replies in a row say so (`_read_state`). One that reads ON
-within 3 s of a confirmed OFF (`_OFF_HOLDS_S`) was not switched off: its OFF is owed to everybody again and sent
-again, at most three times in 30 s, after which it stays owed for a person to look at. Whatever switches several
-outputs off says what the last read of the instrument says, not what each one's own turn said.
+within 3 s of a confirmed OFF (`_OFF_HOLDS_S`) was not switched off: its OFF is owed to everybody again and sent again,
+at most three times in 30 s, after which it stays owed for a person to look at. One reply that says ON is enough for
+that if no other follows it (the connection failed, the look was cut short): it proves nothing, but an OFF does no harm
+where the output is to be off anyway. Whatever switches several outputs off says what the last read of the instrument
+says, not what each one's own turn said.
 
 **What was asked for last counts.** An output whose OFF did not work is to be off: a load's mode change and a
 `preserved()` block treat it as one that was off, and do not switch it on again. A program that asks for ON after its
@@ -75,29 +87,39 @@ own OFF, and is told that the output is on, has taken that OFF back.
 
 ## Fault model (what the rules hold against)
 
-Decided by the user on 2026-12-21. The rules above have to hold for any program, whatever programs do meanwhile, when
-the instrument and the connection to it do any of this, at any exchange:
+Decided by the user on 2026-12-21, and on 2026-12-22 for a wrong reply of any kind. The rules above have to hold for any
+program, whatever programs do meanwhile, when the instrument and the connection to it do any of this, at any exchange:
 
 - a command is ignored: once, or every time (an instrument that never switches off);
 - a command is carried out late, but within the profile's `late_command_window_ms`;
 - the connection fails before a command arrived, or after it was carried out;
-- a reply is lost, garbled, or not what was asked for;
-- **one** report says OFF while the output is on;
-- the service dies at any point, and is started again with what it had on record.
+- a reply is lost or garbled;
+- **one** reply is wrong and would be believed, whatever it says: ON or OFF, a setting, a mode, the identity;
+- the service dies at any point, also between two writes of its record, and is started again with what it had on record;
+- the service's answer never reaches the program that asked.
 
-What "hold" means: an output that is on in the end is on because a program was told so and nobody has asked for it to
-be off since, or its OFF is owed, visibly and on record. What is said to be off is off. No ON, and no setting, reaches
-an output that is to be off.
+What "hold" means: an output that is on in the end is on because a program was told so and nobody has asked for it to be
+off since, or its OFF is owed, visibly and on record. What is said to be off is off, and what is said to be on or set is
+on or set, and stays so. Where the instrument obeys and only one thing goes wrong, what is to be off is off in the end,
+not only owed. An ON goes out only at the settings it was decided on. No ON, and no setting, reaches an output that is
+to be off.
 
 Outside it, and documented instead of solved ([known issues](../known-issues.md), K22): an instrument that goes on
-reporting OFF while its output is on, as no software can tell; and a person at the front panel. An ON pressed there within 3 s
-of a confirmed OFF looks like an OFF that did not hold, and is switched off again. A command that is carried out later
-than the profile's window is not covered either: that is what the window is for.
+reporting OFF while its output is on, as no software can tell; two wrong replies in a row that say the same; and a
+person at the front panel. An ON pressed there within 3 s of a confirmed OFF looks like an OFF that did not hold, and is
+switched off again if MetriDeck reads the state in that time. A command that is carried out later than the profile's
+window is not covered either: that is what the window is for. This computer must not be the one that is late: a TCP
+connection that failed takes back what it has not delivered (`TcpSocketTransport`), which the system would otherwise go
+on sending for some 20 s.
 
-It is run, not only written down: `tests/outputs/test_fault_model.py` runs each of its scenarios with every single
-fault at every exchange, and `tests/outputs/test_random_programs.py` runs random programs with several faults at once
-(`METRIDECK_RANDOM_PROGRAMS=<n>` for more of them than the default 1000). Both judge by the simulated instrument, not
-by what the engine says. A new rule, or a new fault, belongs there first.
+It is run, not only written down: `tests/outputs/test_fault_model.py` runs each of its scenarios with every single fault
+at every exchange, a death at every write of the record, every lost answer, and each wrong reply or death together with
+a command that is not carried out in time (some 80,000 runs with `METRIDECK_FAULTS=all`, which CI does and every change
+of the engine needs; the ordinary suite does a tenth); `tests/outputs/test_random_programs.py` runs random programs with
+several faults at once (`METRIDECK_RANDOM_PROGRAMS=<n>` for more of them than the default 1000,
+`METRIDECK_RANDOM_FIRST=<seed>` for others). Both judge by an account of their own (`tests/outputs/world.py`): what
+programs asked for and were told, what arrived at the simulated instrument, and what it said, true or not. A new rule,
+or a new fault, belongs there first.
 
 ## Steps (each ends green: full suite + examples)
 
@@ -726,3 +748,75 @@ What is accepted: the reply to an acknowledgement can be lost after the service 
 closed although its ON counts as acknowledged, and with `keep_outputs_on` the output stays on. An end inside a
 `preserved()` block switches off what was switched on in it, also after somebody else cut that block off. An ON told
 while an earlier one is still in doubt goes off at any end.
+
+
+## Twelfth review (Astra, 2026-12-22, on 8c54901): NO-GO; round 13: one wrong reply of any kind
+
+Ten findings (Y1-Y10). Six were defects (Y1, Y5-Y9), one of them (Y1) made by round 12, and Y10 a gap in the tests. Two
+(Y2, Y3) needed a reply that is wrong and looks right, which the fault model of round 12 allowed only for a false "OFF";
+the user decided that one such reply, whatever it says, has to be survived. Y4 is not a defect: a late copy of a request
+carries the authorization and the deadline of that request, and is refused for them; the probe sent it with a new
+authorization, which only the program itself can do. Steps, each committed green:
+
+- Step 1 (Y1, Y7): an ON that takes back an OFF that had not worked is an ON of its own, which its program has to
+  acknowledge. What a `preserved()` block switched on goes off with it also where the output was on before the block and
+  was switched off in between. Tests: `tests/outputs/test_last_word.py`.
+- Step 2 (Y5, Y6, Y8, Y9): every OFF is on record before it goes out; an OFF or a Safe State whose id another request
+  used goes out; waiting for the engine on its own thread raises `WaitsForItself` everywhere; an output that keeps coming
+  back on is switched off again by itself three times in 30 s, whatever asks for it. Tests: `test_records_and_ends.py`,
+  `test_callers_and_ids.py`, `test_off_evidence.py`.
+- Step 3 (Y2, Y3): what an ON or a finished OFF depends on is asked until two replies agree. Tests:
+  `test_agreeing_replies.py`.
+- Step 4 (Y10): the fault model accepted what it should have caught, as its oracle followed the engine's own account where
+  that was convenient. It keeps an account of its own now (`tests/outputs/world.py`). It notices by itself every defect of
+  this review that lies in the model, and the three broken engines that the review had shown to pass. It has also found
+  five defects that no review had reported:
+  - a load that came back on after its OFF was switched on again by its program's next change of mode;
+  - that an output had come back on after its OFF was on record only when the job that saw it was done, so a service that
+    died before that did not know;
+  - an output that another program had switched off, and that came back on by itself inside a `preserved()` block, was
+    left on when that block was cut off;
+  - what a setting was before it is written was asked once. If that one reply was wrong, a write that was not needed went
+    out, its readback was as asked whether it had arrived or not, and arriving late it undid the next change, on an
+    output that was on;
+  - an output came back on after its OFF, one reply said so, and the next was lost: that one reply was forgotten, and the
+    next setting reached the live output. The same after an ON that was cut short right after its last look had found the
+    output on.
+  - and one that this round had made: a change of a load's mode made an input that another program had left on count as
+    on since before a `preserved()` block, so an ON asked for in that block stayed on after it.
+
+  Tests: `test_off_evidence.py`, `test_last_word.py`, `test_agreeing_replies.py`.
+- Step 5 (a command that arrives late because of this computer; no review had reported it, found while preparing the
+  bench test): a TCP connection that was given up was closed politely, so the system went on sending what had not
+  arrived. With a network that was really taken away, the ON arrived 5.6 s after it had been given up. A failed
+  connection throws it away now, and only an orderly `close()` still delivers the last command. No simulator shows this.
+  Tests: `tests/drivers/test_transports.py`.
+- Step 6 (found by the rehearsal of the bench test): a setting that was there already was not in the answer, so a script
+  that passed the answer's settings on with its ON had that ON checked against nothing. The oracle judges the settings
+  in every answer now. Tests: `test_agreeing_replies.py`.
+- Step 7 (found by a random program): an OFF from the start of a `preserved()` block's end can be carried out late, while
+  the next output is switched back on. The last replies then said OFF, and the report still named that output as on. It
+  counts as a restoration that is not complete now. Tests: `test_last_word.py`.
+- Step 8 (docs, and the probes of the tenth, eleventh and twelfth review again): the ones that used names of the old
+  oracle or of the engine's insides were adapted, and each one was followed to the point it is about. Twelfth review:
+  what a block switched on goes off with it, cut off by another program, by a Safe State or finished (`stale_block`:
+  `[True, False, True, False]`); a service that dies right after an OFF switches off after its restart (`restart`); an
+  output that keeps coming back on is switched off again three times in all, not three times per request (`reoff`); a
+  false reply no longer passes for an ON, a setting or a restoration (`stale`, `live`: refused, and what may still go on
+  stays owed); the broken engine that the old oracle passed is reported (`oracle`). The findings of the tenth and
+  eleventh review stay fixed. One probe of the tenth had never reached its point (`after10`, the program's end during a
+  restoration); the end was tried at 26 moments of it instead: CH1 is off each time, and no program was told that it is
+  on.
+
+What the model notices was tried with 28 mutations of the engine (as of step 4), against `test_fault_model.py` and the
+random programs alone. They notice all of them: the defects of this review (Y1, Y2, Y3, Y5, Y7), its three broken
+engines (no automatic re-OFF, an acknowledgement not compared at the end, an earlier ON in doubt ignored there), each of
+the defects above, a Safe State, an ON or a setting that is not on record first, an OFF that does not wait until an
+earlier ON can no longer land, and a single reply taken where two have to agree (at each place by itself). On the engine
+as of step 7, 1,500,000 random programs with seeds of their own pass.
+
+What is accepted: an output that comes back on after its OFF is only noticed if its state is read within 3 s, and not by
+a service that was started again in between (K23). An output whose OFF was never confirmed, and that is seen ON later,
+is not switched off again by itself: it stays owed, visible, and blocks what K22 and the rules above say it blocks. An
+output whose OFF could not be delivered is not switched off by itself when the instrument can be reached again either
+(K24), though a restarted service does it.

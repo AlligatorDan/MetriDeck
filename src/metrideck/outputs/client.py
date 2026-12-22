@@ -150,7 +150,8 @@ class OutputClient(SeenViews):
     def __init__(self, remote: RemoteTransport, urgent: RemoteTransport, instrument_id: str,
                  reopen_urgent: Any = None, deadline_s: float = DEADLINE_S) -> None:
         """`deadline_s`: every request is answered within it, waiting for the connection included, or raises
-        `ScopeTimeout` (nothing is ever waited for without end)."""
+        `ScopeTimeout` (nothing is ever waited for without end). An answer that says an output was switched on may take
+        up to a second longer: it is acknowledged to the service before it is returned (`_acknowledge`)."""
         self._remote = remote
         self._urgent = urgent
         self._reopen_urgent = reopen_urgent
@@ -172,7 +173,8 @@ class OutputClient(SeenViews):
                 timeout_ms: int = 3000, keep_outputs_on: bool = False,
                 expect: dict[str, str | None] | None = None, deadline_s: float = DEADLINE_S) -> "OutputClient":
         """`keep_outputs_on`: if this program ends without closing, what it switched on stays on. `deadline_s`:
-        the longest any request may take, the hello included."""
+        the longest any request may take, the hello included (one that switches an output on: up to a second more, see
+        `__init__`)."""
         remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
                        keep_outputs_on=keep_outputs_on, expect=expect, extra={}, deadline_s=deadline_s)
         hello = remote.hello_reply
