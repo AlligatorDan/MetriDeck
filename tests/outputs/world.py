@@ -365,6 +365,9 @@ class World:
         """Two replies in a row were the same, and said so."""
         now, doubts = self.clock.now, self.doubts[ch]
         if on:
+            if not self.is_on(ch) and self.block is not None and ch in self.block.interrupted:
+                self.block.interrupted.discard(ch)      # it had just gone off, and one reply was not true: nobody can
+                self.block.unsure.add(ch)               # know that it was off at all
             if doubts and doubts[-1].request is self.now and doubts[-1].link == link:
                 doubts.pop()                    # it landed, and who sent it saw that
             self.unseen.discard(ch)

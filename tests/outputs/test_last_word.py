@@ -421,3 +421,19 @@ def test_nor_does_a_change_of_mode_make_it_as_before_the_block(load, finish, cha
         assert e.finish_preserve(a, h, normal=True).errors
     e.end_session(a, clean=True)
     assert not load.sim.is_on(LOAD_INPUT)
+
+
+def test_a_restoration_does_not_say_that_an_output_is_on_which_went_off_again_meanwhile(bench):
+    """The OFF of CH1 comes late: it went out twice, and the first one is carried out while CH2 is switched back on."""
+    e, sim, a = bench.engine, bench.sim, bench.session()
+    bench.on(a)
+    bench.on(a, "CH2")
+    h = e.begin_preserve(a, bench.auth(a))
+    e.apply(a, bench.auth(a), "CH1", volts=6)
+    sim.delay("OUTPut CH1,OFF")
+    bench.at("OUTPut CH2,ON", sim.run_delayed)
+    report = e.finish_preserve(a, h, normal=True)
+    assert sim.on_history("CH1") == [True, False, True, False]
+    assert report.on == () and any(line.startswith("CH1 ") for line in report.errors), report
+    assert not sim.is_on("CH2")                         # the restoration is not complete: nothing of it stays on
+    assert not [o for o in e.view().outputs if o.needs_off]

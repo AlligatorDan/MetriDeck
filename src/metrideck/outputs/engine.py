@@ -2694,6 +2694,12 @@ class OutputEngine:
                     errors += [*back, "so nothing more was switched back on"]
                     errors += self._off_where_still_mine(snap.session, reenabled, "switched back on")
                     return PreserveReport(tuple(errors), tuple(notes))
+                with self._lock:                # (an OFF from before that came late; the last read shows it)
+                    gone = [c for c in reenabled if self._outputs[c].state is False]
+                if gone:
+                    errors += [f"{c} was switched back on, and went off again" for c in gone]
+                    errors += self._off_where_still_mine(snap.session, reenabled, "switched back on")
+                    return PreserveReport(tuple(errors), tuple(notes))
                 if ch is None:
                     break
                 self._checkpoint(job)
