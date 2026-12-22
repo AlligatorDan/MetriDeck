@@ -73,7 +73,7 @@ def test_a_supply_that_reads_on_again_after_its_off_is_not_changed(bench):
     a = bench.session()
     bench.on(a)
     bench.sim.ignore("OUTPut CH1,OFF", 10)
-    bench.sim.reply("SYSTem:STATus?", "0x00")          # one false OFF reply; the next read says ON
+    bench.sim.reply("SYSTem:STATus?", "0x00", count=2)     # two false OFF replies; the next read says ON
     out = _catch(lambda: bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, amps=0.9))
     assert isinstance(out, UncertainExecution), out
     assert bench.sim.setting("CH1")[0] == 5.0

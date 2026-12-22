@@ -158,11 +158,12 @@ def test_a_stale_block_sends_again_an_off_that_only_seemed_done(bench, before):
     h = e.begin_preserve(a, bench.auth(a))
     if before == "in the block":
         bench.on(a)
-    s.ignore(OFF1, 1)
-    s.reply("SYSTem:STATus?", "0x00")                   # one false OFF: it seems done
+    s.ignore(OFF1, 5)                                   # this one, and the engine's own when it sends it again
+    s.reply("SYSTem:STATus?", "0x00", count=2)          # two false OFFs in a row: it seems done
     out = _catch(lambda: e.apply(a, bench.auth(a), "CH1", on=False, volts=30))
     assert isinstance(out, UncertainExecution), out
-    assert s.is_on("CH1")
+    e.status(other, measure=False)
+    assert s.is_on("CH1") and bench.writes(OFF1) == 5
     e.apply(other, None, "CH2", on=False)
     assert e.finish_preserve(a, h, normal=True).errors
     assert not s.is_on("CH1"), s.on_history("CH1")
@@ -175,13 +176,13 @@ def test_a_block_that_ends_while_its_off_runs_still_sends_it_again(bench):
     bench.on(a)
     h = e.begin_preserve(a, bench.auth(a))
     s.ignore(OFF1, 1)
-    s.reply("SYSTem:STATus?", "0x00")
+    s.reply("SYSTem:STATus?", "0x00", count=2)
     seen, cleanup = [], []
 
     def hook(cmd, _conn):
         if cmd == "SYSTem:STATus?":
             seen.append(cmd)
-            if len(seen) == 2:                          # the second look, which will read ON again
+            if len(seen) == 3:                          # the look after its two, which will read ON again
                 e.submit_apply(other, None, "CH2", on=False)
                 with e._lock:
                     snap, e._snapshot = e._snapshot, None
@@ -201,14 +202,15 @@ def test_the_loads_input_too():
         a, other = b.session("A"), b.session("B")
         e.apply_load(a, b.auth(a), on=True)
         h = e.begin_preserve(a, b.auth(a))
-        s.ignore(e.profile.switch_command(LOAD_INPUT, False), 1)
-        s.reply(e.profile.state_query(LOAD_INPUT), "0")
+        s.ignore(e.profile.switch_command(LOAD_INPUT, False), 5)
+        s.reply(e.profile.state_query(LOAD_INPUT), "0", count=2)
         out = _catch(lambda: e.apply_load(a, b.auth(a), on=False, mode="CR", level=50))
         assert isinstance(out, UncertainExecution), out
+        e.status(other, measure=False)
+        assert s.is_on(LOAD_INPUT)
         with e._lock:
             e._disrupt("somebody else changed it")      # (a load has one output: any foreign OFF is of this one)
         assert e.finish_preserve(a, h, normal=True).errors
         assert not s.is_on(LOAD_INPUT), s.on_history(LOAD_INPUT)
-        assert other
     finally:
         b.engine.close()

@@ -10,7 +10,7 @@ import threading
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import Interrupted, ScopeTimeout, StaleDecision, UncertainExecution
+from metrideck.errors import Interrupted, ScopeTimeout, StaleDecision, UncertainExecution, VerificationFailed
 
 from .test_control_and_ends import _catch
 from .test_engine import Bench
@@ -77,8 +77,9 @@ def test_a_stale_restoration_owes_its_off_before_anything_else_can_end_the_sessi
 
 
 # ---- T2: an OFF with settings changes nothing while the output may be live --------------------------------------
-@pytest.mark.parametrize("false_offs", [1, 2])
-def test_an_off_with_settings_changes_nothing_if_any_check_reads_it_live(bench, false_offs):
+@pytest.mark.parametrize("false_offs, said", [(1, VerificationFailed), (2, UncertainExecution),
+                                              (3, UncertainExecution)])
+def test_an_off_with_settings_changes_nothing_if_any_check_reads_it_live(bench, false_offs, said):
     e, a, s = bench.engine, bench.session(), bench.sim
     bench.on(a)
     before = s.setting("CH1")
@@ -86,7 +87,7 @@ def test_an_off_with_settings_changes_nothing_if_any_check_reads_it_live(bench, 
     for _ in range(false_offs):
         s.reply("SYSTem:STATus?", "0x00")
     out = _catch(lambda: e.apply(a, bench.auth(a), "CH1", on=False, volts=30, amps=0.9))
-    assert isinstance(out, UncertainExecution), out
+    assert isinstance(out, said), out
     assert s.setting("CH1") == before, s.setting("CH1")
     view = e.view().output("CH1")
     assert view.needs_off and view.responsible_session == a, view
@@ -106,13 +107,13 @@ def test_an_output_answered_for_again_after_its_program_ended_is_switched_off_by
             b.on(a)
         s.ignore(e.profile.switch_command(ch, False), 1)
         q = e.profile.state_query(ch)
-        s.reply(q, "0" if load else "0x00")             # one false OFF: its program no longer answers for it
+        s.reply(q, "0" if load else "0x00", count=2)    # two false OFFs: its program no longer answers for it
         hits, ends = [], []
 
         def hook(cmd, _conn):
             if cmd == q:
                 hits.append(cmd)
-                if len(hits) == 2:                      # it reads ON again: the program ends right then
+                if len(hits) == 3:                      # it reads ON again: the program ends right then
                     ends.append(e._submit_end(a, clean=True))
         s.hook = hook
         f = (e.submit_apply_load(a, b.auth(a), on=False, mode="CR", level=50) if load
