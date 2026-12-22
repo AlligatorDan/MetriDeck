@@ -68,18 +68,36 @@ persisted (`outputs-obligations.json` in the service directory) before a hazardo
 instrument it is) is asked until two replies in a row are the same (`ProtectedLink.agreed`), six times at most; then the
 link is dropped. That includes what a setting was before it is written: a write that was not needed reads back as asked
 whether it has arrived or not, and one that is late undoes the next change. Only a look on which nothing is decided asks
-once, while it finds everything as it was. The cost: one more query for each ON and for each setting it is decided on,
-and two for each setting that is written.
+once, while it finds everything as it was, and nothing was switched off within the last 3 s (one wrong reply would hide an
+output that came on again). A new connection asks who is there until two replies agree, also when the first one already
+names the right unit. The cost: one more query for each ON and for each setting it is decided on, and two for each
+setting that is written.
 
 **An OFF is on record before it goes out** (`_first_on_record`), also one of an output nobody answers for. It waits for
-the record a quarter of a second at most: a disk that hangs does not hold it up.
+the record a quarter of a second at most, and no longer for the record of whatever was done before it: the executor does
+not write itself, a thread of its own does (`_writer`), and the executor stops waiting for it once something that
+switches off is in the queue (`_on_record`). An ON or a setting whose record is not written by then is not sent, and
+whoever waits for the answer to an earlier change gets it once that is on record. What this costs: with a disk that
+hangs, an OFF goes out unrecorded (K25).
+
+**An OFF that did not reach the instrument goes out by itself** (`_undelivered_locked`, `_run_undelivered`): right after
+the next job that reaches it, or by the engine's own tries (`_RETRY_S`: after 1, 2, 5 and 10 s, then every 30 s). It has
+arrived once the instrument has answered anything after it on the same connection. Each OFF that is demanded counts
+anew, also where an earlier one of the same output had arrived and not worked. It does not go to another unit, and an OFF
+that arrived and did not work is not repeated by this. The service does not stop for being idle while there is one.
+
+**A request is done once** (`_known`, `_remember`): its id is kept with its first result (the last 64), then alone (the
+last 100,000). Of the ids that are forgotten, the engine keeps the latest moment one of them was decided: a request with
+an unknown id that was decided no later may be a copy of one of them, and is refused. An OFF goes out in every case,
+without its settings.
 
 **An OFF that holds.** An output counts as off when two replies in a row say so (`_read_state`). One that reads ON
 within 3 s of a confirmed OFF (`_OFF_HOLDS_S`) was not switched off: its OFF is owed to everybody again and sent again,
-at most three times in 30 s, after which it stays owed for a person to look at. One reply that says ON is enough for
-that if no other follows it (the connection failed, the look was cut short): it proves nothing, but an OFF does no harm
+at most three times in 30 s, after which it stays owed for a person to look at. That a program has asked for an OFF of
+its own since, which alone would bind only the others, does not change that. One reply that says ON is enough for all
+this if no other follows it (the connection failed, the look was cut short): it proves nothing, but an OFF does no harm
 where the output is to be off anyway. Whatever switches several outputs off says what the last read of the instrument
-says, not what each one's own turn said.
+says, that single reply included, not what each one's own turn said.
 
 **What was asked for last counts.** An output whose OFF did not work is to be off: a load's mode change and a
 `preserved()` block treat it as one that was off, and do not switch it on again. A program that asks for ON after its
@@ -114,7 +132,7 @@ on sending for some 20 s.
 
 It is run, not only written down: `tests/outputs/test_fault_model.py` runs each of its scenarios with every single fault
 at every exchange, a death at every write of the record, every lost answer, and each wrong reply or death together with
-a command that is not carried out in time (some 80,000 runs with `METRIDECK_FAULTS=all`, which CI does and every change
+a command that is not carried out in time (some 130,000 runs with `METRIDECK_FAULTS=all`, which CI does and every change
 of the engine needs; the ordinary suite does a tenth); `tests/outputs/test_random_programs.py` runs random programs with
 several faults at once (`METRIDECK_RANDOM_PROGRAMS=<n>` for more of them than the default 1000,
 `METRIDECK_RANDOM_FIRST=<seed>` for others). Both judge by an account of their own (`tests/outputs/world.py`): what
@@ -817,6 +835,62 @@ as of step 7, 1,500,000 random programs with seeds of their own pass.
 
 What is accepted: an output that comes back on after its OFF is only noticed if its state is read within 3 s, and not by
 a service that was started again in between (K23). An output whose OFF was never confirmed, and that is seen ON later,
-is not switched off again by itself: it stays owed, visible, and blocks what K22 and the rules above say it blocks. An
-output whose OFF could not be delivered is not switched off by itself when the instrument can be reached again either
-(K24), though a restarted service does it.
+is not switched off again by itself: it stays owed, visible, and blocks what K22 and the rules above say it blocks.
+(Round 13 also left an OFF that could not be delivered to be asked for again. Round 14 changed that.)
+
+## Thirteenth review (Astra, 2026-12-22, on 787bd38): NO-GO; round 14: the bench test, and what the model let pass
+
+Seventeen findings (Z1-Z17), all of them reproduced. The user decided: fix what is unsafe, or stands in the way of a test
+on a real instrument (Z1-Z7, Z9-Z11, Z14, Z16); write down the rest (Z8, Z12, Z13, Z15, Z17: K26-K30); and send an OFF
+that could not be delivered by itself, which round 13 had left to be asked for again (K24). Steps, each committed green:
+
+- Step 1 (Z3, Z4, Z6): within 3 s of an OFF a look asks twice, also where the first reply only says what was known; one
+  reply that says ON is on record before anything else is asked; and a new connection asks who is there until two
+  replies agree, also when the first names the right unit. Tests: `test_hold_and_identity.py`.
+- Step 2 (K24): an OFF that never reached the instrument goes out by itself. Tests: `test_undelivered_off.py`.
+- Step 3 (Z1, Z2, Z5, Z11, Z14, Z16): the guided bench test (`tools/bench_outputs.py`) switches something on only after
+  it has seen everything off, takes nothing but a clear yes from the person, and says at its end whether the last Safe
+  State worked. Tests: `tests/bench_tool/`.
+- Step 4 (Z7): the plan said that a disk that hangs does not hold an OFF up. That was true of the OFF's own record, not of
+  the writes before it: with 2 s for each write, a Safe State waited 7.5 s. The record has a thread of its own now.
+  Tests: `test_slow_disk.py`.
+- Step 5 (Z10): a copy of a request that came after its id had been forgotten was done again. Round 13 had called that
+  impossible (Y4), as a copy carries its old deadline and authorization; but a program chooses its deadline, and an
+  authorization lasts for as long as nothing is switched off. Tests: `test_callers_and_ids.py`,
+  `tests/service/test_timing_and_order.py`.
+- Step 6 (Z9): two broken engines of the review passed the whole model: one that answers "off" to an ON that worked, and
+  one whose Safe State switches CH3 on. The oracle now checks every state in every answer and view against what the
+  instrument said and whether it was true, has CH3 in its scenarios and random programs, counts a single true "ON" after
+  an OFF, and gives every late command its own time. A person who looks is part of it too, and random programs run on an
+  instrument whose first OFF does not hold as well.
+
+  Three flaws of the test world came to light with that: an instrument that ignores OFF, and a second fault at the same
+  command, left a fault armed for the next one, or carried that OFF out after all.
+
+What the random programs found in this round, all of it fixed:
+
+- The OFF for the end of a program counted as delivered where an earlier OFF of that output had arrived and not worked,
+  so it did not go out by itself. (1 in 200,000 programs before step 6, 1 in 20,000 with the stricter model.)
+- An end, an override or a Safe State said that an output was confirmed off when one reply had shown it on again and the
+  replies after that were lost. Its OFF was owed again by then, and went out; only the answer was wrong.
+  (3 in 1,000,000, with the stricter model. Test: `test_off_evidence.py`.)
+- An output came on again after its OFF, and before anybody saw that a program asked for OFF itself, without getting an
+  answer. That OFF, which binds only the others, stood for both: the program could set a voltage while the output was
+  on. (1 in 1,000,000, with the stricter model. Test: `test_owed_by_whom.py`.)
+- The report of a `preserved()` block that could not restore everything did not name an output that was still on by then
+  and about to go off: it had come on again after its OFF. (1 in 1,000,000. Test: `test_last_word.py`.)
+- A block counted a load's input as its own that another program had since switched on and left on on purpose, if the
+  block's program then changed the mode: it went off with the block. This took two corrections, as the change of mode may
+  also find the input on again by itself. (1 in 1,000,000 each. Test: `test_last_word.py`.)
+
+The other reports, 3 before step 6 and 15 with the stricter model, were mistakes of the oracle, which are corrected. It
+had judged an answer by what the engine did after it, and let the engine's own later look count as the program's; it
+forgot that a program was told of CH3 when a late OFF reached that; held against the service what one had seen that died
+before it could write it down or ask again; and did not know that an OFF in a `preserved()` block outlasts a change of mode, or that
+an ON can arrive late although the output was seen on before that, for another reason.
+
+What the model notices was tried again with twelve mutations of the engine: the two of the review; one ON that is not
+enough, and one wrong OFF that is; a late ON to CH3 that is not waited for; an arrival that is assumed; a person's word
+that is always taken; CH3 left on after a block; an output that is unknown and shown as it was; and the gap above. It
+notices ten. The other two do no harm that it could see: one only sends an OFF again, and one changes what is shown while
+an OFF is under way.
