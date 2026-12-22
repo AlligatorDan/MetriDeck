@@ -5,7 +5,9 @@ Everything above talks to the `Transport` protocol (zero Qt/PySide6 dependencies
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
+import struct
 import time
 import warnings
 from collections.abc import Callable
@@ -260,6 +262,10 @@ class TcpSocketTransport:
     On any timeout, the buffered stream is cleared and the socket is marked `lost` and closed so a
     late reply can never desynchronize a subsequent query or another service client. `close()` is
     terminal: a closed transport never silently reconnects.
+
+    A connection that fails takes back what it has not delivered. The system would go on sending that for some 20 s
+    (a pulled cable, a network that was down), and an ON would take effect long after it was given up. Only an
+    orderly `close()` still delivers the last command.
     """
 
     def __init__(
@@ -303,6 +309,7 @@ class TcpSocketTransport:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except OSError:
                 pass
+            self._deliver_at_close(sock, False)
         except OSError as e:
             self.lost = True
             raise ScopeNotFound(f"could not connect to {self.resource_name}: {e}") from e
@@ -323,8 +330,15 @@ class TcpSocketTransport:
         if self._sock is not None:
             self._sock.settimeout(self._timeout_ms / 1000.0)
 
+    @staticmethod
+    def _deliver_at_close(sock: socket.socket, deliver: bool) -> None:
+        """Whether what is still on its way is delivered once the socket is closed, by whomever, or thrown away."""
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("hh" if os.name == "nt" else "ii", 0 if deliver else 1, 0))
+
     def _drop_socket(self) -> None:
-        """Close the active socket and clear buffered bytes without making `close()` terminal."""
+        """Close the active socket and clear buffered bytes, sent or received, without making `close()` terminal."""
         sock, self._sock = self._sock, None
         self._buf.clear()
         self.lost = True
@@ -474,6 +488,7 @@ class TcpSocketTransport:
         sock, self._sock = self._sock, None
         self._buf.clear()
         if sock is not None:
+            self._deliver_at_close(sock, True)
             try:
                 sock.close()
             except OSError:

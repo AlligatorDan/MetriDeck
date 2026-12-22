@@ -90,17 +90,17 @@ def _start_loopback_scpi_server(handler):
                         if not chunk:
                             break
                         buf += chunk
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
-                            cmd = line.decode("ascii", errors="replace").strip()
-                            reply = handler(cmd)
-                            if reply == "__CLOSE__":
-                                return
-                            if reply is not None:
-                                try:
-                                    conn.sendall(reply)
-                                except OSError:
+                        try:
+                            while b"\n" in buf:
+                                line, buf = buf.split(b"\n", 1)
+                                cmd = line.decode("ascii", errors="replace").strip()
+                                reply = handler(cmd)
+                                if reply == "__CLOSE__":
                                     return
+                                if reply is not None:
+                                    conn.sendall(reply)
+                        except OSError:
+                            break                   # this client has gone: on to the next
         finally:
             srv.close()
 
@@ -200,6 +200,60 @@ def test_tcp_close_is_terminal_and_never_reconnects():
     finally:
         stop.set()
         thread.join(timeout=2.0)
+
+
+# ---- what was sent and not delivered when a connection ends (a pulled cable, a network that is down) ----------------
+@pytest.fixture
+def deaf():
+    """An open connection to an instrument that takes nothing for now: what is sent waits on this computer, as it does
+    while the network is down. Returns the transport and `arrives()`: everything that comes out at the other end."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    transport = TcpSocketTransport.open("127.0.0.1:%d" % listener.getsockname()[1], timeout_ms=200)
+    peer, _ = listener.accept()
+    peer.settimeout(5)
+    transport.write("x" * 60000)
+
+    def arrives() -> bytes:
+        got = b""
+        try:
+            while chunk := peer.recv(65536):
+                got += chunk
+        except ConnectionError:
+            pass
+        return got
+    yield transport, arrives
+    transport.close()
+    peer.close()
+    listener.close()
+
+
+def test_a_command_is_taken_back_when_its_connection_fails(deaf):
+    """The system would go on sending it for some 20 s: an ON would take effect long after everybody has given it up."""
+    transport, arrives = deaf
+    transport.write("OUTPut CH1,ON")
+    with pytest.raises(ScopeTimeout):
+        transport.query("SYSTem:STATus?")
+    assert transport.lost
+    transport.close()
+    assert b"OUTPut CH1,ON" not in arrives()
+
+
+def test_the_last_command_before_a_close_is_delivered(deaf):
+    transport, arrives = deaf
+    transport.write("OUTPut CH3,OFF")
+    transport.close()
+    assert arrives().endswith(b"OUTPut CH3,OFF\n")
+
+
+def test_a_command_is_taken_back_when_its_program_dies(deaf):
+    """Nobody closes the connection then: the system does."""
+    transport, arrives = deaf
+    transport.write("OUTPut CH1,ON")
+    transport._sock.close()
+    assert b"OUTPut CH1,ON" not in arrives()
 
 
 def test_tcp_socket_transport_unreachable_raises_dso_error():
