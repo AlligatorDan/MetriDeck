@@ -364,3 +364,60 @@ def test_a_load_that_goes_on_again_after_a_change_of_mode_stays_the_blocks_after
         assert e.finish_preserve(a, h, normal=True).errors
     e.end_session(a, clean=True)
     assert load.sim.on_history(LOAD_INPUT) == [True, False, True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+@pytest.mark.parametrize("left_on", [False, True], ids=["its-own", "left-on-by-another"])
+def test_one_that_was_switched_off_in_between_and_is_found_on_is_the_blocks(bench, finish, left_on):
+    """It was on before the block, another program switched it off, somebody switched it on at the front panel, and the
+    block's own program asks for ON: nothing has to be sent for that. It is on in this block for a reason of its own."""
+    e, a, b = bench.engine, bench.session("A"), bench.session("B")
+    if left_on:
+        before = bench.session("before")
+        bench.on(before)
+        e.end_session(before, clean=True)
+    else:
+        bench.on(a)
+    h = e.begin_preserve(a, bench.auth(a))
+    e.apply(b, None, "CH1", on=False)
+    bench.sim.press("CH1", True)
+    bench.on(a, renew=True)
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert bench.sim.on_history("CH1") == [True, False, True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+def test_but_not_a_load_that_only_a_change_of_mode_switched(load, finish):
+    """On before the block; its mode is changed in it, and then ON is asked for, which finds it on."""
+    e, a = load.engine, load.session("A")
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    h = e.begin_preserve(a, load.auth(a))
+    e.apply_load(a, load.auth(a), mode="CR", level=10)
+    e.apply_load(a, load.auth(a), on=True)
+    if finish:
+        assert not e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert load.sim.is_on(LOAD_INPUT)
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+@pytest.mark.parametrize("changes", ["", "first", "with it"], ids=["", "changes-the-mode-first", "changes-the-mode-with-it"])
+def test_nor_does_a_change_of_mode_make_it_as_before_the_block(load, finish, changes):
+    """On before the block, switched off by another program, which switches it on again and leaves it on. The block's own
+    program then asks for ON, which is one of its block, whether it has changed the mode before that or not."""
+    e, a, b = load.engine, load.session("A"), load.session("B")
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    h = e.begin_preserve(a, load.auth(a))
+    e.apply_load(b, None, on=False)
+    b2 = load.session("B again")
+    e.apply_load(b2, load.auth(b2), on=True, mode="CC", level=0.5, renew=True)
+    e.end_session(b2, clean=True)
+    if changes == "first":
+        e.apply_load(a, load.auth(a), mode="CR", level=10, renew=True)
+    e.apply_load(a, load.auth(a), on=True, renew=True, **({"mode": "CR", "level": 10} if changes == "with it" else {}))
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert not load.sim.is_on(LOAD_INPUT)

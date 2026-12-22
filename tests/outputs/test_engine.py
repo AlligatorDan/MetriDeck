@@ -133,7 +133,7 @@ def test_a_setting_over_the_limit_sends_nothing(bench):
 
 def test_a_setting_that_does_not_read_back_stops_the_operation_before_on(bench):
     s = bench.session()
-    bench.sim.reply("CH1:VOLTage?", "4.0000", count=3)    # before the write, and its readback (asked twice)
+    bench.sim.reply("CH1:VOLTage?", "4.0000", count=4)    # before the write, and its readback (each asked twice)
     with pytest.raises(VerificationFailed):
         bench.engine.apply(s, bench.auth(s), "CH1", volts=3.3, on=True)
     assert not bench.sim.is_on("CH1") and bench.writes("OUTPut CH1,ON") == 0

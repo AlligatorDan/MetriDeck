@@ -15,7 +15,7 @@ import threading
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import ControlDenied, DsoError, UncertainExecution, VerificationFailed
+from metrideck.errors import ControlDenied, DsoError, ScopeTimeout, UncertainExecution, VerificationFailed
 from metrideck.outputs import engine as engine_module
 from metrideck.outputs.engine import OutputEngine
 from metrideck.outputs.profile import compiled
@@ -275,6 +275,91 @@ def test_that_owed_off_is_on_record(bench):
         assert [(x["channel"], x["needs_off"]) for x in r.records[-1]] == [("CH1", True)]
     finally:
         r.engine.close()
+
+
+def test_and_that_at_once_not_only_when_the_look_that_found_it_is_over():
+    """A service that dies in the rest of that look knows of it when it is back."""
+    b = Raw()
+    try:
+        a = b.session()
+        b.told(a, b.apply(a, on=True))
+        b.apply(a, on=False)
+        b.sim.press("CH1", True)
+        at_next = []
+        b.sim.hook = lambda cmd, _conn: at_next.append(b.records[-1]) if cmd == "CH1:VOLTage?" else None
+        b.engine.status(b.session("observer"))
+        assert [(r["channel"], r["needs_off"]) for r in at_next[0]] == [("CH1", True)]
+    finally:
+        b.engine.close()
+
+
+@pytest.mark.parametrize("really", [True, False], ids=["it is on", "that reply was wrong"])
+def test_one_reply_that_it_is_on_again_is_enough_to_send_its_off_again(bench, really):
+    """The next reply is lost, so nothing is proven. But it was to be off, and OFF does no harm where it is. No setting
+    reaches it before that."""
+    e, a = bench.engine, bench.session()
+    bench.on(a)
+    e.apply(a, bench.auth(a), "CH1", on=False)
+    if really:
+        bench.sim.press("CH1", True)
+    else:
+        bench.sim.reply(STATE, "0x10")
+    asked = []
+
+    def lost(cmd, _conn):
+        if cmd == STATE:
+            asked.append(cmd)
+            if len(asked) == 2:
+                bench.sim.fail(STATE, when="reply", exc=ScopeTimeout("no answer"))
+    bench.sim.hook = lost
+    assert isinstance(_catch(lambda: e.apply(a, bench.auth(a), "CH1", on=True)), DsoError)
+    assert len(asked) >= 2
+    live = _live_writes(bench)
+    _catch(lambda: e.apply(a, bench.auth(a), "CH1", volts=4))
+    assert not [cmd for cmd, on in live if on]
+    _settled(bench)
+    assert bench.writes(OFF1) == 2 and not bench.sim.is_on("CH1")
+    e.apply(a, bench.auth(a), "CH1", volts=3)       # nothing is owed any more
+    assert bench.sim.setting("CH1")[0] == 3
+
+
+def test_nor_is_it_left_on_when_the_on_that_found_it_on_again_is_cut_short(bench):
+    """Its program asks for ON, and the last look before that finds the output on again. Its program has stopped waiting
+    by then, so that ON is not done: nobody was told that the output is on, and it is to be off."""
+    e, a = bench.engine, bench.session()
+    bench.on(a)
+    e.apply(a, bench.auth(a), "CH1", on=False)
+    bench.sim.press("CH1", True)
+    asked, gave_up = [], threading.Event()
+
+    def slow(cmd, _conn):
+        if cmd == STATE:
+            asked.append(cmd)
+            if len(asked) == 2:
+                gave_up.wait(10)
+    bench.sim.hook = slow
+    assert isinstance(_catch(lambda: e.apply(a, bench.auth(a), "CH1", on=True, timeout=0.1)), DsoError)
+    live = _live_writes(bench)
+    gave_up.set()
+    _catch(lambda: e.apply(a, bench.auth(a), "CH1", volts=4))
+    assert len(asked) >= 2 and not [cmd for cmd, on in live if on]
+    e.end_session(a, clean=True)
+    assert not bench.sim.is_on("CH1")
+
+
+def test_a_change_of_mode_does_not_switch_a_load_on_again_that_was_to_be_off():
+    """It came back on right after its OFF was confirmed, and its program changes the mode: that switches the input off
+    first, and on again after it where it had been on. It was to be off."""
+    b = Bench("siglent-sdl1020x")
+    try:
+        e, a = b.engine, b.session()
+        e.apply_load(a, b.auth(a), mode="CC", level=0.5, on=True)
+        e.apply_load(a, None, on=False)
+        b.sim.press(LOAD_INPUT, True)
+        assert e.apply_load(a, b.auth(a), mode="CR", level=10).output.state == "off"
+        assert b.sim.load_mode == "CR" and b.sim.on_history(LOAD_INPUT) == [True, False, True, False]
+    finally:
+        b.engine.close()
 
 
 @pytest.mark.parametrize("who", ["itself", "another"])

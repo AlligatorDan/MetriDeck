@@ -285,6 +285,20 @@ def test_a_setting_that_one_reply_says_it_has_already_is_written(bench, after):
     assert bench.sim.setting("CH1")[0] == 9 and bench.sim.is_on("CH1")
 
 
+@pytest.mark.parametrize("after", range(2))
+def test_a_setting_it_has_already_is_not_written_for_one_wrong_reply(bench, after):
+    """Its readback would be as asked whether that write has arrived or not. If it is late, it undoes the next change:
+    here on an output that is on."""
+    a = bench.session()
+    bench.on(a, volts=9)
+    _wrong(bench, VOLTS, "5.0000", after)
+    bench.sim.delay("CH1:VOLTage 9.0000")
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=9)
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=4)
+    bench.sim.run_delayed()
+    assert bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 4
+
+
 @pytest.mark.parametrize("after", range(6))
 def test_a_setting_that_was_ignored_is_not_taken_as_made(bench, after):
     a = bench.session()

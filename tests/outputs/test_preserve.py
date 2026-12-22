@@ -45,7 +45,7 @@ def test_nothing_is_switched_on_before_every_setting_is_back(bench):
     handle = bench.engine.begin_preserve(s, bench.auth(s))
     bench.engine.apply(s, bench.auth(s), "CH1", volts=9.0)
     bench.engine.apply(s, bench.auth(s), "CH2", volts=9.0)
-    bench.sim.reply("CH2:VOLTage?", "7.0000", count=5)     # CH2 setting will not come back
+    bench.sim.reply("CH2:VOLTage?", "7.0000", count=6)     # CH2 setting will not come back
     report = bench.engine.finish_preserve(s, handle, normal=True)
     assert report.errors and not bench.sim.is_on("CH1") and not bench.sim.is_on("CH2")
     assert bench.writes("OUTPut CH1,ON") == 1          # only the one before the block

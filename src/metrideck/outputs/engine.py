@@ -393,6 +393,9 @@ class _Snapshot:
     # Not one that was found on as it was before it, nor one a change of mode only switched back on.
     switched_off: dict[str, int] = field(default_factory=dict)
     energised: dict[str, int] = field(default_factory=dict)
+    # what was on before it, each with the last OFF demanded of it by then (`_Output.off_gen`): one of which none has
+    # been demanded since is on as it was before it (but for the OFF of a change of mode, which switched it on again)
+    on_before: dict[str, int] = field(default_factory=dict)
 
 
 class _Reserved(NamedTuple):
@@ -495,6 +498,8 @@ class OutputEngine:
         self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
         self._disruption_why = ""
         self._snapshot: _Snapshot | None = None
+        self._reads_on: set[str] = set()        # (executor) what the last look (`_read_state`) says is on; if it failed,
+                                                # what one of its replies said is on
         self._sent_obligations: Any = _UNSENT
         self._listeners: list[Callable[[EngineStatus], None]] = []
         self._view_seq = itertools.count(1)
@@ -694,6 +699,16 @@ class OutputEngine:
             o.last_off = _LastOff(self._clock(), o.activation)
         o.off = None
         o.activation = None
+
+    def _back_on_locked(self) -> bool:
+        """(executor, under the lock) Did the last look find an output on again right after its OFF was confirmed? Then
+        that OFF is owed, and goes out again. Returns whether there was one: that has to go on record."""
+        now = self._clock()
+        back = [o for o in self._outputs.values() if o.channel in self._reads_on and o.last_off is not None
+                and o.off is None and now - o.last_off.at < _OFF_HOLDS_S]
+        for o in back:
+            self._came_back_locked(o)
+        return bool(back)
 
     def _came_back_locked(self, o: _Output) -> None:
         """Under the lock: `o` reads ON, soon after its OFF was confirmed, and nobody switched it on: that OFF did not
@@ -1570,12 +1585,29 @@ class OutputEngine:
     def _read_state(self, ch: str, *, sure: bool = False) -> bool:
         """Ask the instrument whether `ch` is on: until two replies in a row agree, unless the first one only says what
         was known already on this link, of every output it is about. `sure`: something is about to be decided on it,
-        so what was known does not count."""
+        so what was known does not count. One reply that says ON proves nothing if no other follows, but it is enough
+        to send the OFF of what was switched off just now again."""
+        heard: list[dict[str, bool]] = []
+        self._reads_on = set()
+
+        def ask() -> dict[str, bool]:
+            heard.append(self._ask_states(ch))
+            return heard[-1]
+
         def as_known(states: dict[str, bool]) -> bool:
             with self._lock:
                 return not sure and all(self._outputs[c].state is on and self._outputs[c].evidence_gen
                                         == self.link.generation for c, on in states.items())
-        states = self.link.agreed(lambda: self._ask_states(ch), f"whether {ch} is on", enough=as_known)
+        try:
+            states = self.link.agreed(ask, f"whether {ch} is on", enough=as_known)
+        except BaseException:
+            self._reads_on = {c for said in heard for c, on in said.items() if on}
+            with self._lock:
+                back = self._back_on_locked()
+            if back:
+                self._record_quietly()
+            raise
+        self._reads_on = {c for c, on in states.items() if on}
         now, gen = self._clock(), self.link.generation
         with self._lock:
             for c, on in states.items():
@@ -1592,8 +1624,9 @@ class OutputEngine:
                 # A read alone never ends the doubt about an ON: it may land later, or the report may be late.
                 if not on and not o.on_doubt() and o.last_command is not True:
                     self._discharge_locked(o)   # off, and nothing on its way
-                elif on and o.last_off is not None and o.off is None and now - o.last_off.at < _OFF_HOLDS_S:
-                    self._came_back_locked(o)
+            back = self._back_on_locked()
+        if back:
+            self._record_quietly()              # that it is owed again, before anything else is asked
         return states[ch]
 
     def _may_send(self, job: _Job, what: str) -> None:
@@ -1660,6 +1693,7 @@ class OutputEngine:
                 o.last_command = r.last_command
             o.last_off = r.last_off
             self._not_in_block(o.channel, r)    # not switched on in the block after all
+            self._back_on_locked()              # (the look before it may have found it on, though it was to be off)
         self._record_quietly()
 
     @staticmethod
@@ -1671,15 +1705,16 @@ class OutputEngine:
             else:
                 r.snap.energised[ch] = r.energised
 
-    def _reserve_on(self, job: _Job, ch: str, back: bool) -> tuple[float | None, bool, _Reserved]:
+    def _reserve_on(self, job: _Job, ch: str, back: int | None, asked: bool) -> tuple[float | None, bool, _Reserved]:
         """Just before ON goes out: still authorized, with no setting in doubt? Then the session answers for it,
         for this ON (a new activation), and it counts as possibly on (pending, and on record as such) until a read
         after it went out shows that it landed. Then a last look: an output that already reads ON is not sent ON,
         and stays the ON it was, unless an OFF of it is owed. Then this takes that OFF back (`_commit`), which is an
-        ON of its own: that its program acknowledged the one before does not cover it. `back`: this only puts back
-        what the job itself switched off. Returns the doubt that was there before, if any, whether it already reads
-        ON, and what to put back if it is not sent after all (the last check is the link's, right before the
-        write)."""
+        ON of its own: that its program acknowledged the one before does not cover it. `back`: it was on, and the job
+        itself switched it off (the last OFF demanded before that, `off_gen`); `asked`: its program asked for ON, and not
+        only for another mode. What was on since before a block, or was only put back, is not switched on in it.
+        Returns the doubt that was there before, if any, whether it already reads ON, and what to put back if it is
+        not sent after all (the last check is the link's, right before the write)."""
         self._settings_settled(ch)
         with self._lock:
             self._allowed_now(job, f"{self.instrument_id} {ch}: not switched on")
@@ -1692,7 +1727,9 @@ class OutputEngine:
             r = _Reserved(mine, was, o.state, o.last_command, o.last_off, snap if counted else None,
                           snap.energised.get(ch) if counted else None)
             o.last_off = None                   # from now on it may be on because somebody wants it on
-            if counted and (not back or ch in snap.energised):
+            if counted and back is not None and ch not in snap.energised and snap.on_before.get(ch) == back:
+                snap.on_before[ch] = o.off_gen
+            elif counted and (asked or ch in snap.energised):
                 snap.energised[ch] = mine.gen
             o.state, o.last_command = None, None
             o.unmeasured()
@@ -1708,7 +1745,7 @@ class OutputEngine:
                     o.on_pending, o.last_command = False, True
                     if o.off is None and was is not None and was.owner == job.session:
                         o.activation = was      # the ON it answered for already: still that one
-                    if o.off is None and (r.snap is None or r.snap.saved[ch]["on"] is True):
+                    if o.off is None and (r.snap is None or r.snap.on_before.get(ch) == o.off_gen):
                         self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
                     elif r.snap is not None:        # it was to be off, before the block or in it, and is wanted on now
                         r.snap.energised[ch] = o.activation.gen
@@ -1729,8 +1766,9 @@ class OutputEngine:
                             "contradicted": o.contradicted, "settings_uncertain": o.settings_doubt()})
         return out
 
-    def _switch(self, job: _Job | None, ch: str, on: bool, *, back: bool = False) -> bool | None:
-        """Switch and read it back (`back`: see `_reserve_on`). None: nothing it reports can confirm it (it cannot
+    def _switch(self, job: _Job | None, ch: str, on: bool, *, back: int | None = None,
+                asked: bool = True) -> bool | None:
+        """Switch and read it back (`back`, `asked`: see `_reserve_on`). None: nothing it reports can confirm it (it cannot
         report itself, or its report contradicted an ON). ON is sent once (not at all to an output that already reads
         ON, so that the read after it is evidence of this ON); OFF once more if the output still reads ON. An ON that
         is not seen to land may still take effect: for the window after it went out, and until an OFF sent after
@@ -1741,7 +1779,7 @@ class OutputEngine:
         window = self.profile.late_command_window_s
         if on:
             assert job is not None
-            prior, already, reserved = self._reserve_on(job, ch, back)
+            prior, already, reserved = self._reserve_on(job, ch, back, asked)
             if already:
                 return True
         else:
@@ -2174,7 +2212,7 @@ class OutputEngine:
                 raise
         return self.link.agreed(ask, repr(q), enough=lambda _mode: look)
 
-    def _setpoint(self, name: str, ch: str | None, *, enough: Callable[[float], bool] | None = None) -> float:
+    def _setpoint(self, name: str, ch: str | None) -> float:
         """One setting as the instrument says it is, twice in a row the same (`ProtectedLink.agreed`). `ProtocolError`:
         it cannot say, or said something else (then the link is dropped)."""
         q = self.profile.setpoint_query(name, ch)
@@ -2188,14 +2226,14 @@ class OutputEngine:
             except ProtocolError as exc:
                 self.link.drop(f"{q!r}: {exc}")
                 raise
-        return self.link.agreed(ask, repr(q), enough=enough)
+        return self.link.agreed(ask, repr(q))
 
     def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
         """Write one setting and check its readback: below by up to one step, above by at most half of one. One
-        that already has the value (two replies say so) is not written: its readback could not show that the write
-        took effect, and a late one could undo a later change. For the same reason a write whose readback did not move
-        from what was there before stays in doubt. The write is on record as possibly taking effect before it goes
-        out."""
+        that already has the value is not written: its readback could not show that the write took effect, and a late
+        one could undo a later change. So what is there before is asked until two replies agree, also where the first
+        one says that there is something to change. For the same reason a write whose readback did not move from what
+        was there before stays in doubt. The write is on record as possibly taking effect before it goes out."""
         p = self.profile
         self._checkpoint(job)
         key = ch or LOAD_INPUT
@@ -2205,7 +2243,7 @@ class OutputEngine:
         current: float | None = None
         if q is not None and not doubt:
             try:
-                current = self._setpoint(name, ch, enough=lambda has: abs(has - value) > _SAME)
+                current = self._setpoint(name, ch)
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
             if abs(current - value) <= _SAME:
@@ -2402,8 +2440,6 @@ class OutputEngine:
     def _run_apply_load(self, job: _Job, mode: str | None, level: float | None, on: bool | None,
                         expected: str | None, expect_level: float | None = None) -> ApplyResult:
         p = self.profile
-        with self._lock:
-            to_be_off = self._outputs[LOAD_INPUT].needs_off
         self._ensure_link()
         if on is False:
             if mode is None and level is None:
@@ -2421,6 +2457,8 @@ class OutputEngine:
         state = self._read_state(LOAD_INPUT, sure=True) if self._outputs[LOAD_INPUT].reportable else None
         with self._lock:
             doubt = self._outputs[LOAD_INPUT].on_doubt()
+            to_be_off = self._outputs[LOAD_INPUT].needs_off     # (an OFF that had not worked, or not held)
+            last_off = self._outputs[LOAD_INPUT].off_gen        # (before this operation's own)
         live = state is not False or doubt
         was_on = state is True
         changing = mode is not None and canon != now
@@ -2446,13 +2484,13 @@ class OutputEngine:
             if changing and live:
                 raise type(exc)(f"{exc} (the input was left OFF)") from exc
             raise
-        # an explicit OFF is never undone here, nor its program's earlier one that had not worked until this step
+        # an explicit OFF is never undone here, nor an earlier one that had not worked until this step
         back = changing and was_on and not to_be_off
         if on or (back and on is not False):
             self._checkpoint(job)
             if on and expect_level is not None:
                 self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
-            self._switch(job, LOAD_INPUT, True, back=back)
+            self._switch(job, LOAD_INPUT, True, back=last_off if back else None, asked=bool(on))
         return self._commit(job, LOAD_INPUT)
 
     def _read_saved(self, ch: str) -> dict[str, Any]:
@@ -2499,7 +2537,8 @@ class OutputEngine:
             if job.abandoned:
                 raise DsoError(f"{self.instrument_id}: whoever asked for the preserved() block stopped waiting")
             handle = secrets.token_hex(6)
-            self._snapshot = _Snapshot(handle, job.session, self._disruptions, self._stop_rev, saved)
+            self._snapshot = _Snapshot(handle, job.session, self._disruptions, self._stop_rev, saved,
+                                       on_before={ch: self._outputs[ch].off_gen for ch in saved if saved[ch]["on"]})
             job.outcome = handle
             return handle
 
