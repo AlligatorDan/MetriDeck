@@ -55,6 +55,20 @@ python -m pytest -m hardware -v
 
 Slow deep-capture tests (4M/8M transfers taking several minutes) are marked `slow`; exclude them during fast iteration with `-m "hardware and not slow"`.
 
+### A real supply or load
+
+No supply or load profile has been checked on real hardware yet. `tools/bench_outputs.py` goes through it step by step with a person at the instrument: whether it answers as its profile says, how fast its report follows a switch, and what happens when a script or the service is killed, a cable is pulled, or ON is pressed at the front panel. It stays at 3.3 V / 0.1 A (a load at 0.05 A), asks what you see instead of trusting the instrument, and ends with a Safe State whatever happens.
+
+Before you start: connect nothing but a multimeter (a load: nothing, or a supply set to 3.3 V / 0.1 A), close every other program that talks to the instrument, and keep its own OFF key and mains switch in reach.
+
+```powershell
+python tools/bench_outputs.py rehearse                      # the same steps on a simulated instrument
+python tools/bench_outputs.py run --model siglent-spd3303x --at 192.168.1.50 --only look
+python tools/bench_outputs.py run --model siglent-spd3303x --at 192.168.1.50
+```
+
+Start with `--only look`: it sends nothing but questions. The answers, the measured times and every exchange go to `metrideck-bench` in your home folder.
+
 ## Building release artifacts and verifying clean installs
 
 Build a source distribution (`.tar.gz`) and wheel (`.whl`):
