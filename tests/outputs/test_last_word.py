@@ -380,8 +380,10 @@ def test_a_load_that_goes_on_again_after_a_change_of_mode_stays_the_blocks_after
 
 
 @pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
-def test_but_not_one_that_another_program_switched_on_since_and_left_on(load, finish):
-    """The block's program had switched it on; another one switched it off and on, and left it on on purpose."""
+@pytest.mark.parametrize("by_itself", [False, True], ids=["put-back-on", "on-again-by-itself"])
+def test_but_not_one_that_another_program_switched_on_since_and_left_on(load, finish, by_itself):
+    """The block's program had switched it on; another one switched it off and on, and left it on on purpose. The change
+    of mode after that switches it off, and on again, or finds it on: its OFF did not hold."""
     e, a = load.engine, load.session("A")
     h = e.begin_preserve(a, load.auth(a))
     e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
@@ -389,7 +391,18 @@ def test_but_not_one_that_another_program_switched_on_since_and_left_on(load, fi
     b = load.session("B again")
     e.apply_load(b, load.auth(b), on=True, mode="CC", level=0.5, renew=True)
     e.end_session(b, clean=True)
+    if by_itself:
+        levels = []
+
+        def hook(cmd, _conn):
+            if ":RESistance" in cmd and "?" not in cmd:
+                levels.append(cmd)
+            elif cmd == ":SOURce:INPut:STATe?" and len(levels) == 1:
+                levels.append(cmd)
+                load.sim.press(LOAD_INPUT, True)
+        load.sim.hook = hook
     e.apply_load(a, load.auth(a), mode="CR", level=10, renew=True)
+    assert load.writes(":SOURce:INPut:STATe 1") == (2 if by_itself else 3)
     if finish:
         assert e.finish_preserve(a, h, normal=True).errors
     e.end_session(a, clean=True)

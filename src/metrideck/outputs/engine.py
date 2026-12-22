@@ -1960,7 +1960,8 @@ class OutputEngine:
                         o.activation = was      # the ON it answered for already: still that one
                     if o.off is None and (r.snap is None or r.snap.on_before.get(ch) == o.off_gen):
                         self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
-                    elif r.snap is not None:        # it was to be off, before the block or in it, and is wanted on now
+                    elif r.snap is not None and (asked or ch in r.snap.energised):
+                        # it was to be off, before the block or in it, and is wanted on now
                         r.snap.energised[ch] = o.activation.gen
                     job.switched_on[ch] = o.activation
         except BaseException:
