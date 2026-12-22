@@ -54,10 +54,11 @@ class _Faults:
 class _Programs:
     WHAT = {"on": 6, "on with settings": 3, "on as seen before": 1, "set": 6, "set again": 1, "off": 4,
             "off with settings": 2, "begin": 3, "finish": 4, "override": 1, "safe state": 0.5, "end": 2, "look": 2,
-            "wait": 1}
+            "a person looks": 1, "wait": 1}
 
     def __init__(self, rng: random.Random, world: World) -> None:
         self.rng, self.w = rng, world
+        self.uses_ch3 = rng.random() < 0.25     # (once that is on, a person has to say that it is off: that ends much)
         self.open: list[str] = []
         self.blocks: dict[str, str] = {}
         self.count = 0
@@ -90,6 +91,8 @@ class _Programs:
             return
         s, ch = rng.choice(self.open), LOAD_INPUT if w.load else rng.choice(["CH1", "CH2"])
         what = rng.choices(list(self.WHAT), list(self.WHAT.values()))[0]
+        if self.uses_ch3 and not w.load and what in ("on", "off", "a person looks") and rng.random() < 0.5:
+            ch = "CH3"
         kw = (self.settings() if what.endswith("settings") or what.startswith("set") else
               self.seen_before() if what == "on as seen before" else {})
         self.did.append((len(w.sent), s, what, ch, kw))
@@ -113,6 +116,8 @@ class _Programs:
             clean = rng.random() < 0.6
             self.did.append(("clean" if clean else "not clean",))
             w.end(s, clean=clean)
+        elif what == "a person looks":
+            w.person(s, ch)
         elif what == "look":
             w.look(s)
         elif what == "wait":
@@ -124,7 +129,7 @@ def run_seed(seed: int) -> tuple[World, list]:
     faults = _Faults(rng)
     kw = {"lost_answer": rng.choice([None, None, rng.randrange(12)]),
           "dies_at": (rng.randrange(40), rng.choice(DIES)) if rng.random() < 0.1 else None}
-    world = faults.world = World(rng.choice([SUPPLY, SUPPLY, LOAD]), rng.choice([BASES[0], *BASES[:3]]), faults, **kw)
+    world = faults.world = World(rng.choice([SUPPLY, SUPPLY, LOAD]), rng.choice([BASES[0], *BASES]), faults, **kw)
     programs = _Programs(rng, world)
     try:
         for _ in range(rng.randint(3, 25)):

@@ -219,10 +219,12 @@ class SimInstrument:
         with self._lock:
             self.serial = serial
 
-    def run_delayed(self) -> None:
-        """Execute every delayed command now, in the order received, whatever became of its connection."""
+    def run_delayed(self, which: int | None = None) -> None:
+        """Execute every delayed command now, in the order received, whatever became of its connection. `which`: only
+        that one of them."""
         with self._lock:
-            delayed, self._delayed = self._delayed, []
+            delayed = self._delayed if which is None else [self._delayed[which]]
+            self._delayed = [] if which is None else [*self._delayed[:which], *self._delayed[which + 1:]]
             for conn, cmd in delayed:
                 self._execute(conn, cmd, reply=False)
 
