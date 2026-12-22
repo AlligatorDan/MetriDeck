@@ -373,6 +373,50 @@ def test_a_known_instrument_is_asked_once_who_it_is(bench):
     assert _asked(bench, "*IDN?", lambda: e.status(a)) == 1
 
 
+# ---- what was asked for is there already: the answer says so ---------------------------------------------------------
+def test_the_answer_has_the_settings_that_were_there_already(bench):
+    """A script passes them on with its ON (`expect_volts`): without them, that ON is not checked against anything."""
+    e, a = bench.engine, bench.session()
+    o = e.apply(a, e.auth(a), "CH1", volts=5, amps=1).output
+    assert (o.v_set, o.i_set) == (5.0, 1.0)
+    bench.sim.outputs["CH1"].v_set = 30.0               # somebody turns the knob
+    out = _catch(lambda: bench.on(a, expect_volts=o.v_set, expect_amps=o.i_set))
+    assert isinstance(out, StaleDecision) and not bench.sim.is_on("CH1")
+
+
+@pytest.mark.parametrize("first", ["CC", "CR"])
+def test_the_answer_has_the_mode_and_the_level_that_were_there_already(load, first):
+    e, a, level = load.engine, load.session(), {"CC": 0.5, "CR": 100.0}[first]
+    if first == "CR":
+        e.status(a)
+    o = e.apply_load(a, e.auth(a), mode=first, level=level).output
+    assert (o.mode, o.level) == (first, level)
+    load.sim.levels[first] = 9.0
+    out = _catch(lambda: e.apply_load(a, e.auth(a), on=True, expected_mode=o.mode, expect_level=o.level))
+    assert isinstance(out, StaleDecision) and not load.sim.is_on(LOAD_INPUT)
+
+
+def test_a_setting_that_was_there_already_ends_nothing_and_keeps_what_was_measured(bench):
+    e, a = bench.engine, bench.session()
+    bench.on(a)
+    before = e.status(a).output("CH1")
+    assert before.v_meas is not None
+    epoch = e.view().epoch
+    o = e.apply(a, e.auth(a), "CH1", volts=5).output
+    assert (o.v_set, o.v_meas, e.view().epoch) == (5.0, before.v_meas, epoch)
+    bench.sim.outputs["CH1"].v_set = 6.0
+    o = e.apply(a, e.auth(a), "CH1", volts=6).output
+    assert (o.v_set, o.v_meas) == (6.0, None)           # (it was measured at 5 V)
+
+
+def test_a_level_is_not_taken_over_from_another_mode(load):
+    e, a = load.engine, load.session()
+    assert e.apply_load(a, e.auth(a), mode="CC", level=0.5).output.level == 0.5
+    load.sim.load_mode = "CR"                           # at the front panel
+    o = e.apply_load(a, e.auth(a), mode="CR").output
+    assert (o.mode, o.level) == ("CR", None)
+
+
 # ---- replies that never agree -------------------------------------------------------------------------------------
 def test_an_instrument_that_answers_differently_each_time_confirms_nothing(bench):
     a = bench.session()

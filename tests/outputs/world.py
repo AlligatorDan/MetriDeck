@@ -518,6 +518,9 @@ class World:
             for name in ("volts", "amps", "mode", "level"):
                 if name in kw and self.settings(ch)[name] != kw[name]:
                     self.problems.append(f"{n} was done, and it has {self.settings(ch)}")
+                said = getattr(got.output, {"volts": "v_set", "amps": "i_set"}.get(name, name))
+                if name in kw and said != kw[name]:
+                    self.problems.append(f"{n} was done, and the answer says that {name} is {said}")
             if what == "off" and got.output.state == "off" and self.is_on(ch) and self.came_on.get(ch, 0) <= self.true_at:
                 self.problems.append(f"told that {ch} is off, and it is on")
             if what == "on" and [c for c, _gen in got.on] != [ch]:

@@ -2073,6 +2073,17 @@ class OutputEngine:
             o.readings = r
             self._setting_changed_late(ch)
 
+    def _found_setting(self, ch: str, name: str, value: Any) -> None:
+        """A setting that already was what a job asked for: the next view shows it (a program decides its ON on that:
+        `expect_volts`...). Nothing changed, so nothing that was decided ends; what was measured, or is known of a
+        load's level, is not this moment's if somebody else had changed it."""
+        key = {"set_mode": "mode", "set_voltage": "v_set", "set_current": "i_set"}.get(name, "level")
+        with self._lock:
+            o = self._outputs[ch]
+            if o.readings.get(key) != value:
+                stale = ("v_meas", "i_meas", "p_meas", *(("level",) if key == "mode" else ()))
+                o.readings = {**o.readings, **dict.fromkeys(stale), key: value}
+
     def _setting_changed_late(self, ch: str) -> None:
         """Under the lock: a setting took effect (or may have) for a job whose decision is no longer current
         (control moved, an OFF came, ...): what was decided since was decided on the settings before it."""
@@ -2247,6 +2258,7 @@ class OutputEngine:
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
             if abs(current - value) <= _SAME:
+                self._found_setting(key, name, current)
                 return current
         self._settings_on_their_way(key)
         try:
@@ -2452,6 +2464,8 @@ class OutputEngine:
             self._note_mode(now)
             raise StaleDecision(f"{self.instrument_id}: the load is in {now} now, not {expected}: look again")
         canon = mode or now
+        if canon == now:
+            self._found_setting(LOAD_INPUT, "set_mode", now)
         if level is not None:
             _finite(f"{canon} level", level, p.limit(canon, "max"), "")
         state = self._read_state(LOAD_INPUT, sure=True) if self._outputs[LOAD_INPUT].reportable else None
