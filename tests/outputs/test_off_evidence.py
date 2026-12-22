@@ -591,6 +591,29 @@ def test_one_that_stays_on_after_that_is_said_to_have_failed(bench, name):
     assert bench.sim.is_on("CH1") and ch1.needs_off
 
 
+@pytest.mark.parametrize("name", PASSES)
+def test_nor_is_it_said_to_be_off_if_nothing_was_heard_after_the_reply_that_showed_it(bench, name):
+    """One reply says that CH1 is on again, which is true, and the ones after that get lost: its OFF is owed from that
+    reply on, so it is not said to be confirmed."""
+    e, a = bench.engine, bench.session("A")
+    bench.on(a)
+    bench.on(a, "CH2")
+    asked = []
+
+    def hook(cmd, _conn):
+        if cmd == STATE and bench.writes(OFF2) and (asked or e._outputs["CH1"].state is False):
+            asked.append(cmd)
+            if len(asked) == 1:
+                bench.sim.press("CH1", True)
+                bench.sim.ignore(OFF1, 50)
+            elif len(asked) <= 3:
+                bench.sim.fail(cmd, when="reply", exc=ScopeTimeout("no answer"))
+    bench.sim.hook = hook
+    results = {r.channel: r.outcome for r in PASSES[name](bench, a)}
+    assert len(asked) >= 3 and bench.sim.is_on("CH1") and e.view().output("CH1").needs_off
+    assert results["CH1"] == "failed"
+
+
 @pytest.mark.parametrize("clean", [True, False])
 def test_an_end_does_not_confirm_an_output_its_last_read_shows_on(clean):
     """X10."""

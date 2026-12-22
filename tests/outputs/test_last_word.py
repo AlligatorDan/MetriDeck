@@ -233,6 +233,19 @@ def test_what_is_left_off_because_the_restoration_was_cut_short_is_named(bench):
     assert [n for n in report.notes if n.startswith("CH1 was on before the block")], report
 
 
+def test_what_is_on_again_by_then_and_about_to_go_off_is_named(bench):
+    """CH1 comes on again after its OFF, which is seen, and CH2 cannot be restored: the OFF of CH1 goes out again."""
+    a = bench.session("A")
+    h = _block(bench, a)
+    bench.engine.apply(a, bench.auth(a), "CH2", volts=9)
+    bench.sim.ignore("CH2:VOLTage 5.0000", 9)
+    bench.at("CH1:VOLTage 5.0000", lambda: bench.sim.press("CH1", True))
+    report = bench.engine.finish_preserve(a, h, normal=True)
+    bench.engine.status(a, measure=False)
+    assert bench.sim.on_history("CH1") == [True, False, True, False] and report.errors
+    assert [n for n in report.notes if n.startswith("CH1 was on before the block")], report
+
+
 def test_nothing_of_that_is_said_when_all_is_as_it_was(bench):
     a = bench.session("A")
     report = bench.engine.finish_preserve(a, _block(bench, a), normal=True)
@@ -364,6 +377,23 @@ def test_a_load_that_goes_on_again_after_a_change_of_mode_stays_the_blocks_after
         assert e.finish_preserve(a, h, normal=True).errors
     e.end_session(a, clean=True)
     assert load.sim.on_history(LOAD_INPUT) == [True, False, True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+def test_but_not_one_that_another_program_switched_on_since_and_left_on(load, finish):
+    """The block's program had switched it on; another one switched it off and on, and left it on on purpose."""
+    e, a = load.engine, load.session("A")
+    h = e.begin_preserve(a, load.auth(a))
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    e.apply_load(load.session("B"), None, on=False)
+    b = load.session("B again")
+    e.apply_load(b, load.auth(b), on=True, mode="CC", level=0.5, renew=True)
+    e.end_session(b, clean=True)
+    e.apply_load(a, load.auth(a), mode="CR", level=10, renew=True)
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert load.sim.is_on(LOAD_INPUT)
 
 
 @pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])

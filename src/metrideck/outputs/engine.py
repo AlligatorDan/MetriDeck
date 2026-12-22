@@ -2,7 +2,8 @@
 
 Every desktop, Python and CLI operation on the instrument comes here as an intention (change a setting, switch
 an output, Safe State) and the engine decides the exchanges. One executor thread does all instrument I/O, with
-Safe State ahead of everything else. The rules are in docs/design/output-safety-plan.md; in short:
+Safe State ahead of everything else; a second one writes the record of what a restarted service must know, so that a
+slow disk does not hold up an OFF (`_on_record`). The rules are in docs/design/output-safety-plan.md; in short:
 
 * **Authorization** is `Auth(session, epoch)`, captured when something is decided. An operation that may
   energise or change a setting is admitted only while its epoch is current, no Safe State is under way or
@@ -14,13 +15,16 @@ Safe State ahead of everything else. The rules are in docs/design/output-safety-
 * **Evidence**: an output is ON or OFF only from a strictly parsed reply on the current link generation. One reply may
   be wrong and look right, so whatever an ON or a finished OFF depends on (a state, a setting, a load's mode, which
   instrument answers) is asked until two replies in a row agree (`ProtectedLink.agreed`); one that only says what was
-  known already is enough for a look on which nothing is decided. An output that reads ON again within `_OFF_HOLDS_S` of a confirmed OFF was not switched off after all: it is owed again, by everybody, and
-  sent again (`_came_back_locked`). What switches several outputs off says what the last read says (`_as_last_read`).
+  known already is enough for a look on which nothing is decided, unless something was switched off within the last
+  `_OFF_HOLDS_S`. An output that reads ON again within that time of a confirmed OFF was not switched off after all: it is
+  owed again, by everybody, and sent again (`_came_back_locked`). What switches several outputs off says what the last
+  read says (`_as_last_read`).
   An ON whose link failed before its outcome was read may still take effect (`uncertain`): only an OFF read
   `late_command_window_s` after the old link closed clears it, and it is never sent again by itself.
 * **Responsibility**: the session that switched an output on answers for it until it is confirmed off or
   the session ends cleanly. An abnormal end switches off what it answered for (unless it opted out); an OFF
-  that fails stays an obligation, and nobody else is given control while one is open. What a session answers
+  that fails stays an obligation, and nobody else is given control while one is open. One that never reached the
+  instrument goes out by itself as soon as it can (`_after_job`, `_run_undelivered`). What a session answers
   for is one ON of the output (an activation, `_Activation.gen`): what is bound to that ON, such as a block's
   cleanup, is not about a later one. The same rule (`_gate_locked`) admits a change and lets each of its writes
   go out: what was admitted before an OFF was owed is refused at its write. Programs that ended are forgotten in
@@ -744,10 +748,12 @@ class OutputEngine:
 
     def _back_on_locked(self) -> bool:
         """(executor, under the lock) Did the last look find an output on again right after its OFF was confirmed? Then
-        that OFF is owed, and goes out again. What counts is when it was heard to be on, not how long the look took
-        after that. Returns whether there was one: that has to go on record."""
+        that OFF is owed, and goes out again; also if a program has asked for its own since, which binds only the
+        others. What counts is when it was heard to be on, not how long the look took after that. Returns whether there
+        was one: that has to go on record."""
         back = [o for o in self._outputs.values() if o.channel in self._reads_on and o.last_off is not None
-                and o.off is None and self._reads_on[o.channel] - o.last_off.at < _OFF_HOLDS_S]
+                and (o.off is None or o.off.exempt is not None)
+                and self._reads_on[o.channel] - o.last_off.at < _OFF_HOLDS_S]
         for o in back:
             self._came_back_locked(o)
         return bool(back)
@@ -764,7 +770,7 @@ class OutputEngine:
         if o.activation is None and was is not None and was.activation is not None \
                 and was.activation.owner in self._sessions:
             o.activation = was.activation
-        self._owe_off(o, None, arrived=True)
+        self._owe_off(o, None, arrived=o.off is None or o.off_arrived)
         self._send_again_locked(o)
 
     def _send_again_locked(self, o: _Output) -> str:
@@ -2160,14 +2166,16 @@ class OutputEngine:
 
     def _as_last_read(self, results: Iterable[SafeStateResult]) -> list[SafeStateResult]:
         """(executor) What became of several outputs that were switched off, made to agree with the last read. A read
-        for one of them often shows the others too: one that was confirmed off in its turn and reads ON by now is
-        switched off again, however long that took; if it does not stay off, it failed."""
+        for one of them often shows the others too: one that was confirmed off in its turn and reads ON by now, or did
+        for a single reply that nothing was heard after, is switched off again, however long that took; if it does not
+        stay off, it failed."""
         results = list(results)
 
         def back() -> list[int]:
             with self._lock:
-                return [i for i, r in enumerate(results) if r.outcome == "confirmed"
-                        and self._outputs[r.channel].state is True]
+                return [i for i, r in enumerate(results) if r.outcome == "confirmed" and (
+                    self._outputs[r.channel].state is True
+                    or self._outputs[r.channel].needs_off and self._outputs[r.channel].off_arrived)]
         for _ in range(_ATTEMPTS):
             for i in back():
                 results[i] = self._switch_off_verified(results[i].channel)
@@ -2817,13 +2825,15 @@ class OutputEngine:
         raise Interrupted(why + (", so what was switched back on goes off" if job.switched_on else ""))
 
     def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
-        """The restoration, and whatever became of it: each output it did not switch on again is named."""
+        """The restoration, and whatever became of it: each output it did not switch on again is named. Also one that
+        came on again by itself after its OFF: that is owed again, so it is about to go off."""
         report = self._restore(job, snap, normal)
         if job.outcome is report:
             return report                       # complete
         with self._lock:
             left = [ch for ch, o in self._outputs.items() if o.reportable and snap.saved[ch]["on"] is True
-                    and ch not in snap.switched_off and o.state is not True]
+                    and ch not in snap.switched_off and (o.state is not True or o.needs_off and not any(
+                        line.startswith(ch) for line in report.errors))]
         return replace(report, notes=(*report.notes, *(f"{ch} was on before the block, and was not switched on again"
                                                        for ch in left)))
 
@@ -3205,7 +3215,10 @@ class OutputEngine:
                         or ch in in_block):
                     mine.append(ch)
                 else:
-                    o.activation = None         # left on on purpose, by a program that knew: nobody answers for it
+                    o.activation = None         # left on on purpose, by a program that knew: nobody answers for it,
+                    if self._snapshot is not None and self._snapshot.session != session:    # and another one's block
+                        self._snapshot.switched_off.pop(ch, None)                           # has no part in it
+                        self._snapshot.energised.pop(ch, None)
             if s is not None:
                 s.state = "ended"               # forgotten once it answers for nothing (`_reap_sessions_locked`)
         if not mine:

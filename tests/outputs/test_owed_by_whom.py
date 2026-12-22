@@ -5,12 +5,12 @@ from __future__ import annotations
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import ControlDenied, UncertainExecution, VerificationFailed
+from metrideck.errors import ControlDenied, DsoError, ScopeTimeout, UncertainExecution, VerificationFailed
 
 from .test_control_and_ends import _catch
 from .test_engine import Bench
 
-OFF1 = "OUTPut CH1,OFF"
+OFF1, STATE = "OUTPut CH1,OFF", "SYSTem:STATus?"
 
 
 @pytest.fixture
@@ -59,6 +59,29 @@ def test_an_off_two_programs_asked_for_binds_both(bench, first, second):
     for s in (a, other):
         with pytest.raises(ControlDenied):
             e.apply(s, bench.auth(s), "CH1", volts=30, renew=True)
+
+
+@pytest.mark.parametrize("first", ["X", "A"])
+def test_an_off_of_ones_own_does_not_take_the_place_of_one_that_did_not_hold(bench, first):
+    """CH1 went off, and is on again. Before anybody saw that, a program asks for OFF itself and gets no answer. The OFF
+    before it did not work, so it binds everybody: nothing is set on the output while it is on."""
+    e, a, x = bench.engine, bench.session("A"), bench.session("X")
+    s = {"A": a, "X": x}[first]
+    bench.on(s)
+    e.apply(s, None, "CH1", on=False)
+    bench.sim.press("CH1", True)
+    if first == "X":
+        e.end_session(x, clean=True)
+    bench.sim.ignore(OFF1)
+    bench.sim.fail(STATE, when="reply", exc=ScopeTimeout("no answer"))
+    assert isinstance(_catch(lambda: e.apply(a, None, "CH1", on=False)), DsoError)
+    assert bench.sim.is_on("CH1")
+    live = []
+    bench.sim.hook = lambda cmd, _conn: live.append(cmd) if cmd.startswith("CH1:VOLTage ") and bench.sim.is_on("CH1") \
+        else None
+    _catch(lambda: e.apply(a, bench.auth(a), "CH1", volts=30))
+    e.status(a, measure=False)
+    assert not live and not bench.sim.is_on("CH1")
 
 
 # ---- W1: whoever switches off an output nobody answers for answers for it until it is off ------------------------
