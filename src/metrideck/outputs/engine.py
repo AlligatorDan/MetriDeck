@@ -67,6 +67,7 @@ _SLOW_RELAY_S = 0.3                 # an output that still reads its old state a
 _OFF_HOLDS_S = 3.0                  # an output that reads ON again this soon after a confirmed OFF: it did not work
 _AGAIN_AT_MOST, _AGAIN_WITHIN_S = 3, 30.0   # how often that OFF is sent again by itself, and in what time
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
+_RECORD_FIRST_S = 0.25              # how long an OFF or a Safe State waits at most to be on record before it goes out
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _IDS_KEPT = 100_000                 # operation ids remembered per session, whose requests are not done again
@@ -276,7 +277,7 @@ class _Output:
     switches: int = 0                       # counts what may have switched it: a measurement is of one state
     last_off: "_LastOff | None" = None      # the OFF of it that was confirmed last, until it is switched on
     again: bool = False                     # that OFF is about to be sent again (`_send_again_locked`)
-    came_back: tuple[float, ...] = ()       # when it read ON again right after a confirmed OFF, lately
+    sent_again: tuple[float, ...] = ()      # when the engine sent an OFF of it again by itself, lately
 
     @property
     def responsible(self) -> str | None:
@@ -311,25 +312,43 @@ _UNSENT = object()
 _ANY = object()             # (`_still_answers`) any activation of a session
 
 
-class _Settled(Future):
+class _Outcome(Future):
+    """What becomes of a job. `job`: so that a caller that stops waiting can say so (`_give_up`). It cannot be waited
+    for on the executor's own thread (a listener of the engine): the job is done only once that has returned."""
+
+    def __init__(self, job: "_Job | None") -> None:
+        super().__init__()
+        self.job = job
+        self.thread: threading.Thread | None = None     # the executor's, once it is in its queue
+
+    def _may_wait(self) -> None:
+        if not self.done() and threading.current_thread() is self.thread:
+            raise WaitsForItself("this is waited for inside the engine's own callback: it is done once that has "
+                                 "returned")
+
+    def result(self, timeout: float | None = None) -> Any:
+        self._may_wait()
+        return super().result(timeout)
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        self._may_wait()
+        return super().exception(timeout)
+
+
+class _Settled(_Outcome):
     """The outcome of an OFF whose settings were refused: it cannot be called back either."""
 
     def __init__(self, job: "_Job | None", refused: Exception) -> None:
-        super().__init__()
-        self.job = job
+        super().__init__(job)
         self.refused = refused
 
     def cancel(self) -> bool:
         return False
 
 
-class _JobFuture(Future):
+class _JobFuture(_Outcome):
     """A job's future. Switching off and Safe State cannot be called back once admitted: whoever stops waiting,
-    they go out. `job`: so that a caller that stops waiting can say so (`_give_up`)."""
-
-    def __init__(self, job: "_Job") -> None:
-        super().__init__()
-        self.job = job
+    they go out."""
 
     def cancel(self) -> bool:
         return self.job.priority == NORMAL and super().cancel()
@@ -340,7 +359,7 @@ class _Job:
     priority: int
     kind: str
     run: Callable[["_Job"], Any]
-    future: Future | None = None        # (made here: `_JobFuture`)
+    future: _Outcome | None = None      # (made here: `_JobFuture`)
     session: str | None = None
     auth: Auth | None = None            # a sensitive job is cut short once this is not current any more
     readonly: bool = False              # a status read: gives way to a waiting Safe State
@@ -352,6 +371,7 @@ class _Job:
     switched_on: dict = field(default_factory=dict)    # (under the lock) output -> the activation of an ON it was to
                                                        # bring about: sent (or maybe), or found on already
     block: "_Snapshot | None" = None    # (an explicit OFF) the `preserved()` block it was asked for in
+    recorded: threading.Event | None = None     # (an OFF, a Safe State) that it was asked for is on record
 
     def __post_init__(self) -> None:
         if self.future is None:
@@ -676,27 +696,30 @@ class OutputEngine:
     def _came_back_locked(self, o: _Output) -> None:
         """Under the lock: `o` reads ON, soon after its OFF was confirmed, and nobody switched it on: that OFF did not
         work. Whoever answered for it does again, for that very ON, and its OFF is owed to everybody, also by the
-        program that asked for it: it was told that the output is off. It is sent again by itself, but not without
-        end: one that keeps coming back stays owed, for somebody to look at."""
-        now = self._clock()
-        o.came_back = (*(t for t in o.came_back if now - t < _AGAIN_WITHIN_S), now)
-        again = len(o.came_back) <= _AGAIN_AT_MOST
-        log.warning("%s %s: it reads ON again right after its OFF was confirmed: %s", self.instrument_id, o.channel,
-                    "OFF is sent again" if again else "it keeps coming back on, so OFF is not sent again by itself")
+        program that asked for it: it was told that the output is off."""
         was, o.last_off = o.last_off, None
         if o.activation is None and was is not None and was.activation is not None \
                 and was.activation.owner in self._sessions:
             o.activation = was.activation
         self._owe_off(o, None)
-        if again:
-            self._send_again_locked(o)
+        self._send_again_locked(o)
 
-    def _send_again_locked(self, o: _Output) -> None:
-        """(executor, under the lock) The OFF owed of `o` goes out again as soon as the job running now is done."""
+    def _send_again_locked(self, o: _Output) -> str:
+        """(executor, under the lock) `o` reads ON again after an OFF of it seemed done: that OFF, which is owed, goes
+        out again by itself as soon as the job running now is done. Not without end, whatever asks for it: one that
+        keeps coming back stays owed, for somebody to look at. Returns what to say of it."""
         if not o.again:
-            o.again = True
-            job = _Job(OFF, "again", lambda _j: self._run_off_again(o.channel), None, None)
-            self._queue.put((job.priority, next(self._seq), job))
+            now = self._clock()
+            o.sent_again = tuple(t for t in o.sent_again if now - t < _AGAIN_WITHIN_S)
+            if len(o.sent_again) < _AGAIN_AT_MOST:
+                o.sent_again, o.again = (*o.sent_again, now), True
+                job = _Job(OFF, "again", lambda _j: self._run_off_again(o.channel), None, None)
+                self._queue.put((job.priority, next(self._seq), job))
+        said = "OFF is sent again" if o.again else ("it keeps coming back on, so OFF is not sent again by itself: look "
+                                                    "at it")
+        log.warning("%s %s: it reads ON again right after its OFF was confirmed: %s", self.instrument_id, o.channel,
+                    said)
+        return said
 
     def _reap_sessions_locked(self) -> None:
         """Under the lock, the one place ended programs are forgotten: once one answers for no output, and no job
@@ -772,33 +795,29 @@ class OutputEngine:
             raise StaleDecision(f"{self.instrument_id} changed since this was decided ({self._last_change}): "
                                 "look again")
 
-    def _submit(self, job: _Job) -> Future:
+    def _submit(self, job: _Job) -> _Outcome:
         if self._closed:
             raise DsoError(f"{self.instrument_id}: closed")
+        job.future.thread = self._thread
         self._queue.put((job.priority, next(self._seq), job))
         return job.future
 
-    def _dedupe(self, session: str, op_id: str | None, signature: tuple) -> Future | None:
-        """The same request again (a resend after a lost reply): its first result. The same id for a different
-        request is an error. (One whose result is no longer kept: `_used_before`.)"""
+    def _known(self, session: str, op_id: str | None, signature: tuple) -> tuple[Future | None, Exception | None]:
+        """Under the lock, what a request's id says of it. The same request again (a resend after a lost reply): its
+        first result. Or why it is not done: its id was used for another request, or its result is no longer kept (a
+        late copy of an ON must not switch anything on again). Neither: it is a new one."""
         if op_id is None:
-            return None
+            return None, None
         s = self._session(session)
-        entry = s.results.get(op_id)
-        if entry is None:
-            return None
-        first, old = entry
-        if first != signature:
-            raise DsoError(f"{self.instrument_id}: operation id {op_id!r} was already used for another request")
-        return self._replay(old)
-
-    def _used_before(self, session: str, op_id: str | None) -> Exception | None:
-        """Under the lock, for a request that has no result to give again (`_dedupe`): why it is not done, if its id
-        was used before: a late copy of an ON must not switch anything on again."""
-        if op_id is None or op_id not in self._session(session).used:
-            return None
-        return DsoError(f"{self.instrument_id}: operation id {op_id!r} was used before, and its result is no longer "
-                        "kept: a request is not done twice")
+        if op_id in s.results:
+            first, old = s.results[op_id]
+            if first == signature:
+                return self._replay(old), None
+            return None, DsoError(f"{self.instrument_id}: operation id {op_id!r} was already used for another request")
+        if op_id in s.used:
+            return None, DsoError(f"{self.instrument_id}: operation id {op_id!r} was used before, and its result is no "
+                                  "longer kept: a request is not done twice")
+        return None, None
 
     @staticmethod
     def _replay(old: Future) -> Future:
@@ -814,8 +833,8 @@ class OutputEngine:
         return dup
 
     def _remember(self, session: str, op_id: str | None, signature: tuple, future: Future) -> None:
-        if op_id is None:
-            return
+        if op_id is None or op_id in self._sessions[session].results:
+            return                      # (an OFF with another request's id: that one keeps it)
         used = self._sessions[session].used
         used[op_id] = None
         while len(used) > _IDS_KEPT:
@@ -833,22 +852,24 @@ class OutputEngine:
                    readonly=True)
         return self._submit(job)
 
-    def _in_callback(self) -> bool:
-        """On the executor's own thread: a listener. Whatever waits for a job there waits for itself."""
+    def in_callback(self) -> bool:
+        """On the executor's own thread: a listener. Whatever waits for a job there waits for itself (`_Outcome`)."""
         return threading.current_thread() is self._thread
 
     def _may_wait(self) -> None:
         """Before something that is not an OFF is asked for and waited for: not from a listener."""
-        if self._in_callback():
+        if self.in_callback():
             raise WaitsForItself(f"{self.instrument_id}: asked for inside the engine's own callback, which has to "
                                  "return first: nothing was done. Ask from another thread")
 
-    def _outcome(self, future: Future, timeout: float | None) -> Any:
-        """The outcome of something that switches off, once it is done; from a listener it is not waited for."""
-        if self._in_callback() and not future.done():
-            raise WaitsForItself(f"{self.instrument_id}: asked for inside the engine's own callback: it is done once "
-                                 "that has returned")
-        return future.result(timeout)
+    def _change_from_here(self, kw: dict[str, Any], *settings: str) -> dict[str, Any]:
+        """A change that is asked for and waited for, as it may be asked for here. In a listener: an OFF only, and
+        alone. It goes out once the listener has returned; nobody would hear what became of its settings."""
+        if not self.in_callback():
+            return kw
+        if kw.get("on") is not False:
+            self._may_wait()
+        return {k: v for k, v in kw.items() if k not in settings}
 
     def status(self, session: str, *, measure: bool = True, raise_errors: bool = False,
                timeout: float | None = 60.0) -> EngineStatus:
@@ -917,8 +938,7 @@ class OutputEngine:
 
     def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
               **kw: Any) -> ApplyResult:
-        if kw.get("on") is not False:
-            self._may_wait()
+        kw = self._change_from_here(kw, "volts", "amps")
         return self._wait(self.submit_apply(session, auth, channel, **kw), timeout, off=kw.get("on") is False)
 
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
@@ -958,25 +978,24 @@ class OutputEngine:
 
     def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
                    **kw: Any) -> ApplyResult:
-        if kw.get("on") is not False:
-            self._may_wait()
+        kw = self._change_from_here(kw, "mode", "level")
         return self._wait(self.submit_apply_load(session, auth, **kw), timeout, off=kw.get("on") is False)
 
     def _submit_change(self, session: str, auth: Auth | None, ch: str, on: bool | None, settings: bool,
                        refused: Exception | None, op_id: str | None, renew: bool, signature: tuple,
                        run: Callable[[_Job, bool], ApplyResult], deadline: float | None = None) -> Future:
         """Admit one change. An OFF is admitted for anybody, at once, and is not held up by its settings: if
-        those are refused (invalid, or this session may not change the instrument), the OFF still goes out and
-        the refusal is raised once it is done."""
+        those are refused (invalid, its id was used before, or this session may not change the instrument), the OFF
+        still goes out and the refusal is raised once it is done. That it was asked for is on record before it goes
+        out (or a moment later: `_first_on_record`)."""
         with (self._after_handoff() if on is False else contextlib.nullcontext()), self._lock:
-            dup = self._dedupe(session, op_id, signature)
+            dup, not_again = self._known(session, op_id, signature)
             if dup is not None:
                 return dup
-            again = self._used_before(session, op_id)
-            if again is not None and on is not False:
-                raise again
-            if again is not None and settings:
-                refused = refused or again      # (an OFF goes out whatever its id; its settings do not)
+            if not_again is not None and on is not False:
+                raise not_again
+            if not_again is not None and settings:
+                refused = refused or not_again      # (an OFF goes out whatever its id; its settings do not)
             s = self._session(session)
             block = None
             if on is False:
@@ -1003,18 +1022,32 @@ class OutputEngine:
                 self._admit(session, auth, renew=renew)
                 go, job_auth, priority, moved = True, Auth(session, self._epoch), NORMAL, None
             job = _Job(priority, "apply", lambda j: run(j, go), None, session, job_auth, moved=moved,
-                       deadline=deadline, block=block)
+                       deadline=deadline, block=block, recorded=threading.Event() if on is False else None)
             future = self._submit(job)
             if refused is not None:
                 future = self._then_raise(future, refused)
             self._remember(session, op_id, signature, future)
+        if on is False:
+            self._first_on_record(job)
         self._publish()
         return future
 
+    def _first_on_record(self, job: _Job) -> None:
+        """(on the caller's thread) An OFF or a Safe State has been admitted: that it was asked for is written down
+        now, and the executor waits for that before it does it: a service that dies with it on its way knows of it when
+        it is back. It waits a moment at most (`_RECORD_FIRST_S`): switching off is not held up by a slow disk, nor by
+        one that fails."""
+        assert job.recorded is not None
+        try:
+            self._record_quietly()
+        finally:
+            job.recorded.set()
+
     @staticmethod
-    def _then_raise(future: Future, refused: Exception) -> Future:
+    def _then_raise(future: _Outcome, refused: Exception) -> Future:
         """The OFF's own outcome first (a failed OFF matters more); else the refusal of the settings."""
-        out: Future = _Settled(getattr(future, "job", None), refused)
+        out = _Settled(future.job, refused)
+        out.thread = future.thread
 
         def done(f: Future) -> None:
             exc = f.exception()
@@ -1034,8 +1067,11 @@ class OutputEngine:
         known whether it took effect, and it stops at its next step. An `off` is never taken back: it goes out,
         however long that takes (but what was to follow it is not done). One that was decided before its caller
         stopped waiting (`_commit`) is what it says: its caller is told, as if it had waited."""
+        if off and self.in_callback() and not future.done():
+            raise WaitsForItself(f"{self.instrument_id}: asked for inside the engine's own callback: the OFF goes out "
+                                 "once that has returned, and nothing else asked for with it is done")
         try:
-            return self._outcome(future, timeout)
+            return future.result(timeout)
         except (TimeoutError, FutureTimeout):
             job = getattr(future, "job", None)
             sent = False
@@ -1060,34 +1096,32 @@ class OutputEngine:
 
     def request_safe_state(self, session: str, *, request_id: str | None = None) -> Future:
         """Admit a Safe State now (any session may, also one that has just ended: its urgent connection may be
-        all that is left of it) and return its future: `StopResult`."""
+        all that is left of it) and return its future: `StopResult`. The same one again (by its id, also after its
+        session ended) gets the first one's; an id that another kind of request has used does not hold it up."""
         with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             alive = s is not None and s.alive
-            if alive:
-                dup = self._dedupe(session, request_id, ("safe_state",))
-                if dup is not None:
-                    return dup
-            if request_id is not None:          # also after its session ended: its urgent connection may retry
-                old = self._stop_requests.get((session, request_id))
-                if old is not None:
-                    return self._replay(old)
+            old = None if request_id is None else self._stop_requests.get((session, request_id))
+            if old is not None:
+                return self._replay(old)
             why = f"{s.name if s is not None else session} asked for a Safe State"
-            future = self._admit_stop(session if alive else None, why, request_id)
+            future = self._admit_stop(session if alive else None, why, request_id, recorded=threading.Event())
             if request_id is not None:
                 self._stop_requests[(session, request_id)] = future
                 while len(self._stop_requests) > _STOPS_KEPT:
                     self._stop_requests.popitem(last=False)
-        self._record_quietly()
+        self._first_on_record(future.job)
         self._publish()
         return future
 
-    def _admit_stop(self, session: str | None, why: str, request_id: str | None) -> Future:
+    def _admit_stop(self, session: str | None, why: str, request_id: str | None, *,
+                    recorded: threading.Event | None = None) -> _Outcome:
         """Under the lock: a Safe State goes ahead of everything, and nothing decided before it may follow it."""
         self._pending_stops += 1
         self._invalidate(why)
         self._revoke(why)               # (counts as a disruption even with nobody in control)
-        job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), None, session)
+        job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), None, session,
+                   recorded=recorded)
         if session is not None:
             self._remember(session, request_id, ("safe_state",), job.future)
         return self._submit(job)
@@ -1104,8 +1138,8 @@ class OutputEngine:
         return {"revision": self._stop_rev, "pending": False, "latched": False} if self._stop_rev else None
 
     def _record_quietly(self) -> str | None:
-        """`_sync_obligations`, for a caller that goes on anyway (switching off never waits for a file): the
-        failure, or None."""
+        """`_sync_obligations`, for a caller that goes on anyway (switching off is not refused for want of a record):
+        the failure, or None."""
         try:
             self._sync_obligations()
         except Exception as exc:  # noqa: BLE001 - kept in `_record_failed` (and logged), and said in the view
@@ -1114,7 +1148,7 @@ class OutputEngine:
 
     def safe_state(self, session: str, *, request_id: str | None = None,
                    timeout: float | None = 120.0) -> StopResult:
-        return self._outcome(self.request_safe_state(session, request_id=request_id), timeout)
+        return self.request_safe_state(session, request_id=request_id).result(timeout)
 
     def acknowledge_off(self, session: str, channel: str, *, generation: int | None = None,
                         expected_incarnation: str | None = None, timeout: float | None = 60.0,
@@ -1208,7 +1242,7 @@ class OutputEngine:
         this waits for that end and says what it did."""
         future = self._submit_end(session, clean=clean)
         self._publish()
-        return [] if future is None else list(self._outcome(future, timeout))    # (its own copy: it is remembered)
+        return [] if future is None else list(future.result(timeout))    # (its own copy: it is remembered)
 
     def _submit_end(self, session: str, *, clean: bool) -> Future | None:
         """The end's fence, on the caller's thread: from now on nothing of this session is admitted, sent or told
@@ -1277,7 +1311,7 @@ class OutputEngine:
         deadline = time.monotonic() + timeout
         for f in futures:
             try:
-                self._outcome(f, max(0.0, deadline - time.monotonic()))
+                f.result(max(0.0, deadline - time.monotonic()))
             except Exception:  # noqa: BLE001 - what is left is reported below and stays on record
                 log.exception("%s: switching off for a session that was still open failed", self.instrument_id)
         with self._lock:
@@ -1450,7 +1484,7 @@ class OutputEngine:
             first, self._closed = not self._closed, True
         if first:
             self._queue.put((NORMAL + 1, next(self._seq), None))
-        if self._in_callback():
+        if self.in_callback():
             return False
         self._thread.join(timeout)
         return not self._thread.is_alive()
@@ -1463,6 +1497,9 @@ class OutputEngine:
                 break
             if not job.future.set_running_or_notify_cancel():
                 continue
+            if job.recorded is not None and not job.recorded.wait(_RECORD_FIRST_S):
+                log.warning("%s: OFF goes out before it is on record that it was asked for: writing that takes long",
+                            self.instrument_id)
             with self._lock:
                 self._job = job
             result: Any = None
@@ -1937,26 +1974,27 @@ class OutputEngine:
                                      "OFF while an ON was on its way): it may still be ON, so nothing else was "
                                      "changed. Look at it, then confirm it is off")
         if self._live(ch):
-            self._answered_again(job, ch)
             raise UncertainExecution(f"{self.instrument_id}: {what} read OFF after its OFF, but now it reads ON again "
-                                     "(or an ON may still land): nothing else was changed, and OFF is sent again")
+                                     f"(or an ON may still land): nothing else was changed, and "
+                                     f"{self._answered_again(job, ch)}")
 
-    def _answered_again(self, job: _Job, ch: str) -> None:
+    def _answered_again(self, job: _Job, ch: str) -> str:
         """An output that seemed off after an explicit OFF reads ON again (or may yet go on): its OFF is owed again, by
         everybody (its program was told, or is about to be, that nothing else was changed), and goes out again after
         this job; the program that switched it off answers for it until it is seen off. The block that OFF was asked
-        for in, also one that has ended since, is about this ON now."""
+        for in, also one that has ended since, is about this ON now. Returns what to say of that OFF."""
         with self._lock:
             o = self._outputs[ch]
             if o.activation is None:
                 self._activate(o, job.session)
             self._owe_off(o, None)
-            self._send_again_locked(o)
+            said = self._send_again_locked(o)
             if job.block is not None and o.activation.owner == job.block.session:
                 job.block.switched_off[ch] = o.activation.gen
                 if ch in job.block.energised:
                     job.block.energised[ch] = o.activation.gen
         self._record_quietly()
+        return said
 
     def _wait_out_late_on(self, ch: str) -> bool:
         """An ON that was not seen to land: wait until it can no longer land, then read once more (OFF again if
@@ -2327,10 +2365,9 @@ class OutputEngine:
             steps = [("set_voltage", v), ("set_current", a)]
             if v is not None and a is not None and self._live(ch):     # (also after an OFF that is not proven)
                 if on is False:         # it read off after its OFF, and now it may be on: nothing is changed
-                    self._answered_again(job, ch)
                     raise UncertainExecution(f"{self.instrument_id}: {ch} read OFF after its OFF, but now it reads "
-                                             "ON again (or an ON may still land): nothing else was changed, and OFF "
-                                             "is sent again")
+                                             "ON again (or an ON may still land): nothing else was changed, and "
+                                             f"{self._answered_again(job, ch)}")
                 p = self.profile
                 try:
                     v_now = p.parse_setpoint("set_voltage", self.link.query(p.setpoint_query("set_voltage", ch)))
@@ -2385,9 +2422,9 @@ class OutputEngine:
         was_on = state is True
         changing = mode is not None and canon != now
         if on is False and live:
-            self._answered_again(job, LOAD_INPUT)
             raise UncertainExecution(f"{self.instrument_id}: the input was switched off, but now it may be on again "
-                                     "(or an ON of it may still land), so nothing else was changed, and OFF is sent again: look at it")
+                                     "(or an ON of it may still land), so nothing else was changed, and "
+                                     f"{self._answered_again(job, LOAD_INPUT)}")
         if changing and doubt:
             raise UncertainExecution(f"{self.instrument_id}: an ON of the input may still take effect (or it read OFF "
                                      "while one was on its way), so its mode was not changed: switch it off, and "

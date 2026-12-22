@@ -229,9 +229,10 @@ def test_an_operation_id_is_not_taken_for_another_request(bench):
     s = bench.session()
     bench.engine.apply(s, bench.auth(s), "CH1", volts=1.0, op_id="x1")
     with pytest.raises(DsoError, match="already used"):
-        bench.engine.safe_state(s, request_id="x1")
-    with pytest.raises(DsoError, match="already used"):
         bench.engine.apply(s, bench.auth(s), "CH1", volts=2.0, op_id="x1")
+    with pytest.raises(DsoError, match="already used"):
+        bench.engine.apply(s, bench.auth(s), "CH1", on=True, op_id="x1")
+    assert not bench.sim.is_on("CH1")
     assert bench.engine.apply(s, bench.auth(s), "CH1", volts=1.0, op_id="x1").duplicate
 
 

@@ -335,3 +335,32 @@ def test_but_one_that_the_block_switched_on_stays_the_blocks(load):
     e.apply_load(a, load.auth(a), mode="CR", level=10)
     e.end_session(a, clean=True)
     assert load.sim.on_history(LOAD_INPUT) == [True, False, True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+def test_one_that_took_back_an_off_in_a_block_is_the_blocks(bench, finish):
+    """The output was on before it, and its OFF in the block had not worked, so the ON after that found it on. The
+    block is cut off after that."""
+    e, a = bench.engine, bench.session("A")
+    bench.on(a)
+    h = e.begin_preserve(a, bench.auth(a))
+    _off_fails(bench, a, "ignored")
+    bench.on(a)
+    e.apply(bench.session("B"), None, "CH2", on=False)
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert bench.sim.on_history("CH1") == [True, False]
+
+
+@pytest.mark.parametrize("finish", [True, False], ids=["finished", "never-finished"])
+def test_a_load_that_goes_on_again_after_a_change_of_mode_stays_the_blocks_after_a_cut(load, finish):
+    e, a = load.engine, load.session("A")
+    h = e.begin_preserve(a, load.auth(a))
+    e.apply_load(load.session("B"), None, on=False)
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5, renew=True)
+    e.apply_load(a, load.auth(a), mode="CR", level=10)
+    if finish:
+        assert e.finish_preserve(a, h, normal=True).errors
+    e.end_session(a, clean=True)
+    assert load.sim.on_history(LOAD_INPUT) == [True, False, True, False]

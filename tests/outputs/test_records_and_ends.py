@@ -9,13 +9,16 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from metrideck.errors import DsoError, UncertainExecution
+from metrideck.outputs import engine as engine_module
 from metrideck.outputs.engine import OutputEngine
 from metrideck.outputs.profile import compiled
 
+from .test_acknowledged import Raw
 from .test_control_and_ends import Hold, _in_thread
 from .test_engine import Bench
 
@@ -135,6 +138,96 @@ def test_rearm_does_not_keep_others_waiting_while_it_writes(bench):
     assert not blocked, "a view waited for the rearm's write"
     assert still_latched, "enabled again before that was on record"
     assert not isinstance(out[0], Exception) and not bench.engine.view().latched
+
+
+# ---- Y5: an OFF is on record before it goes out ------------------------------------------------------------
+OFF1 = "OUTPut CH1,OFF"
+
+
+@pytest.fixture
+def left_on():
+    """CH1 was left on by a program that has closed: nobody answers for it, and nothing is on record."""
+    b = Raw()
+    a = b.session("A")
+    b.told(a, b.apply(a, on=True))
+    b.engine.end_session(a, clean=True)
+    assert b.sim.is_on("CH1") and b.records[-1] == []
+    yield b
+    b.engine.close()
+
+
+def _record_at(b, cmd: str) -> list:
+    """What is on record each time `cmd` reaches the instrument."""
+    seen: list = []
+    b.sim.hook = lambda got, _conn: seen.append(b.records[-1]) if got == cmd else None
+    return seen
+
+
+def test_an_off_of_an_output_nobody_answers_for_is_on_record_before_it_goes_out(left_on):
+    seen = _record_at(left_on, OFF1)
+    left_on.apply(left_on.session("B"), on=False)
+    assert [(r["channel"], r["needs_off"]) for r in seen[0]] == [("CH1", True)]
+    assert left_on.records[-1] == []
+
+
+@pytest.mark.parametrize("what", ["off", "safe-state"])
+def test_also_where_writing_the_record_takes_a_moment(left_on, monkeypatch, what):
+    monkeypatch.setattr(engine_module, "_RECORD_FIRST_S", 30.0)
+    e, b, steps = left_on.engine, left_on.session("B"), []
+    left_on.sim.hook = lambda cmd, _conn: steps.append("OFF") if cmd == OFF1 else None
+
+    def slowly(_records, _latch) -> None:
+        time.sleep(0.1)
+        steps.append("on record")
+    e._on_state = slowly
+    e.apply(b, None, "CH1", on=False) if what == "off" else e.safe_state(b)
+    assert steps[:2] == ["on record", "OFF"]
+
+
+def test_so_a_service_that_dies_before_it_is_confirmed_switches_it_off_when_it_is_back(left_on):
+    left_on.sim.ignore(OFF1)
+    seen = _record_at(left_on, "SYSTem:STATus?")
+    left_on.apply(left_on.session("B"), on=False)
+    left_on.sim.press("CH1", True)                      # (as it was then: the OFF had been ignored)
+    back = OutputEngine(compiled(left_on.profile), left_on.sim.connect, instrument_id="bench", clock=left_on.clock,
+                        sleep=left_on.clock.sleep, inherited=seen[0])
+    try:
+        back.status(back.open_session("observer", pid=1))
+        assert not left_on.sim.is_on("CH1")
+    finally:
+        back.close()
+
+
+def test_a_safe_state_is_on_record_before_its_first_off_goes_out():
+    latches, at_off = [], []
+    b = Bench()
+    engine = OutputEngine(compiled(b.profile), b.sim.connect, instrument_id="two", clock=b.clock, sleep=b.clock.sleep,
+                          on_state=lambda _records, latch: latches.append(latch))
+    b.sim.hook = lambda cmd, _conn: at_off.append(list(latches)) if cmd == OFF1 else None
+    try:
+        engine.safe_state(engine.open_session("A", pid=1))
+        assert at_off[0] and at_off[0][-1]["pending"]
+    finally:
+        engine.close()
+        b.engine.close()
+
+
+@pytest.mark.parametrize("what", ["off", "safe-state"])
+def test_a_record_that_takes_long_does_not_hold_it_up(left_on, what):
+    """It goes out a moment later all the same; only its outcome is told once it is on record."""
+    e, b = left_on.engine, left_on.session("B")
+    gone, release = threading.Event(), threading.Event()
+    left_on.sim.hook = lambda cmd, _conn: gone.set() if cmd == OFF1 else None
+    e._on_state = lambda _records, _latch: release.wait(10)
+    t, out = _in_thread(lambda: e.apply(b, None, "CH1", on=False) if what == "off" else e.safe_state(b))
+    try:
+        assert gone.wait(3)
+        t.join(0.3)
+        assert t.is_alive()
+    finally:
+        release.set()
+        t.join(5)
+    assert not isinstance(out[0], Exception) and not left_on.sim.is_on("CH1")
 
 
 # ---- M1: an end is done once it is on record ---------------------------------------------------------------

@@ -423,6 +423,28 @@ def test_an_output_that_keeps_coming_back_is_not_switched_off_without_end(bench)
     assert not bench.sim.is_on("CH1") and not bench.sim.is_on("CH2")
 
 
+def test_nor_by_offs_with_settings_that_find_it_on_again(bench):
+    """Each explicit OFF goes out, however often it is asked for. What the engine adds by itself has one limit."""
+    e, a, real, most = bench.engine, bench.session("A"), bench.engine._live, engine_module._AGAIN_AT_MOST
+    bench.on(a)
+
+    def live(ch):
+        bench.sim.press("CH1", True)
+        return real(ch)
+    said = []
+    for _ in range(most + 1):
+        e._live = live
+        said.append(str(_catch(lambda: e.apply(a, bench.auth(a), "CH1", on=False, volts=30))))
+        e._live = real
+        _settled(bench)
+    assert bench.writes(OFF1) == most + 1 + most
+    assert all("OFF is sent again" in line for line in said[:most])
+    assert "OFF is not sent again by itself" in said[most], said
+    assert bench.sim.is_on("CH1") and e.view().output("CH1").needs_off
+    e.apply(a, None, "CH1", on=False)
+    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
+
+
 def test_one_that_came_back_long_ago_is_sent_off_again(bench):
     e, a = bench.engine, bench.session("A")
     for _ in range(engine_module._AGAIN_AT_MOST + 2):

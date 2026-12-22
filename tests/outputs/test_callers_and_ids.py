@@ -118,6 +118,44 @@ def test_a_service_that_stops_from_a_callback_says_what_may_still_be_on(bench):
     assert not bench.sim.is_on("CH1")
 
 
+def test_what_is_asked_for_with_an_off_in_a_callback_is_not_done(bench):
+    """Nobody waits for it, so nobody would hear what became of it."""
+    e, a = bench.engine, bench.session("A")
+    bench.on(a)
+    out = _in_callback(bench, lambda: e.apply(a, e.auth(a), "CH1", on=False, volts=30, timeout=5))
+    assert isinstance(out, WaitsForItself) and "nothing else" in str(out), out
+    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
+
+
+def test_nor_what_is_asked_of_a_load_with_it(load):
+    e, a = load.engine, load.session("A")
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
+    out = _in_callback(load, lambda: e.apply_load(a, e.auth(a), on=False, mode="CR", level=10, timeout=5))
+    assert isinstance(out, WaitsForItself), out
+    assert not load.sim.is_on(LOAD_INPUT) and load.sim.load_mode == "CC"
+
+
+SUBMITTED = {"setting": lambda e, a: e.submit_apply(a, e.auth(a), "CH1", volts=6),
+             "off": lambda e, a: e.submit_apply(a, None, "CH1", on=False),
+             "off-refused-settings": lambda e, a: e.submit_apply(a, None, "CH1", on=False, volts=-1),
+             "safe-state": lambda e, a: e.request_safe_state(a),
+             "status": lambda e, a: e.submit_status(a)}
+
+
+@pytest.mark.parametrize("how", ["result", "exception"])
+@pytest.mark.parametrize("what", SUBMITTED)
+def test_what_a_callback_submits_cannot_be_waited_for_in_it(bench, what, how):
+    """Asking for it is fine: it is done after the callback. Waiting for it there would never end."""
+    e, a, kept = bench.engine, bench.session("A"), []
+
+    def ask():
+        kept.append(SUBMITTED[what](e, a))
+        return getattr(kept[0], how)(0.5)
+    assert isinstance(_in_callback(bench, ask), WaitsForItself)
+    kept[0].exception(5)
+    assert kept[0].done()
+
+
 def test_an_engine_closed_from_a_callback_stops_after_it(bench):
     e = bench.engine
     got, done = [], threading.Event()
@@ -161,6 +199,28 @@ def test_whoever_waits_for_a_close_that_a_callback_asked_for_gets_its_outcome(be
     assert isinstance(_in_callback(bench, lambda: d.close(clean=False)), WaitsForItself)
     others[0].join(5)
     assert not others[0].is_alive() and [r.outcome for r in others[1]] == ["confirmed"]
+
+
+def test_a_callback_does_not_wait_for_a_close_that_waits_for_the_callback(bench):
+    """Another thread is closing the driver, and its end waits for the engine, which is in the callback."""
+    e, d, results = bench.engine, _local(bench), []
+    d.set_output("CH1", True)
+    asked, submit = threading.Event(), e._submit_end
+
+    def submitted(*args, **kw):
+        future = submit(*args, **kw)
+        asked.set()
+        return future
+    e._submit_end = submitted
+    t = threading.Thread(target=lambda: results.extend(d.close(clean=False)), daemon=True)
+
+    def close():
+        t.start()
+        assert asked.wait(5)
+        return d.close(clean=False)
+    assert isinstance(_in_callback(bench, close), WaitsForItself)
+    t.join(5)
+    assert not t.is_alive() and [r.outcome for r in results] == ["confirmed"] and d.close() == results
 
 
 def test_a_close_from_within_the_same_close_does_not_wait_for_itself(bench):
@@ -277,6 +337,45 @@ def test_a_safe_state_goes_out_whatever_its_id(bench):
     e.apply(a, bench.auth(a), "CH1", volts=6, op_id="x")
     _churn(bench, a)
     assert not e.safe_state(a, request_id="x").failed
+
+
+# an id that another request has used (Y8)
+def test_an_off_goes_out_also_with_an_id_that_another_request_has_used(bench):
+    e, a = bench.engine, bench.session("A")
+    first = bench.on(a, op_id="x")
+    assert e.apply(a, None, "CH1", on=False, op_id="x").output.state == "off"
+    assert not bench.sim.is_on("CH1")
+    bench.on(a, op_id="y")
+    assert not e.apply(a, None, "CH1", on=False, op_id="x").duplicate       # sent again: it goes out again
+    assert not bench.sim.is_on("CH1")
+    again = bench.on(a, op_id="x")                                          # the id is still the first one's
+    assert again.duplicate and again.view.seq == first.view.seq and not bench.sim.is_on("CH1")
+
+
+def test_but_not_what_was_asked_for_with_it(bench):
+    e, a = bench.engine, bench.session("A")
+    bench.on(a, op_id="x")
+    with pytest.raises(DsoError, match="already used.*it was switched off"):
+        e.apply(a, bench.auth(a), "CH1", on=False, volts=9, op_id="x")
+    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
+
+
+def test_nor_what_was_asked_of_a_load_with_it(load):
+    e, a = load.engine, load.session("A")
+    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5, op_id="x")
+    with pytest.raises(DsoError, match="already used.*it was switched off"):
+        e.apply_load(a, load.auth(a), on=False, mode="CR", level=10, op_id="x")
+    assert not load.sim.is_on(LOAD_INPUT) and load.sim.load_mode == "CC"
+
+
+def test_a_safe_state_is_done_also_with_an_id_that_another_request_has_used(bench):
+    e, a = bench.engine, bench.session("A")
+    bench.on(a, op_id="x")
+    stop = e.safe_state(a, request_id="x")
+    assert not stop.failed and not stop.duplicate and e.view().latched and not bench.sim.is_on("CH1")
+    again = e.safe_state(a, request_id="x")
+    assert again.duplicate and again.revision == stop.revision              # its own resend is answered
+    assert bench.on(a, op_id="x").duplicate and not bench.sim.is_on("CH1")  # and so is the first one's
 
 
 def test_a_request_that_was_refused_may_be_sent_again(bench):

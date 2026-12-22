@@ -83,12 +83,14 @@ class SeenViews:
 
 class OneEnd:
     """The end of a program's session, as its own side asks for it: once, with one outcome. Whoever closes again, also
-    while the first is still at it, gets what that one got: what was switched off, or its error. Only a close from
-    within that very close (a callback) cannot wait for it: `WaitsForItself`. And one that was asked for where its
-    outcome could not be waited for has none yet: whoever closes next asks for it again."""
+    while the first is still at it, gets what that one got: what was switched off, or its error. Only where that would
+    wait for itself it cannot: from within that very close, or from where nothing can be waited for (`may_wait`: a
+    callback of the engine that has to do it): `WaitsForItself`. And one that was asked for where its outcome could not
+    be waited for has none yet: whoever closes next asks for it again."""
 
-    def __init__(self, what: str) -> None:
+    def __init__(self, what: str, may_wait: Callable[[], bool] = lambda: True) -> None:
         self._what = what
+        self._may_wait = may_wait
         self._lock = threading.Lock()
         self._outcome: Future | None = None
         self._by: int | None = None             # the thread that is at it
@@ -103,7 +105,7 @@ class OneEnd:
             if first:
                 self._outcome, self._by = Future(), threading.get_ident()
             outcome = self._outcome
-            if not first and not outcome.done() and self._by == threading.get_ident():
+            if not first and not outcome.done() and (self._by == threading.get_ident() or not self._may_wait()):
                 raise WaitsForItself(f"{self._what}: closed from inside its own closing, which has to go on first")
         if first:
             try:

@@ -65,7 +65,7 @@ class LocalBackend(SeenViews):
         self.client_id: int | None = None
         self.lost = False
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
-        self._end = OneEnd(engine.instrument_id)
+        self._end = OneEnd(engine.instrument_id, lambda: not engine.in_callback())
 
     def _moved(self, moved) -> None:
         self.transition = None if not moved else (self.engine.incarnation, moved[0], moved[1])

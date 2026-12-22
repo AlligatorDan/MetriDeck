@@ -43,7 +43,7 @@ import pytest
 
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import DsoError
-from metrideck.outputs.engine import ApplyResult, OutputEngine
+from metrideck.outputs.engine import NORMAL, ApplyResult, OutputEngine
 from metrideck.outputs.profile import compiled
 from metrideck.outputs.sim import SimInstrument
 
@@ -55,7 +55,6 @@ ENDS = {"clean-end": True, "abnormal-end": False, "keep-end": False, "timeout+cl
         "lost+clean-end": True, "lost+abnormal-end": False, "lost+keep-end": False}     # event -> clean
 OFFS = ("safe-state", "b-off", "a-sets+b-off", "override", "a-off+override")     # what switches off, and does not end A
 EVENTS = (*ENDS, "timeout", *OFFS)
-_WAIT = 0.3         # how long a point waits for an event that cannot be done before the point is over
 _LONG = 20.0        # for what must happen at all
 
 
@@ -83,7 +82,7 @@ class _Case:
         self.queued: list = []                  # A's, asked for just before the event
         self.has_to_go_off = False              # what was asked for means CH1 off, and it has not been off since
         self.was_on = False                     # when it was asked for
-        self.asked = threading.Event()          # B's override is admitted, or refused
+        self.asked = threading.Event()          # what switches off is admitted, or refused
         self.renewed = None                     # what A got when it went on after the event
         self.offs_when_ended: dict = {}         # an end -> how many OFFs of CH1 had gone out when it was done
         self.told = False
@@ -122,10 +121,10 @@ class _Case:
         setattr(e, name, decided)
 
         def submitted(job):
-            if job.kind == "override":
-                self._has_to_go_off_now()
+            if job.priority != NORMAL and job.session == self.b:
+                self._has_to_go_off_now()       # (as it is admitted: a setting of A's may still go out before)
             future = submit(job)
-            if job.kind == "override":
+            if job.priority != NORMAL:
                 self.asked.set()
             if "timeout" in self.event and job.session == self.a and job.kind in ("apply", "finish_preserve"):
                 result = future.result
@@ -177,41 +176,47 @@ class _Case:
         if self.event == "b-takes-over":
             steps.append(lambda: self.others.append(e.submit_apply(self.b, e.auth(self.b), "CH1", volts=30)))
         elif self.event == "safe-state":
-            steps.append(lambda: self._b(lambda: e.request_safe_state(self.b)))
+            steps.append(lambda: self.others.append(self._asks(lambda: e.safe_state(self.b, timeout=_LONG))))
         if self.event == "a-sets+b-off":
             steps.append(lambda: self.queued.append(e.submit_apply(self.a, e.auth(self.a), "CH1", volts=30)))
         elif self.event == "a-off+override":
-            steps.append(lambda: self.queued.append(e.submit_apply(self.a, None, "CH1", on=False)))
+            steps.append(lambda: self.queued.append(self._asks(
+                lambda: e.apply(self.a, None, "CH1", on=False, timeout=_LONG))))
         if self.event.endswith("b-off"):
-            steps.append(lambda: self._b(lambda: e.submit_apply(self.b, None, "CH1", on=False)))
+            steps.append(lambda: self.others.append(self._asks(
+                lambda: e.apply(self.b, None, "CH1", on=False, timeout=_LONG))))
         elif self.event.endswith("override"):
             steps.append(self._override)
         return steps
 
-    def _override(self) -> None:
-        """B takes over from A. It waits for that on a thread of its own; the event is over once it is admitted."""
-        e, future = self.engine, Future()
-        epoch = e.view().epoch
+    def _asks(self, ask) -> Future:
+        """Something that switches off, asked for and waited for on a thread of its own: the event is over once it is
+        admitted, or refused. (After that it waits for the record too, which is being written where the point is.)"""
+        future: Future = Future()
+        self.asked.clear()
 
-        def ask() -> None:
+        def run() -> None:
             try:
-                future.set_result(e.override(self.b, expected_controller=self.a, expected_epoch=epoch, timeout=_LONG))
+                future.set_result(ask())
             except BaseException as exc:  # noqa: BLE001 - its outcome (`_outcome`)
                 future.set_exception(exc)
             self.asked.set()
-        self.others.append(future)
-        threading.Thread(target=ask, daemon=True).start()
-        self.asked.wait(_LONG)
+        threading.Thread(target=run, daemon=True).start()
+        if not self.asked.wait(_LONG):
+            self.problems.append("what switches off was not admitted")
+        return future
+
+    def _override(self) -> None:
+        """B takes over from A."""
+        e, epoch = self.engine, self.engine.view().epoch
+        self.others.append(self._asks(
+            lambda: e.override(self.b, expected_controller=self.a, expected_epoch=epoch, timeout=_LONG)))
 
     def _has_to_go_off_now(self) -> None:
         self.has_to_go_off = self.was_on = self._live()
 
     def _live(self) -> bool:
         return self.sim.outputs["CH1"].on       # (`is_on` waits for the exchange the point is in)
-
-    def _b(self, ask) -> None:
-        self._has_to_go_off_now()
-        self.others.append(ask())
 
     def _fire(self) -> None:
         if self.fired:
@@ -233,13 +238,9 @@ class _Case:
             self.injected.set()
         t = threading.Thread(target=run, daemon=True)
         t.start()
-        t.join(_WAIT if self._waits_for_the_record() else _LONG)
-        if t.is_alive() and not self._waits_for_the_record():
+        t.join(_LONG)
+        if t.is_alive():
             self.problems.append("the event was held up beyond its point")
-
-    def _waits_for_the_record(self) -> bool:
-        """A Safe State is admitted at once, and then waits for the record being written, where the point is."""
-        return self.event == "safe-state" and self.point in ("reserved", "recorded")
 
     def _end(self) -> None:
         clean = ENDS[self.event]
