@@ -380,9 +380,17 @@ class ScopeService:
         timer.start()
 
     def _idle_fire(self, timer: threading.Timer) -> None:
-        """The idle timer fired: stop the service, unless a newer timer was armed in the meantime."""
+        """The idle timer fired: stop the service, unless a newer timer was armed in the meantime, or an OFF is still
+        to be delivered to a supply or load that cannot be reached at present: nobody else would do that."""
         with self._state:
             if self._stopping or self._conns or self._idle is not timer:
+                return
+            waits_for = [slot.config.id for slot in self._slots.values()
+                         if slot.engine is not None and slot.engine.has_undelivered()]
+            if waits_for:
+                log.info("no clients for %s s, but %s has not had its OFF yet: not stopping", self._idle_s,
+                         ", ".join(waits_for))
+                self._arm_idle_locked()
                 return
         log.info("no clients for %s s: stopping", self._idle_s)
         self.stop()

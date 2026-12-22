@@ -1083,3 +1083,54 @@ def test_closing_keeps_to_a_short_deadline(rig):
     finally:
         gate.set()
         rig.service._ops["bye"] = real
+
+
+# ---- an OFF that could not be delivered ---------------------------------------------------------------
+class _Cable:
+    """Whether the instrument can be reached."""
+
+    def __init__(self, rig, monkeypatch) -> None:
+        from metrideck.outputs import engine as engine_module
+
+        monkeypatch.setattr(engine_module, "_RETRY_S", (0.02,))
+        self.plugged = True
+        self.engine, rig.sim.hook = rig.slot.engine, self._hook
+        real = self.engine.link._open_transport
+
+        def connect():
+            if not self.plugged:
+                raise DsoError("no route to it")
+            return real()
+        self.engine.link._open_transport = connect
+
+    def _hook(self, _cmd, conn) -> None:
+        if not self.plugged:
+            conn.lost = True
+            raise DsoError("the cable")
+
+
+def test_a_service_nobody_uses_stays_until_an_off_has_reached_the_instrument(rig, monkeypatch):
+    cable, rig.service._idle_s = _Cable(rig, monkeypatch), 0.1
+    a = rig.client("A")
+    a.apply("CH1", on=True, auth="now")
+    cable.plugged = False
+    a.abort()
+    assert not rig.service._stopped.wait(0.6)
+    assert rig.sim.is_on("CH1") and rig.slot.engine.has_undelivered()
+    cable.plugged = True
+    assert rig.service._stopped.wait(10)
+    assert not rig.sim.is_on("CH1") and rig.records().get("instruments", {}) in ({}, None)
+
+
+def test_but_not_for_one_it_does_not_try_any_more(rig, monkeypatch):
+    """Another unit answers at that address: the OFF is not for that one."""
+    cable, rig.service._idle_s = _Cable(rig, monkeypatch), 0.1
+    a = rig.client("A")
+    a.apply("CH1", on=True, auth="now")
+    cable.plugged = False
+    a.abort()
+    assert not rig.service._stopped.wait(0.3)
+    rig.sim.serial = "SIM-777"
+    cable.plugged = True
+    assert rig.service._stopped.wait(10)
+    assert rig.sim.is_on("CH1")

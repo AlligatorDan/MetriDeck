@@ -26,8 +26,9 @@ after it or soon before it. A program either goes on after an error, or stops at
    decided on, or saved with. No setting reaches an output that was to be off while it is on (a program that was told
    that its own OFF failed may go on), and a load's mode is never changed while it is on. OFF goes to no output that a
    program was told is on, unless somebody asked for that.
-4. An output that is seen to be on again within 3 s of its confirmed OFF goes off. And where the instrument obeys, and
-   only one thing goes wrong, every output that is to be off is off in the end.
+4. An output that is seen to be on again within 3 s of its confirmed OFF goes off. An OFF that did not reach the
+   instrument goes out once it can. And where the instrument obeys, and only one thing goes wrong, every output that is to
+   be off is off in the end.
 5. The engine goes on working, and every call has an outcome that is the engine's own.
 
 That is some 80,000 runs. `METRIDECK_FAULTS=all` does them all, and has to be used for a change of the output engine (CI
@@ -304,9 +305,10 @@ def run(name: str, base: str, **kw) -> World:
 
 @pytest.fixture(autouse=True)
 def _quiet(monkeypatch):
-    """Every fault is logged: here that is only a lot of text. And an OFF waits for its record as long as that takes, so
-    that a run is the same each time."""
+    """Every fault is logged: here that is only a lot of text. And an OFF waits for its record as long as that takes, and
+    one that did not arrive for the next time that anything does, so that a run is the same each time."""
     monkeypatch.setattr(engine_module, "_RECORD_FIRST_S", 60.0)
+    monkeypatch.setattr(engine_module, "_RETRY_S", (3600.0,))
     logging.disable(logging.CRITICAL)
     yield
     logging.disable(logging.NOTSET)

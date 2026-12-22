@@ -67,6 +67,8 @@ _ATTEMPTS = 2                       # per output and Safe State: the second one 
 _SLOW_RELAY_S = 0.3                 # an output that still reads its old state after ON is read once more
 _OFF_HOLDS_S = 3.0                  # an output that reads ON again this soon after a confirmed OFF: it did not work
 _AGAIN_AT_MOST, _AGAIN_WITHIN_S = 3, 30.0   # how often that OFF is sent again by itself, and in what time
+_RETRY_S = (1.0, 2.0, 5.0, 10.0, 30.0)      # an OFF that could not reach the instrument: when that is tried again (the
+                                    # last one over and over), if nothing else reaches it before
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
 _RECORD_FIRST_S = 0.25              # how long an OFF or a Safe State waits at most to be on record before it goes out
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
@@ -266,6 +268,8 @@ class _Output:
     last_command: bool | None = None
     activation: _Activation | None = None   # who answers for it (changed only by the engine's helpers)
     off: _OffDemand | None = None           # an OFF owed (`_owe_off`), until it is confirmed (`_discharge_locked`)
+    off_link: int = 0                       # the link generation on which that OFF went out last (0: it has not)
+    off_arrived: bool = False               # the instrument has answered something since, on that link: it has got it
     gens: int = 0                           # counts its activations
     on_pending: bool = False                # an ON is reserved and about to go out: it may land at any time
     uncertain_since: float | None = None    # an ON may still take effect: since it went out (or may have)
@@ -506,6 +510,11 @@ class OutputEngine:
         self._view_seq = itertools.count(1)
         self._queue: queue.PriorityQueue = queue.PriorityQueue()
         self._job: _Job | None = None       # (executor) the job running now: who an OFF it sends is owed to
+        # (executor) an OFF that never reached the instrument: when (time.monotonic()) the engine sees by itself whether it
+        # can be reached again, how often it has by now, and whether another unit answered there (then it does not)
+        self._retry_at: float | None = None
+        self._retries, self._stranger = 0, False
+        self._tried: set[tuple[str, int]] = set()   # the OFFs that did not get through although the instrument answers
         self._closed = False
         self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
         if isinstance(latch, dict):
@@ -673,18 +682,31 @@ class OutputEngine:
             self._controller = None
 
     # ---- the ledger: who answers for each output, and what OFF is owed (under the lock) ------------------------
-    def _owe_off(self, o: _Output, exempt: str | None) -> None:
+    def _owe_off(self, o: _Output, exempt: str | None, *, arrived: bool = False) -> None:
         """Under the lock: an OFF of `o` is owed from now on. `exempt`: the program (a session id) whose own OFF it
         is: a barrier for the others only, until it is confirmed; None: for everybody. Over an OFF still owed to
         somebody else it binds both. A program that demands an OFF of an output nobody answers for (one left on on
         purpose, or switched on at the instrument) answers for it until it is confirmed: else nobody would send it
-        again. Each demand is a new generation: a person's word that it is off is about the one they looked at."""
+        again. Each demand is a new generation: a person's word that it is off is about the one they looked at.
+        `arrived`: the instrument has had that OFF, and it did not work or did not last; otherwise it is one that has to
+        reach it yet (`_undelivered_locked`)."""
         if exempt is not None and o.activation is None:
             self._activate(o, exempt)
         if o.off is not None and o.off.exempt != exempt:
             exempt = None
         o.off_gen += 1
         o.off = _OffDemand(o.off_gen, exempt)
+        o.off_link, o.off_arrived = 0, arrived
+
+    def _undelivered_locked(self) -> list[_Output]:
+        """Under the lock: the outputs whose OFF is owed and never reached the instrument, as far as anybody knows. It
+        goes out by itself as soon as that can be reached (`_after_job`), whoever asked for it and whoever is there."""
+        return [o for o in self._outputs.values() if o.needs_off and not o.off_arrived]
+
+    def has_undelivered(self) -> bool:
+        """Is there an OFF the instrument has not had yet, and is still to have? Then the engine has something to do."""
+        with self._lock:
+            return bool(self._undelivered_locked()) and not self._stranger
 
     def _activate(self, o: _Output, session: str) -> _Activation:
         """Under the lock: `session` answers for `o` from now on, for a new ON of it."""
@@ -723,7 +745,7 @@ class OutputEngine:
         if o.activation is None and was is not None and was.activation is not None \
                 and was.activation.owner in self._sessions:
             o.activation = was.activation
-        self._owe_off(o, None)
+        self._owe_off(o, None, arrived=True)
         self._send_again_locked(o)
 
     def _send_again_locked(self, o: _Output) -> str:
@@ -755,9 +777,12 @@ class OutputEngine:
             if sid == "previous-service":
                 self._blocked = None    # whatever resolved it: the recovery, a Safe State, an OFF
 
-    def _owed_to_now(self) -> str | None:
-        """(executor) The program the job running now switches off for (`_owe_off`'s `exempt`), if it is one's own."""
+    def _owed_to_now(self, o: _Output) -> str | None:
+        """(executor) The program the job running now switches `o` off for (`_owe_off`'s `exempt`), if it is one's own.
+        An OFF that is only delivered late is still whose it was."""
         job = self._job
+        if job is not None and job.kind == "undelivered":
+            return None if o.off is None else o.off.exempt
         own = job is not None and job.kind in ("apply", "finish_preserve", "preserve_cleanup")
         return job.session if own else None
 
@@ -1514,7 +1539,11 @@ class OutputEngine:
     # ---- the executor ---------------------------------------------------------------------------------
     def _executor(self) -> None:
         while True:
-            _prio, _seq, job = self._queue.get()
+            try:
+                _prio, _seq, job = self._queue.get(timeout=None if self._retry_at is None
+                                                   else max(0.0, self._retry_at - time.monotonic()))
+            except queue.Empty:                 # nothing else to do, and an OFF that has not arrived yet
+                job = _Job(OFF, "undelivered", self._run_undelivered)
             if job is None:
                 break
             if not job.future.set_running_or_notify_cancel():
@@ -1533,6 +1562,7 @@ class OutputEngine:
             finally:
                 with self._lock:
                     self._job = None
+            self._after_job(job)
             # what it changed is written down before anybody is told it is done
             record_error = self._record_quietly()
             if error is None and record_error is not None:
@@ -1549,6 +1579,62 @@ class OutputEngine:
             except Exception:  # noqa: BLE001 - a view that cannot be made never stops what switches off
                 log.exception("%s: the view could not be published", self.instrument_id)
         self.link.close()
+
+    def _after_job(self, job: _Job) -> None:
+        """(executor) An OFF that never reached the instrument goes out as soon as it can: right after a job that
+        reached it, whatever that was about. If none does, the engine sees by itself whether it can, at longer and
+        longer intervals (`_RETRY_S`): also after its own try failed on an instrument that answers, for then the next
+        job that reaches it says nothing new. Not while another unit answers in its place: that is left alone."""
+        with self._lock:
+            owed = {(o.channel, o.off.gen) for o in self._undelivered_locked()}
+        if not owed:
+            self._retry_at, self._retries, self._stranger, self._tried = None, 0, False, set()
+            return
+        mine = job.kind == "undelivered"
+        if not self.link.is_open:
+            self._tried = set()
+        else:
+            self._stranger = False
+            if mine:
+                self._tried = owed
+            elif not owed <= self._tried:
+                self._retries = 0
+                self._queue.put((OFF, next(self._seq), _Job(OFF, "undelivered", self._run_undelivered)))
+                return
+        if self._stranger:
+            self._retry_at = None
+        elif mine or self._retry_at is None:
+            self._retry_at = time.monotonic() + _RETRY_S[min(self._retries, len(_RETRY_S) - 1)]
+            self._retries += 1
+
+    def _run_undelivered(self, _job: _Job) -> None:
+        """Every OFF that never reached the instrument, if that can be reached now."""
+        self._retry_at = None
+        with self._lock:
+            if not self._undelivered_locked():
+                return
+        try:
+            self._ensure_link()
+        except InstrumentMismatch as exc:
+            log.warning("%s: an OFF is still owed, and %s: it is not sent there", self.instrument_id, exc)
+            self._stranger = True
+            return
+        except Exception:  # noqa: BLE001 - still out of reach (or not in step yet): later
+            return
+        with self._lock:
+            channels = [o.channel for o in self._undelivered_locked()]
+        results = self._as_last_read([self._switch_off_verified(ch) for ch in channels])
+        if not self.link.is_open:               # it failed on the way: what was known before is looked at again
+            try:
+                self._ensure_link()
+                self._read_states()
+            except Exception:  # noqa: BLE001 - not known then
+                pass
+        with self._lock:
+            self._error = "; ".join(f"{r.channel} may still be ON ({r.detail})" for r in results
+                                    if r.outcome == "failed") or None
+        log.warning("%s: OFF, which had not reached the instrument, was tried again now that it answers: %s",
+                    self.instrument_id, ", ".join(f"{r.channel} {r.outcome}" for r in results))
 
     def _urgent_waiting(self) -> bool:
         with self._lock:
@@ -1617,6 +1703,7 @@ class OutputEngine:
         self._reads_on = {c: at for c, at in self._reads_on.items() if states[c]}
         now, gen = self._clock(), self.link.generation
         with self._lock:
+            self._answered_since_locked()
             for c, on in states.items():
                 o = self._outputs[c]
                 if o.state is not None and o.state != on:
@@ -1632,6 +1719,12 @@ class OutputEngine:
                 if not on and not o.on_doubt() and o.last_command is not True:
                     self._discharge_locked(o)   # off, and nothing on its way
         return states[ch]
+
+    def _answered_since_locked(self) -> None:
+        """Under the lock: the instrument has answered. Every OFF that went out on this link before has reached it."""
+        for o in self._outputs.values():
+            if o.off_link and o.off_link == self.link.generation:
+                o.off_arrived = True
 
     def _may_send(self, job: _Job, what: str) -> None:
         """Under the lock, right before a write that is not an OFF, with nothing that can block between this and
@@ -1788,10 +1881,10 @@ class OutputEngine:
                 return True
         else:
             with self._lock:
-                who = self._owed_to_now()
+                who = self._owed_to_now(o)
                 if o.off is None or o.off.exempt not in (None, who):    # an imposed one over a program's own: everybody's
                     self._owe_off(o, who)
-                o.state = None
+                o.state, o.off_arrived = None, False
                 o.unmeasured()
         sent_at: float | None = None
         try:
@@ -1810,6 +1903,8 @@ class OutputEngine:
             sent_at = self._clock()
             with self._lock:
                 o.last_command = on
+                if not on:
+                    o.off_link = self.link.generation
                 if on:
                     o.on_pending = False
                     job.switched_on[ch] = reserved.mine
@@ -1819,12 +1914,16 @@ class OutputEngine:
                     self._sent_unreportable(o, on)
             self.link.settle(self.profile.switch_settle_s())
             if not o.reportable:
+                if not on:
+                    self._make_sure_it_arrived(o)
                 return None
             state = self._read_state(ch)
             if state is not on:
                 if on:
                     self.link.settle(_SLOW_RELAY_S)
                 else:
+                    with self._lock:
+                        o.off_arrived = False
                     self.link.write(cmd)
                     sent_at = self._clock()
                     self.link.settle(self.profile.switch_settle_s())
@@ -1855,6 +1954,16 @@ class OutputEngine:
             if o.uncertain_since is None:       # else an earlier ON may still land: it is still answered for
                 self._discharge_locked(o)
         return True
+
+    def _make_sure_it_arrived(self, o: _Output) -> None:
+        """OFF went out to an output that cannot report itself. An answer to anything asked after it says that it
+        reached the instrument, if not that it worked. Without one it may be lost with the connection: `LinkLost`."""
+        with self._lock:
+            if o.off_arrived:
+                return
+        self.link.query("*IDN?")
+        with self._lock:
+            self._answered_since_locked()
 
     def _sent_unreportable(self, o: _Output, on: bool) -> None:
         """Under the lock: ON or OFF went out to an output that cannot report itself. An OFF settles it only if
@@ -1894,13 +2003,14 @@ class OutputEngine:
         try:
             self._ensure_link()
             with self._lock:
-                o.state = None              # (owed: `_run_safe_state` said so for every output)
+                o.state, o.off_arrived = None, False    # (owed: `_run_safe_state` said so for every output)
                 o.unmeasured()
             self.link.write(self.profile.switch_command(ch, False))
         except Exception:  # noqa: BLE001 - the second pass tries again, on a new link
             return False
         with self._lock:
             o.last_command = False
+            o.off_link = self.link.generation
             if not o.reportable:
                 self._sent_unreportable(o, False)
         return True
@@ -1931,7 +2041,7 @@ class OutputEngine:
         with self._lock:
             o = self._outputs[ch]
             if not o.needs_off:
-                self._owe_off(o, self._owed_to_now())
+                self._owe_off(o, self._owed_to_now(o))
         return SafeStateResult(ch, "failed", why)
 
     def _as_last_read(self, results: Iterable[SafeStateResult]) -> list[SafeStateResult]:
@@ -1949,7 +2059,7 @@ class OutputEngine:
                 results[i] = self._switch_off_verified(results[i].channel)
         for i in back():
             with self._lock:
-                self._owe_off(self._outputs[results[i].channel], None)
+                self._owe_off(self._outputs[results[i].channel], None, arrived=True)
             results[i] = SafeStateResult(results[i].channel, "failed", "it read OFF after its OFF, and then ON again")
         return results
 
@@ -1977,6 +2087,7 @@ class OutputEngine:
         """Read back an OFF that has just gone out; send it once more only if the output still reads ON."""
         o = self._outputs[ch]
         if not o.reportable:
+            self._make_sure_it_arrived(o)
             return None
         self.link.settle(self.profile.switch_settle_s())
         if not self._read_state(ch):
@@ -2028,7 +2139,7 @@ class OutputEngine:
             o = self._outputs[ch]
             if o.activation is None:
                 self._activate(o, job.session)
-            self._owe_off(o, None)
+            self._owe_off(o, None, arrived=True)
             said = self._send_again_locked(o)
             if job.block is not None and o.activation.owner == job.block.session:
                 job.block.switched_off[ch] = o.activation.gen
@@ -2153,12 +2264,7 @@ class OutputEngine:
         self._settle_doubts()
         try:
             self._ensure_link()
-            asked: set[str] = set()
-            for ch, o in self._outputs.items():
-                self._checkpoint(job)
-                if o.reportable and self.profile.state_query(ch) not in asked:
-                    asked.add(self.profile.state_query(ch))
-                    self._read_state(ch)
+            self._read_states(job)
             if measure:
                 self._read_settings(job)
             with self._lock:
@@ -2172,6 +2278,15 @@ class OutputEngine:
                 self._error = str(exc)
             return self.view()
         return self.view()
+
+    def _read_states(self, job: _Job | None = None) -> None:
+        """What each output that can report itself says."""
+        asked: set[str] = set()
+        for ch, o in self._outputs.items():
+            self._checkpoint(job)
+            if o.reportable and self.profile.state_query(ch) not in asked:
+                asked.add(self.profile.state_query(ch))
+                self._read_state(ch)
 
     def _read_settings(self, job: _Job) -> None:
         p, ident = self.profile, self.link.identity

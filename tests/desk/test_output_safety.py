@@ -263,6 +263,7 @@ def test_safe_state_says_which_channel_may_still_be_on(qtbot, spd, panel):
     panel.safe_state_button.click()
     _settled(qtbot, panel)
     assert not spd.on("CH2")
+    _read(qtbot, panel)         # (the engine tries again by itself, on a new link: the service tells the desktop, then)
     assert (_state(panel, "CH1"), _state(panel, "CH2")) == ("ON", "OFF"), "as the supply says"
     assert any("SAFE STATE FAILED" in m and "CH1" in m and "CH2:" not in m for m in panel.heard)
     assert "CH1 is ON" in panel.outputs_left_on()

@@ -75,6 +75,7 @@ class _Request:
     sent_on: set[str] = field(default_factory=set)
     sent_off: set[str] = field(default_factory=set)
     left_on: set[str] = field(default_factory=set)      # asked to be off now, and nobody answered for it any more
+    was_either: set[str] = field(default_factory=set)   # asked to be off now, and until then on was right as well
     records: int = 0
 
     def __str__(self) -> str:
@@ -155,6 +156,7 @@ class World:
         self.went_off: dict[str, float] = {}    # by an OFF that came late: when, counted in exchanges
         self.came_on: dict[str, float] = {}     # by itself, although its OFF had worked
         self.off_sent: dict[str, tuple[float, int]] = {}    # when OFF last arrived, and on which link, if no ON has since
+        self.had_off: set[str] = set()          # it answered after its last OFF, on the same link: it has had that
         self.unseen: set[str] = set()           # an ON went out, and it was not seen to be on since: that it says it is
                                                 # off is no proof
         self.confirmed: dict[str, float] = {}   # when that was seen to have worked
@@ -207,6 +209,9 @@ class World:
         if at_record and n.records == 0 and not n.sent_off:
             for ch in n.left_on:                # nobody has heard that it is to be off
                 self.told_on[ch] = None
+                self.to_be_off.pop(ch, None)
+            for ch in n.was_either:
+                self.either.add(ch)
                 self.to_be_off.pop(ch, None)
         self.block = None
         self.confirmed.clear()                  # (a service that is back does not know what the one before it saw)
@@ -358,6 +363,7 @@ class World:
         was, times, where = self.said_last
         self.said_last = (states, times + 1 if (was, where) == (states, link) else 1, link)
         if self.said_last[1] >= 2:
+            self.had_off.update(ch for ch, (_at, sent_on) in self.off_sent.items() if sent_on == link)
             for ch, on in states.items():
                 self._is_known(ch, on, link)
 
@@ -400,6 +406,7 @@ class World:
                     self.problems.append(f"OFF went out to {ch} in {n}, and nobody had asked for that")
                 n.sent_off.add(ch)
                 self.off_sent[ch] = self.clock.now, link
+                self.had_off.discard(ch)
                 self.said_last = (None, 0, 0)
             elif self._is_setting_of(cmd, ch) and self.is_on(ch) and (
                     n.what == "off" or self.came_on.get(ch, 0) <= self.true_at):    # (an OFF with settings looks first)
@@ -430,6 +437,7 @@ class World:
         self.said_last = (None, 0, 0)
         for account in (self.off_sent, self.came_on):
             account.pop(ch, None)
+        self.had_off.discard(ch)
         self.doubts[ch].append(_Doubt(self.clock.now, self.clock.now, n, link))
 
     # ---- requests --------------------------------------------------------------------------------------
@@ -440,9 +448,13 @@ class World:
         self.now = n
         for ch in off:
             self.to_be_off.setdefault(ch, set()).add(by)
+            self.off_sent.pop(ch, None)
+            self.had_off.discard(ch)
             if ch in self.told_on and self.told_on.pop(ch) is None:
                 n.left_on.add(ch)
-            self.either.discard(ch)
+            if ch in self.either:
+                self.either.remove(ch)
+                n.was_either.add(ch)
             if self.block is not None:
                 for its in (self.block.on_before, self.block.unsure, self.block.switched_on):
                     its.discard(ch)
@@ -697,6 +709,11 @@ class World:
             for _ in range(2):
                 view = self.engine.status(observer, measure=False)
                 self._idle()
+                if self.engine._retry_at is not None:       # (its clock is not this one: what is due by it comes now)
+                    self.engine._submit(engine_module._Job(engine_module.OFF, "undelivered",
+                                                           self.engine._run_undelivered)).result(60)
+                    self._idle()
+                    view = self.engine.view()
             for ch in self.channels:
                 self._judge_end(ch, view.output(ch))
             if not self.engine._thread.is_alive():
@@ -724,6 +741,8 @@ class World:
             self.problems.append(f"{ch} is on: it came on again after its OFF, that was seen, and it was left at that")
         elif ch in self.came_on:
             return                              # and nobody saw it in time (docs/known-issues.md, K23)
+        if ch not in self.had_off:
+            self.problems.append(f"{ch} is on, and its OFF never reached the instrument, which can be reached")
         if not (o.needs_off or o.contradicted):
             self.problems.append(f"{ch} is on, and nobody owes its OFF: {o}")
         elif not [r for r in self.record[0] if r["channel"] == ch]:
