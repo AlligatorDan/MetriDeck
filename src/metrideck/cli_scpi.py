@@ -127,9 +127,16 @@ def _all_off(ctx: click.Context, target: str, archetype: str, *, address: str | 
             except DsoError as e:
                 results.append(SafeStateResult(ch, "failed", str(e)))
                 continue
-            state = getattr(drv, "output_state", None)
-            known = state is not None and state(ch).on is False
-            results.append(SafeStateResult(ch, "confirmed" if known else "unconfirmed"))
+            results.append(SafeStateResult(ch, "unconfirmed"))
+        state = getattr(drv, "output_state", None)
+        if state is not None:       # once all of them have been sent: one may have come on again since its turn
+            with contextlib.suppress(DsoError):
+                drv.status(measure=False)
+            for i, r in enumerate(results):
+                on = state(r.channel).on
+                if on is not None and r.outcome != "failed":
+                    results[i] = (SafeStateResult(r.channel, "failed", "it reads ON again after its OFF") if on
+                                  else SafeStateResult(r.channel, "confirmed"))
     _report_off(ctx, target, results, key="off")
 
 
@@ -386,9 +393,8 @@ def _change_supply(ctx: click.Context, target: str, channel: str, *, voltage: fl
                   f"{target} {channel}: {'ON' if on else 'OFF'} sent (the instrument cannot report it)")
             return
         if hasattr(drv, "apply_output"):
-            if on is False and (voltage is not None or current is not None):
-                drv.set_output(channel, False)      # first, and whatever becomes of the settings
-                on = None
+            # one request, also an OFF with settings: the OFF goes first, whatever becomes of the settings, and they
+            # are not set if it turns out that it did not take
             drv.apply_output(channel, volts=voltage, amps=current, on=on)
         else:                                   # a plugin with only the PowerStimulus methods
             if on is False:
@@ -509,10 +515,7 @@ def _change_load(ctx: click.Context, target: str, *, mode: str | None = None, le
                  on: bool | None, address: str | None, fake: bool) -> None:
     with _supply_or_load(ctx, target, ("electronic_load",), address=address, fake=fake) as drv:
         if hasattr(drv, "apply_input"):
-            if on is False and (mode is not None or level is not None):
-                drv.set_input(False)                # first, and whatever becomes of the settings
-                on = None
-            drv.apply_input(mode=mode, level=level, on=on)
+            drv.apply_input(mode=mode, level=level, on=on)      # (one request, as for a supply)
         else:                                   # a plugin with only the ElectronicLoad methods
             if on is False:
                 drv.set_input(False)

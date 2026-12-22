@@ -119,6 +119,12 @@ class OneEnd:
                 self._outcome.set_result([])
 
 
+def left_open(results: list[SafeStateResult]) -> list[str]:
+    """What an end could not confirm off, in words, for whoever ends a session without looking at its results."""
+    return [f"{r.channel} may still be ON: it was to be switched off at the end, and is not confirmed off "
+            f"({r.detail or r.outcome})" for r in results if r.outcome != "confirmed"]
+
+
 def _usable_id(value: Any) -> bool:
     """An id the service keeps whole (see `ScopeService._op_id`)."""
     return isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable() and value.isascii()
@@ -388,4 +394,5 @@ class OutputClient(SeenViews):
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None and self._end.asked:
             return                          # closed in the block, which said how that went: its exception counts
-        self.close(clean=exc_type is None)
+        for line in left_open(self.close(clean=exc_type is None)):
+            log.warning("%s: %s", self.instrument_id, line)
