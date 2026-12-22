@@ -55,7 +55,7 @@ from ..drivers.protocols import SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT
 from ..errors import (ControlDenied, ControlEnded, DsoError, InstrumentMismatch, Interrupted, NotInControl,
                       ProtocolError, SafeStateLatched, ScopeTimeout, StaleDecision, UncertainExecution,
-                      VerificationFailed)
+                      VerificationFailed, WaitsForItself)
 from .link import LinkLost, ProtectedLink
 from .profile import ProtectedProfile
 
@@ -69,6 +69,7 @@ _AGAIN_AT_MOST, _AGAIN_WITHIN_S = 3, 30.0   # how often that OFF is sent again b
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
+_IDS_KEPT = 100_000                 # operation ids remembered per session, whose requests are not done again
 _STOPS_KEPT = 256              # Safe State requests remembered by id, also of sessions that have ended
 _ENDS_KEPT = 256               # ends whose outcome is remembered (one under way, or that left something open: always)
 
@@ -211,6 +212,10 @@ class _Session:
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
     restoring: Any = None               # (job, snapshot) of the restoration it last asked for
+    used: dict[str, None] = field(default_factory=dict)     # its op ids, oldest first, also those whose result is
+                                                # no longer kept (`_IDS_KEPT`)
+    offered: set[tuple[str, int]] = field(default_factory=set)  # the ONs (output, `_Activation.gen`) an answer to its
+                                                # program has told of: only those can be acknowledged
     told: dict[str, int] = field(default_factory=dict)  # output -> the latest ON of it (`_Activation.gen`) that its
                                                 # program acknowledged: only that one may be left on
     key: str = field(default_factory=lambda: secrets.token_hex(16))     # never published
@@ -773,7 +778,7 @@ class OutputEngine:
 
     def _dedupe(self, session: str, op_id: str | None, signature: tuple) -> Future | None:
         """The same request again (a resend after a lost reply): its first result. The same id for a different
-        request is an error."""
+        request is an error. (One whose result is no longer kept: `_used_before`.)"""
         if op_id is None:
             return None
         s = self._session(session)
@@ -784,6 +789,14 @@ class OutputEngine:
         if first != signature:
             raise DsoError(f"{self.instrument_id}: operation id {op_id!r} was already used for another request")
         return self._replay(old)
+
+    def _used_before(self, session: str, op_id: str | None) -> Exception | None:
+        """Under the lock, for a request that has no result to give again (`_dedupe`): why it is not done, if its id
+        was used before: a late copy of an ON must not switch anything on again."""
+        if op_id is None or op_id not in self._session(session).used:
+            return None
+        return DsoError(f"{self.instrument_id}: operation id {op_id!r} was used before, and its result is no longer "
+                        "kept: a request is not done twice")
 
     @staticmethod
     def _replay(old: Future) -> Future:
@@ -801,6 +814,10 @@ class OutputEngine:
     def _remember(self, session: str, op_id: str | None, signature: tuple, future: Future) -> None:
         if op_id is None:
             return
+        used = self._sessions[session].used
+        used[op_id] = None
+        while len(used) > _IDS_KEPT:
+            del used[next(iter(used))]
         results = self._sessions[session].results
         results[op_id] = (signature, future)
         while len(results) > _RESULTS_KEPT:
@@ -814,8 +831,26 @@ class OutputEngine:
                    readonly=True)
         return self._submit(job)
 
+    def _in_callback(self) -> bool:
+        """On the executor's own thread: a listener. Whatever waits for a job there waits for itself."""
+        return threading.current_thread() is self._thread
+
+    def _may_wait(self) -> None:
+        """Before something that is not an OFF is asked for and waited for: not from a listener."""
+        if self._in_callback():
+            raise WaitsForItself(f"{self.instrument_id}: asked for inside the engine's own callback, which has to "
+                                 "return first: nothing was done. Ask from another thread")
+
+    def _outcome(self, future: Future, timeout: float | None) -> Any:
+        """The outcome of something that switches off, once it is done; from a listener it is not waited for."""
+        if self._in_callback() and not future.done():
+            raise WaitsForItself(f"{self.instrument_id}: asked for inside the engine's own callback: it is done once "
+                                 "that has returned")
+        return future.result(timeout)
+
     def status(self, session: str, *, measure: bool = True, raise_errors: bool = False,
                timeout: float | None = 60.0) -> EngineStatus:
+        self._may_wait()
         return self.submit_status(session, measure=measure, raise_errors=raise_errors).result(timeout)
 
     def submit_query(self, session: str, cmd: str) -> Future:
@@ -837,6 +872,7 @@ class OutputEngine:
         return self._submit(_Job(NORMAL, "query", run, None, session, readonly=True))
 
     def query(self, session: str, cmd: str, *, timeout: float | None = 60.0) -> str:
+        self._may_wait()
         return self.submit_query(session, cmd).result(timeout)
 
     def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
@@ -879,6 +915,8 @@ class OutputEngine:
 
     def apply(self, session: str, auth: Auth | None, channel: str, *, timeout: float | None = 120.0,
               **kw: Any) -> ApplyResult:
+        if kw.get("on") is not False:
+            self._may_wait()
         return self._wait(self.submit_apply(session, auth, channel, **kw), timeout, off=kw.get("on") is False)
 
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
@@ -918,6 +956,8 @@ class OutputEngine:
 
     def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
                    **kw: Any) -> ApplyResult:
+        if kw.get("on") is not False:
+            self._may_wait()
         return self._wait(self.submit_apply_load(session, auth, **kw), timeout, off=kw.get("on") is False)
 
     def _submit_change(self, session: str, auth: Auth | None, ch: str, on: bool | None, settings: bool,
@@ -930,6 +970,11 @@ class OutputEngine:
             dup = self._dedupe(session, op_id, signature)
             if dup is not None:
                 return dup
+            again = self._used_before(session, op_id)
+            if again is not None and on is not False:
+                raise again
+            if again is not None and settings:
+                refused = refused or again      # (an OFF goes out whatever its id; its settings do not)
             s = self._session(session)
             block = None
             if on is False:
@@ -988,7 +1033,7 @@ class OutputEngine:
         however long that takes (but what was to follow it is not done). One that was decided before its caller
         stopped waiting (`_commit`) is what it says: its caller is told, as if it had waited."""
         try:
-            return future.result(timeout)
+            return self._outcome(future, timeout)
         except (TimeoutError, FutureTimeout):
             job = getattr(future, "job", None)
             sent = False
@@ -1067,7 +1112,7 @@ class OutputEngine:
 
     def safe_state(self, session: str, *, request_id: str | None = None,
                    timeout: float | None = 120.0) -> StopResult:
-        return self.request_safe_state(session, request_id=request_id).result(timeout)
+        return self._outcome(self.request_safe_state(session, request_id=request_id), timeout)
 
     def acknowledge_off(self, session: str, channel: str, *, generation: int | None = None,
                         expected_incarnation: str | None = None, timeout: float | None = 60.0,
@@ -1077,6 +1122,7 @@ class OutputEngine:
         what changes is that nobody answers for it any more. `generation`: of the OFF the person looked at
         (`OutputView.off_generation`); refused if another OFF has been demanded since, or if it was seen on another
         engine (`expected_incarnation`)."""
+        self._may_wait()
         if expected_incarnation is not None and expected_incarnation != self.incarnation:
             raise StaleDecision(f"{self.instrument_id}: the service was restarted since you looked: look again")
         ch = str(channel).strip()
@@ -1160,7 +1206,7 @@ class OutputEngine:
         this waits for that end and says what it did."""
         future = self._submit_end(session, clean=clean)
         self._publish()
-        return [] if future is None else future.result(timeout)
+        return [] if future is None else list(self._outcome(future, timeout))    # (its own copy: it is remembered)
 
     def _submit_end(self, session: str, *, clean: bool) -> Future | None:
         """The end's fence, on the caller's thread: from now on nothing of this session is admitted, sent or told
@@ -1197,7 +1243,8 @@ class OutputEngine:
         """The program of `session` has received the answer that these outputs are ON (`ApplyResult.on`,
         `PreserveReport.on`): from now on those ONs are ones it leaves on, at a clean end or with
         `keep_outputs_on`. Whoever receives an answer on a program's behalf says so right then; nothing else
-        does. Waits for nothing. `Interrupted`: its session ended first, so they are not left on for it."""
+        does. Waits for nothing. `Interrupted`: its session ended first, so they are not left on for it. `ValueError`:
+        no answer to this program said so (all of them are refused then)."""
         on = list(on)
         with self._lock:
             s = self._sessions.get(session)
@@ -1205,8 +1252,8 @@ class OutputEngine:
                 raise Interrupted(f"{self.instrument_id}: {', '.join(str(ch) for ch, _gen in on)} was switched on, but "
                                   "this program's session ended before it was told: it is not left on for it")
             for ch, gen in on:
-                if ch not in self._outputs or type(gen) is not int or not 1 <= gen <= self._outputs[ch].gens:
-                    raise ValueError(f"{self.instrument_id}: {ch!r}, {gen!r} is no ON of this instrument")
+                if type(gen) is not int or (ch, gen) not in s.offered:
+                    raise ValueError(f"{self.instrument_id}: this program was not told of an ON {gen!r} of {ch!r}")
             for ch, gen in on:
                 s.told[ch] = max(gen, s.told.get(ch, 0))
 
@@ -1228,7 +1275,7 @@ class OutputEngine:
         deadline = time.monotonic() + timeout
         for f in futures:
             try:
-                f.result(max(0.0, deadline - time.monotonic()))
+                self._outcome(f, max(0.0, deadline - time.monotonic()))
             except Exception:  # noqa: BLE001 - what is left is reported below and stays on record
                 log.exception("%s: switching off for a session that was still open failed", self.instrument_id)
         with self._lock:
@@ -1242,6 +1289,7 @@ class OutputEngine:
         switched off first, and control is handed over only once all of it is confirmed off. `deadline`
         (`time.perf_counter()`): past it before it is admitted, nothing is changed; past it before control is
         handed over, control is not handed over (what it admitted to switch off in time still goes off)."""
+        self._may_wait()
         with self._after_handoff(), self._lock:
             me = self._session(session)
             if deadline is not None and time.perf_counter() >= deadline:
@@ -1279,6 +1327,7 @@ class OutputEngine:
 
     def begin_preserve(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0) -> str:
         """Take the snapshot `preserved()` restores. Needs control; blocks do not nest on one instrument."""
+        self._may_wait()
         with self._lock:
             if self._snapshot is not None:
                 raise DsoError(f"{self.instrument_id}: a preserved() block is already open (by "
@@ -1301,6 +1350,7 @@ class OutputEngine:
                         deadline: float | None = None) -> PreserveReport:
         """Restore the snapshot: OFF everywhere it matters, every setting back and verified, and only then (after
         a `normal` end) ON again for what was on. A stale snapshot writes nothing."""
+        self._may_wait()
         with self._lock:
             snap = self._snapshot
             if snap is None or snap.handle != handle or snap.session != session:
@@ -1399,11 +1449,13 @@ class OutputEngine:
 
     def close(self, timeout: float = 10.0) -> bool:
         """Stop the executor (after what it is doing) and close the link. Outputs stay as they are. True once
-        the executor has stopped (call again to wait longer)."""
+        the executor has stopped (call again to wait longer; from a listener it never has)."""
         with self._lock:
             first, self._closed = not self._closed, True
         if first:
             self._queue.put((NORMAL + 1, next(self._seq), None))
+        if self._in_callback():
+            return False
         self._thread.join(timeout)
         return not self._thread.is_alive()
 
@@ -2166,10 +2218,13 @@ class OutputEngine:
             return o.last_command is not False
         return self._read_state(ch, sure=True) is not False
 
-    @staticmethod
-    def _tells_on(job: _Job) -> tuple[tuple[str, int], ...]:
-        """Which ONs the answer of this job tells its program of."""
-        return tuple((ch, a.gen) for ch, a in job.switched_on.items())
+    def _tells_on(self, job: _Job) -> tuple[tuple[str, int], ...]:
+        """Under the lock, where that is decided: which ONs the answer of this job tells its program of. Those it can
+        acknowledge from now on."""
+        on = tuple((ch, a.gen) for ch, a in job.switched_on.items())
+        if on:
+            self._sessions[job.session].offered.update(on)
+        return on
 
     def _commit(self, job: _Job, ch: str) -> ApplyResult:
         """(executor, at the end of a change) What its program is told, decided in one step with whether it may be

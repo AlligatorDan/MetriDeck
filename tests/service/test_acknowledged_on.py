@@ -130,6 +130,20 @@ def test_an_acknowledgement_has_its_own_short_time(rig, monkeypatch):
     assert not rig.sim.is_on("CH1")
 
 
+@pytest.mark.parametrize("left, given", [(-0.5, 1.0), (0.2, 1.0), (2.5, 2.5), (100.0, 5.0)])
+def test_it_takes_at_most_a_second_more_than_the_request_had(rig, monkeypatch, left, given):
+    c, limits = rig.client("A"), []
+    real = c._remote._request
+
+    def request(header, *args, **kw):
+        limits.append((header["op"], kw.get("total_s")))
+        return real(header, *args, **kw)
+    monkeypatch.setattr(c._remote, "_request", request)
+    result = rig.slot.engine.apply(c.session, rig.slot.engine.auth(c.session), "CH1", on=True)
+    c._acknowledge(c._remote, result.on, left)
+    assert limits == [("out_told", given)]
+
+
 def test_a_service_that_is_stopping_says_the_on_is_not_left_on(rig):
     c = rig.client("A", keep_outputs_on=True)
     engine = rig.slot.engine

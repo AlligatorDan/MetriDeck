@@ -168,7 +168,8 @@ def test_a_late_acknowledgement_does_not_undo_a_newer_one(raw):
 def test_one_program_cannot_acknowledge_anothers_on(raw):
     a, other = raw.session("A"), raw.session("B")
     result = raw.apply(a, on=True)
-    raw.told(other, result)
+    with pytest.raises(ValueError, match="was not told"):
+        raw.told(other, result)
     raw.engine.end_session(a, clean=True)
     assert not raw.sim.is_on("CH1")
 

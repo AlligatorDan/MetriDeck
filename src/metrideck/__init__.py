@@ -22,7 +22,7 @@ from .drivers import (
 from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, Interrupted, InvalidMeasurement, NoTrigger,
                      NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
                      ScopeNotFound, ScopeTimeout, SettingMismatch, StaleDecision, UncertainExecution,
-                     VerificationFailed)
+                     VerificationFailed, WaitsForItself)
 from .importers import ImportFormatError, ImportedCapture, import_capture
 from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
@@ -85,6 +85,6 @@ __all__ = [
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
     "StaleDecision", "SupplyDriver", "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "UncertainExecution", "VerificationFailed", "VisaTransport",
-    "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
+    "WaitsForItself", "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
     "save_capture_data",
 ]

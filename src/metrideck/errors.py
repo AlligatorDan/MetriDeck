@@ -150,6 +150,13 @@ class Interrupted(DsoError):
     """Cut short before its next step: a Safe State, an OFF, a change of control or closing came first."""
 
 
+class WaitsForItself(DsoError):
+    """Asked for inside a callback that has to return before it can be done (a listener of an output engine, on the
+    engine's own thread or in a `close()` under way), so it was not waited for. What switches something off has been
+    asked for all the same, and is done once the callback returns: ask for its outcome after that, or from another
+    thread. Anything else was not done."""
+
+
 class VerificationFailed(DsoError):
     """The instrument did not confirm what was asked: a setting or a switch reads back otherwise."""
 

@@ -14,7 +14,7 @@ from concurrent.futures import Future
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from ..errors import DsoError, ScopeTimeout, ServiceGone, UncertainExecution
+from ..errors import DsoError, ScopeTimeout, ServiceGone, UncertainExecution, WaitsForItself
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
@@ -83,12 +83,15 @@ class SeenViews:
 
 class OneEnd:
     """The end of a program's session, as its own side asks for it: once, with one outcome. Whoever closes again, also
-    while the first is still at it, gets what that one got: what was switched off, or its error."""
+    while the first is still at it, gets what that one got: what was switched off, or its error. Only a close from
+    within that very close (a callback) cannot wait for it: `WaitsForItself`. And one that was asked for where its
+    outcome could not be waited for has none yet: whoever closes next asks for it again."""
 
     def __init__(self, what: str) -> None:
         self._what = what
         self._lock = threading.Lock()
         self._outcome: Future | None = None
+        self._by: int | None = None             # the thread that is at it
 
     @property
     def asked(self) -> bool:
@@ -98,18 +101,29 @@ class OneEnd:
         with self._lock:
             first = self._outcome is None
             if first:
-                self._outcome = Future()
+                self._outcome, self._by = Future(), threading.get_ident()
             outcome = self._outcome
+            if not first and not outcome.done() and self._by == threading.get_ident():
+                raise WaitsForItself(f"{self._what}: closed from inside its own closing, which has to go on first")
         if first:
             try:
                 outcome.set_result(end())
+            except WaitsForItself as exc:       # under way, but its outcome is not known here
+                with self._lock:
+                    self._outcome = None
+                outcome.set_exception(exc)
             except Exception as exc:  # noqa: BLE001 - raised below, here and to whoever closes again
                 outcome.set_exception(exc)
             except BaseException:               # Ctrl+C: this caller's own. The others are not told that all is well
                 outcome.set_exception(UncertainExecution(f"{self._what}: closing was interrupted, so what it switched "
                                                          "off is not known here"))
                 raise
-        return list(outcome.result())
+        try:
+            return list(outcome.result())
+        except WaitsForItself:
+            if first:
+                raise
+        return self.once(end)                   # another thread, which can wait
 
     def dropped(self) -> None:
         """It went without an end being asked for: nothing to say to whoever closes it after that."""
