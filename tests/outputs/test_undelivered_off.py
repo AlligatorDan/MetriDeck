@@ -191,6 +191,22 @@ def test_an_output_that_cannot_report_itself_too(b, written):
     assert not b.owes("CH3")
 
 
+def test_that_of_an_end_also_if_an_off_before_it_arrived_and_did_not_work(tries):
+    """What arrived was the program's own OFF. The one for its end has not (random program 43096041)."""
+    a = tries.session()
+    tries.on(a)
+    tries.sim.ignore(OFF1, 50)
+    assert isinstance(_catch(lambda: tries.engine.apply(a, None, "CH1", on=False)), DsoError)
+    tries.sim._faults.clear()
+    assert tries.owes() and not tries.engine.has_undelivered()
+    tries.pull()
+    tries.engine.status(a, measure=False)               # the link is gone before the end is asked for
+    assert [r.outcome for r in tries.engine.end_session(a, clean=False)] == ["failed"]
+    assert tries.sim.is_on("CH1") and tries.engine.has_undelivered()
+    tries.plug()
+    assert tries.wait(lambda: not tries.owes()) and not tries.sim.is_on("CH1")
+
+
 def test_it_tries_again_if_the_cable_goes_again_meanwhile(tries):
     _script_is_gone(tries)
 

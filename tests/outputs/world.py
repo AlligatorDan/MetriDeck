@@ -90,6 +90,8 @@ class _Doubt:
     counts_from: float          # (a link that failed after it: from then on nothing more of it can arrive)
     request: _Request
     link: int
+    job: object                 # what the engine was doing when it sent it: only that can still see it land for its
+                                # program (what it does by itself after that has been answered cannot)
     unclear: bool = False       # it is a matter of care whether it still may (`World._is_known`)
 
 
@@ -374,7 +376,7 @@ class World:
             if not self.is_on(ch) and self.block is not None and ch in self.block.interrupted:
                 self.block.interrupted.discard(ch)      # it had just gone off, and one reply was not true: nobody can
                 self.block.unsure.add(ch)               # know that it was off at all
-            if doubts and doubts[-1].request is self.now and doubts[-1].link == link:
+            if doubts and doubts[-1].job is self.engine._job and doubts[-1].link == link:
                 doubts.pop()                    # it landed, and who sent it saw that
             self.unseen.discard(ch)
             if ch in self.came_on and now - self.confirmed.get(ch, -HOLDS_S) < HOLDS_S:
@@ -438,7 +440,7 @@ class World:
         for account in (self.off_sent, self.came_on):
             account.pop(ch, None)
         self.had_off.discard(ch)
-        self.doubts[ch].append(_Doubt(self.clock.now, self.clock.now, n, link))
+        self.doubts[ch].append(_Doubt(self.clock.now, self.clock.now, n, link, self.engine._job))
 
     # ---- requests --------------------------------------------------------------------------------------
     def _request(self, n: _Request, ask, *, off: tuple[str, ...] = (), by: str | None = None):

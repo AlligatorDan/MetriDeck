@@ -2112,8 +2112,12 @@ class OutputEngine:
 
     def _switch_off_verified(self, ch: str, *, sent: bool = False) -> SafeStateResult:
         """Never raises. Tried twice, the second time on a new link; an ON that may still land is waited for.
-        `sent`: OFF has just gone out on this link, so the first attempt only reads it back."""
+        `sent`: OFF has just gone out on this link, so the first attempt only reads it back. Otherwise the instrument
+        has yet to get this one, whatever became of an OFF before it (`_undelivered_locked`)."""
         why = ""
+        if not sent:
+            with self._lock:
+                self._outputs[ch].off_arrived = False
         for attempt in range(_ATTEMPTS):
             try:
                 if attempt:
