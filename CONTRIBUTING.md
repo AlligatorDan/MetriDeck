@@ -57,7 +57,11 @@ Slow deep-capture tests (4M/8M transfers taking several minutes) are marked `slo
 
 ### A real supply or load
 
-No supply or load profile has been checked on real hardware yet. `tools/bench_outputs.py` goes through it step by step with a person at the instrument: whether it answers as its profile says, how fast its report follows a switch, and what happens when a script or the service is killed, a cable is pulled, or ON is pressed at the front panel. It stays at 3.3 V / 0.1 A (a load at 0.05 A), asks what you see instead of trusting the instrument, and ends with a Safe State whatever happens.
+No supply or load profile has been checked on real hardware yet. `tools/bench_outputs.py` goes through it step by step with a person at the instrument: whether it answers as its profile says, how fast its report follows a switch, and what happens when a script or the service is killed, a cable is pulled, or ON is pressed at the front panel. It sets 3.3 V / 0.1 A (a load: 0.05 A; at most 5 V and 0.5 A if you ask for more) and asks what you see instead of trusting the instrument.
+
+- Whichever steps you choose, it first switches every output off and asks you about each one, and about independent mode on a supply with several channels. Before the first step that switches on, one ON and OFF is compared with the multimeter.
+- Only a clear yes counts as "it is off". With "no" or "can't tell" it stops, and nothing goes on again.
+- It ends with a Safe State and a last look, whatever happens. If either is not clearly fine, the exit code is not 0, and `results.json` says why.
 
 Before you start: connect nothing but a multimeter (a load: nothing, or a supply set to 3.3 V / 0.1 A), close every other program that talks to the instrument, and keep its own OFF key and mains switch in reach.
 
@@ -67,7 +71,7 @@ python tools/bench_outputs.py run --model siglent-spd3303x --at 192.168.1.50 --o
 python tools/bench_outputs.py run --model siglent-spd3303x --at 192.168.1.50
 ```
 
-Start with `--only look`: it sends nothing but questions. The answers, the measured times and every exchange go to `metrideck-bench` in your home folder.
+Start with `--only look`: it sends nothing but questions, also when something goes wrong. The answers, the measured times and every exchange go to `metrideck-bench` in your home folder.
 
 ## Building release artifacts and verifying clean installs
 
