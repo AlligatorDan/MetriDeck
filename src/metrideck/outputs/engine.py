@@ -1226,7 +1226,7 @@ class OutputEngine:
             rsnap = None
             if restoring is not None and restoring[0].outcome is _UNSENT:
                 rjob, rsnap = restoring
-                rjob.abandoned = True       # not settled yet: it never will be (`_run_finish_preserve`)
+                rjob.abandoned = True       # not settled yet: it never will be (`_restore`)
             if self._controller == session:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
@@ -1675,7 +1675,10 @@ class OutputEngine:
                     o.on_pending, o.last_command = False, True
                     if was is not None and was.owner == job.session:
                         o.activation = was      # the ON it answered for already: still that one
-                    self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
+                    if r.snap is not None and r.snap.saved[ch]["on"] is not True:
+                        r.snap.energised[ch] = o.activation.gen     # to be off before the block, and wanted on in it
+                    else:
+                        self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
                     job.switched_on[ch] = o.activation
         except BaseException:
             self._unreserve(job, o, r)          # nothing was sent
@@ -2232,13 +2235,17 @@ class OutputEngine:
         waits (`_give_up`), its time has not run out, its program is still open (`_submit_end`) and in control, and
         nothing changed since it was decided. Then that is the job's outcome, also for a caller that stops waiting
         from now on (`_wait`). Otherwise the program is not told (`Interrupted`), cannot acknowledge that ON, and so
-        does not leave it on (`_run_end`)."""
+        does not leave it on (`_run_end`). A program that is told of an ON it asked for has taken back an OFF of its
+        own that had not been confirmed: an end that leaves on what it was told of does not act on that one."""
         self._record_quietly()
         with self._lock:
             why = self._untold_why_locked(job) if job.switched_on else None
             if why is not None:
                 raise Interrupted(f"{self.instrument_id} {'the input' if ch == LOAD_INPUT else ch} is on, but {why}: "
                                   "its program is not told so, and an ON it was not told of is not left on for it")
+            o = self._outputs[ch]
+            if ch in job.switched_on and o.off is not None and o.off.exempt == job.session:
+                o.off = None        # (a load that only goes on again after a change of mode has none: `to_be_off`)
             view = self.view()
             result = ApplyResult(ch, Auth(job.session, view.epoch), view.output(ch), moved=job.moved, view=view,
                                  on=self._tells_on(job))
@@ -2356,6 +2363,8 @@ class OutputEngine:
     def _run_apply_load(self, job: _Job, mode: str | None, level: float | None, on: bool | None,
                         expected: str | None, expect_level: float | None = None) -> ApplyResult:
         p = self.profile
+        with self._lock:
+            to_be_off = self._outputs[LOAD_INPUT].needs_off
         self._ensure_link()
         if on is False:
             if mode is None and level is None:
@@ -2398,7 +2407,8 @@ class OutputEngine:
             if changing and live:
                 raise type(exc)(f"{exc} (the input was left OFF)") from exc
             raise
-        if on or (changing and was_on and on is not False):     # an explicit OFF is never undone here
+        # an explicit OFF is never undone here, nor its program's earlier one that had not worked until this step
+        if on or (changing and was_on and on is not False and not to_be_off):
             self._checkpoint(job)
             if on and expect_level is not None:
                 self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
@@ -2433,6 +2443,8 @@ class OutputEngine:
             for ch, o in self._outputs.items():
                 self._checkpoint(job)
                 on = self._read_state(ch) if o.reportable else o.last_command
+                with self._lock:
+                    on = on and not o.needs_off     # (its program's OFF of it has not worked yet: it is to be off)
                 saved[ch] = {"on": on, "settings": self._read_saved(ch)}
                 self._within_limits(ch, saved[ch]["settings"], "it could not be restored safely, so preserved() "
                                     "is refused")
@@ -2474,6 +2486,17 @@ class OutputEngine:
         raise Interrupted(why + (", so what was switched back on goes off" if job.switched_on else ""))
 
     def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
+        """The restoration, and whatever became of it: each output it did not switch on again is named."""
+        report = self._restore(job, snap, normal)
+        if job.outcome is report:
+            return report                       # complete
+        with self._lock:
+            left = [ch for ch, o in self._outputs.items() if o.reportable and snap.saved[ch]["on"] is True
+                    and ch not in snap.switched_off and o.state is not True]
+        return replace(report, notes=(*report.notes, *(f"{ch} was on before the block, and was not switched on again"
+                                                       for ch in left)))
+
+    def _restore(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
         errors: list[str] = []
         notes: list[str] = []
         p = self.profile

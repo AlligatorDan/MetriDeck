@@ -1,5 +1,6 @@
 """An ON against everything that can happen while it is under way, on the real engine (round 10, step 3; rebuilt in
-round 11, where every ON is acknowledged and every injection has to prove that it happened).
+round 11, where every ON is acknowledged and every injection has to prove that it happened; round 12 added the
+overlapping OFFs, and the writer that goes on after one).
 
 Program A brings CH1 on: with an ON, with an ON that finds it on already (left on by a program that closed), or with
 the restoration of a `preserved()` block. At one of six points one event happens:
@@ -13,14 +14,18 @@ the restoration of a `preserved()` block. At one of six points one event happens
 
 The events: A ends (cleanly, abnormally, abnormally with `keep_outputs_on`), A's caller stops waiting (with or without
 a clean end after), the answer never reaches A (which then ends in each of the three ways), A ends and B takes control
-and raises CH1 to 30 V, B asks for a Safe State, or B switches CH1 off. The instrument obeys OFF, or ignores it. Once
-everything has settled (A ends cleanly at the end, if it has not ended), the rules:
+and raises CH1 to 30 V, B asks for a Safe State, B switches CH1 off (also after a setting of A's that is still in the
+queue), or B overrides A (also after an OFF of A's own that is still in the queue). The instrument obeys OFF, or
+ignores it. A, if it has not ended, then goes on: it looks again and raises CH1 to 30 V. Once everything has settled (A
+ends cleanly at the end, if it has not ended), the rules:
 
 * told: A is told CH1 is on exactly when it had the answer and acknowledged it before it ended.
 * told or off: what A was told is on stays on at a clean end, or one with `keep_outputs_on`; everything else goes off at
   any end; an abnormal end, a Safe State and B's OFF switch it off in any case. Where the instrument ignores the OFF, it
   stays owed, and on record.
 * stopped before it goes out: at `reserved`, no event lets the ON go out.
+* the event says what became of CH1; a Safe State is latched, control is handed over only if CH1 is off, and A's 30 V are
+  taken only if CH1 is off and A is still in control.
 * an end is done once what it switched off has gone out, and says what was not confirmed (U9, V2).
 * nothing but an OFF reaches an output that has to go off (U5, V8): judged from what was asked of the engine and what
   the simulated instrument does, not from what the engine thinks.
@@ -32,6 +37,7 @@ the engine's own are failures of the case.
 from __future__ import annotations
 
 import threading
+from concurrent.futures import Future
 
 import pytest
 
@@ -47,7 +53,8 @@ HOWS = ("on", "found-on", "restoration")
 POINTS = ("reserved", "on-read", "recorded", "decided", "answered", "acknowledged")
 ENDS = {"clean-end": True, "abnormal-end": False, "keep-end": False, "timeout+clean-end": True, "b-takes-over": True,
         "lost+clean-end": True, "lost+abnormal-end": False, "lost+keep-end": False}     # event -> clean
-EVENTS = (*ENDS, "timeout", "safe-state", "b-off")
+OFFS = ("safe-state", "b-off", "a-sets+b-off", "override", "a-off+override")     # what switches off, and does not end A
+EVENTS = (*ENDS, "timeout", *OFFS)
 _WAIT = 0.3         # how long a point waits for an event that cannot be done before the point is over
 _LONG = 20.0        # for what must happen at all
 
@@ -73,7 +80,11 @@ class _Case:
         self.problems: list[str] = []
         self.end = None                         # the injected end's future
         self.others: list = []                  # B's futures
+        self.queued: list = []                  # A's, asked for just before the event
         self.has_to_go_off = False              # what was asked for means CH1 off, and it has not been off since
+        self.was_on = False                     # when it was asked for
+        self.asked = threading.Event()          # B's override is admitted, or refused
+        self.renewed = None                     # what A got when it went on after the event
         self.offs_when_ended: dict = {}         # an end -> how many OFFs of CH1 had gone out when it was done
         self.told = False
         self.a = e.open_session("A", pid=1, keep_outputs_on=event.endswith("keep-end"))
@@ -111,7 +122,11 @@ class _Case:
         setattr(e, name, decided)
 
         def submitted(job):
+            if job.kind == "override":
+                self._has_to_go_off_now()
             future = submit(job)
+            if job.kind == "override":
+                self.asked.set()
             if "timeout" in self.event and job.session == self.a and job.kind in ("apply", "finish_preserve"):
                 result = future.result
                 future.result = lambda _timeout=None: (self.reached.wait(_LONG), result(0.01))[1]
@@ -149,7 +164,9 @@ class _Case:
             self._fire()
 
     def offs(self) -> int:
-        return sum(1 for ev in self.sim.trace if ev.kind == "recv" and ev.detail == "OUTPut CH1,OFF")
+        """How many OFFs of CH1 went out after its last ON."""
+        sent = [ev.detail for ev in list(self.sim.trace) if ev.kind == "recv" and ev.detail.startswith("OUTPut CH1,")]
+        return sent[::-1].index("OUTPut CH1,ON") if "OUTPut CH1,ON" in sent else len(sent)
 
     # ---- the event ---------------------------------------------------------------------------------
     def _steps(self) -> list:
@@ -161,15 +178,39 @@ class _Case:
             steps.append(lambda: self.others.append(e.submit_apply(self.b, e.auth(self.b), "CH1", volts=30)))
         elif self.event == "safe-state":
             steps.append(lambda: self._b(lambda: e.request_safe_state(self.b)))
-        elif self.event == "b-off":
+        if self.event == "a-sets+b-off":
+            steps.append(lambda: self.queued.append(e.submit_apply(self.a, e.auth(self.a), "CH1", volts=30)))
+        elif self.event == "a-off+override":
+            steps.append(lambda: self.queued.append(e.submit_apply(self.a, None, "CH1", on=False)))
+        if self.event.endswith("b-off"):
             steps.append(lambda: self._b(lambda: e.submit_apply(self.b, None, "CH1", on=False)))
+        elif self.event.endswith("override"):
+            steps.append(self._override)
         return steps
+
+    def _override(self) -> None:
+        """B takes over from A. It waits for that on a thread of its own; the event is over once it is admitted."""
+        e, future = self.engine, Future()
+        epoch = e.view().epoch
+
+        def ask() -> None:
+            try:
+                future.set_result(e.override(self.b, expected_controller=self.a, expected_epoch=epoch, timeout=_LONG))
+            except BaseException as exc:  # noqa: BLE001 - its outcome (`_outcome`)
+                future.set_exception(exc)
+            self.asked.set()
+        self.others.append(future)
+        threading.Thread(target=ask, daemon=True).start()
+        self.asked.wait(_LONG)
+
+    def _has_to_go_off_now(self) -> None:
+        self.has_to_go_off = self.was_on = self._live()
 
     def _live(self) -> bool:
         return self.sim.outputs["CH1"].on       # (`is_on` waits for the exchange the point is in)
 
     def _b(self, ask) -> None:
-        self.has_to_go_off = self._live()
+        self._has_to_go_off_now()
         self.others.append(ask())
 
     def _fire(self) -> None:
@@ -248,9 +289,10 @@ class _Case:
             self.gave_up.set()
             if not self.reached.wait(_LONG) or not self.injected.wait(_LONG):
                 return [f"the event never happened (got {got!r})", *self.problems]
-            for f in self.others:
-                if not isinstance(f, Exception):
-                    self._outcome(f)
+            said = [f if isinstance(f, Exception) else self._outcome(f) for f in [*self.queued, *self.others]]
+            if self.event in OFFS:
+                self._goes_on()
+                self._judge_off(said[-1] if said else None)
             end = self.end
             if end is None:
                 e.status(self.observer)
@@ -274,6 +316,33 @@ class _Case:
             self.problems.append(f"no outcome: {exc!r}")
             return exc
 
+    def _goes_on(self) -> None:
+        """A looks again, and raises CH1."""
+        try:
+            self.renewed = self.engine.apply(self.a, self.engine.auth(self.a), "CH1", volts=30, renew=True, timeout=_LONG)
+        except DsoError as exc:
+            self.renewed = exc
+
+    def _judge_off(self, said) -> None:
+        """What the event says of CH1, what it leaves behind, and what A can do after it."""
+        bad, view = self.problems, self.engine.view()
+        failed = self.ignore_off and self.was_on
+        if self.event == "safe-state":
+            outcomes = [r.outcome for r in getattr(said, "results", ()) if r.channel == "CH1"]
+            if outcomes != ["failed" if failed else "confirmed"] or not view.latched \
+                    or view.stop_revision != said.revision:
+                bad.append(f"the Safe State says {said!r}, and the view {view!r}")
+        elif self.event.endswith("b-off"):
+            if isinstance(said, DsoError) is not failed or not failed and said.output.state != "off":
+                bad.append(f"B's OFF says {said!r}")
+        elif isinstance(said, Exception) or said.granted is failed or (view.controller == self.b) is failed \
+                or [r.outcome for r in said.results if r.channel == "CH1"] not in (
+                    [["failed"]] if failed else [["confirmed"], []] if not self.was_on else [["confirmed"]]):
+            bad.append(f"the override says {said!r}, and {view.controller!r} is in control")
+        allowed = self.event.endswith("b-off") and not failed
+        if isinstance(self.renewed, ApplyResult) is not allowed:
+            bad.append(f"A went on, and got {self.renewed!r}")
+
     def _judge(self, got, end, ended) -> None:
         bad, sim, e = self.problems, self.sim, self.engine
         if self.steps_done != len(self._steps()):
@@ -288,9 +357,9 @@ class _Case:
         # told or off
         on, view = sim.is_on("CH1"), e.view().output("CH1")
         recorded = [r for r in self.records[-1] if r["channel"] == "CH1"]
-        switched_off = self.event in ("safe-state", "b-off") or self.event.endswith("abnormal-end")
+        switched_off = self.event in OFFS or self.event.endswith("abnormal-end")
         untouched = (self.how == "found-on" and self.point == "reserved"        # as X left it: A never had it
-                     and self.event not in ("safe-state", "b-off"))
+                     and self.event not in OFFS)
         stays = self.told and not switched_off
         if stays or untouched:
             if not on:
