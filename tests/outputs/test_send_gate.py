@@ -174,16 +174,14 @@ def test_a_restore_that_finished_before_its_caller_stopped_waiting_reports_what_
     h = bench.engine.begin_preserve(a, bench.auth(a))
     bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
     inside, gate = threading.Event(), threading.Event()
-    real = bench.engine._sync_obligations
-    calls = []
+    real = bench.engine._on_record
 
     def after_run():
-        calls.append(1)
         if bench.engine._job is None and bench.sim.is_on("CH1") and not inside.is_set():
-            inside.set()            # the executor's own write, after the job decided
+            inside.set()            # the executor's own look at the record, after the job decided
             gate.wait(5)
         real()
-    bench.engine._sync_obligations = after_run
+    bench.engine._on_record = after_run
     t, out = _in_thread(lambda: bench.engine.finish_preserve(a, h, normal=True, timeout=0.1))
     assert inside.wait(5)
     t.join(5)

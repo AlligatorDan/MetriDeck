@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import StaleDecision, UncertainExecution
+from metrideck.errors import Interrupted, StaleDecision, UncertainExecution
 
 from .test_control_and_ends import _catch, _in_thread
 from .test_engine import Bench
@@ -155,8 +155,10 @@ def test_a_caller_that_stops_waiting_between_the_last_check_and_the_write_is_tol
     gave_up: list = []
     started = _after_last_check(bench, lambda: gave_up.append(
         (bench.engine._give_up(job_of[-1]), bench.writes("OUTPut CH1,ON"))))
-    bench.on(a)
+    got = _catch(lambda: bench.on(a))
     started[0][0].join(5)
+    # whichever was first, the end of the ON or the give-up: told that it is on, or that nobody waits to be told
+    assert not isinstance(got, Exception) or isinstance(got, Interrupted) and "is on, but" in str(got)
     assert gave_up and gave_up[0][1] == 1          # the give-up was admitted only after the ON had gone out
 
 

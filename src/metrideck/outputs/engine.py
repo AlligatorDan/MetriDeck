@@ -70,7 +70,8 @@ _AGAIN_AT_MOST, _AGAIN_WITHIN_S = 3, 30.0   # how often that OFF is sent again b
 _RETRY_S = (1.0, 2.0, 5.0, 10.0, 30.0)      # an OFF that could not reach the instrument: when that is tried again (the
                                     # last one over and over), if nothing else reaches it before
 _SAME = 1e-9                        # a setting that reads back this close to a value has that value
-_RECORD_FIRST_S = 0.25              # how long an OFF or a Safe State waits at most to be on record before it goes out
+_RECORD_FIRST_S = 0.25              # how long an OFF or a Safe State waits at most to be on record before it goes out,
+                                    # and for the record of what was done before it
 _HANDOFF_WAIT_S = 10.0              # how long a stop or a give-up waits for a write already past its last check
 _RESULTS_KEPT = 64                  # operation results kept per session, for repeated requests
 _IDS_KEPT = 100_000                 # operation ids remembered per session, whose requests are not done again
@@ -320,15 +321,15 @@ _ANY = object()             # (`_still_answers`) any activation of a session
 
 class _Outcome(Future):
     """What becomes of a job. `job`: so that a caller that stops waiting can say so (`_give_up`). It cannot be waited
-    for on the executor's own thread (a listener of the engine): the job is done only once that has returned."""
+    for on the engine's own threads (a listener of the engine): the job is done only once that has returned."""
 
     def __init__(self, job: "_Job | None") -> None:
         super().__init__()
         self.job = job
-        self.thread: threading.Thread | None = None     # the executor's, once it is in its queue
+        self.engines: tuple[threading.Thread, ...] = ()     # the threads that settle it, once it is in the queue
 
     def _may_wait(self) -> None:
-        if not self.done() and threading.current_thread() is self.thread:
+        if not self.done() and threading.current_thread() in self.engines:
             raise WaitsForItself("this is waited for inside the engine's own callback: it is done once that has "
                                  "returned")
 
@@ -420,6 +421,16 @@ class _GiveWay(Exception):
 
 class _NotSent(Interrupted):
     """The last check refused a write: it was not sent."""
+
+
+class _StillWriting(Exception):
+    """(executor) The record takes long to be written, and something that switches off waits. `asked`: done once it has
+    been written."""
+
+    def __init__(self, asked: Future) -> None:
+        super().__init__("writing down what a restarted service must know takes long, and something that switches off "
+                         "waits")
+        self.asked = asked
 
 
 def off_outcome(output: "OutputView | None") -> str:
@@ -517,6 +528,11 @@ class OutputEngine:
         self._tried: set[tuple[str, int]] = set()   # the OFFs that did not get through although the instrument answers
         self._closed = False
         self._thread = threading.Thread(target=self._executor, name=f"outputs-{instrument_id}", daemon=True)
+        # what the executor wants written down is written on a thread of its own, so that a disk that hangs does not hold
+        # up what switches off (`_on_record`): what was asked for, and since when (time.monotonic()) it is at it
+        self._writes: queue.SimpleQueue = queue.SimpleQueue()
+        self._writing_since: float | None = None
+        self._writer = threading.Thread(target=self._write, name=f"outputs-{instrument_id}-record", daemon=True)
         if isinstance(latch, dict):
             self._inherit_latch(latch)
         with self._lock:
@@ -525,6 +541,7 @@ class OutputEngine:
         if inherited:
             self._inherit(inherited)
         # only now: a Safe State that was under way is done again knowing what may still be on
+        self._writer.start()
         self._thread.start()
 
     # ---- sessions and views -----------------------------------------------------------------------
@@ -845,7 +862,7 @@ class OutputEngine:
     def _submit(self, job: _Job) -> _Outcome:
         if self._closed:
             raise DsoError(f"{self.instrument_id}: closed")
-        job.future.thread = self._thread
+        job.future.engines = (self._thread, self._writer)
         self._queue.put((job.priority, next(self._seq), job))
         return job.future
 
@@ -900,8 +917,9 @@ class OutputEngine:
         return self._submit(job)
 
     def in_callback(self) -> bool:
-        """On the executor's own thread: a listener. Whatever waits for a job there waits for itself (`_Outcome`)."""
-        return threading.current_thread() is self._thread
+        """On one of the engine's own threads: a listener. Whatever waits for a job there waits for itself
+        (`_Outcome`)."""
+        return threading.current_thread() in (self._thread, self._writer)
 
     def _may_wait(self) -> None:
         """Before something that is not an OFF is asked for and waited for: not from a listener."""
@@ -1094,7 +1112,7 @@ class OutputEngine:
     def _then_raise(future: _Outcome, refused: Exception) -> Future:
         """The OFF's own outcome first (a failed OFF matters more); else the refusal of the settings."""
         out = _Settled(future.job, refused)
-        out.thread = future.thread
+        out.engines = future.engines
 
         def done(f: Future) -> None:
             exc = f.exception()
@@ -1188,7 +1206,7 @@ class OutputEngine:
         """`_sync_obligations`, for a caller that goes on anyway (switching off is not refused for want of a record):
         the failure, or None."""
         try:
-            self._sync_obligations()
+            self._on_record() if threading.current_thread() is self._thread else self._sync_obligations()
         except Exception as exc:  # noqa: BLE001 - kept in `_record_failed` (and logged), and said in the view
             return self._record_failed or str(exc)
         return None
@@ -1526,15 +1544,18 @@ class OutputEngine:
 
     def close(self, timeout: float = 10.0) -> bool:
         """Stop the executor (after what it is doing) and close the link. Outputs stay as they are. True once
-        the executor has stopped (call again to wait longer; from a listener it never has)."""
+        the executor has stopped and everything is written down (call again to wait longer; from a listener it never
+        has)."""
         with self._lock:
             first, self._closed = not self._closed, True
         if first:
             self._queue.put((NORMAL + 1, next(self._seq), None))
         if self.in_callback():
             return False
-        self._thread.join(timeout)
-        return not self._thread.is_alive()
+        until = time.monotonic() + timeout
+        for thread in (self._thread, self._writer):
+            thread.join(max(0.0, until - time.monotonic()))
+        return not self._thread.is_alive() and not self._writer.is_alive()
 
     # ---- the executor ---------------------------------------------------------------------------------
     def _executor(self) -> None:
@@ -1548,9 +1569,7 @@ class OutputEngine:
                 break
             if not job.future.set_running_or_notify_cancel():
                 continue
-            if job.recorded is not None and not job.recorded.wait(_RECORD_FIRST_S):
-                log.warning("%s: OFF goes out before it is on record that it was asked for: writing that takes long",
-                            self.instrument_id)
+            late = job.recorded is not None and not job.recorded.wait(_RECORD_FIRST_S)
             with self._lock:
                 self._job = job
             result: Any = None
@@ -1563,22 +1582,95 @@ class OutputEngine:
                 with self._lock:
                     self._job = None
             self._after_job(job)
+            if late:
+                log.warning("%s: OFF went out before it was on record that it was asked for: writing that takes long",
+                            self.instrument_id)
             # what it changed is written down before anybody is told it is done
-            record_error = self._record_quietly()
-            if error is None and record_error is not None:
-                if isinstance(result, StopResult):
-                    result = replace(result, record_error=record_error)
-                elif job.kind == "end":
-                    error = DsoError(f"{self.instrument_id}: {record_error}")
-            if error is not None:
-                job.future.set_exception(error)
-            else:
-                job.future.set_result(result)
             try:
-                self._publish()
-            except Exception:  # noqa: BLE001 - a view that cannot be made never stops what switches off
-                log.exception("%s: the view could not be published", self.instrument_id)
+                self._on_record()
+            except _StillWriting as exc:        # told once it is; what switches off goes on now
+                exc.asked.add_done_callback(lambda f, about=(job, result, error): self._settle(*about, f.exception()))
+                self._publish_quietly()
+            except Exception as exc:  # noqa: BLE001 - said with the result
+                self._settle(job, result, error, exc)
+            else:
+                self._settle(job, result, error, None)
         self.link.close()
+        self._writes.put(None)
+
+    def _settle(self, job: _Job, result: Any, error: BaseException | None, unwritten: BaseException | None) -> None:
+        """A job is done, and what it changed is on record (`unwritten`: why it is not): whoever waits for it is told.
+        On the executor, or on the thread that writes if that took long."""
+        if error is None and unwritten is not None:
+            record_error = self._record_failed or str(unwritten)
+            if isinstance(result, StopResult):
+                result = replace(result, record_error=record_error)
+            elif job.kind == "end":
+                error = DsoError(f"{self.instrument_id}: {record_error}")
+        if error is not None:
+            job.future.set_exception(error)
+        else:
+            job.future.set_result(result)
+        self._publish_quietly()
+
+    def _publish_quietly(self) -> None:
+        try:
+            self._publish()
+        except Exception:  # noqa: BLE001 - a view that cannot be made never stops what switches off
+            log.exception("%s: the view could not be published", self.instrument_id)
+
+    def _write(self) -> None:
+        """(the thread that writes) Write down how it is, whenever the executor asks for it: once for everything that was
+        asked for before that write began."""
+        asked: list[Future | None] = []
+        while None not in asked:                # (the last thing an executor asks for)
+            asked = [self._writes.get()]
+            while not self._writes.empty():
+                asked.append(self._writes.get())
+            waiting = [future for future in asked if future is not None]
+            if not waiting:
+                continue
+            self._writing_since = time.monotonic()
+            error = None
+            try:
+                self._sync_obligations()
+            except Exception as exc:  # noqa: BLE001 - it goes to whoever asked for it
+                error = exc
+            self._writing_since = None
+            for future in waiting:
+                if error is None:
+                    future.set_result(None)
+                else:
+                    future.set_exception(error)
+
+    def _on_record(self) -> None:
+        """(executor) `_sync_obligations`, on the thread that writes, and waited for. But not once that has taken
+        `_RECORD_FIRST_S` and something that switches off is in the queue: `_StillWriting`. It is still written then."""
+        if self._persist_lock.acquire(blocking=False):  # (else something is being written, which may be older than this)
+            try:
+                with self._lock:
+                    if self._is_on_record_locked():
+                        self._record_failed = None
+                        return
+            finally:
+                self._persist_lock.release()
+        asked: Future = Future()
+        self._writes.put(asked)
+        while True:
+            try:
+                error = asked.exception(0.02)
+                break
+            except FutureTimeout:
+                since = self._writing_since
+                if since is not None and time.monotonic() - since >= _RECORD_FIRST_S and self._off_waits():
+                    raise _StillWriting(asked) from None
+        if error is not None:
+            raise error
+
+    def _off_waits(self) -> bool:
+        """Is something that switches off in the queue?"""
+        with self._queue.mutex:
+            return bool(self._queue.queue) and self._queue.queue[0][0] <= OFF
 
     def _after_job(self, job: _Job) -> None:
         """(executor) An OFF that never reached the instrument goes out as soon as it can: right after a job that
@@ -1833,7 +1925,10 @@ class OutputEngine:
             o.on_pending = True
         already = False
         try:
-            self._sync_obligations()            # before the ON can arrive: recovery depends on it
+            try:
+                self._on_record()               # before the ON can arrive: recovery depends on it
+            except _StillWriting as exc:
+                raise _NotSent(f"{self.instrument_id} {ch}: not switched on: {exc}") from None
             if o.reportable:
                 already = self._read_state(ch)
             if already:
@@ -2213,11 +2308,13 @@ class OutputEngine:
         with self._lock:
             self._outputs[ch].settings_pending = True
         try:
-            self._sync_obligations()
-        except BaseException:
+            self._on_record()
+        except BaseException as exc:
             with self._lock:
                 self._outputs[ch].settings_pending = False      # nothing was sent
             self._record_quietly()
+            if isinstance(exc, _StillWriting):
+                raise _NotSent(f"{self.instrument_id} {ch}: the setting was not sent: {exc}") from None
             raise
 
     def _settings_arrived(self, ch: str) -> None:
@@ -2225,7 +2322,7 @@ class OutputEngine:
         with self._lock:
             self._outputs[ch].settings_pending = False
         try:
-            self._sync_obligations()
+            self._on_record()
         except Exception as exc:  # noqa: BLE001 - the record is behind: a restart doubts it, which is safe
             log.warning("%s: could not record that a setting of %s arrived: %s", self.instrument_id, ch, exc)
 
@@ -2999,18 +3096,22 @@ class OutputEngine:
                     ", ".join(f"{r.channel} {r.outcome}" for r in results))
         return results
 
+    def _is_on_record_locked(self) -> bool:
+        """Under both locks: does the record say how it is now?"""
+        self._reap_sessions_locked()
+        return self._obligations_locked() == self._sent_obligations and self._latch_record_locked() == self._sent_latch
+
     def _sync_obligations(self) -> None:
         """Write what a restarted service must know, as it is now: the outputs somebody still answers for, and
         the latch. One write at a time, each of the state as it is when it starts: an older one never lands after
         a newer one. Raises if it cannot be written; until one can, nothing more is admitted (OFFs still are)."""
         with self._persist_lock:
             with self._lock:
-                self._reap_sessions_locked()
-                records, latch = self._obligations_locked(), self._latch_record_locked()
-                sent_records, sent_latch = self._sent_obligations, self._sent_latch
-                if records == sent_records and latch == sent_latch:
+                if self._is_on_record_locked():
                     self._record_failed = None
                     return
+                records, latch = self._obligations_locked(), self._latch_record_locked()
+                sent_records, sent_latch = self._sent_obligations, self._sent_latch
             try:
                 if self._on_state is not None:
                     self._on_state(records, latch)
