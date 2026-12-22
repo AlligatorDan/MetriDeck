@@ -217,8 +217,10 @@ class _Session:
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
     restoring: Any = None               # (job, snapshot) of the restoration it last asked for
-    used: dict[str, None] = field(default_factory=dict)     # its op ids, oldest first, also those whose result is
-                                                # no longer kept (`_IDS_KEPT`)
+    used: dict[str, float] = field(default_factory=dict)    # its op ids, oldest first, also those whose result is
+                                                # no longer kept (`_IDS_KEPT`), and when each was decided
+    forgotten: float = -math.inf                # the latest decision whose id is no longer kept: a request that was
+                                                # decided no later may be a copy of one that has been done
     offered: dict[tuple[str, int], None] = field(default_factory=dict)  # the ONs (output, `_Activation.gen`) an
                                                 # answer to its program has told of, oldest first: only those can be
                                                 # acknowledged (`_IDS_KEPT` of them)
@@ -866,10 +868,12 @@ class OutputEngine:
         self._queue.put((job.priority, next(self._seq), job))
         return job.future
 
-    def _known(self, session: str, op_id: str | None, signature: tuple) -> tuple[Future | None, Exception | None]:
+    def _known(self, session: str, op_id: str | None, signature: tuple,
+               decided_at: float | None) -> tuple[Future | None, Exception | None]:
         """Under the lock, what a request's id says of it. The same request again (a resend after a lost reply): its
         first result. Or why it is not done: its id was used for another request, or its result is no longer kept (a
-        late copy of an ON must not switch anything on again). Neither: it is a new one."""
+        late copy of an ON must not switch anything on again), or it was decided so long ago that its id would not be
+        known any more. None of these: it is a new one."""
         if op_id is None:
             return None, None
         s = self._session(session)
@@ -881,6 +885,9 @@ class OutputEngine:
         if op_id in s.used:
             return None, DsoError(f"{self.instrument_id}: operation id {op_id!r} was used before, and its result is no "
                                   "longer kept: a request is not done twice")
+        if decided_at is not None and decided_at <= s.forgotten:
+            return None, DsoError(f"{self.instrument_id}: operation id {op_id!r} is too old: the ids of that time are no "
+                                  "longer kept, so this may have been done already, and a request is not done twice")
         return None, None
 
     @staticmethod
@@ -896,14 +903,18 @@ class OutputEngine:
             dup.set_result(replace(old.result(), duplicate=True))
         return dup
 
-    def _remember(self, session: str, op_id: str | None, signature: tuple, future: Future) -> None:
-        if op_id is None or op_id in self._sessions[session].results:
+    def _remember(self, session: str, op_id: str | None, signature: tuple, future: Future,
+                  decided_at: float | None = None) -> None:
+        """`decided_at`: None if nobody says (then it was before now)."""
+        s = self._sessions[session]
+        if op_id is None or op_id in s.results:
             return                      # (an OFF with another request's id: that one keeps it)
-        used = self._sessions[session].used
-        used[op_id] = None
-        while len(used) > _IDS_KEPT:
-            del used[next(iter(used))]
-        results = self._sessions[session].results
+        s.used.pop(op_id, None)         # (an OFF with an old id: that is the newest now)
+        now = time.perf_counter()
+        s.used[op_id] = now if decided_at is None else min(now, decided_at)
+        while len(s.used) > _IDS_KEPT:
+            s.forgotten = max(s.forgotten, s.used.pop(next(iter(s.used))))
+        results = s.results
         results[op_id] = (signature, future)
         while len(results) > _RESULTS_KEPT:
             results.popitem(last=False)
@@ -966,12 +977,14 @@ class OutputEngine:
     def submit_apply(self, session: str, auth: Auth | None, channel: str, *, volts: float | None = None,
                      amps: float | None = None, on: bool | None = None, op_id: str | None = None,
                      renew: bool = False, deadline: float | None = None, expect_volts: float | None = None,
-                     expect_amps: float | None = None) -> Future:
+                     expect_amps: float | None = None, decided_at: float | None = None) -> Future:
         """Change a supply output's settings and switch it, in an order that is safe while it is live. With
         `on=False` the OFF goes ahead whatever becomes of the settings (refused ones are raised afterwards).
         `deadline` (`time.perf_counter()`): after it, nothing but the OFF goes out for it. `expect_volts`,
         `expect_amps`: the settings an ON was decided on (what a person saw): it goes out only if the output has
-        them right before it is switched on (`StaleDecision` otherwise, and nothing is switched)."""
+        them right before it is switched on (`StaleDecision` otherwise, and nothing is switched). `decided_at`
+        (`time.perf_counter()`): when it was asked for, so that a copy of it is not done again however late it comes
+        (`_known`)."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
         ch = str(channel).strip()
@@ -993,7 +1006,8 @@ class OutputEngine:
         signature = ("apply", ch, volts, amps, on, expect_volts, expect_amps)
         return self._submit_change(session, auth, ch, on, v is not None or a is not None, refused, op_id, renew,
                                    signature, lambda j, go: self._run_apply(j, ch, v if go else None,
-                                                                            a if go else None, on, expect), deadline)
+                                                                            a if go else None, on, expect), deadline,
+                                   decided_at)
 
     @staticmethod
     def _expectations(ch: str, given: Iterable[tuple[str, float | None]]) -> dict[str, float]:
@@ -1009,9 +1023,9 @@ class OutputEngine:
     def submit_apply_load(self, session: str, auth: Auth | None, *, mode: str | None = None,
                           level: float | None = None, on: bool | None = None, expected_mode: str | None = None,
                           op_id: str | None = None, renew: bool = False, deadline: float | None = None,
-                          expect_level: float | None = None) -> Future:
+                          expect_level: float | None = None, decided_at: float | None = None) -> Future:
         """Change a load's mode and level and switch its input, in an order that is safe while it is live.
-        `expected_mode` with `expect_level`: what an ON was decided on (see `submit_apply`)."""
+        `expected_mode` with `expect_level`: what an ON was decided on (see `submit_apply`, also for `decided_at`)."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
         refused: Exception | None = None
@@ -1039,7 +1053,7 @@ class OutputEngine:
         def run(j: _Job, go: bool) -> ApplyResult:
             return self._run_apply_load(j, canon if go else None, level if go else None, on, expected, expect_lv)
         return self._submit_change(session, auth, LOAD_INPUT, on, settings, refused, op_id, renew, signature, run,
-                                   deadline)
+                                   deadline, decided_at)
 
     def apply_load(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0,
                    **kw: Any) -> ApplyResult:
@@ -1048,13 +1062,14 @@ class OutputEngine:
 
     def _submit_change(self, session: str, auth: Auth | None, ch: str, on: bool | None, settings: bool,
                        refused: Exception | None, op_id: str | None, renew: bool, signature: tuple,
-                       run: Callable[[_Job, bool], ApplyResult], deadline: float | None = None) -> Future:
+                       run: Callable[[_Job, bool], ApplyResult], deadline: float | None = None,
+                       decided_at: float | None = None) -> Future:
         """Admit one change. An OFF is admitted for anybody, at once, and is not held up by its settings: if
         those are refused (invalid, its id was used before, or this session may not change the instrument), the OFF
         still goes out and the refusal is raised once it is done. That it was asked for is on record before it goes
         out (or a moment later: `_first_on_record`)."""
         with (self._after_handoff() if on is False else contextlib.nullcontext()), self._lock:
-            dup, not_again = self._known(session, op_id, signature)
+            dup, not_again = self._known(session, op_id, signature, decided_at)
             if dup is not None:
                 return dup
             if not_again is not None and on is not False:
@@ -1091,7 +1106,7 @@ class OutputEngine:
             future = self._submit(job)
             if refused is not None:
                 future = self._then_raise(future, refused)
-            self._remember(session, op_id, signature, future)
+            self._remember(session, op_id, signature, future, decided_at)
         if on is False:
             self._first_on_record(job)
         self._publish()

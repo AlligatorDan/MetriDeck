@@ -1536,7 +1536,7 @@ class ScopeService:
         timeout = self._timeout(on, deadline, f"{engine.instrument_id} {h.get('channel', '')}")
         result = engine.apply(conn.out_session, auth, str(h.get("channel", "")), volts=volts, amps=amps, on=on,
                               op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
-                              timeout=timeout, deadline=deadline, **expect)
+                              timeout=timeout, deadline=deadline, decided_at=_finite(h.get("decided_at")), **expect)
         self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 
@@ -1588,7 +1588,8 @@ class ScopeService:
         timeout = self._timeout(on, deadline, f"{engine.instrument_id} input")
         result = engine.apply_load(conn.out_session, auth, mode=mode, level=level, on=on, expected_mode=expected,
                                    op_id=self._op_id(h, off=on is False), renew=h.get("renew") is True,
-                                   timeout=timeout, deadline=deadline, **expect)
+                                   timeout=timeout, deadline=deadline, decided_at=_finite(h.get("decided_at")),
+                                   **expect)
         self._then_refuse(refused, result)
         return {"ok": True, "result": to_wire(result)}, b""
 

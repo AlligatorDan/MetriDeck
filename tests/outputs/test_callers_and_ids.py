@@ -4,6 +4,7 @@ of."""
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -310,6 +311,68 @@ def test_the_ids_of_a_session_that_goes_on_for_weeks_do_not_fill_the_memory(benc
         bench.engine.apply(a, bench.auth(a), "CH2", volts=5 + (i % 2), op_id=f"op-{i}")
     used = bench.engine._sessions[a].used
     assert len(used) == 100 and "op-119" in used and "op-19" not in used
+
+
+# a late copy that comes after even its id is forgotten (Z10)
+def _until_forgotten(b, s, monkeypatch, name: str = "later") -> None:
+    monkeypatch.setattr(engine, "_IDS_KEPT", 70)
+    for i in range(70):
+        b.engine.apply(s, b.auth(s), "CH2", volts=5 + (i % 2), op_id=f"{name}-{i}", decided_at=time.perf_counter())
+
+
+@pytest.mark.parametrize("kw", [{"volts": 30, "on": True}, {"volts": 30}])
+def test_a_late_copy_is_not_done_again_even_when_its_id_is_forgotten(bench, monkeypatch, kw):
+    a, then = bench.session("A"), time.perf_counter()
+    bench.engine.apply(a, bench.auth(a), "CH1", op_id="x", decided_at=then, **kw)
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=5)
+    _until_forgotten(bench, a, monkeypatch)
+    assert "x" not in bench.engine._sessions[a].used
+    with pytest.raises(DsoError, match="too old"):
+        bench.engine.apply(a, bench.auth(a), "CH1", op_id="x", decided_at=then, **kw)
+    assert bench.sim.setting("CH1")[0] == 5
+
+
+def test_nor_is_a_late_copy_for_a_load(load, monkeypatch):
+    monkeypatch.setattr(engine, "_IDS_KEPT", 1)
+    e, a, then = load.engine, load.session("A"), time.perf_counter()
+    e.apply_load(a, load.auth(a), mode="CC", level=2.0, op_id="x", decided_at=then)
+    e.apply_load(a, load.auth(a), level=0.5, op_id="y", decided_at=time.perf_counter())
+    for i in range(_RESULTS_KEPT):
+        e.apply_load(a, load.auth(a), level=0.5, op_id=f"later-{i}", decided_at=time.perf_counter())
+    with pytest.raises(DsoError, match="too old"):
+        e.apply_load(a, load.auth(a), mode="CC", level=2.0, op_id="x", decided_at=then)
+    assert load.sim.levels["CC"] == 0.5
+
+
+def test_an_off_that_old_goes_out_but_its_settings_do_not(bench, monkeypatch):
+    a, then = bench.session("A"), time.perf_counter()
+    bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, op_id="x", decided_at=then)
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=5, on=True)
+    _until_forgotten(bench, a, monkeypatch)
+    with pytest.raises(DsoError, match="too old.*it was switched off"):
+        bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, op_id="x", decided_at=then)
+    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
+
+
+def test_an_id_used_again_by_an_off_is_not_forgotten_before_its_time(bench, monkeypatch):
+    """The OFF moves the id to the newest: what is forgotten first is what was asked for first."""
+    a, then = bench.session("A"), time.perf_counter()
+    bench.engine.apply(a, bench.auth(a), "CH1", volts=6, op_id="x", decided_at=then)
+    _until_forgotten(bench, a, monkeypatch)
+    late = time.perf_counter()
+    bench.engine.apply(a, bench.auth(a), "CH1", on=False, op_id="later-0", decided_at=time.perf_counter())
+    bench.engine.apply(a, bench.auth(a), "CH2", volts=6, op_id="one more", decided_at=time.perf_counter())
+    assert bench.engine.apply(a, bench.auth(a), "CH1", volts=7, op_id="on its way for a while",
+                              decided_at=late).output.v_set == 7
+
+
+def test_a_session_of_any_length_goes_on(bench, monkeypatch):
+    a = bench.session("A")
+    _until_forgotten(bench, a, monkeypatch)
+    _until_forgotten(bench, a, monkeypatch, "still later")
+    bench.on(a, op_id="new", decided_at=time.perf_counter())
+    bench.on(a, op_id="one that does not say when")
+    assert bench.sim.is_on("CH1")
 
 
 def test_an_off_goes_out_whatever_its_id(bench):

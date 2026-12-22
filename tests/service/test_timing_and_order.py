@@ -12,7 +12,9 @@ import time
 import pytest
 
 from metrideck.errors import DsoError
+from metrideck.outputs import engine as engine_module
 from metrideck.outputs.driver import LocalBackend
+from metrideck.outputs.wire import apply_from
 
 from outputs.test_engine import Bench
 from .conftest import wait_until
@@ -67,6 +69,57 @@ def test_an_off_whose_deadline_cannot_be_read_goes_out_alone(rig):
         assert isinstance(result, DsoError), result
         wait_until(lambda: not rig.sim.is_on("CH1"))
         assert rig.sim.setting("CH1") == before
+    finally:
+        a.close()
+
+
+@pytest.mark.parametrize("on", [True, None, False])
+def test_a_copy_of_a_request_whose_id_is_forgotten_is_not_done_again(rig, monkeypatch, on):
+    """Thirteenth review, Z10: also not by a program whose request had no end in sight."""
+    monkeypatch.setattr(engine_module, "_IDS_KEPT", 70)
+    a = rig.client()
+    try:
+        now = time.perf_counter()
+        copy = {"op": "out_apply", "channel": "CH1", "on": on, "volts": 30, "epoch": "now", "decided_ago": 0.0,
+                "op_id": "x", "expires_in": 1e6, "decided_at": now, "deadline_at": now + 1e6}
+        first = apply_from(a._remote._request(dict(copy), waits=True)[0]["result"])
+        assert rig.sim.setting("CH1")[0] == 30 and not first.duplicate
+        a.apply("CH1", volts=5, op_id="lower", auth="now")
+        for i in range(70):
+            a.apply("CH2", volts=5 + (i % 2), op_id=f"later-{i}", auth="now")
+        result = _caught(lambda: a._remote._request(dict(copy), waits=True))
+        assert isinstance(result, DsoError) and "too old" in str(result), result
+        assert rig.sim.setting("CH1")[0] == 5
+    finally:
+        a.close()
+
+
+def test_an_off_that_says_it_was_decided_in_the_future_does_not_end_all_that_follows(rig, monkeypatch):
+    monkeypatch.setattr(engine_module, "_IDS_KEPT", 1)
+    a = rig.client()
+    try:
+        now = time.perf_counter()
+        _caught(lambda: a._remote._request({"op": "out_apply", "channel": "CH1", "on": False, "op_id": "x",
+                                            "expires_in": 5, "decided_at": now + 1e6, "deadline_at": now + 1e6},
+                                           waits=True))
+        for i in range(3):
+            a.apply("CH1", volts=5 + i, op_id=f"later-{i}", auth="now")
+        assert rig.sim.setting("CH1")[0] == 7
+    finally:
+        a.close()
+
+
+def test_nor_is_a_copy_for_a_load(make_service, tmp_path, monkeypatch):
+    seen = {}
+    real = engine_module.OutputEngine.submit_apply_load
+    monkeypatch.setattr(engine_module.OutputEngine, "submit_apply_load",
+                        lambda self, *a, **kw: (seen.update(kw), real(self, *a, **kw))[1])
+    rig = Rig(make_service, tmp_path, "siglent-sdl1020x")
+    a = rig.client()
+    try:
+        before = time.perf_counter()
+        a.apply_load(mode="CC", level=0.5, op_id="x")
+        assert before <= seen["decided_at"] <= time.perf_counter()
     finally:
         a.close()
 
