@@ -87,8 +87,7 @@ class ProtectedLink:
         self.generation += 1
         self._last_io = None
         try:
-            idn = self.agreed(self._in_step, "*IDN?", enough=lambda said: self.bound_identity is not None
-                              and _normal_idn(said) == _normal_idn(self.bound_identity))
+            idn = self.agreed(self._in_step, "*IDN?")       # (one reply that says what was expected proves nothing)
         except BaseException:
             self._close_transport()
             raise

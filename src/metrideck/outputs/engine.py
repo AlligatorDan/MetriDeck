@@ -498,8 +498,9 @@ class OutputEngine:
         self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
         self._disruption_why = ""
         self._snapshot: _Snapshot | None = None
-        self._reads_on: set[str] = set()        # (executor) what the last look (`_read_state`) says is on; if it failed,
-                                                # what one of its replies said is on
+        # (executor) what the last look (`_read_state`) says is on, and when it was asked as it first said so; until two
+        # replies agree, and if they never do: what one of its replies said is on
+        self._reads_on: dict[str, float] = {}
         self._sent_obligations: Any = _UNSENT
         self._listeners: list[Callable[[EngineStatus], None]] = []
         self._view_seq = itertools.count(1)
@@ -702,13 +703,17 @@ class OutputEngine:
 
     def _back_on_locked(self) -> bool:
         """(executor, under the lock) Did the last look find an output on again right after its OFF was confirmed? Then
-        that OFF is owed, and goes out again. Returns whether there was one: that has to go on record."""
-        now = self._clock()
+        that OFF is owed, and goes out again. What counts is when it was heard to be on, not how long the look took
+        after that. Returns whether there was one: that has to go on record."""
         back = [o for o in self._outputs.values() if o.channel in self._reads_on and o.last_off is not None
-                and o.off is None and now - o.last_off.at < _OFF_HOLDS_S]
+                and o.off is None and self._reads_on[o.channel] - o.last_off.at < _OFF_HOLDS_S]
         for o in back:
             self._came_back_locked(o)
         return bool(back)
+
+    def _may_come_back(self, o: _Output) -> bool:
+        """Was its OFF confirmed so short a time ago that it is not known to hold yet?"""
+        return o.last_off is not None and self._clock() - o.last_off.at < _OFF_HOLDS_S
 
     def _came_back_locked(self, o: _Output) -> None:
         """Under the lock: `o` reads ON, soon after its OFF was confirmed, and nobody switched it on: that OFF did not
@@ -1584,30 +1589,32 @@ class OutputEngine:
 
     def _read_state(self, ch: str, *, sure: bool = False) -> bool:
         """Ask the instrument whether `ch` is on: until two replies in a row agree, unless the first one only says what
-        was known already on this link, of every output it is about. `sure`: something is about to be decided on it,
+        was known already on this link, of every output it is about, and none of them was switched off just now (one
+        that came on again would be hidden by a single wrong reply). `sure`: something is about to be decided on it,
         so what was known does not count. One reply that says ON proves nothing if no other follows, but it is enough
-        to send the OFF of what was switched off just now again."""
-        heard: list[dict[str, bool]] = []
-        self._reads_on = set()
+        to owe the OFF of what was switched off just now again, on record before anything else is asked. If the next two
+        say OFF, nothing is owed any more, and none is sent."""
+        self._reads_on = {}
 
         def ask() -> dict[str, bool]:
-            heard.append(self._ask_states(ch))
-            return heard[-1]
-
-        def as_known(states: dict[str, bool]) -> bool:
-            with self._lock:
-                return not sure and all(self._outputs[c].state is on and self._outputs[c].evidence_gen
-                                        == self.link.generation for c, on in states.items())
-        try:
-            states = self.link.agreed(ask, f"whether {ch} is on", enough=as_known)
-        except BaseException:
-            self._reads_on = {c for said in heard for c, on in said.items() if on}
+            at = self._clock()
+            states = self._ask_states(ch)
+            for c, on in states.items():
+                if on:
+                    self._reads_on.setdefault(c, at)
             with self._lock:
                 back = self._back_on_locked()
             if back:
                 self._record_quietly()
-            raise
-        self._reads_on = {c for c, on in states.items() if on}
+            return states
+
+        def as_known(states: dict[str, bool]) -> bool:
+            with self._lock:
+                return not sure and all(self._outputs[c].state is on and self._outputs[c].evidence_gen
+                                        == self.link.generation and not self._may_come_back(self._outputs[c])
+                                        for c, on in states.items())
+        states = self.link.agreed(ask, f"whether {ch} is on", enough=as_known)
+        self._reads_on = {c: at for c, at in self._reads_on.items() if states[c]}
         now, gen = self._clock(), self.link.generation
         with self._lock:
             for c, on in states.items():
@@ -1624,9 +1631,6 @@ class OutputEngine:
                 # A read alone never ends the doubt about an ON: it may land later, or the report may be late.
                 if not on and not o.on_doubt() and o.last_command is not True:
                     self._discharge_locked(o)   # off, and nothing on its way
-            back = self._back_on_locked()
-        if back:
-            self._record_quietly()              # that it is owed again, before anything else is asked
         return states[ch]
 
     def _may_send(self, job: _Job, what: str) -> None:
@@ -1954,8 +1958,9 @@ class OutputEngine:
         with self._lock:
             o = self._outputs[ch]
             o.again = False
-            if not o.needs_off:
-                return                          # it went off since
+            if not o.needs_off:                 # it went off since, or never was on: this one is not sent
+                o.sent_again = o.sent_again[:-1]
+                return
         r = self._as_last_read([self._switch_off_verified(ch)])[0]
         if r.outcome == "failed":
             with self._lock:
@@ -2440,6 +2445,8 @@ class OutputEngine:
                         raise VerificationFailed(f"{self.instrument_id} {ch} {first.removeprefix('set_')} did not go "
                                                  f"down (still {got:g}), so the other setting was not raised")
                     steps = steps[1:]
+            elif (v is None or a is None) and on is not False and self._may_come_back(self._outputs[ch]):
+                self._read_state(ch, sure=True)     # switched off just now: if it came on again, nothing is set on it
             for name, value in steps:
                 if value is not None:
                     self._set(job, name, ch, value)

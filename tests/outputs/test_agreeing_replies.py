@@ -366,11 +366,12 @@ def test_one_wrong_identity_does_not_make_it_another_instrument(bench):
     assert e.apply(a, None, "CH1", on=False).output.state == "off" and not bench.sim.is_on("CH1")
 
 
-def test_a_known_instrument_is_asked_once_who_it_is(bench):
+def test_an_instrument_is_asked_twice_who_it_is_on_every_connection(bench):
+    """Also one that is known: one reply that says so may be the wrong one (`test_hold_and_identity.py`)."""
     e, a = bench.engine, bench.session()
     e.status(a)
     e.link.drop("a test")
-    assert _asked(bench, "*IDN?", lambda: e.status(a)) == 1
+    assert _asked(bench, "*IDN?", lambda: e.status(a)) == 2
 
 
 # ---- what was asked for is there already: the answer says so ---------------------------------------------------------
