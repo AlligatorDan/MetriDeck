@@ -239,7 +239,9 @@ Every PR or feature implementation must enforce these nine rules:
     * Optional third-party wrappers (Firmata/Telemetrix, Phidgets, Yoctopuce, LabJack native) kept strictly as external plugins outside core dependencies.
 
 * **A controller of its own (decided 2026-12-23):** auxiliary I/O gets a separate controller in the background service. It does not go through the output engine for supplies and loads (`src/metrideck/outputs`), whose safe state is always "off"; a relay or fan needs its own safe value per channel (Invariant #7).
-  * *To settle in its design:* which of the engine's guarantees it takes over (one program in control, confirmed writes, clean-up after a failed program, a latched Safe State), and how one Safe State or guard trip reaches both controllers, and in which order.
+  * **In general the same safety rules** as for supplies and loads ([output safety](design/output-safety.md)): one program in control while others may read and make safe, a safe value that counts only once the node has confirmed it, clean-up after a failed program or a restart, a latched Safe State, and a written fault model that runs in CI.
+  * **More flexible in what it does:** several channel types (digital, PWM, sensor), a safe value per channel, and nodes that say themselves which channels they have.
+  * *To settle in its design:* where a rule has to differ for I/O, whether a program controls a whole node or single channels, and how one Safe State or guard trip reaches both controllers, and in which order.
 
 **Phase 3B Exit Criteria:** `MBP v1` (Serial + TCP, Pi `metrideck node`, and MCU template) and at least one Modbus RTU/TCP profile pass end-to-end tests through the background service enforcing per-channel safe states and watchdog heartbeats.
 
