@@ -4,7 +4,8 @@
 - `scope` (function scope): the same connection, with every setting restored after each test.
 - `instrument` (function scope): `instrument("fluke123")` is the configured meter of that id, connected through
   the scope service when first asked for and kept for the whole run; `instrument("hantek")` is `scope`. A run
-  that only asks for meters never opens the scope. A meter's settings are not restored.
+  that only asks for meters never opens the scope. A meter's settings are not restored. An I/O board is connected once
+  as well, and every output is back at its safe value after each test; if one may not be, that test fails.
 - Options: --metrideck-fake (simulated scope), --metrideck-resource, --metrideck-artifacts DIR (default metrideck-artifacts),
   --metrideck-direct (open the scope's USB itself, bypassing the scope service; meters still go through it),
   --metrideck-wait-scope S (give up waiting for another program's turn on the scope or a meter after S seconds;
@@ -22,7 +23,9 @@ from pathlib import Path
 
 import pytest
 
-from .errors import DsoError, Preempted
+from .auxio.driver import IoDriver, open_io_driver
+from .drivers.loader import REGISTRY
+from .errors import DsoError, Preempted, SafeStateError
 from .instruments.fluke import Fluke123
 from .instruments.openlcr import OpenLCR
 from .instruments.registry import HANTEK, find_instrument
@@ -188,11 +191,48 @@ def _metrideck_meters():
         yield meters, closing
 
 
+def _open_board(ident: str, fake: bool) -> IoDriver | None:
+    """The I/O board of that name, or None if it is something else."""
+    entry = find_instrument(ident)
+    registration = REGISTRY.get(ident if entry is None else entry.model)
+    if registration is None or registration.io is None:
+        return None
+    if entry is None:
+        return open_io_driver(registration.io, fake=fake, name="pytest")
+    return open_io_driver(registration.io, entry.port or entry.address, fake=fake, options=entry.options_dict,
+                          instrument_id=ident, name="pytest")
+
+
+def _make_board_safe(board: IoDriver) -> bool:
+    """After a test: every output at its safe value, or `SafeStateError`. False if the board has been taken away from
+    this run, or is gone: the next test needs a connection of its own."""
+    try:
+        view = board.status(refresh=False)
+        if view.controller in (None, board.session):        # (it is not ours to change what another program does)
+            board.all_safe()
+    except SafeStateError:
+        raise
+    except DsoError:
+        return False                                        # the service makes it safe
+    return view.controller == board.session or not board.has_changed
+
+
+@pytest.fixture(scope="session")
+def _metrideck_boards():
+    """The I/O boards this run has connected to, by id; all are closed when the run ends."""
+    boards: dict[str, IoDriver] = {}
+    with ExitStack() as closing:
+        yield boards, closing
+
+
 @pytest.fixture
-def instrument(request, _metrideck_meters):
-    """`instrument(id)`: "hantek" is the `scope` fixture; OpenLCR ids return `OpenLCR`; others return `Fluke123`."""
+def instrument(request, _metrideck_meters, _metrideck_boards):
+    """`instrument(id)`: "hantek" is the `scope` fixture; OpenLCR ids return `OpenLCR`, those of an I/O board `IoDriver`;
+    others return `Fluke123`."""
     config = request.config
     meters, closing = _metrideck_meters
+    boards, closing_boards = _metrideck_boards
+    used: set[str] = set()
 
     def _is_openlcr(ident: str) -> bool:
         if ident == "openlcr":
@@ -200,9 +240,16 @@ def instrument(request, _metrideck_meters):
         entry = find_instrument(ident)
         return entry is not None and entry.model == "openlcr"
 
-    def factory(id: str) -> Fluke123 | OpenLCR | Scope:  # noqa: A002
+    def factory(id: str) -> Fluke123 | OpenLCR | Scope | IoDriver:  # noqa: A002
         if id == HANTEK.id:
             return request.getfixturevalue("scope")     # only now: a meter-only test never opens the scope
+        if id not in boards and id not in meters:
+            board = _open_board(id, config.getoption("--metrideck-fake"))
+            if board is not None:
+                boards[id] = closing_boards.enter_context(board)
+        if id in boards:
+            used.add(id)
+            return boards[id]
         if id not in meters:
             fake = config.getoption("--metrideck-fake")
             if _is_openlcr(id):
@@ -218,6 +265,15 @@ def instrument(request, _metrideck_meters):
         return meters[id]
 
     yield factory
+    failed = []
+    for ident in sorted(used):
+        try:
+            if not _make_board_safe(boards[ident]):
+                del boards[ident]
+        except SafeStateError as e:
+            failed.append(e)
+    if failed:
+        raise failed[0]
     for meter in list(meters.values()):
         # A meter has nothing to restore, so ask whether it was taken, as the scope's restore would find out.
         # Taking one more hold sends nothing to the meter.

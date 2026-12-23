@@ -128,10 +128,12 @@ def registration_from_io_profile(profile: IoProfile, *, source: str = "yaml") ->
     def _only_its_controller(_config: Any):
         raise DsoError(f"{profile.display_name} is an I/O board: only its controller in the MetriDeck service talks to it")
 
-    def _not_yet(*_args: Any, **_kwargs: Any):
-        raise DsoError(f"{profile.display_name}: opening an I/O board comes with Task 8")
+    def _open_driver(endpoint: str | None = None, **kwargs: Any):
+        from ..auxio.driver import open_io_driver       # (which needs the service, and that the drivers)
 
-    return DriverRegistration(model=profile.to_model_description(), open_link=_only_its_controller, open_driver=_not_yet,
+        return open_io_driver(profile, endpoint, **kwargs)
+
+    return DriverRegistration(model=profile.to_model_description(), open_link=_only_its_controller, open_driver=_open_driver,
                               io=profile, source=source, default_port=profile.settings.default_port)
 
 

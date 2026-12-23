@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import pytest
 
+from metrideck import open_instrument
 from metrideck.auxio.contact import steady
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
                               VerificationFailed)
@@ -323,3 +324,23 @@ def test_a_whole_run_over_a_real_connection(make_io, served):
     assert io.board.outputs["dut_power"] == "on"
     c.abort()
     wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
+
+
+# ---- in a script ------------------------------------------------------------------------------------------------
+def test_a_real_board_through_the_service(io, monkeypatch):
+    monkeypatch.setattr("metrideck.service.launch.start_service", lambda *a, **kw: pytest.fail("it is running"))
+    with open_instrument("fixture") as board:
+        assert board.sim is None
+        assert board.set("dut_power", "on") == "on"
+        assert board.read("dut_power").value == "on"
+        assert [r.outcome for r in board.safe_state()] == ["confirmed", "confirmed"]
+        board.rearm()
+    with pytest.raises(ZeroDivisionError), open_instrument("fixture", options={"keep_outputs_on": True}) as board:
+        board.set("dut_power", "on")
+        1 / 0
+    assert io.board.outputs["dut_power"] == "on"
+    with pytest.raises(ZeroDivisionError), open_instrument("fixture") as board:
+        board.set("dut_power", "on")
+        io.service.stop()
+        1 / 0
+    assert io.board.outputs["dut_power"] == "off"

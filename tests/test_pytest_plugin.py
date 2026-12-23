@@ -287,3 +287,53 @@ def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
     """)
     r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=1)
+
+
+# ---- I/O boards -------------------------------------------------------------------------------------------------
+def test_a_board_is_back_at_safe_for_the_next_test(pytester, board_files):
+    pytester.makepyfile("""
+        def test_one(instrument):
+            instrument("bench-fixture").set("dut_power", "on")
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.read("dut_power").value == "off"
+            assert io.sim.received.count("ID?") == 1            # the same connection
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+def test_a_board_that_cannot_be_made_safe_fails_the_test_that_used_it(pytester, board_files):
+    pytester.makepyfile("""
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io.sim.stuck["dut_power"] = "on"
+
+        def test_two():
+            pass
+    """)
+    result = pytester.runpytest("--metrideck-fake")
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines(["*SafeStateError*dut_power*"])
+
+
+def test_a_board_that_was_taken_away_is_opened_again_for_the_next_test(pytester, board_files):
+    pytester.makepyfile("""
+        import pytest
+        from metrideck import SafeStateLatched
+
+        seen = []
+
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io._backend._io.safe_state("somebody else")
+            with pytest.raises(SafeStateLatched):
+                io.set("dut_power", "on")
+            seen.append(io)
+
+        def test_two(instrument):
+            assert instrument("bench-fixture") is not seen[0]
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)

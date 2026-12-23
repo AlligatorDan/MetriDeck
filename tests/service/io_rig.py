@@ -81,9 +81,10 @@ class IoRig:
 
     # ---- the service -----------------------------------------------------------------------------------------
     def start(self) -> None:
+        # (the instrument list takes no pseudo-terminal for a serial port)
+        load = partial(load_instruments, strict=True) if self._served is None else lambda: list(self.configs)
         self.service, self.endpoint = self.make_service(
-            lambda _res, _ms: FakeTransport(), idle_s=self.idle_s, instruments=load_instruments(),
-            load_registry=partial(load_instruments, strict=True),
+            lambda _res, _ms: FakeTransport(), idle_s=self.idle_s, instruments=load(), load_registry=load,
             open_fluke_link=None if self._served else lambda config: self.boards[config.id].connect())
 
     def dies(self) -> None:

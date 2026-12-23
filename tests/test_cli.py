@@ -339,3 +339,11 @@ def test_unexpected_exception_exit2(monkeypatch):
     r = run("capture")
     assert r.exit_code == 2
     assert "error:" in r.output and "Traceback" not in r.output
+
+
+def test_the_channels_of_an_io_board_cannot_be_logged_yet(board_files):
+    from metrideck.instruments.registry import add_instrument
+
+    add_instrument("bench-fixture", "COM7", id="fixture")
+    r = CliRunner().invoke(main, ["log", "--read", "fixture:t_board", "--rows", "1"])
+    assert r.exit_code == 2 and "channels of an I/O board cannot be logged yet" in r.output

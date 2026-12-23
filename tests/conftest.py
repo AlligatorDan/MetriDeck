@@ -35,6 +35,24 @@ def _no_fluke_link_pauses(request, monkeypatch):
     monkeypatch.setattr(fluke_link, "_RETRY_PAUSES_S", (0.0, 0.0, 0.0))
 
 
+@pytest.fixture
+def board_files(tmp_path, monkeypatch):
+    """The folder with the description files of I/O boards: the two examples of the design (`auxio/rig.py`)."""
+    from auxio import rig
+    from metrideck.drivers.loader import REGISTRY
+
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "bench-fixture.yaml").write_text(rig.TEXT, "utf-8")
+    (folder / "relay-module.yaml").write_text(rig.MODBUS, "utf-8")
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(folder))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    REGISTRY.reload()
+    yield folder
+    monkeypatch.delenv("METRIDECK_PROFILES_DIR")
+    REGISTRY.reload()
+
+
 # ---- Qt and threads (the desk tests, and the few Qt tests elsewhere) ---------------------------------
 
 @pytest.fixture(autouse=True)

@@ -709,7 +709,7 @@ class InstrumentsPage(QWidget):
         if model in PROFILES or model == "openlcr":
             return True
         desc = get_model(model)
-        if desc is None or "waveform_source" in desc.capabilities:
+        if desc is None or desc.capabilities & {"waveform_source", "aux_io"}:
             return False
         return desc.connection == "serial" or bool(
             desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"}

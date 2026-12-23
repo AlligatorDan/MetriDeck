@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .auxio.driver import IoDriver
+from .auxio.types import Reading
 from .datalog import ScpiProfileSource, ScpiScopeSource, TriggerRule, export_log_parquet
 from .drivers import (
     REGISTRY as DRIVER_REGISTRY,
@@ -19,8 +21,8 @@ from .drivers import (
     SignalGenerator,
     WaveformSource,
 )
-from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, Interrupted, InvalidMeasurement, NoTrigger,
-                     NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
+from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, ExchangeFailed, Interrupted, InvalidMeasurement,
+                     NoTrigger, NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
                      ScopeNotFound, ScopeTimeout, SettingMismatch, StaleDecision, UncertainExecution,
                      VerificationFailed, WaitsForItself)
 from .importers import ImportFormatError, ImportedCapture, import_capture
@@ -78,10 +80,10 @@ def open_instrument(
 __all__ = [
     "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
     "DRIVER_REGISTRY",
-    "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
-    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement",
+    "DriverRegistration", "DsoError", "ElectronicLoad", "ExchangeFailed", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
+    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement", "IoDriver",
     "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
-    "ProtocolError", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
+    "ProtocolError", "Reading", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
     "StaleDecision", "SupplyDriver", "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "UncertainExecution", "VerificationFailed", "VisaTransport",
