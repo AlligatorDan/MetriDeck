@@ -51,11 +51,14 @@ jobs:
           python -m pip install --upgrade pip build twine
           python -m pip install -e ".[plot,gui,fluke,parquet,dev]"
 
+      # --timeout ends a stuck run and names the test, unless that test holds Python's GIL: then only
+      # faulthandler can still print where it is, and only the step's own limit ends it
       - name: Run non-hardware test suite
-        run: python -m pytest -n auto --dist loadscope
+        timeout-minutes: 15
+        run: python -m pytest -n auto --dist loadscope --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240
 
       - name: Run simulator board-test examples
-        run: python -m pytest examples -v --metrideck-fake
+        run: python -m pytest examples -v --metrideck-fake --timeout=180 --timeout-method=thread
 
       - name: Build sdist and wheel
         run: python -m build --outdir dist

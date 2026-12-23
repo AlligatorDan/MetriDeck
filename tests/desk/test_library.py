@@ -679,6 +679,24 @@ def test_a_rewrite_between_the_stamp_and_the_read_is_not_labelled_current(tmp_pa
     assert again is not None and again.math == [sub]
 
 
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError])
+def test_a_listing_that_meets_a_write_reads_the_sidecar_again(tmp_path, monkeypatch, error):
+    """An analysis is being saved: for a moment its sidecar cannot be opened. Listed without it, the capture would
+    lose its name and analyses, and the Analyse tab would drop it and the result it is waiting for."""
+    lib = Library(tmp_path)
+    rec = lib.add_analysis(lib.save_capture(make_capture(), name="cap", settings={}), {"tool": "stats"})
+    real, met = Path.read_bytes, []
+
+    def read(self):
+        if self == rec.sidecar and not met:
+            met.append(1)
+            raise error("being replaced")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    (listed,) = lib.list_captures()
+    assert met and listed.analyses == rec.analyses and library.sidecar_current(listed)
+
+
 def test_save_with_math_stores_only_input_channels_in_npz(tmp_path):
     import numpy as np
     lib = Library(tmp_path)

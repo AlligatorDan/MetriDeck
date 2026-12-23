@@ -2,7 +2,7 @@
 
 Zero Qt dependencies. Routes through a running `ScopeService` slot (`RemoteScpiTransport`) when a
 configured `instrument_id` is active on the service, and falls back to `TcpSocketTransport` (or
-`VisaTransport` when given a VISA resource string) otherwise.
+`VisaTransport` when given a VISA resource string) otherwise. A service that is started later is followed.
 """
 from __future__ import annotations
 
@@ -10,11 +10,15 @@ import contextlib
 import logging
 import math
 import re
-from typing import Any
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any
 
 from ...errors import DsoError, ProtocolError
 from ...transport import TcpSocketTransport, Transport, VisaTransport
 from ...waveform import Capture
+
+if TYPE_CHECKING:
+    from ...service.launch import ServiceWatch
 
 log = logging.getLogger(__name__)
 
@@ -71,37 +75,29 @@ def open_scope_transport(
     timeout_ms: int = 5000,
     options: dict[str, Any] | None = None,
     instrument_id: str | None = None,
+    model: str | None = None,
 ) -> Transport:
     """Open a service-backed, raw TCP, or VISA transport for a LAN oscilloscope.
 
-    Falls back from service routing ONLY when service discovery fails or has no active slot for
-    `instrument_id`; post-connect errors close the remote connection and propagate cleanly.
+    Direct only if no service runs, or if it does not have the instrument: one that does not answer may be using it,
+    and one that knows another instrument by this name (`model`, `endpoint`) is an error.
     """
     opts = dict(options or {})
     eff_timeout = int(opts.get("timeout_ms", timeout_ms))
 
     if instrument_id and not opts.get("direct", False):
-        service_ep = None
-        try:
-            from ...service import launch
+        from ...service import launch
+        from ...service.client import RemoteScpiTransport
 
-            ep = launch.find_service()
-            if ep is not None:
-                st = launch.fetch_status(ep, protocol=2)
-                slots = (st or {}).get("instruments") or {}
-                if instrument_id in slots and not (slots[instrument_id] or {}).get("retiring"):
-                    service_ep = ep
-        except Exception as exc:  # noqa: BLE001 - service unavailable -> direct fallback
-            log.debug("service discovery unavailable for %s: %s", instrument_id, exc)
-
-        if service_ep is not None:
-            from ...service.client import RemoteScpiTransport
-
+        expect = {"model": model, "endpoint": _registered_endpoint(endpoint, default_port)}
+        found = launch.service_entry(instrument_id, **expect)
+        if found is not None:
             return RemoteScpiTransport.connect(
-                service_ep,
+                found[0],
                 instrument_id,
                 share=True,
                 timeout_ms=eff_timeout,
+                expect=expect,          # it may change between the question and the hello
             )
 
     if not endpoint:
@@ -110,6 +106,12 @@ def open_scope_transport(
     if _VISA_RESOURCE_RE.match(text):
         return VisaTransport.open(text, timeout_ms=eff_timeout, backend=opts.get("backend", "auto"), eol="\n")
     return TcpSocketTransport.open(text, timeout_ms=eff_timeout, default_port=default_port)
+
+
+def _registered_endpoint(endpoint: str | None, default_port: int) -> str | None:
+    from ..registry import normal_endpoint
+
+    return normal_endpoint(endpoint, connection="tcp", default_port=default_port)
 
 
 class ScpiScopeBase:
@@ -129,6 +131,8 @@ class ScpiScopeBase:
         verify_idn: bool = False,
     ) -> None:
         self.transport = transport
+        self._reopen: Callable[[], Transport] | None = None     # opens the same link again
+        self._watch: ServiceWatch | None = None                 # of a direct connection: for a service that has it
         if channel_count is not None:
             self.channel_count = int(channel_count)
         self.channels: tuple[str, ...] = tuple(f"CH{i}" for i in range(1, self.channel_count + 1))
@@ -150,10 +154,67 @@ class ScpiScopeBase:
             raise ValueError(f"channel must be 1..{self.channel_count} for {self.display_name}, got {channel!r}")
         return ch
 
+    @classmethod
+    def _open_transport(cls, endpoint: str | None, *, timeout_ms: int, options: dict[str, Any],
+                        instrument_id: str | None, model: str | None) -> tuple[Transport, Callable[[Any], None]]:
+        """The link, and what prepares a driver for going through a service that is started later."""
+        def open_link() -> Transport:
+            return open_scope_transport(endpoint, default_port=cls.default_port, timeout_ms=timeout_ms,
+                                        options=options, instrument_id=instrument_id, model=model)
+
+        def follow_service(driver: ScpiScopeBase) -> None:
+            if instrument_id and not options.get("direct", False):
+                from ...service.launch import ServiceWatch
+
+                driver._reopen = open_link
+                driver._watch = ServiceWatch(instrument_id, model=model,
+                                             endpoint=_registered_endpoint(endpoint, cls.default_port))
+
+        return open_link(), follow_service
+
+    def _go_through_service(self) -> None:
+        """Two programs on one scope change the source of each other's waveform reads. So a direct connection goes
+        through a service that was started since and has this scope."""
+        if self._watch is None or hasattr(self.transport, "hold") or not self._watch.appeared():
+            return
+        with contextlib.suppress(Exception):
+            self.transport.close()
+        self.transport = self._reopen()
+        log.info("%s goes through %s from now on", self.display_name, self.transport.resource_name)
+
     def _hold_session(self):
         """Acquire the ScopeService instrument lock across a multi-command sequence when remote."""
+        self._go_through_service()
         hold_fn = getattr(self.transport, "hold", None)
         return hold_fn() if callable(hold_fn) else contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def _stopped(self, stop: str, run: str) -> Iterator[None]:
+        """Within `_hold_session`: stop the acquisition, and start it again afterwards. If this program cannot (it
+        was killed, or somebody took the scope over), the service does."""
+        promise = getattr(self.transport, "on_release", lambda _cmd: None)
+        promise(run)
+        try:
+            self.transport.write(stop)
+            yield
+        finally:
+            try:
+                self.transport.write(run)
+                promise(None)
+            except Exception as exc:  # noqa: BLE001 - the capture, or its own error, matters more
+                log.warning("%s: could not start the acquisition again: %s", self.display_name, exc)
+
+    def _number(self, query: str) -> float | None:
+        reply = self.transport.query(query)
+        with contextlib.suppress(ProtocolError):
+            return parse_scpi_float(reply)
+        return None
+
+    def _read_setting(self, out: dict[str, str], key: str, query: str, parse: Callable[[str], Any] = str.strip) -> None:
+        """An answer that makes no sense is left out. A scope that does not answer at all is an error."""
+        reply = self.transport.query(query)
+        with contextlib.suppress(ProtocolError):
+            out[key] = str(parse(reply))
 
     def _query_binary(self, cmd: str) -> bytes:
         if hasattr(self.transport, "query_binary"):
@@ -175,6 +236,16 @@ class ScpiScopeBase:
 
     def settings(self) -> dict[str, str]:
         raise NotImplementedError
+
+    def capture_with_settings(self, **kwargs: Any) -> tuple[Capture, dict[str, str]]:
+        """A capture and the settings it was made with. If those cannot be read, the capture is not lost with them:
+        the settings then say why."""
+        cap = self.capture(**kwargs)
+        try:
+            return cap, self.settings()
+        except DsoError as exc:
+            log.warning("%s: captured, but its settings could not be read: %s", self.display_name, exc)
+            return cap, {"Model": self.display_name, "Settings not read": str(exc)}
 
     def set_settings(self, changes: dict[str, str]) -> dict[str, str]:
         """Apply standard MetriDeck settings dict keys (`:TIMebase:SCALe`, `:CHANnel{n}:*`, `:TRIGger:*`)

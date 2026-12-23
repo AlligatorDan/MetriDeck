@@ -275,6 +275,7 @@ class TcpSocketTransport:
         self._eol = eol
         self._sock: socket.socket | None = None
         self._buf = bytearray()
+        self._after_block = False       # the line end of a binary block may still be on its way
         self._timeout_ms = int(timeout_ms)
         self._closed = False
         self.lost = False
@@ -306,6 +307,7 @@ class TcpSocketTransport:
             raise ScopeNotFound(f"could not connect to {self.resource_name}: {e}") from e
         self._sock = sock
         self._buf.clear()
+        self._after_block = False
         self.lost = False
         if query_idn:
             self.identity = self.query("*IDN?")
@@ -373,8 +375,18 @@ class TcpSocketTransport:
             self._drop_socket()
             raise DsoError(f"TCP write error on {self.resource_name}: {e}") from e
 
+    def _skip_line_ends(self) -> None:
+        while self._buf[:1] in (b"\r", b"\n"):
+            del self._buf[:1]
+
     def read_raw(self) -> bytes:
         self._recv_more(1)
+        while self._after_block:
+            self._skip_line_ends()
+            if self._buf:
+                self._after_block = False
+            else:
+                self._recv_more(1)
         if self._buf[:1] == b"#":
             return self._read_ieee_block_raw(0)
         while True:
@@ -421,9 +433,9 @@ class TcpSocketTransport:
         self._recv_more(total)
         out = bytes(self._buf[:total])
         del self._buf[:total]
-        # Consume optional trailing line terminators (e.g. \r\n or Siglent's \n\n) after definite-length blocks.
-        while self._buf[:1] in (b"\r", b"\n"):
-            del self._buf[:1]
+        # Optional line ends (\r\n, or Siglent's \n\n) follow a definite-length block, maybe in a later packet.
+        self._skip_line_ends()
+        self._after_block = True
         return out
 
     def query(self, cmd: str) -> str:
@@ -435,8 +447,7 @@ class TcpSocketTransport:
         # Scan until '#' so prefixed binary headers (e.g. Siglent `C1:WF DAT2,#9...`) are not
         # truncated by an embedded 0x0A byte inside the binary payload.
         while True:
-            while self._buf[:1] in (b"\r", b"\n"):
-                del self._buf[:1]
+            self._skip_line_ends()
             hash_pos = self._buf.find(b"#")
             if hash_pos >= 0:
                 raw = self._read_ieee_block_raw(hash_pos)

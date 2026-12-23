@@ -50,7 +50,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck psu status <target> [--fake]` | Read all channel voltages, currents, setpoints, and output states |
 | `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification) |
 | `metrideck psu on\|off\|safe <target> [--channel CH1] [--fake]` | Toggle outputs or immediately apply fail-safe `safe_state` |
-| `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
+| `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | Synchronized multi-instrument logging (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
 For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).

@@ -1,4 +1,5 @@
-"""Unified pure-Python external oscilloscope capture importers (CSV, Rigol RG01, Tektronix WFM#003, Siglent WAVEDESC)."""
+"""Unified pure-Python external oscilloscope capture importers (CSV, Rigol RG01/RG03, Tektronix WFM#003, Siglent
+WAVEDESC, LeCroy LECROY_2_3)."""
 from __future__ import annotations
 
 import struct
@@ -6,12 +7,13 @@ from pathlib import Path
 
 from ..errors import DsoError
 from .csv_import import import_csv_capture
+from .lecroy_trc import import_lecroy_trc, is_lecroy
 from .rigol_wfm import build_rigol_rg01_bin, import_rigol_wfm
 from .siglent_bin import import_siglent_bin
 from .tek_wfm import build_tek_wfm003, import_tek_wfm
 from .types import ImportedCapture, ImportFormatError
 
-IMPORT_FORMATS: tuple[str, ...] = ("auto", "csv", "rigol-wfm", "tek-wfm", "siglent-bin")
+IMPORT_FORMATS: tuple[str, ...] = ("auto", "csv", "rigol-wfm", "tek-wfm", "siglent-bin", "lecroy-trc")
 
 
 def detect_import_format(path: str | Path) -> str:
@@ -27,8 +29,10 @@ def detect_import_format(path: str | Path) -> str:
 
     if len(head) >= 10 and head[0:2] in (b"\x0f\x0f", b"\xf0\xf0") and head[2:9] == b":WFM#00":
         return "tek-wfm"
-    if head[:4] in (b"RG01", b"\x01\xff\xff\xff"):
+    if head[:4] in (b"RG01", b"RG03", b"\x01\xff\xff\xff"):
         return "rigol-wfm"
+    if is_lecroy(head):
+        return "lecroy-trc"
     if b"WAVEDESC" in head:
         return "siglent-bin"
 
@@ -40,9 +44,9 @@ def detect_import_format(path: str | Path) -> str:
     if ext in (".csv", ".txt", ".tsv"):
         return "csv"
     if ext == ".wfm":
-        raise ImportFormatError(f"{p.name}: unrecognized .wfm header (expected Tektronix :WFM#003 or Rigol RG01)")
+        raise ImportFormatError(f"{p.name}: unrecognized .wfm header (expected Tektronix :WFM#003)")
     if ext == ".bin":
-        raise ImportFormatError(f"{p.name}: unrecognized .bin header (expected Rigol RG01 or Siglent WAVEDESC)")
+        raise ImportFormatError(f"{p.name}: unrecognized .bin header (expected Rigol RG01/RG03 or Siglent WAVEDESC)")
     raise ImportFormatError(
         f"cannot detect capture format for {p.name}; pass format explicitly ({', '.join(IMPORT_FORMATS[1:])})"
     )
@@ -67,6 +71,8 @@ def import_capture(path: str | Path, *, format: str = "auto") -> ImportedCapture
             return import_tek_wfm(p)
         if actual == "siglent-bin":
             return import_siglent_bin(p)
+        if actual == "lecroy-trc":
+            return import_lecroy_trc(p)
         raise ImportFormatError(f"unsupported import format {actual!r}")
     except ImportFormatError:
         raise
@@ -83,6 +89,7 @@ __all__ = [
     "detect_import_format",
     "import_capture",
     "import_csv_capture",
+    "import_lecroy_trc",
     "import_rigol_wfm",
     "import_siglent_bin",
     "import_tek_wfm",

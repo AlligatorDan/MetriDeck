@@ -256,7 +256,7 @@ def test_import_siglent_wavedesc_and_v124_explicit_rejection(tmp_path):
     srate = 400_000.0
     v2 = _sine(2000, freq=1000.0, srate=srate, amp=1.0)
     # Pre-probe 0.1 V/div * 10x probe = 1.0 V/div displayed
-    desc = WaveDesc(1, 1, len(v2), 0, 1, 0.1, 0.0, 7680.0, 12, 1.0 / srate, 0.0, 10.0)
+    desc = WaveDesc(1, 0, len(v2), 0, 1, 0.1, 0.0, 7680.0, 12, 1.0 / srate, 0.0, 10.0)
     wd = bytearray(pack_wavedesc(desc))
     struct.pack_into("<H", wd, 344, 1)  # wave_source = 1 -> CH2
     codes = np.round(v2 * (7680.0 / 1.0)).astype("<i2").tobytes()
@@ -270,7 +270,7 @@ def test_import_siglent_wavedesc_and_v124_explicit_rejection(tmp_path):
     assert np.allclose(imp_wd.capture.ch2.volts, v2, atol=1e-3)
 
     # L-4: Siglent WAVEDESC with sparsing > 1 where wave_array_count stores the full record count
-    desc_sp = WaveDesc(1, 1, 2000, 0, 4, 0.1, 0.0, 7680.0, 12, 1.0 / srate, 0.0, 10.0)
+    desc_sp = WaveDesc(1, 0, 2000, 0, 4, 0.1, 0.0, 7680.0, 12, 1.0 / srate, 0.0, 10.0)
     wd_sp = bytearray(pack_wavedesc(desc_sp))
     struct.pack_into("<H", wd_sp, 344, 2)  # CH3
     thinned_v = v2[::4]

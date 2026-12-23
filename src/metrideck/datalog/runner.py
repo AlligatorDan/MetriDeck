@@ -189,6 +189,7 @@ class LogRunner:
         self._taken_over: set[str] = set()
         # ... and which of those the journal has already been told about
         self._lost_noticed: set[str] = set()
+        self._sidecar_late = False                       # the sidecar could not be updated, and that was said
         # the events staged for the row being built, and the identity/settings its commit may publish
         self._events: list[tuple[str, dict]] = []
         self._metadata: list[tuple[str, object, dict[str, str]]] = []
@@ -300,9 +301,8 @@ class LogRunner:
                 self.on_row(row_info)
             self._deliver(events)
             # the periodic sidecar rewrite comes last: whoever is watching this run hears a committed row
-            # before anything that can go wrong writing the sidecar (a Library reader holding the file on
-            # Windows is the real case) can end the run
-            self.writer.write_sidecar()
+            # before anything that can go wrong writing the sidecar
+            self._update_sidecar(rows - 1)
             self._note_gone_sessions()              # giving this row's hold back can be where it went
             if self._lost:
                 # an instrument whose connection to the service went: its row is in the files, and this is
@@ -312,6 +312,19 @@ class LogRunner:
             self._note_gone_sessions()              # ... or the waveform this row was due for
             if self._lost:
                 return self._lost_ending()
+
+    def _update_sidecar(self, row: int) -> None:
+        """The periodic rewrite. Something else can hold the file (a backup, an antivirus scan, the Library);
+        the rows are in the CSV and the journal, so the log goes on, says so once, and tries again later."""
+        try:
+            self.writer.write_sidecar()
+        except LogWriteError as e:
+            log.warning("log: %s", e)
+            if not self._sidecar_late:
+                self._sidecar_late = True
+                self._notice("error", {"row": row, "reason": f"{e}; the rows are safe, and it is tried again"})
+        else:
+            self._sidecar_late = False
 
     # ---- a connection that is not coming back -----------------------------------------------------------------
 

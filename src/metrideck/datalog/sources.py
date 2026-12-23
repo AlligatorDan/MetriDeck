@@ -525,7 +525,7 @@ class ScpiScopeSource:
         return self._driver.settings()
 
     def capture(self) -> tuple[Capture, dict[str, str]]:
-        return self._driver.capture(depth=self._depth), self._driver.settings()
+        return self._driver.capture_with_settings(depth=self._depth)
 
     @property
     def lost(self) -> str | None:

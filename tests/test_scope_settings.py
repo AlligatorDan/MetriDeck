@@ -3,7 +3,7 @@ import logging
 import pytest
 
 from metrideck import Scope
-from metrideck.errors import ScopeNotFound, SettingMismatch
+from metrideck.errors import ScopeNotFound, ScopeTimeout, SettingMismatch
 from metrideck.transport import VisaTransport
 
 
@@ -253,3 +253,46 @@ def test_preserved_restore_failure_logs_without_traceback(scope, caplog):
             raise RuntimeError("boom")
     recs = [r for r in caplog.records if "restore" in r.getMessage()]
     assert recs and all(r.exc_info is None for r in recs)
+
+
+def _fail_query(scope, monkeypatch, text: str) -> None:
+    query = scope.transport.query
+
+    def failing(cmd: str) -> str:
+        if text in cmd:
+            raise ScopeTimeout("no answer")
+        return query(cmd)
+
+    monkeypatch.setattr(scope.transport, "query", failing)
+
+
+def test_preserved_switches_the_generator_off_although_another_setting_fails(scope, monkeypatch):
+    with pytest.raises(ScopeTimeout):
+        with scope.preserved():
+            scope.timebase.set(scale=1e-3)
+            scope.gen.set("sine", 1e3, 1.0)
+            scope.gen.enabled = True
+            _fail_query(scope, monkeypatch, ":TIMebase:SCALe")
+    assert scope.transport.state["DDS:SWIT"] is False
+    assert scope.transport.state["DDS:FREQ"] == 1e6, "and the settings after the one that failed"
+
+
+def test_preserved_does_not_switch_the_generator_on_with_settings_that_are_not_its_own(scope, monkeypatch):
+    scope.gen.enabled = True
+    with pytest.raises(ScopeTimeout):
+        with scope.preserved():
+            scope.gen.enabled = False
+            scope.gen.set("sine", 1e3, 1.0)
+            _fail_query(scope, monkeypatch, ":DDS:AMP")
+    assert scope.transport.state["DDS:SWIT"] is False
+
+
+def test_preserved_restores_the_generators_settings_before_it_is_on_again(scope):
+    scope.gen.enabled = True
+    with scope.preserved():
+        scope.gen.enabled = False
+        scope.gen.set("sine", 1e3, 1.0)
+        scope.transport.log.clear()
+    writes = [c for c in scope.transport.log if c.startswith(":DDS") and "?" not in c]
+    assert writes[-1].startswith(":DDS:SWITch") and len(writes) > 1
+    assert scope.transport.state["DDS:SWIT"] is True

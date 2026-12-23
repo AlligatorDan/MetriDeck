@@ -676,3 +676,18 @@ def test_posix_process_waiter_polls_until_exit(monkeypatch):
     assert exited is not None
     assert exited(1.0) is True
     assert app._process_waiter(os.getpid()) is None
+
+
+def test_stopping_a_service_that_does_not_answer_says_so(tmp_path, monkeypatch, capsys):
+    """Not "is not running", which would send the person away while it still has the instruments."""
+    import socket
+
+    from metrideck.service import app
+    from metrideck.service.endpoint import Endpoint, write_endpoint
+
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        write_endpoint(Endpoint(listener.getsockname()[1], "t", os.getpid()))
+        assert app.main(["--stop"]) == 1
+    said = capsys.readouterr().err
+    assert "does not answer" in said and str(os.getpid()) in said

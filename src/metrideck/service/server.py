@@ -53,7 +53,8 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 # (`QW`). The driver's recording guard decides whether a QW may go out at all; the retry does not. Anything else would
 # run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
 _SINGLE_RESEND_COMMANDS = ("QW",)
-FEATURES = ["single_resend"]          # what this service's `fluke_exchange` offers beyond protocol 2, said in its hello
+# What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend, and `scpi_on_release`.
+FEATURES = ["single_resend", "scpi_on_release"]
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
@@ -187,6 +188,7 @@ class ScopeService:
             "lcr_write": self._op_lcr_write, "lcr_screen": self._op_lcr_screen,
             "scpi_write": self._op_scpi_write, "scpi_query": self._op_scpi_query,
             "scpi_query_binary": self._op_scpi_query_binary,
+            "scpi_on_release": self._op_scpi_on_release,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -271,6 +273,7 @@ class ScopeService:
                     t.join(2.0)
             for slot in slots:
                 try:
+                    slot.keep_promises()
                     slot.close()        # waits for the transaction in flight, which has its own deadlines
                 except Exception:  # noqa: BLE001
                     log.exception("closing %s failed", slot.config.port)
@@ -874,6 +877,8 @@ class ScopeService:
             slot = None if instrument == HANTEK.id else self._slots[instrument]
             if expected is not None:                            # refused before anything is bound or taken
                 self._check_port(instrument, slot, expected)
+            if protocol >= PROTOCOL and slot is not None:
+                self._check_same_instrument(slot, h.get("expect_model"), h.get("expect_endpoint"))
             conn.slot = slot
             conn.protocol = protocol
             conn.client = c
@@ -907,6 +912,17 @@ class ScopeService:
         if slot.config.port != expected:
             raise DsoError(f"instrument '{instrument}' is on {slot.config.port} in the running service, not "
                            f"{expected} (the registry changed; run metrideck instruments list)")
+
+    @staticmethod
+    def _check_same_instrument(slot: InstrumentSlot, model: object, endpoint: object) -> None:
+        """The same for a SCPI instrument."""
+        config = slot.config
+        if (model in (None, config.model)
+                and (endpoint is None or str(endpoint).casefold() == config.endpoint.casefold())):
+            return
+        raise DsoError(f"instrument '{config.id}' is {config.model} on {config.endpoint} in the running service, not "
+                       f"{model or config.model} on {endpoint or config.endpoint} (the registry changed; run "
+                       "metrideck instruments list)")
 
     def _instrument_ids_locked(self) -> list[str]:
         ids = [HANTEK.id]
@@ -1181,6 +1197,12 @@ class ScopeService:
         self._scpi_slot_only(conn)
         cmd = self._check_lcr_cmd("scpi_write", h.get("cmd"))
         self._meter_op(conn, lambda link: link.write(cmd))
+        return _OK, b""
+
+    def _op_scpi_on_release(self, conn: _Conn, h: dict, payload: bytes):
+        self._scpi_slot_only(conn)
+        cmd = None if h.get("cmd") is None else self._check_lcr_cmd("scpi_on_release", h["cmd"])
+        conn.slot.send_on_release(conn.client, cmd)
         return _OK, b""
 
     def _op_scpi_query(self, conn: _Conn, h: dict, payload: bytes):

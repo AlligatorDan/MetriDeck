@@ -390,7 +390,7 @@ SCPI_SCOPE_VARIANTS = {
 @click.option(
     "--format",
     "fmt",
-    type=click.Choice(["auto", "csv", "rigol-wfm", "tek-wfm", "siglent-bin"], case_sensitive=False),
+    type=click.Choice(["auto", "csv", "rigol-wfm", "tek-wfm", "siglent-bin", "lecroy-trc"], case_sensitive=False),
     default="auto",
     show_default=True,
     help="Input waveform format (auto-detected from magic bytes / extension).",

@@ -458,6 +458,8 @@ def spectrum(volts, srate: float, *, window: str = "hann", unit: str = "dBV", re
     if unit not in UNITS:
         raise ValueError(f"unknown unit {unit!r}; choose from {', '.join(UNITS)}")
     v, _, _ = _contiguous(volts)
+    if len(v) < 2:
+        raise UnusableSignal("Spectrum needs at least 2 samples")
     if remove_dc:
         v = v - v.mean()
     w = _window(window, len(v))

@@ -96,6 +96,10 @@ class ServiceGone(DsoError):
     readings missing."""
 
 
+class InstrumentMismatch(DsoError):
+    """The running service knows another instrument by this name."""
+
+
 class Preempted(DsoError):
     """This client's hold on the scope was taken over; `by` describes the new holder when known."""
 

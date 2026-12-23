@@ -373,7 +373,7 @@ class CsvLogWriter:
                 "journal": f"{self._stem}.events.jsonl"}
 
     def write_sidecar(self, *, force: bool = False) -> None:
-        """Rewrite the sidecar from the published state (at most once a second of `self.clock`, unless
+        """Rewrite the sidecar from the published state (tried at most once a second of `self.clock`, unless
         forced - which only a caller writing its own log out of a run does)."""
         self._usable()
         now = self.clock()
@@ -384,7 +384,8 @@ class CsvLogWriter:
             write_json_atomic(self.sidecar_path, self._sidecar_dict())
         except OSError as e:
             raise LogWriteError(f"writing the sidecar {self.sidecar_path}: {e}") from e
-        self._last_sidecar_s = self.clock()
+        finally:
+            self._last_sidecar_s = self.clock()
 
     # ---- closing -------------------------------------------------------------------------------------------
 

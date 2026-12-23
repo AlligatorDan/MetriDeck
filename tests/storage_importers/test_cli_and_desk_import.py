@@ -72,7 +72,7 @@ def test_cli_import_all_formats_and_error_exit_code_2(tmp_path):
     assert r_rig.exit_code == 0, r_rig.output
     assert "rigol-wfm" in r_rig.output
 
-    desc = WaveDesc(1, 1, len(v), 0, 1, 1.0, 0.0, 7680.0, 12, 1.0 / 200_000.0, 0.0, 1.0)
+    desc = WaveDesc(1, 0, len(v), 0, 1, 1.0, 0.0, 7680.0, 12, 1.0 / 200_000.0, 0.0, 1.0)
     sig_path = tmp_path / "sig_wd.bin"
     sig_path.write_bytes(pack_wavedesc(desc) + np.round(v * 7680.0).astype("<i2").tobytes())
     r_sig = runner.invoke(main, ["import", str(sig_path), "--captures-dir", str(lib_dir)])

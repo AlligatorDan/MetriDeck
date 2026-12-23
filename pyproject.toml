@@ -59,7 +59,7 @@ gui = ["PySide6", "pyqtgraph"]
 fluke = ["pyserial>=3.5"]
 parquet = ["pyarrow>=14"]
 hdf5 = ["h5py>=3.10"]
-dev = ["pytest>=8", "pytest-qt", "pytest-xdist>=3.5", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests
+dev = ["pytest>=8", "pytest-qt", "pytest-xdist>=3.5", "pytest-timeout>=2.3", "openpyxl"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests
 
 [project.scripts]
 metrideck = "metrideck.cli:main"

@@ -299,6 +299,7 @@ class FlukeWorker(QObject):
     setup_saved = Signal(str)
     memory_registers = Signal(object)        # list[MemoryRegister] of occupied stored memory registers
     trend_log_saved = Signal(str)            # the CSV of a TrendPlot recording saved as a log
+    trend_log_ended = Signal()               # saved, failed or never begun: that download is over
     trend_log_notice = Signal(str)           # what the meter's clock has to say about that log's times
     done = Signal(str)                       # one action the panel asked for is finished
     released = Signal()                      # a meter taken by override() was let go again
@@ -1436,6 +1437,7 @@ class FlukeWorker(QObject):
                 return
             self._emit(self.trend_log_saved, str(path))
         self._run(act, name="save_trend_log")
+        self._emit(self.trend_log_ended)
 
     def _ask_consent(self, channels: object, folder: object) -> None:
         """The consent check ends here with the question put to the person. It is not the action an override was
