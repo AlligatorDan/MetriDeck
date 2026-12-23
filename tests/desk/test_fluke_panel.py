@@ -369,7 +369,9 @@ def test_capture_saves_one_fluke_record_with_channel_labels(qtbot, library):
     panel, worker = build(qtbot, library)
     panel.capture_ab_button.click()
     assert worker.calls[-1] == "capture AB minmax=False hold=None"
-    until(qtbot, lambda: library.list_captures())
+    # the file is in the library before the panel hears that it is saved, and the title follows the latter: on a
+    # loaded runner the test looked in between (seen on GitHub's windows runner)
+    until(qtbot, lambda: library.list_captures() and not panel.saves_pending())
     records = library.list_captures()
     assert len(records) == 1
     assert records[0].client == "Fluke 123"
