@@ -4,7 +4,7 @@ display_name: OWON SPE6103 (PSU)
 archetype: power_stimulus
 connection: serial
 baudrate: 115200
-idn_match: "(?i)OWON.*SPE(6103|3103|6102|3102)"
+idn_match: "(?i)OWON.*SPE6103"   # SPE3103/6102/3102 have other limits: each needs its own profile
 tested_firmware: null
 pacing_ms: 40
 channels: ["CH1"]

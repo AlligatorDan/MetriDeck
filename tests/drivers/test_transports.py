@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+import metrideck.transport as transport_module
 from metrideck.errors import DsoError, ProtocolError, ScopeTimeout
 from metrideck.transport import (
     FakeScpiTransport,
@@ -89,17 +90,17 @@ def _start_loopback_scpi_server(handler):
                         if not chunk:
                             break
                         buf += chunk
-                        while b"\n" in buf:
-                            line, buf = buf.split(b"\n", 1)
-                            cmd = line.decode("ascii", errors="replace").strip()
-                            reply = handler(cmd)
-                            if reply == "__CLOSE__":
-                                return
-                            if reply is not None:
-                                try:
-                                    conn.sendall(reply)
-                                except OSError:
+                        try:
+                            while b"\n" in buf:
+                                line, buf = buf.split(b"\n", 1)
+                                cmd = line.decode("ascii", errors="replace").strip()
+                                reply = handler(cmd)
+                                if reply == "__CLOSE__":
                                     return
+                                if reply is not None:
+                                    conn.sendall(reply)
+                        except OSError:
+                            break                   # this client has gone: on to the next
         finally:
             srv.close()
 
@@ -201,6 +202,60 @@ def test_tcp_close_is_terminal_and_never_reconnects():
         thread.join(timeout=2.0)
 
 
+# ---- what was sent and not delivered when a connection ends (a pulled cable, a network that is down) ----------------
+@pytest.fixture
+def deaf():
+    """An open connection to an instrument that takes nothing for now: what is sent waits on this computer, as it does
+    while the network is down. Returns the transport and `arrives()`: everything that comes out at the other end."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    transport = TcpSocketTransport.open("127.0.0.1:%d" % listener.getsockname()[1], timeout_ms=200)
+    peer, _ = listener.accept()
+    peer.settimeout(5)
+    transport.write("x" * 60000)
+
+    def arrives() -> bytes:
+        got = b""
+        try:
+            while chunk := peer.recv(65536):
+                got += chunk
+        except ConnectionError:
+            pass
+        return got
+    yield transport, arrives
+    transport.close()
+    peer.close()
+    listener.close()
+
+
+def test_a_command_is_taken_back_when_its_connection_fails(deaf):
+    """The system would go on sending it for some 20 s: an ON would take effect long after everybody has given it up."""
+    transport, arrives = deaf
+    transport.write("OUTPut CH1,ON")
+    with pytest.raises(ScopeTimeout):
+        transport.query("SYSTem:STATus?")
+    assert transport.lost
+    transport.close()
+    assert b"OUTPut CH1,ON" not in arrives()
+
+
+def test_the_last_command_before_a_close_is_delivered(deaf):
+    transport, arrives = deaf
+    transport.write("OUTPut CH3,OFF")
+    transport.close()
+    assert arrives().endswith(b"OUTPut CH3,OFF\n")
+
+
+def test_a_command_is_taken_back_when_its_program_dies(deaf):
+    """Nobody closes the connection then: the system does."""
+    transport, arrives = deaf
+    transport.write("OUTPut CH1,ON")
+    transport._sock.close()
+    assert b"OUTPut CH1,ON" not in arrives()
+
+
 def test_tcp_socket_transport_unreachable_raises_dso_error():
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     probe.bind(("127.0.0.1", 0))
@@ -224,6 +279,7 @@ def test_serial_scpi_transport_partial_line_timeout_dtr_and_binary(monkeypatch):
             self.dtr = False
             self._rx = bytearray()
             self._fail_write_timeout = False
+            self.answers: list[bytes] = []      # the next commands', which arrive once they are sent
 
         def open(self) -> None:
             events.append(f"open:{self.port}:{self.baudrate}:dtr={self.dtr}")
@@ -236,6 +292,10 @@ def test_serial_scpi_transport_partial_line_timeout_dtr_and_binary(monkeypatch):
             if self._fail_write_timeout:
                 raise TimeoutError("write timeout")
             events.append(f"write:{data.decode('ascii', errors='replace').strip()}")
+            if data == b"*IDN?\n":
+                self._rx.extend(b"ACME,M1,1,V1\n")
+            elif self.answers:
+                self._rx.extend(self.answers.pop(0))
             return len(data)
 
         def flush(self) -> None:
@@ -276,17 +336,17 @@ def test_serial_scpi_transport_partial_line_timeout_dtr_and_binary(monkeypatch):
     assert "reset_input_buffer" in events
 
     # Complete line works
-    ser._rx.extend(b"3.301\n")
+    ser.answers = [b"3.301\n"]
     assert tr.query("MEAS1?") == "3.301"
 
     # Partial line without EOL MUST raise ScopeTimeout and reset buffer (M3)
-    ser._rx.extend(b"3.30")
+    ser.answers = [b"3.30"]
     with pytest.raises(ScopeTimeout):
         tr.query("MEAS1?")
     assert events.count("reset_input_buffer") >= 2
 
     # Binary IEEE-488.2 block with trailing newline over serial does not desync next ASCII query (#3)
-    ser._rx.extend(b"#14ABCD\n3.302\n")
+    ser.answers = [b"#14ABCD\n", b"3.302\n"]
     assert tr.query_binary("BIN?") == b"ABCD"
     assert tr.query("MEAS1?") == "3.302"
 
@@ -385,3 +445,238 @@ def test_visa_transport_backend_selection_and_slot_attributes(monkeypatch):
         vt.close()
     with pytest.raises(DsoError, match="closed"):
         vt.query("*IDN?")
+
+
+# ---- a late answer never becomes the answer to the next question ------------------------------------------
+
+class _SlowSerial:
+    """A serial instrument whose output is on. Its answer to the first command is "0" and comes `late` seconds
+    after that command's timeout (None: never); it answers everything after that in order, as they do."""
+
+    IDN = b"OWON,SPE6103,1234,V1.0\n"
+
+    def __init__(self, late: float | None, *, first: bytes = b"0\n", knows_idn: bool = True) -> None:
+        self.timeout = self.write_timeout = 1.0
+        self.late, self.first, self.knows_idn = late, first, knows_idn
+        self.sent: list[bytes] = []
+        self._rx = bytearray()
+        self._due: list[tuple[float, bytes]] = []
+
+    def open(self) -> None: ...
+    def flush(self) -> None: ...
+    def close(self) -> None: ...
+
+    def reset_input_buffer(self) -> None:
+        self._arrive()
+        self._rx.clear()
+
+    def write(self, data: bytes) -> int:
+        self.sent.append(data)
+        now = time.monotonic()
+        if len(self.sent) == 1:
+            if self.late is not None:
+                self._due.append((now + self.timeout + self.late, self.first))
+        elif data == b"*IDN?\n":
+            if self.knows_idn:
+                self._answer(now, self.IDN)
+        elif b"?" in data:
+            self._answer(now, b"1\n")
+        return len(data)
+
+    def _answer(self, now: float, reply: bytes) -> None:
+        self._due.append((max([now] + [at for at, _ in self._due]), reply))
+
+    def _arrive(self) -> None:
+        now = time.monotonic()
+        while self._due and self._due[0][0] <= now:
+            self._rx += self._due.pop(0)[1]
+
+    def read(self, n: int = 1) -> bytes:
+        end = time.monotonic() + self.timeout
+        while True:
+            self._arrive()
+            if self._rx or time.monotonic() >= end:
+                out = bytes(self._rx[:n])
+                del self._rx[:n]
+                return out
+            time.sleep(0.002)
+
+    def read_until(self, eol: bytes = b"\n") -> bytes:
+        out = b""
+        while not out.endswith(eol):
+            byte = self.read(1)
+            if not byte:
+                break
+            out += byte
+        return out
+
+
+def _slow_serial(monkeypatch, late: float | None, **kw) -> tuple[SerialScpiTransport, _SlowSerial]:
+    port = _SlowSerial(late, **kw)
+    monkeypatch.setitem(sys.modules, "serial", type("M", (), {"Serial": staticmethod(lambda: port)}))
+    tr = SerialScpiTransport.open("COM9", timeout_ms=100)
+    with pytest.raises(ScopeTimeout):
+        tr.query("VOLT?")
+    tr.timeout_ms = 2000
+    return tr, port
+
+
+@pytest.mark.parametrize("late", [0.03, 0.1, 0.6, 1.2, None])
+def test_serial_late_reply_is_not_taken_for_the_next_answer(monkeypatch, late):
+    tr, _port = _slow_serial(monkeypatch, late)
+    assert tr.query("OUTP?") == "1", "0 is the late answer to VOLT?"
+    assert tr.query("OUTP?") == "1"
+
+
+def test_serial_a_late_identity_is_not_taken_for_an_answer_either(monkeypatch):
+    tr, _port = _slow_serial(monkeypatch, 0.6, first=_SlowSerial.IDN)
+    assert [tr.query("OUTP?"), tr.query("OUTP?"), tr.query("OUTP?")] == ["1", "1", "1"]
+
+
+def test_serial_without_proof_of_being_in_step_there_is_no_answer(monkeypatch):
+    tr, _port = _slow_serial(monkeypatch, None, knows_idn=False)
+    tr.timeout_ms = 200
+    with pytest.raises(ScopeTimeout, match="cannot tell"):
+        tr.query("OUTP?")
+    with pytest.raises(ScopeTimeout, match="cannot tell"):
+        tr.query("OUTP?")
+
+
+def test_serial_an_off_does_not_wait_for_a_late_reply(monkeypatch):
+    tr, port = _slow_serial(monkeypatch, None, knows_idn=False)
+    t0 = time.monotonic()
+    tr.write("OUTP OFF")
+    assert time.monotonic() - t0 < 0.1
+    assert port.sent[-1] == b"OUTP OFF\n"
+
+
+def test_tcp_connection_is_dropped_when_a_read_is_interrupted():
+    class _Interrupted:
+        def sendall(self, data: bytes) -> None: ...
+        def close(self) -> None: ...
+
+        def recv(self, _n: int) -> bytes:
+            raise KeyboardInterrupt
+
+    tr = TcpSocketTransport("127.0.0.1", 5025)
+    tr._sock = _Interrupted()
+    with pytest.raises(KeyboardInterrupt):
+        tr.query("OUTP?")
+    assert tr.lost and tr._sock is None
+
+
+# ---- serial: an answer that comes too late, whatever made it late -------------------------------------------
+
+class _LatePort:
+    """A serial port of an instrument that answers every query in order. `late`: the next answers that come only
+    once a later command is sent."""
+
+    def __init__(self) -> None:
+        self.identity = b"OWON,SPE6103,1,V1\n"
+        self.on = True
+        self.timeout = 0.01
+        self.waiting: list = []             # bytes, or an exception to raise instead of reading
+        self.held: list[bytes] = []
+        self.late = 0
+        self.fail_write: BaseException | None = None
+        self.sent: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        self.sent.append(data)
+        self.waiting += self.held
+        self.held = []
+        cmd = data.strip()
+        if cmd in (b"OUTP ON", b"OUTP OFF"):
+            self.on = cmd.endswith(b"ON")
+        reply = {b"*IDN?": self.identity, b"OUTP?": b"1\n" if self.on else b"0\n", b"MEAS?": b"0\n"}.get(cmd)
+        if reply is not None:
+            (self.held if self.late > 0 else self.waiting).append(reply)
+            self.late -= 1
+        if self.fail_write is not None:
+            fail, self.fail_write = self.fail_write, None
+            raise fail
+
+    def flush(self) -> None: ...
+
+    def close(self) -> None: ...
+
+    def reset_input_buffer(self) -> None: ...
+
+    def read_until(self, _eol: bytes) -> bytes:
+        if not self.waiting:
+            return b""
+        item = self.waiting.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _serial_on(port: _LatePort, name: str = "COM77") -> SerialScpiTransport:
+    link = SerialScpiTransport(name, timeout_ms=10)
+    link._in_step_pause_s = 0
+    link._opened(port)
+    return link
+
+
+@pytest.fixture(autouse=True)
+def _no_suspects():
+    transport_module._SUSPECT_PORTS.clear()
+    yield
+    transport_module._SUSPECT_PORTS.clear()
+
+
+@pytest.mark.parametrize("ask", ["query", "query_binary"])
+def test_serial_a_query_whose_write_timed_out_may_still_be_answered(ask):
+    port = _LatePort()
+    link = _serial_on(port)
+    port.late, port.fail_write = 1, TimeoutError("write timeout")
+    with pytest.raises(ScopeTimeout):
+        getattr(link, ask)("MEAS?")
+    assert link.query("OUTP?") == "1", "not the 0 that MEAS? was answered with"
+
+
+@pytest.mark.parametrize("how", ["timeout", "Ctrl+C"])
+def test_serial_a_late_answer_is_not_taken_for_one_on_the_connection_opened_next(how):
+    port = _LatePort()
+    link = _serial_on(port)
+    assert link.query("*IDN?")
+    port.late = 1
+    if how == "Ctrl+C":
+        port.waiting.append(KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt if how == "Ctrl+C" else ScopeTimeout):
+        link.query("MEAS?")
+    link.close()
+    again = _serial_on(port)
+    again.write("OUTP ON")
+    assert again.query("OUTP?") == "1"
+
+
+def test_serial_another_instrument_on_the_port_is_not_talked_to():
+    port = _LatePort()
+    link = _serial_on(port)
+    assert link.query("*IDN?")
+    port.late = 1
+    with pytest.raises(ScopeTimeout):
+        link.query("MEAS?")
+    port.identity = b"KORAD,KA3005P,2,V5\n"
+    with pytest.raises(DsoError, match="KORAD"):
+        link.query("OUTP?")
+    assert link.lost
+    link.close()
+    assert _serial_on(port).query("OUTP?") == "1", "opened again: that is a new start, with the new instrument"
+
+
+def test_serial_a_port_that_does_not_say_who_is_there_is_closed_again(monkeypatch):
+    closed = []
+
+    class _Deaf(_LatePort):
+        def open(self) -> None: ...
+        def write(self, data: bytes) -> None: ...
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setitem(sys.modules, "serial", type("M", (), {"Serial": staticmethod(_Deaf)}))
+    with pytest.raises(ScopeTimeout):
+        SerialScpiTransport.open("COM9", timeout_ms=10, query_idn=True)
+    assert closed, "or no other program can use the port"
