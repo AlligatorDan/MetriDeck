@@ -37,7 +37,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 1. **Headless-First Parity:** Every instrument, I/O, and workflow capability (capture, meter log, LCR sweep, stimulus step, aux I/O read/write, workflow run, mask check, report build) must live in the core service/API layer first with **zero `PySide6` imports**. It must work identically across:
    * CLI (`metrideck`)
-   * Python API (`Scope` / `Instrument` / `WorkflowRunner`, with `preserved()` rollback where applicable)
+   * Python API (`Scope` / `Instrument` / `WorkflowRunner`, with `preserved()` rollback for scopes; supplies and loads [deliberately have none](design/output-safety.md#deliberately-out-of-scope-preserved))
    * `pytest` plugin (`pytest11` entry point)
    * Deterministic `--fake` / `--demo` simulator
 2. **No UI Tab Duplication (Locked by ADR 001):** Resolved in [`docs/adr/001-meter-workspace.md`](adr/001-meter-workspace.md) as **Option B (Data-Model Split)**:
@@ -122,6 +122,29 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 4. Phased Execution Roadmap
 
+### Where Things Stand (2026-12-23)
+
+| Phase | Version | Status |
+| --- | --- | --- |
+| 1: Beta readiness, packaging & positioning | `v0.2.0` | ✅ Completed |
+| 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Completed |
+| 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | ✅ Completed, on simulators and sample files only |
+| 3A follow-up: output control for supplies & loads | `v0.4.0` | ✅ Completed, on simulators only |
+| 3B: Auxiliary bench I/O | `v0.5.0` | 🔜 Next up |
+| 4: Test workflows, live monitoring & reports | `v0.6.0` | Planned |
+| 5: Bus decoders, handoff exports & MCP | `v0.7.0` | Planned |
+
+**Bench checks still open** (each needs the instrument; a model moves to *Tested Hardware* only after its check):
+
+* **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Do this before Phase 4 relies on supplies and loads.
+* **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
+* **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
+* **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**.
+
+**Deferred on purpose:** a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). Smaller gaps are in the [known issues](known-issues.md).
+
+---
+
 ### Phase 1: Beta Readiness, Packaging & Positioning (`v0.2.0`) — ✅ Completed
 **Status:** Complete and tagged `v0.2.0` (Windows + Linux CI, release pipeline, README + demo GIF, `send2trash`/POSIX locking cleanup, and `docs/adr/001-meter-workspace.md` merged).
 
@@ -155,7 +178,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **[P2.3] OpenLCR (`FNIRSI LC1020E`) Adapter & LCR Workflows**
   * Implement defensive USB-CDC serial driver (manual COM override, handshake/version check, simulated `FakeLCR`).
   * **Automated Frequency Sweeps:** Step through supported test frequencies (100 Hz – 100 kHz) and plot/export `C`/`L`/`R`/`Z` alongside `ESR`/`D`/`Q` vs. frequency.
-  * **Component Batch Logging:** Trigger log rows on reading stabilization or manual keypress/footswitch (`Part #1`, `Part #2`, ...) with nominal/tolerance pass-fail columns exported to Library & Report.
+  * **Component Batch Logging:** Trigger log rows on reading stabilization or with **Record Part** (`Part #1`, `Part #2`, ...; a keypress/footswitch trigger is deferred) with nominal/tolerance pass-fail columns exported to Library & Report.
 * **[P2.4] Cross-Instrument Correlation**
   * Allow a meter reading threshold or anomaly (voltage sag, current spike, out-of-spec ESR) to bookmark a log row and/or trigger a synchronized scope capture saved under the same Library **Group** and exported together in **Report**.
 
@@ -194,6 +217,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **Output engine in the service:** one controller at a time, OFF only once the instrument confirms it, clean-up after failed programs and restarts, and a latched Safe State. Checked against a written [fault model](design/output-safety.md#fault-model-what-the-rules-hold-against) in CI.
 * **CLI, Python API, and desktop panel** on that one engine.
 * **Bench test script:** `tools/bench_outputs.py` for the first run on real hardware.
+* **Importers:** Teledyne LeCroy `.trc`, Rigol `RG03`, and the MSO5000's variant of `RG01`.
 * **Reliability fixes:** captures, logs, and analysis results that could be lost, and imports with the wrong scale or time.
 
 ---
@@ -214,6 +238,8 @@ Every PR or feature implementation must enforce these nine rules:
     * Declarative **Modbus RTU / TCP** YAML profiles (`pymodbus` with exclusive per-port serial bus locking) mapping coils, discrete inputs, and scaled holding/input registers for off-the-shelf industrial relay/thermocouple modules and LabJack T4/T7.
     * Optional third-party wrappers (Firmata/Telemetrix, Phidgets, Yoctopuce, LabJack native) kept strictly as external plugins outside core dependencies.
 
+* **Open design question, to settle first:** only supplies and loads with a YAML profile are under the output engine today ([K18](known-issues.md#supplies-and-loads)). Decide whether relays and PWM outputs get the same guarantees from it (one controller, confirmed switching, latched Safe State) or a controller of their own. Their safe value is not always "off" (Invariant #7).
+
 **Phase 3B Exit Criteria:** `MBP v1` (Serial + TCP, Pi `metrideck node`, and MCU template) and at least one Modbus RTU/TCP profile pass end-to-end tests through the background service enforcing per-channel safe states and watchdog heartbeats.
 
 ---
@@ -228,9 +254,11 @@ Every PR or feature implementation must enforce these nine rules:
     * **Continuous Background `monitors`:**
       * *Fault/Interlock Guards:* Continuously poll temperature probes and digital interlocks throughout execution; trip immediately to safe-state teardown on over-temp, open thermocouple (`NaN`/`fault_open`), or open interlock, recording a typed trip reason (`THERMAL_TRIP`, `INTERLOCK_OPEN`, `SENSOR_FAULT`).
       * *Simple Threshold Rules:* Support deterministic threshold triggers (e.g., ramp `cooling_fan` PWM when `dut_heatsink_c` crosses configured bands) without embedding a full PID loop.
+    * **Supplies & Loads in a Run:** Steps switch them only through the output engine from `v0.4.0`. The run is the one program in control, each ON names the settings it expects, and teardown switches off what the run switched on. A guard trip or an abort uses Safe State, which stays latched until a person re-enables the instrument.
     * **Explicit Failure Policies:** Per-step `on_fail` (`stop`, `continue`, `retry(n)`, `skip_to_teardown`), `timeout_s`, and guaranteed asymmetric safe-state `teardown` (Invariant #7).
   * Expose via `metrideck run plan.yaml --uut SN-001 [--fake]` (CI exit codes `0`/`1`/`2`), Python API, and `pytest` integration (with JUnit XML export).
 * **[P4.2] Simulated Fault Injection for Safe-State Verification**
+  * **Starting point:** simulated supplies and loads already take scripted faults in MetriDeck's own tests (`src/metrideck/outputs/sim.py`): ignored and late commands, lost and garbled replies, a slow relay, front-panel changes, and another unit at the same address. Still missing are a public way to script them from `pytest` or a test plan, and the electrical faults below.
   * Extend `--fake` instruments and I/O nodes with scriptable fault triggers (*"Faults happen on schedule. A real supply does not trip its overvoltage protection on demand; a virtual one trips at a virtual time you pick, so a safe-state test is a few lines of pytest"* — [Galois Labs, Oct 2026](https://galoislabs.ai/blog/edgesim-open-source-bench-simulator)):
     * PSU OVP/OCP trip, instrument comms timeout, out-of-spec measurement, mid-step operator abort.
     * Open thermocouple (`fault_open`/`NaN`), simulated thermal runaway crossing guard limits, interlock opening mid-step, and dropped `WDG` heartbeat verifying node-side fail-safe fallback.
@@ -260,7 +288,7 @@ Every PR or feature implementation must enforce these nine rules:
   * Add `.sr` (sigrok) and `.vcd` export for handing complex captures to PulseView or `ngscopeclient`.
 * **[P5.2] Thin MCP Server (`metrideck[mcp]`)**
   * Expose the existing stateful service and workflow engine—never raw SCPI—via Model Context Protocol tools: `capture`, `measure`, `find_events`, `lcr_sweep`, `log_snapshot`, `check_mask`, `read_io`, `validate_workflow`, and `run_workflow`.
-  * Enforce `--fake` dry-run mode and explicit hardware-action confirmation/safe-state bounds so agents can compose and dry-run board test plans without energizing or damaging physical benches.
+  * Enforce `--fake` dry-run mode and explicit hardware-action confirmation/safe-state bounds so agents can compose and dry-run board test plans without energizing or damaging physical benches. Supplies and loads stay behind the output engine, with the same single control and latched Safe State as for any other program.
 
 **Phase 5 Exit Criteria:** Serial bus decoding flags framing/CRC errors in Analyse and workflow checks; `.sr`/`.vcd` export opens cleanly in PulseView; `metrideck[mcp]` can author, validate, and execute a multi-step workflow safely against `--fake`.
 
@@ -274,6 +302,7 @@ Before marking any task complete, verify all applicable items:
 - [ ] **No GUI Leakage:** Core acquisition, sweep, logging, I/O bridge, workflow execution, DSP, and report logic have zero `PySide6` imports and remain installable via base `pip install metrideck`.
 - [ ] **CLI & API Parity:** New capabilities are exposed in both the CLI (with strict exit codes: `0` pass, `1` fail, `2` error) and the Python API.
 - [ ] **Asymmetric Safe-State & Sensor-Fault Tested:** Every controllable output defines an explicit fault/teardown value (never blindly zeroed), hardware watchdog fallback is verified where supported, and open/disconnected sensors (`NaN`/`fault_open`/timeout) trigger deterministic faults rather than silently passing limit checks.
+- [ ] **Output Engine Changes Run the Whole Fault Model:** any change in `src/metrideck/outputs` passes `tests/outputs/test_fault_model.py` with `METRIDECK_FAULTS=all` ([how](../CONTRIBUTING.md#non-hardware-suite-default)).
 - [ ] **Transport & Hardware Hygiene:** Persistent serial handles respect `dtr`/`boot_delay_ms`, RS-485/Modbus RTU ports enforce exclusive locking, and Linux SBC code uses `/dev/gpiochip` (`gpiod`/`lgpio`) with zero `RPi.GPIO`/`pigpio` imports.
 - [ ] **Unit & Metadata Fidelity:** Logged values, LCR sweeps, auxiliary sensor readings, workflow verdicts, and exports preserve explicit physical units (`V`, `A`, `Hz`, `F`, `H`, `Ohm`, `ESR`, `D`, `Q`, `degC`, `RPM`, `%`), limits, and UUT/instrument/firmware metadata.
 - [ ] **Sanitized Diagnostics:** Any new connection, node, or driver error surfaces cleanly through `Help -> Copy diagnostics` without leaking serial numbers, local usernames/paths, or tokens.
