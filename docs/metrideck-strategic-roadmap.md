@@ -1,7 +1,7 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.3.1` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.4.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---
@@ -61,6 +61,7 @@ Every PR or feature implementation must enforce these nine rules:
 7. **Guaranteed Asymmetric Safe-State & Watchdog Semantics (Workflows & Aux I/O):**
    * Every automated workflow must enforce `setup -> steps -> teardown` where `teardown` **always executes** (*"Cleanup that always runs. Outputs disabled, loads disconnected, even when a step throws"* — [TestFlow](https://testflowinc.com/blog/test-sequencer-comparison)) on normal exit, step failure, monitor trip, timeout, disconnect, or operator abort.
    * **Asymmetric Safe States:** Every controllable output must declare an explicit per-channel safe state (e.g., power relay `OPEN`, cooling fan `100%` on thermal fault—never assume `0` is safe).
+   * **One Path to Supplies and Loads:** Every program, workflow, and GUI control switches supplies and loads through the output engine (`src/metrideck/outputs`) in the background service, never over a connection of its own. Its rules and fault model are in [`docs/design/output-safety.md`](design/output-safety.md).
    * **Hardware Watchdogs:** Where an I/O node or Modbus module supports a hardware watchdog timer, the background service must stream periodic `WDG` heartbeats so a frozen host PC or dropped USB cable triggers fail-safe states autonomously in hardware (*"Hardware can automatically reset itself or place the system in a fail-safe mode when a watchdog timeout occurs"* — [EWB Design](https://www.plantation-productions.com/Electronics/EWB/EWB.html)).
 8. **Data-Driven Limits & Unified `RunRecord` Schema:**
    * Test limits must live in configuration data, not hardcoded Python (*"Limits as data, not code. Upper and lower bounds live in configuration so a test engineer can change them without a code review"* — [TestFlow](https://testflowinc.com/blog/test-sequencer-comparison)).
@@ -186,7 +187,18 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3B: MCU/Pi-First Auxiliary Bench I/O (`v0.3.5`) — 🔜 Next Up
+### Phase 3A Follow-Up: Output Control for Supplies & Loads (`v0.4.0`) — ✅ Completed (simulators only)
+**Status:** Complete on `main` (PRs #1–#5). The first bench test on a real supply or load is still open; until then the profiles stay labelled protocol-compatible / untested. See [`docs/release-notes.md`](release-notes.md) for full details.
+**Objective:** Make switching a supply or load dependable before Phase 3B and Phase 4 build on it.
+
+* **Output engine in the service:** one controller at a time, OFF only once the instrument confirms it, clean-up after failed programs and restarts, and a latched Safe State. Checked against a written [fault model](design/output-safety.md#fault-model-what-the-rules-hold-against) in CI.
+* **CLI, Python API, and desktop panel** on that one engine.
+* **Bench test script:** `tools/bench_outputs.py` for the first run on real hardware.
+* **Reliability fixes:** captures, logs, and analysis results that could be lost, and imports with the wrong scale or time.
+
+---
+
+### Phase 3B: MCU/Pi-First Auxiliary Bench I/O (`v0.5.0`) — 🔜 Next Up
 **Objective:** Introduce a flexible MCU/Pi-first auxiliary I/O layer for relays, probes, fans, and interlocks managed cleanly by the multi-instrument service.
 
 * **[P3.4] Flexible Auxiliary Bench I/O (Arduino, ESP32, Raspberry Pi & Pluggable Backends)**
@@ -206,7 +218,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 4: Automated Test Workflows, Live Monitoring, Guards & Auto-Reporting (`v0.4.0`)
+### Phase 4: Automated Test Workflows, Live Monitoring, Guards & Auto-Reporting (`v0.6.0`)
 **Objective:** Turn MetriDeck into a complete multi-instrument + fixture-control board-test executive—authoring, running, monitoring, guarding, and auto-reporting full test suites across scopes, meters, LCRs, supplies/loads, and auxiliary I/O.
 
 * **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner**
@@ -240,7 +252,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 5: Bus Decoders, Handoff Exports & Agent (MCP) Integration (`v0.5.0`)
+### Phase 5: Bus Decoders, Handoff Exports & Agent (MCP) Integration (`v0.7.0`)
 **Objective:** Add high-value embedded debugging tools and safe AI-agent control on top of MetriDeck's validated instrument, I/O, and workflow engine.
 
 * **[P5.1] Lean Pure-Python Bus Decoders & Handoff Export**

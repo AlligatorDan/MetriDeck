@@ -2,14 +2,15 @@
 
 **Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters**, **OpenLCR impedance bridges**, SCPI multimeters, programmable DC supplies/loads, synchronized logging, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
 
-- **Multi-vendor oscilloscopes & zero-driver LAN support:** Drive **Hantek DSO2D15** over USB alongside zero-driver TCP/LXI drivers for **Siglent HD** (`SDS800X/1000X/3000X HD`) and **Rigol DHO** (`DHO800/900`), plus external capture importers (Rigol/Siglent/Tektronix/European CSV, Rigol `RG01` `.bin`, Tektronix `:WFM#003`, Siglent `WAVEDESC`).
+- **Multi-vendor oscilloscopes & zero-driver LAN support:** Drive **Hantek DSO2D15** over USB alongside zero-driver TCP/LXI drivers for **Siglent HD** (`SDS800X/1000X/3000X HD`) and **Rigol DHO** (`DHO800/900`), plus external capture importers (Rigol/Siglent/Tektronix/European CSV, Rigol `RG01`/`RG03` `.bin`, Tektronix `:WFM#003`, Siglent `WAVEDESC`, Teledyne LeCroy `.trc`).
 - **Modern Windows 11 & Linux Fluke ScopeMeter control:** Drive **Fluke 123**, **Fluke 199C**, and **Fluke 190-202 (Series II)** ScopeMeters (plus protocol-compatible siblings) without legacy Windows XP/7 FlukeView Forms — live readings, dedicated 4 mm DMM input, saved memory recall, TrendPlot downloads, monochrome & full-color `FBRLE2D` screenshots, and verified setup control.
 - **OpenLCR & declarative SCPI instruments:** Automate **FNIRSI LC1020E (OpenLCR)** 100 Hz–100 kHz impedance sweeps and PASS/FAIL component batching, plus declarative YAML SCPI profiles and Python entry-point plugins (`metrideck.drivers`) for bench DMMs, DC power supplies, and electronic loads.
+- **Careful with live outputs:** Supplies and loads go through one output engine in the background service. An output counts as OFF only once the instrument has confirmed it, what a crashed script switched on is switched off, and **Safe State** locks everything off until you re-enable it. Tested on simulators only so far.
 - **Headless-first & scalable:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports), pluggable **NPZ / Parquet / HDF5** capture storage with slice-on-read, cross-instrument correlation logging, and Windows + Linux CI.
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Import & Library -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.3.1` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Latest release:** `v0.4.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [ADR 001: Meter Workspace](docs/adr/001-meter-workspace.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
@@ -30,7 +31,7 @@ MetriDeck strictly separates **hardware-verified** instruments from **protocol-c
 
 ### Protocol-compatible / untested hardware
 
-Built against published vendor SCPI/protocol specifications and verified against deterministic loopback simulators (`--fake`). Reports and hardware-verification PRs are welcome!
+Built against published vendor SCPI/protocol specifications and verified against deterministic loopback simulators (`--fake`). Reports and hardware-verification PRs are welcome! For a supply or load, `tools/bench_outputs.py` walks you through [a bench test](CONTRIBUTING.md#a-real-supply-or-load).
 
 | Instrument / Family | Model ID(s) | Connection | Notes |
 | --- | --- | --- | --- |
@@ -38,9 +39,9 @@ Built against published vendor SCPI/protocol specifications and verified against
 | **Rigol DHO Oscilloscopes** (`DHO802`, `DHO804`, `DHO900`) | `rigol-dho800`, `rigol-dho802` | LAN TCP (`5555`) / VISA | Zero-driver TCP SCPI; IEEE 488.2 block reads with STOP-and-restore capture |
 | **OWON XDM1041** (Bench DMM) | `owon-xdm1041` | USB-Serial (`115200`) | Bundled YAML profile with conditional `V3.0–V3.8` `FREQ` 1000× quirk fix |
 | **Siglent SDM3045X** (`SDM3055`/`3065X` DMM) | `siglent-sdm3045x` | LAN TCP (`5025`) | Bundled YAML profile |
-| **OWON SPE6103** (DC Power Supply) | `owon-spe6103` | USB-Serial (`115200`) | Bundled YAML profile with setpoint limits, readback verify & `safe_state` |
-| **Siglent SPD3303X-E** (`SPD3303X` DC PSU) | `siglent-spd3303x` | LAN TCP (`5025`) | Bundled YAML profile with 300 ms relay settle delay & `SYST:STAT?` bitmask |
-| **Siglent SDL1020X-E** (`SDL1030X-E` DC Load) | `siglent-sdl1020x` | LAN TCP (`5025`) | Bundled YAML profile (`CC`/`CV`/`CR`/`CP` modes, limits & `safe_state`) |
+| **OWON SPE6103** (DC Power Supply) | `owon-spe6103` | USB-Serial (`115200`) | Bundled YAML profile with setpoint limits, readback verify & Safe State |
+| **Siglent SPD3303X-E** (`SPD3303X` DC PSU) | `siglent-spd3303x` | LAN TCP (`5025`) | Bundled YAML profile with 300 ms relay settle delay & `SYST:STAT?` bitmask; CH3 cannot report its state, so you confirm it is off |
+| **Siglent SDL1020X-E** (`SDL1030X-E` DC Load) | `siglent-sdl1020x` | LAN TCP (`5025`) | Bundled YAML profile (`CC`/`CV`/`CR`/`CP` modes, limits & Safe State) |
 | **Fluke 124 / 125** | `fluke124`, `fluke125` | Optical Serial | Shares Fluke 120 serial protocol |
 | **Fluke 192C / 196C / 215C / 225C** | `fluke192c`, `fluke196c`, `fluke215c`, `fluke225c` | Optical Serial | Shares Fluke 190C protocol & TrendPlot guard |
 | **Fluke 190 Series II (4-ch)** | `fluke190` | Simulator only | 4-channel protocol support (`METRIDECK_FAKE_FLUKE190=4`); not addable until hardware-verified |
@@ -134,6 +135,27 @@ def test_clock_and_rail(scope, instrument):
     assert instrument("fluke123").readings(["A.main"])["A.main"] is not None
 ```
 
+### Power supplies and loads
+
+```python
+from metrideck import open_instrument
+
+with open_instrument("siglent-spd3303x", fake=True) as psu:
+    psu.apply_output("CH1", volts=3.3, amps=0.5, on=True)   # set, read back, then switch on
+    print(psu.read_output("CH1"))
+    psu.safe_state()                                        # every output off, with a result for each
+```
+
+- Register a real one once: `metrideck instruments add siglent-spd3303x --address tcp://192.168.1.50:5025`.
+- One program at a time is in control. Others can read the instrument and switch it off.
+- If a script crashes or is interrupted, what it switched on is switched off. If it closes properly, its outputs stay as they are.
+- After a Safe State nothing is switched on again until somebody re-enables it, for example with `metrideck psu rearm`.
+
+The full rules, and what software cannot promise, are in [Outputs and safe state](docs/guides/cli-and-python-api.md#outputs-and-safe-state).
+
+> [!WARNING]
+> **Software cannot guarantee that an output is off.** Use a hardware cut-off for anything that could cause harm.
+
 ---
 
 ## Adding your own instrument (YAML profiles & Python plugins)
@@ -153,7 +175,9 @@ See the complete **[Writing Instrument Drivers & Plugins Guide](docs/guides/writ
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
+| **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15 and Fluke 123 / 199C / 190-202 |
 | **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (Phase 3B Aux I/O → Phase 4 Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

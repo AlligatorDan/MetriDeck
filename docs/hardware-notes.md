@@ -658,7 +658,7 @@ Besides reading (identity, status, readings, empty setup registers, captures of 
 
 ## F7. The scope service and meter slots
 
-How the service shares meters (usage: [README, Several instruments](../README.md#several-instruments)). It is built on the behaviour above.
+How the service shares meters (usage: [README, Several instruments](guides/troubleshooting-and-service.md#1-sharing-instruments-through-metrideck-service)). It is built on the behaviour above.
 
 - The service has one slot for each meter in the instrument list, with its own lock, waiting queue, serial port and link, apart from the Hantek's. A slow transfer, such as the 20 s screenshot, holds up neither the Hantek nor another meter.
 - Connecting sends nothing to a meter. The slot opens the port for the first command and, 30 s after nobody holds or waits for the meter, closes it, which sets the meter back to 1200 baud (F1). It also closes it after `GD` (sending nothing more), when the meter is removed from the list and its holder has let go, and when the service stops, after the transaction in progress.

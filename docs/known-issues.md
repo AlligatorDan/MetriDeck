@@ -2,7 +2,7 @@
 
 Open gaps in what is already committed, for whoever picks them up. Remove an entry in the commit that fixes it. Ideas for new features are in [planned-features.md](planned-features.md).
 
-The entries below are from the review of 2026-12-19 and apply to the fixes on the branch `fix/audit-findings`. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the rework of the switching core on the branch `feat/output-safety`, tested with simulators only.
+The entries below apply to `v0.4.0`. K1 to K15 are from the review of 2026-12-19. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the new output engine, tested with simulators only.
 
 ## Imports
 
@@ -61,5 +61,5 @@ The entries below are from the review of 2026-12-19 and apply to the fixes on th
 ## Not checked on a real instrument
 
 - Siglent trigger position with a delay: the two programming guides disagree on the sign, and MetriDeck follows the newer one.
-- Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes on that branch.
-- Every supply and load change on `feat/output-safety`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators.
+- Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes in `v0.4.0`.
+- Every supply and load change in `v0.4.0`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators.
