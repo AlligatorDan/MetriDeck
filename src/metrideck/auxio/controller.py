@@ -850,6 +850,8 @@ class IoController:
                 needed = self._needed_locked() or self._contact.last_good is not None
                 return max(0.0, self._contact.next_try - self._clock()) if needed else 3600.0
             due = [self._next_poll, self._next_sign_of_life()]
+            if not self._needed_locked():
+                due.append(self._unused_since + _UNUSED_S)
             if any(o.owed for o in self._outs.values()):
                 due.append(self._safe_again_at)
             return max(0.0, min(due) - self._clock())

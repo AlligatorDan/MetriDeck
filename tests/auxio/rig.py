@@ -168,10 +168,11 @@ class Rig:
         return self.io.open_session(name, **kw)
 
     def pass_time(self, seconds: float) -> None:
+        """As its thread does: after each turn it sleeps exactly as long as the controller has said."""
         until = self.clock.now + seconds
         while self.clock.now < until - 1e-9:
             wait = self.io.run_due()
-            self.clock.sleep(min(max(wait, 0.01), 0.1, max(0.0, until - self.clock.now)))
+            self.clock.sleep(min(max(wait, 0.001), max(0.0, until - self.clock.now)))
 
     def restart_of_the_service(self) -> Rig:
         """It died without cleaning up, and the next one knows what is on disk. The board has had power all along."""
