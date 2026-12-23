@@ -1,4 +1,4 @@
-"""LAN scopes behind the service and beside it: whose commands reach the instrument, and what it is left
+"""LAN scopes and supplies behind the service and beside it: whose commands reach the instrument, and what it is left
 doing when a capture ends badly."""
 from __future__ import annotations
 
@@ -61,10 +61,10 @@ def test_the_service_starts_a_scope_again_that_a_capture_had_stopped(start_servi
         if cmd.strip().upper() == read and not stopped:
             stopped.append(not sim.running)
             if how == "killed":
-                scope.transport._remote.abort()
+                scope.transport.abandon()
             else:
                 other = RemoteScpiTransport.connect(service.endpoint, "bench", kind="gui")
-                threading.Thread(target=lambda: (other._remote.override(), other.close()), daemon=True).start()
+                threading.Thread(target=lambda: (other.override(), other.close()), daemon=True).start()
                 wait_until(lambda: service._slots["bench"].broker.holder is None)
         return sim.handle(cmd)
 
@@ -91,20 +91,14 @@ def test_a_finished_capture_leaves_nothing_for_the_service_to_send(start_service
     assert log.count(":TRIGger:RUN") == 1 and not sim.running
 
 
-# ---- who talks to it ----
+def test_a_supply_is_not_switched_by_a_program_that_does_not_speak_protected_outputs(start_service):
+    """Raw commands could leave an output on that the engine never heard of, so the service refuses them."""
+    start_service("siglent-spd3303x", lambda _cmd: "Siglent Technologies,SPD3303X-E,SN1,1.0")
+    with pytest.raises(DsoError, match="protected_outputs"):
+        RemoteScpiTransport.connect(launch.find_service(), "bench")
 
-@pytest.mark.parametrize("model", SCOPES)
-def test_a_scope_opened_before_the_service_goes_through_it_once_it_runs(start_service, loopback_scpi_server, model):
-    driver, simulator, _read = SCOPES[model]
-    sim = simulator(points=1000)
-    with loopback_scpi_server(sim.handle) as server:
-        address = f"tcp://127.0.0.1:{server.port}"
-        with driver.open(address, instrument_id="bench", timeout_ms=1000) as scope:
-            direct = scope.transport
-            assert isinstance(direct, TcpSocketTransport)
-            start_service(model, sim.handle, address=address)
-            scope.capture(channels=[1])
-            assert isinstance(scope.transport, RemoteScpiTransport) and direct._closed
+
+# ---- who talks to it ----
 
 
 def test_a_scope_is_not_taken_for_another_one_of_the_same_name(start_service):

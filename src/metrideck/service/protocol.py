@@ -9,8 +9,9 @@ import threading
 import time
 from collections.abc import Callable
 
-from ..errors import (DsoError, FlukeRejected, NoTrigger, Preempted, ProtocolError, ScopeBusy,
-                      ScopeNotFound, ScopeTimeout)
+from ..errors import (ControlDenied, ControlEnded, DsoError, FlukeRejected, InstrumentMismatch, Interrupted,
+                      NotInControl, NoTrigger, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
+                      ScopeNotFound, ScopeTimeout, StaleDecision, UncertainExecution, VerificationFailed)
 
 # The newest protocol. A `hello` or `subscribe` without it is protocol 1, which is frozen: it sees the
 # Hantek only.
@@ -26,7 +27,9 @@ MAX_PAYLOAD = 1 << 18
 FLUKE_COMMAND = re.compile(r"[A-Z]{2}( [ -~]*)?")
 
 WIRE_ERRORS = {cls.__name__: cls for cls in (DsoError, ScopeNotFound, ScopeTimeout, ProtocolError,
-                                             NoTrigger, ScopeBusy, Preempted)}
+                                             NoTrigger, ScopeBusy, Preempted, NotInControl, ControlEnded,
+                                             ControlDenied, StaleDecision, Interrupted, VerificationFailed,
+                                             UncertainExecution, InstrumentMismatch)}
 
 
 def check_cancel(cancel: threading.Event | None) -> None:
@@ -67,7 +70,7 @@ def send_msg(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
 
 
 def _time_left(deadline: float) -> float:
-    left = deadline - time.monotonic()
+    left = deadline - time.perf_counter()
     if left <= 0:                               # (a timeout of 0 would make the socket non-blocking)
         raise socket.timeout("timed out")
     return left
@@ -112,7 +115,7 @@ def drain_payload(sock: socket.socket, n: int) -> None:
 
 
 def recv_msg(sock: socket.socket, deadline: float | None = None) -> tuple[dict, bytes]:
-    """One frame. With `deadline` (a `time.monotonic` time) the whole frame must have arrived by then: each
+    """One frame. With `deadline` (a `time.perf_counter` time) the whole frame must have arrived by then: each
     receive gets only the time left (the socket's timeout is changed), and `socket.timeout` is raised for a
     frame that is not complete in time. Without it, the socket's own timeout applies to each receive."""
     header, plen = recv_header(sock, deadline)
@@ -131,6 +134,12 @@ def error_header(exc: BaseException) -> dict:
     elif isinstance(exc, FlukeRejected):
         header.update(command=exc.command, ack=exc.ack, error_word=exc.error_word,
                       explanation=exc.explanation)
+    elif isinstance(exc, ValueError):
+        header["value_error"] = True        # a value the request should not have had (a limit, say)
+    elif isinstance(exc, SafeStateLatched):
+        header["revision"] = exc.revision
+    elif isinstance(exc, SafeStateError):
+        header["results"] = [{"channel": r.channel, "outcome": r.outcome, "detail": r.detail} for r in exc.results]
     return header
 
 
@@ -145,4 +154,14 @@ def raise_for(header: dict) -> None:
     if name == "FlukeRejected":
         raise FlukeRejected(header.get("command"), header.get("ack"), header.get("error_word"),
                             header.get("explanation"))
-    raise WIRE_ERRORS.get(name, DsoError)(message)
+    if name == "SafeStateLatched":
+        raise SafeStateLatched(message, revision=int(header.get("revision", 0)))
+    if name == "SafeStateError":
+        from ..drivers.protocols import SafeStateResult
+
+        raise SafeStateError(message, [SafeStateResult(r["channel"], r["outcome"], r.get("detail", ""))
+                                       for r in header.get("results") or ()])
+    exc = WIRE_ERRORS.get(name, DsoError)(message)
+    if header.get("value_error"):
+        exc.value_error = True
+    raise exc

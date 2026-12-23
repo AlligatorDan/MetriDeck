@@ -26,6 +26,7 @@ class ClientInfo:
     share: bool = False
     resource: str | None = None
     restore_depth: bool = False    # its bye asked for the lock's depth to be restored (an unfinished capture)
+    keep_outputs_on: bool = False  # do not switch off what it switched on when it ends without a bye
 
     @property
     def lifetime(self) -> bool:
@@ -156,9 +157,11 @@ class Broker:
         c: ClientInfo,
         wait_s: float | None = None,
         on_wait: Callable[[ClientInfo | None], None] | None = None,
+        *,
+        head: bool = False,
     ) -> None:
         """Take the scope (re-entrant). When the client has to queue, `on_wait(holder)` is called once,
-        with None when it queued during a handover."""
+        with None when it queued during a handover. `head`: it is served before everybody who waits."""
         deadline = None if wait_s is None else time.monotonic() + wait_s
         with self._cond:
             self._raise_if_revoked(c)
@@ -173,7 +176,7 @@ class Broker:
                 granted_now = True
             else:
                 granted_now = False
-                waiter = _Waiter(c)
+                waiter = _Waiter(c, head=head)
                 self._queue.append(waiter)
                 holder_snapshot = self._holder
         if granted_now:
@@ -190,6 +193,7 @@ class Broker:
         with self._cond:
             while not waiter.granted:
                 if waiter.cancelled:
+                    self._raise_if_revoked(c)
                     raise DsoError(waiter.reason)
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
@@ -285,14 +289,28 @@ class Broker:
                 self._cond.wait()
             return False
 
-    def revoke(self, by: ClientInfo) -> ClientInfo | None:
+    def ban(self, c: ClientInfo, by: ClientInfo) -> None:
+        """What `revoke` does to a holder, for a client that holds nothing: it is served no more."""
+        with self._cond:
+            self._revoked[c] = by.public()
+            for w in list(self._queue):
+                if w.client is c:
+                    w.cancelled = True
+                    self._queue.remove(w)
+            self._cond.notify_all()
+        self._changed()
+
+    def revoke(self, by: ClientInfo, expected: ClientInfo | None = None) -> ClientInfo | None:
         """End the holder's lock for good and hand the scope to `by` (ahead of the queue) after its cleanup.
+        With `expected`, only if that is who holds it: the one the caller looked at may have let go since.
 
         Returns the revoked holder, or None if nobody was revoked. In that case `by` holds the scope only if
         it had to wait out a reservation (see `try_reserve`)."""
         waiter = None
         with self._cond:
             self._raise_if_retired(by)
+            if expected is not None and self._holder is not expected:
+                return None
             if self._reserved is not None and (self._holder is self._reserved or self._handover):
                 waiter = _Waiter(by, head=True)
                 self._queue.append(waiter)

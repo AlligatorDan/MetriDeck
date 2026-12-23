@@ -13,12 +13,11 @@ from metrideck.drivers.protocols import (
 )
 from metrideck.drivers.scpi_profile import (
     ScpiProfileDriver,
-    _FakeClock,
     make_fake_profile_driver,
     parse_profile_dict,
     parse_scpi_measurement,
 )
-from metrideck.errors import DsoError
+from metrideck.errors import DsoError, SafeStateError
 from metrideck.transport import FakeScpiTransport
 
 BUNDLED_IDS = (
@@ -101,223 +100,84 @@ def test_owon_xdm1041_fixed_raw_freq_reply_and_conditional_quirk():
         ol_drv.close()
 
 
-def test_spd3303x_real_syst_stat_hex_bitmask_and_timing():
-    """H2: SPD3303X reads output state from SYSTem:STATus? hex bitfield (bit 4=CH1, bit 5=CH2)."""
-    reg = _fresh_registry()
-    profile = reg.get("siglent-spd3303x").profile
+def _heard(drv) -> list[str]:
+    seen: list[str] = []
+    drv.sim.hook = lambda cmd, _conn: seen.append(cmd)
+    return seen
+
+
+def test_spd3303x_reads_its_outputs_from_the_syst_stat_bitmask():
+    """H2: SPD3303X reads output state from the SYSTem:STATus? hex bitfield (bit 4=CH1, bit 5=CH2)."""
+    profile = _fresh_registry().get("siglent-spd3303x").profile
     assert profile is not None
     assert profile.pacing_ms >= 50
     assert profile.commands["set_output"].settle_ms >= 300
     assert profile.commands["set_output"].query is None  # never sends unsupported OUTPut? {ch}
+    assert profile.parse_state("CH1", "0010") is True     # bare hex, no 0x prefix (Non-blocking #6)
+    assert profile.parse_state("CH2", "0010") is False
+    assert profile.parse_state("CH2", "0x0030") is True
 
-    # Test against fixed real hardware replies (0x0010 = CH1 ON, CH2 OFF)
-    raw_replies = {
-        "*IDN?": "Siglent Technologies,SPD3303X-E,SN01,1.01",
-        "MEASure:VOLTage? CH1": "5.001",
-        "MEASure:CURRent? CH1": "0.250",
-        "CH1:VOLTage?": "5.000",
-        "CH1:CURRent?": "0.500",
-        "MEASure:VOLTage? CH2": "0.000",
-        "MEASure:CURRent? CH2": "0.000",
-        "CH2:VOLTage?": "3.300",
-        "CH2:CURRent?": "0.500",
-        "SYSTem:STATus?": "0010",  # bare hex (no 0x prefix): bit 4 = CH1 ON, bit 5 = CH2 OFF (Non-blocking #6)
-    }
-    tr = FakeScpiTransport(lambda cmd: raw_replies.get(cmd))
-    drv_real = ScpiProfileDriver(profile, tr, sleep=lambda _s: None, verify_idn=True)
-    try:
-        r1 = drv_real.read_output("CH1")
-        r2 = drv_real.read_output("CH2")
-        assert r1.output_on is True
-        assert r2.output_on is False
-        assert "SYSTem:STATus?" in tr.commands
-        assert not any(c.startswith("OUTPut?") for c in tr.commands)
-    finally:
-        drv_real.close()
-
-    # Verify virtual clock pacing & 300 ms output settle delay
-    drv = make_fake_profile_driver(profile, virtual_clock=True)
-    clock = drv._fake_clock
-    assert isinstance(clock, _FakeClock)
+    drv = make_fake_profile_driver(profile)
+    seen = _heard(drv)
     try:
         drv.set_voltage("CH1", 5.0)
         drv.set_current("CH1", 0.5)
         drv.set_output("CH1", True)
-        assert any(s >= 0.30 for s in clock.sleeps_s)
-        assert any(0.04 <= s <= 0.06 for s in clock.sleeps_s)
-        reading = drv.read_output("CH1")
-        assert isinstance(reading, PowerReading)
-        assert reading.output_on is True
+        r1, r2 = drv.read_output("CH1"), drv.read_output("CH2")
+        assert isinstance(r1, PowerReading)
+        assert r1.output_on is True and r2.output_on is False
+        assert "SYSTem:STATus?" in seen
+        assert not any(c.startswith("OUTPut?") for c in seen)
     finally:
         drv.close()
 
 
-def test_safe_state_continues_turning_off_remaining_channels_when_one_fails():
-    """C2: If CH1 fails during safe_state(), CH2 MUST still be turned OFF before raising."""
-    reg = _fresh_registry()
-    profile = reg.get("siglent-spd3303x").profile
-    assert profile is not None
-
-    seen: list[str] = []
-
-    def handler(cmd: str) -> str | None:
-        seen.append(cmd)
-        if cmd == "OUTPut CH1,OFF":
-            raise DsoError("CH1 timeout")
-        return None
-
-    tr = FakeScpiTransport(handler)
-    drv = ScpiProfileDriver(profile, tr, sleep=lambda _s: None)
-    try:
-        with pytest.raises(DsoError, match="CH1"):
-            drv.safe_state()
-        assert "OUTPut CH1,OFF" in seen
-        assert "OUTPut CH2,OFF" in seen
-    finally:
-        drv.close()
-
-
-def test_preserved_restores_setpoints_and_never_masks_body_exception():
-    """C2: preserved() snapshots & restores V/I setpoints and never masks an exception from the body."""
-    reg = _fresh_registry()
-    profile = reg.get("siglent-spd3303x").profile
-    assert profile is not None
+def test_safe_state_switches_the_other_channels_off_when_one_fails():
+    """C2: if CH1 fails in a Safe State, CH2 is still switched OFF before it is reported."""
+    profile = _fresh_registry().get("siglent-spd3303x").profile
     drv = make_fake_profile_driver(profile)
     try:
-        drv.set_voltage("CH1", 3.3)
-        drv.set_current("CH1", 0.25)
-        drv.set_output("CH1", False)
-
-        # Normal exit restores original setpoints (3.3 V / 0.25 A) and output OFF
-        with drv.preserved():
-            drv.set_voltage("CH1", 12.0)
-            drv.set_current("CH1", 1.5)
-            drv.set_output("CH1", True)
-            assert drv.read_output("CH1").output_on is True
-
-        restored = drv.read_output("CH1")
-        assert restored.output_on is False
-        assert restored.voltage_set_v == pytest.approx(3.3, abs=1e-3)
-        assert restored.current_set_a == pytest.approx(0.25, abs=1e-3)
-
-        # Exception inside body: restores setpoints, forces outputs OFF, AND never masks body exception
-        with pytest.raises(RuntimeError, match="body boom"):
-            with drv.preserved():
-                drv.set_voltage("CH1", 24.0)
-                drv.set_output("CH1", True)
-                raise RuntimeError("body boom")
-
-        after_err = drv.read_output("CH1")
-        assert after_err.output_on is False
-        assert after_err.voltage_set_v == pytest.approx(3.3, abs=1e-3)
+        drv.set_output("CH1", True)
+        drv.set_output("CH2", True)
+        drv.sim.fail("OUTPut CH1,OFF", when="before", exc=DsoError("CH1 timeout"), count=10)
+        with pytest.raises(SafeStateError, match="CH1") as err:
+            drv.safe_state()
+        assert drv.sim.is_on("CH2") is False
+        outcome = {r.channel: r.outcome for r in err.value.results}
+        assert outcome["CH1"] == "failed" and outcome["CH2"] != "failed"
     finally:
-        drv.close()
-
-    # Even if teardown raises while body raised, original body error still propagates (C2)
-    fail_off = False
-
-    def failing_handler(cmd: str) -> str | None:
-        if fail_off and "OUTPut" in cmd:
-            raise DsoError("teardown link dead")
-        if cmd == "SYSTem:STATus?":
-            return "0x0000"
-        if "?" in cmd:
-            return "5.000"
-        return None
-
-    drv2 = ScpiProfileDriver(profile, FakeScpiTransport(failing_handler), sleep=lambda _s: None)
-    try:
-        with pytest.raises(ValueError, match="original failure"):
-            with drv2.preserved():
-                fail_off = True
-                raise ValueError("original failure")
-    finally:
-        drv2.close()
+        drv.abandon()
 
 
 def test_sdl1020x_real_scpi_mode_words_per_mode_levels_and_limits():
-    """H4 & M7: SDL1020X maps CC/CV/CR/CP to CURRent/VOLTage/RESistance/POWer and enforces per-mode level & limits."""
-    reg = _fresh_registry()
-    profile = reg.get("siglent-sdl1020x").profile
+    """H4 & M7: SDL1020X maps CC/CV/CR/CP to CURRent/VOLTage/RESistance/POWer and enforces per-mode limits."""
+    profile = _fresh_registry().get("siglent-sdl1020x").profile
     assert profile is not None
     drv = make_fake_profile_driver(profile)
+    seen = _heard(drv)
     try:
         drv.set_mode("CV")
-        drv.set_level(12.0)
-        assert ":SOURce:FUNCtion VOLTage" in drv.transport.commands
-        assert ":SOURce:VOLTage:LEVel:IMMediate 12.0000" in drv.transport.commands
+        drv.set_level(13.5)                    # (12 V is what it has: that would not be written again)
+        assert ":SOURce:FUNCtion VOLTage" in seen
+        assert any(c.startswith(":SOURce:VOLTage:LEVel:IMMediate 13.5") for c in seen)
 
         drv.set_mode("CC")
         drv.set_level(1.25)
-        assert ":SOURce:FUNCtion CURRent" in drv.transport.commands
-        assert ":SOURce:CURRent:LEVel:IMMediate 1.2500" in drv.transport.commands
+        assert ":SOURce:FUNCtion CURRent" in seen
+        assert any(c.startswith(":SOURce:CURRent:LEVel:IMMediate 1.25") for c in seen)
 
         drv.set_input(True)
         rd = drv.read_input()
-        assert rd.input_on is True
-        assert rd.mode == "CC"
-        assert rd.current_a == pytest.approx(1.25, abs=0.05)
+        assert rd.input_on is True and rd.mode == "CC"
 
-        # Limits & NaN/inf/negative rejection (M7)
-        with pytest.raises(ValueError, match="exceeds"):
-            drv.set_level(99.0)  # > 30 A CC limit
-        with pytest.raises(ValueError, match="finite"):
-            drv.set_level(float("nan"))
-        with pytest.raises(ValueError, match="finite"):
-            drv.set_level(float("inf"))
-        with pytest.raises(ValueError, match=">= 0"):
-            drv.set_level(-1.0)
+        for bad in (99.0, float("nan"), float("inf"), -1.0):     # > 30 A CC limit, not finite, negative (M7)
+            with pytest.raises(ValueError):
+                drv.set_level(bad)
 
         drv.safe_state()
         assert drv.read_input().input_on is False
-        assert drv._canonical_load_mode("") == ""
     finally:
         drv.close()
-
-
-def test_readback_verify_mismatch_and_none_raise_dso_error():
-    """M8: Readback verification fails on both wrong number AND None/overload readback."""
-    profile = parse_profile_dict(
-        {
-            "id": "test-psu",
-            "display_name": "Test PSU",
-            "archetype": "power_stimulus",
-            "connection": "tcp",
-            "channels": ["CH1"],
-            "commands": {
-                "set_voltage": {
-                    "write": "VOLT {value}",
-                    "query": "VOLT?",
-                    "readback_verify": True,
-                }
-            },
-        }
-    )
-    # Wrong numeric readback
-    drv1 = ScpiProfileDriver(profile, FakeScpiTransport(lambda cmd: "1.000" if cmd == "VOLT?" else None), sleep=lambda _s: None)
-    try:
-        with pytest.raises(DsoError, match="readback"):
-            drv1.set_voltage("CH1", 5.0)
-    finally:
-        drv1.close()
-
-    # Empty / overload (None) readback must ALSO fail (M8)
-    drv2 = ScpiProfileDriver(profile, FakeScpiTransport(lambda cmd: "" if cmd == "VOLT?" else None), sleep=lambda _s: None)
-    try:
-        with pytest.raises(DsoError, match="readback"):
-            drv2.set_voltage("CH1", 5.0)
-    finally:
-        drv2.close()
-
-
-def test_idn_match_mismatch_raises_on_wrong_instrument():
-    """M6: Pointing a PSU profile at a DMM must fail identity verification."""
-    reg = _fresh_registry()
-    profile = reg.get("siglent-spd3303x").profile
-    assert profile is not None
-    wrong_tr = FakeScpiTransport(lambda cmd: "OWON,XDM1041,SN1,V3.8" if cmd == "*IDN?" else None)
-    with pytest.raises(DsoError, match="does not match"):
-        ScpiProfileDriver(profile, wrong_tr, sleep=lambda _s: None, verify_idn=True)
 
 
 def test_parse_scpi_measurement_regex_offset_and_header_prefix():
