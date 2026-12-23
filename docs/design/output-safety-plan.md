@@ -894,3 +894,35 @@ enough, and one wrong OFF that is; a late ON to CH3 that is not waited for; an a
 that is always taken; CH3 left on after a block; an output that is unknown and shown as it was; and the gap above. It
 notices ten. The other two do no harm that it could see: one only sends an OFF again, and one changes what is shown while
 an OFF is under way.
+
+## The bench test looked at again (Astra, 2026-12-22, on a85daca): NO-GO for tests with something on
+
+Only `tools/bench_outputs.py` was looked at. It was fit for `--only look`, and not for anything that switches. Eleven
+findings (R1-R11), all of them reproduced on the simulator, but for one claim about how the Owon starts, for which there
+was no manual at hand. What each step of the script checked had been mended case by case in round 14; now the rules are in
+one place each, and every step goes through them:
+
+- **Everything off comes first (R4, R5).** At the end the Safe State is asked for before anything is shown, asked or
+  saved. A second Ctrl-C, or a window that shows nothing any more, had left an output on. The first Ctrl-C ends the test
+  and no further one gets in between. A try that failed is a result, as is a service that did not start. What is still
+  seen on then is tried once more after the person has helped, and each output is asked about by itself.
+- **One way to switch on (R2, R10).** Right before each ON the supply's status word has to say "independent" and "no
+  timer" (in series an output has twice the voltage, and a timer changes the settings by itself), and what the
+  instrument says it is set to has to be at most 5 V and 0.5 A. A person's yes does not outweigh that, and is asked for
+  as well: at the start, and after the cable was out. The step for the supply's own modes checks that the word tells
+  them apart, as everything else relies on it.
+- **A clear yes, or it ends (R1, R3).** That holds for the display too, for "is it on", and for the reading of the
+  multimeter: no reading is not a pass. After any other result that is not as expected the person decides whether the
+  test goes on.
+- **The person knows beforehand (R6, R11).** Wiring, the multimeter's sockets, and a source on a load are asked about
+  before anything is sent, one at a time. Before the service is killed or the cable is pulled somebody has to be at the
+  OFF key. CH3 gives up to 3.2 A, which nothing limits: its step runs only if it is named.
+- **Proof (R7, R8, R9).** Only `SafeStateLatched` counts as refused by a Safe State; a change of mode has to lie between
+  a confirmed OFF and the ON; what the person saw at the front panel has to agree with what was reported; and each step
+  is checked by itself for having switched on nothing but its own output.
+
+Found on the way: closing the window would have ended the service together with the script, and with something on nobody
+would have switched it off. The service has a console of its own now.
+
+Thirty-six rules of the script were taken out one at a time; the tests in `tests/bench_tool/` notice each of them. The
+script has still not been run on a real instrument.
