@@ -6,6 +6,7 @@ from typing import Any
 import yaml
 
 from metrideck.auxio.profile import IoProfile, parse_io_profile
+from metrideck.auxio.sim import VirtualClock
 
 TEXT = """\
 format: 1
@@ -85,25 +86,12 @@ def profile(text: str = TEXT, **changes: Any) -> IoProfile:
     return parse_io_profile(described(text, **changes), source="test")
 
 
-class Clock:
-    """Virtual time."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.now += max(0.0, seconds)
-
-
 class Scripted:
     """A stream with a scripted board behind it, in virtual time: `board` says what comes for each command, as
     `(seconds later, bytes)`. Like a real board it works through its commands one after the other, so the answer to
     `ID?` never overtakes a late `OK`."""
 
-    def __init__(self, clock: Clock, board: dict[str, list[tuple[float, bytes]]]) -> None:
+    def __init__(self, clock: VirtualClock, board: dict[str, list[tuple[float, bytes]]]) -> None:
         self.clock, self.board = clock, board
         self.sent: list[str] = []
         self.silent_for = 0.0                   # it restarts when it is connected

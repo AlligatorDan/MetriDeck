@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import pytest
 
+from metrideck.auxio.sim import VirtualClock
 from metrideck.auxio.textlink import TextLink
 from metrideck.errors import ExchangeFailed, InstrumentMismatch
 
-from .rig import Clock, Scripted, profile
+from .rig import Scripted, profile
 
 OK = [(0.01, b"OK\r\n")]
 
@@ -15,7 +16,7 @@ class Linked(TextLink):
     """A text link on a scripted board, and what a test wants to see of both."""
 
     def __init__(self, described) -> None:
-        self.time = Clock()
+        self.time = VirtualClock()
         self.scripted = Scripted(self.time, {"*": OK, "ID?": [(0.01, b"bench-fixture\r\n")]})
         super().__init__(described, self.scripted.connect, clock=self.time, sleep=self.time.sleep)
         self.traced: list[tuple[str, str]] = []
