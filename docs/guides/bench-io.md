@@ -125,9 +125,11 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `min`, `max`, `unit` | For a number. Nothing outside the limits is ever sent |
 | `safe` | **Required.** The value it is to have when something fails |
 | `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
-| `settle_ms` | How long the output takes until it reads its new value |
+| `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
 | `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed |
 | `when: now` | For the coming Safe State of the whole bench: at once, not only after supplies and loads are off. For a fan |
+
+`{value:.0f}` works for numbers, and for `values` whose words on the right are all numbers.
 
 Every output has to appear in one of the `reads`, so that MetriDeck can confirm it, or say `readback: none`.
 
@@ -175,6 +177,17 @@ Commands without a state of their own, such as "move 200 steps" or "start a meas
 ### Identify
 
 `identify` is required as soon as there are outputs. COM numbers change places, and with two boards connected the wrong one would be switched. Give each board a name of its own.
+
+### Keepalive and error
+
+| Key | Meaning |
+| --- | --- |
+| `keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }` | The firmware goes safe by itself if this line stops coming. MetriDeck sends it several times within `timeout_s` |
+| `keepalive: any` | The same, for firmware whose timer starts again with **every** line it receives. MetriDeck then keeps asking the first of the `reads` (or `identify`) if there is nothing else to say. The firmware has to know the time by itself: give the same one as `timeout_s` |
+| no `keepalive` | The firmware has no such timer. `io status` says so |
+| `error: "ERR {message}"` | How the board refuses a command. MetriDeck shows the message at once, instead of waiting for a reply that does not come |
+
+Only write `keepalive` if the firmware really has the timer. `metrideck io check` finds out.
 
 ### Settings
 
@@ -228,7 +241,7 @@ void loop() {
 
 Never use `delay()` for longer than a few milliseconds: while it waits, the timer does not run and nothing is answered.
 
-A program on the network should accept a new connection even if it still has one: after a pulled cable the old connection looks alive for a long time.
+A program on the network should accept a new connection even if it still has one: after a pulled cable the old connection looks alive for a long time. It then has to close the old one and forget what it had received on it, so that no old command is carried out late.
 
 ### Three facts about hardware that no software changes
 
@@ -325,7 +338,8 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **Safe means that the board has said so twice in a row.** If an output later reads something else, the safe value is sent again.
 - **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
-- **A changed description file** is used as soon as nobody controls the board and every output is safe.
+- **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime.
+- **A board that is no longer in the instrument list, or whose file cannot be read, cannot be switched.** If one of its outputs may still be on, `metrideck status` says so until the file is corrected, or the board is added again on the same port.
 
 ---
 
@@ -333,7 +347,7 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 
 | What you see | What to do |
 | --- | --- |
-| `another board answers here` | The COM numbers have changed places, or `identify` does not say what the board answers |
+| `another board answers here, or this one has not started` | The COM numbers have changed places, `identify` does not say what the board answers, or the board prints something else for more than 10 s after it is connected |
 | `the board did not say who it is` | Wrong port, wrong `baudrate`, or a wrong end of line (`eol`). `io try` shows what does come |
 | `no reply that fits`, and a line with `?` in `io try` | The `reply` in the file does not look like that line. Spaces count as one, everything else has to be the same |
 | `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short |

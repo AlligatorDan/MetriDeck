@@ -15,20 +15,29 @@ from ..outputs.wire import results_from
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .contact import steady
+from .profile import io_profile_from_text
 from .types import ErrorEntry, IoStop, IoView, Reading, SetResult
 from .wire import CAPABILITY, IO_VERSION, errors_from, readings_from, set_from, stop_from, view_from
 
 log = logging.getLogger(__name__)
 
-_WAIT_S = 30.0              # for each request. After that the connection is given up, and the service makes it safe
+_WAIT_S = 30.0              # for each request, and longer for a slow board. Then the connection is given up, and the
+                            # service makes the board safe
 
 
 class IoClient:
     def __init__(self, remote: RemoteTransport, instrument_id: str, hello: dict[str, Any]) -> None:
-        """`hello`: how it was connected; a Safe State is sent on a connection of its own, made the same way."""
+        """`hello`: how it was connected; a Safe State is sent on a connection of its own, made the same way. `profile` is
+        the description that is in force in the service: the file may say something else by now."""
         self._remote, self.instrument_id, self._hello = remote, instrument_id, hello
         self.session: str = remote.hello_reply["session"]
         self.first_view = view_from(remote.hello_reply["view"])
+        head, text = _request(remote, "io_describe", _WAIT_S, {})
+        self.profile = io_profile_from_text(text.decode("utf-8"), source=head["source"]).with_options(head["options"])
+        slowest = max((out.settle_ms / 1000 for out in self.profile.outputs.values()), default=0.0)
+        prints = any(x.send is None for x in self.profile.reads)
+        # (before its first change everything is made safe, in two attempts, and each waits for the slowest output)
+        self._wait_s = _WAIT_S + 4 * (slowest + (self.profile.settings.stale_s if prints else 0.0))
         self._end = OneEnd(instrument_id)
 
     @classmethod
@@ -39,8 +48,8 @@ class IoClient:
         hello = {"ep": endpoint, "name": name, "kind": kind, "instrument": instrument_id, "expect": expect}
         return cls(_open(hello, keep_outputs_on=keep_outputs_on), instrument_id, hello)
 
-    def _ask(self, op: str, *, wait_s: float = _WAIT_S, **fields: Any) -> dict:
-        return _request(self._remote, op, wait_s, fields)[0]
+    def _ask(self, op: str, *, more_s: float = 0.0, **fields: Any) -> dict:
+        return _request(self._remote, op, self._wait_s + more_s, fields)[0]
 
     # ---- reading ----------------------------------------------------------------------------------------------
     def view(self) -> IoView:
@@ -56,7 +65,7 @@ class IoClient:
 
     def errors(self) -> list[ErrorEntry]:
         """The last 100, the newest last."""
-        return errors_from(json.loads(_request(self._remote, "io_errors", _WAIT_S, {})[1]))
+        return errors_from(json.loads(_request(self._remote, "io_errors", self._wait_s, {})[1]))
 
     # ---- changing ---------------------------------------------------------------------------------------------
     def set(self, output: str, value: object) -> SetResult:
@@ -76,8 +85,8 @@ class IoClient:
 
     def check_timer(self, seconds: float) -> dict[str, Reading]:
         """Silence for so long, and then what every channel reads. Everything is made safe afterwards."""
-        wait_s = _WAIT_S + (seconds if isinstance(seconds, (int, float)) and 0 < seconds < 1e6 else 0.0)
-        return readings_from(self._ask("io_check_timer", seconds=seconds, wait_s=wait_s)["readings"])
+        more_s = seconds if isinstance(seconds, (int, float)) and 0 < seconds < 1e6 else 0.0
+        return readings_from(self._ask("io_check_timer", seconds=seconds, more_s=more_s)["readings"])
 
     # ---- making safe ------------------------------------------------------------------------------------------
     def all_safe(self) -> list[SafeStateResult]:
@@ -93,7 +102,7 @@ class IoClient:
             log.info("%s: Safe State on the connection in use, as there is no other: %s", self.instrument_id, exc)
             return stop_from(self._ask("io_safe_state").get("result"), outputs)
         try:
-            return stop_from(_request(remote, "io_safe_state", _WAIT_S, {})[0].get("result"), outputs)
+            return stop_from(_request(remote, "io_safe_state", self._wait_s, {})[0].get("result"), outputs)
         finally:
             remote.close(total_s=1.0)
 

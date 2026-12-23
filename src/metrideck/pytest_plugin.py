@@ -203,18 +203,20 @@ def _open_board(ident: str, fake: bool) -> IoDriver | None:
                           instrument_id=ident, name="pytest")
 
 
-def _make_board_safe(board: IoDriver) -> bool:
-    """After a test: every output at its safe value, or `SafeStateError`. False if the board has been taken away from
-    this run, or is gone: the next test needs a connection of its own."""
+def _make_board_safe(board: IoDriver) -> tuple[bool, SafeStateError | None]:
+    """After a test: every output at its safe value. Whether the next test can use the same connection (not if another
+    program has taken the board, or the connection is gone), and what is not safe, or cannot be told any more."""
     try:
         view = board.status(refresh=False)
         if view.controller in (None, board.session):        # (it is not ours to change what another program does)
             board.all_safe()
-    except SafeStateError:
-        raise
-    except DsoError:
-        return False                                        # the service makes it safe
-    return view.controller == board.session or not board.has_changed
+    except SafeStateError as exc:
+        return True, exc
+    except DsoError as exc:
+        if not board.has_changed:                           # it was only looked at
+            return False, None
+        return False, SafeStateError(f"{board.instrument_id}: its outputs may not be at their safe values: {exc}", [])
+    return view.controller == board.session or not board.has_changed, None
 
 
 @pytest.fixture(scope="session")
@@ -267,11 +269,11 @@ def instrument(request, _metrideck_meters, _metrideck_boards):
     yield factory
     failed = []
     for ident in sorted(used):
-        try:
-            if not _make_board_safe(boards[ident]):
-                del boards[ident]
-        except SafeStateError as e:
-            failed.append(e)
+        usable, not_safe = _make_board_safe(boards[ident])
+        if not usable:
+            del boards[ident]
+        if not_safe is not None:
+            failed.append(not_safe)
     if failed:
         raise failed[0]
     for meter in list(meters.values()):

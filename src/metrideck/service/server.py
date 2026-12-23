@@ -122,7 +122,8 @@ class _Conn:
         self.out_ended = False         # `out_end` ended the session
         self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
         self.io_session: str | None = None
-        self.io_ended = False          # `io_end` ended the session
+        self.io_ended = False          # `io_end` ended the session, or the program is gone
+        self.io_urgent = False         # a connection for one Safe State
         self.received_at = 0.0         # time.perf_counter() when the request being served was read
 
     def recv(self, n: int) -> bytes:
@@ -286,6 +287,7 @@ class ScopeService:
             self._endpoint_dir = service_dir()
         if self._publish:
             self._remove_stale_stopping_file()
+        self._look_for_boards_left()
         self.endpoint = Endpoint(port=lst.getsockname()[1], token=self.token, pid=os.getpid())
         if self._publish:
             write_endpoint(self.endpoint, self._endpoint_dir)
@@ -475,7 +477,7 @@ class ScopeService:
         reserved = {slot.config.port for slot in self._slots.values() if slot.config.port}
         reserved.update(config.port for config in self._wanted.values() if config.port)
         return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
-                "reserved_ports": sorted(reserved)}
+                "reserved_ports": sorted(reserved), "io_left": self._boards.left}
 
     @staticmethod
     def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
@@ -630,6 +632,7 @@ class ScopeService:
                     if free:
                         closing.append((slot, thread))
             self._add_wanted_slots_locked()
+        self._look_for_boards_left()
         self._changed()
         return changes, closing
 
@@ -663,7 +666,16 @@ class ScopeService:
             del self._slots[slot.config.id]
             self._add_wanted_slots_locked()
         log.info("%s on %s is gone", slot.config.id, slot.config.port)
+        self._look_for_boards_left()
         self._changed()
+
+    def _look_for_boards_left(self) -> None:
+        with self._state:
+            boards = [slot.config for slot in self._slots.values() if slot.board is not None]
+        try:
+            self._boards.look_for_what_is_left(boards)
+        except OSError as exc:
+            log.error("the notes about I/O boards cannot be read: %s", exc)
 
     # ---- broker cleanup --------------------------------------------------------------
     def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:

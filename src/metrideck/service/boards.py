@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import select
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -44,8 +45,9 @@ class Boards:
             "io_view": self._view, "io_refresh": self._refresh, "io_read": self._read, "io_errors": self._errors,
             "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
             "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
-            "io_end": self._end,
+            "io_end": self._end, "io_describe": self._describe,
         }
+        self.left: list[dict] = []          # notes of boards that nobody looks after: see `look_for_what_is_left`
 
     # ---- controllers -------------------------------------------------------------------------------------------
     def controller(self, config: InstrumentConfig) -> IoController | None:
@@ -57,10 +59,26 @@ class Boards:
             return None
         return self._controller(config, registration.io.with_options(config.options_dict))
 
-    def _controller(self, config: InstrumentConfig, profile: IoProfile, latch: dict | None = None) -> IoController:
+    def _store(self) -> ObligationStore:
         if self._notes is None:
             self._notes = ObligationStore(self._folder(), BOARDS_FILE)
-        notes, key = self._notes, record_key(config.model, config.endpoint)
+        return self._notes
+
+    def look_for_what_is_left(self, boards: Iterable[InstrumentConfig]) -> None:
+        """Outputs that may be away from their safe values on a board that is not among these: its description file cannot
+        be read, or it is no longer in the instrument list. Nobody can switch them then, so at least it is said."""
+        known, before = {record_key(c.model, c.endpoint) for c in boards}, self.left
+        self.left = [{"model": entry.get("model"), "endpoint": entry.get("endpoint"),
+                      "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())})}
+                     for key, entry in self._store().entries().items() if key not in known and entry.get("records")]
+        for board in self.left:
+            if board not in before:
+                log.error("%s on %s: %s may not be at the safe value, and nobody looks after that board: its description file "
+                          "cannot be read, or it is not in the instrument list any more", board["model"], board["endpoint"],
+                          ", ".join(board["outputs"]))
+
+    def _controller(self, config: InstrumentConfig, profile: IoProfile, latch: dict | None = None) -> IoController:
+        notes, key = self._store(), record_key(config.model, config.endpoint)
 
         def connect() -> TextLink:
             return TextLink(profile, lambda: open_stream(profile, config.endpoint) if self._open_board is None
@@ -114,19 +132,27 @@ class Boards:
                 io.close()
 
     # ---- programs ----------------------------------------------------------------------------------------------
-    @staticmethod
-    def hello(conn: Any, slot: InstrumentSlot, c: ClientInfo, h: dict) -> dict:
+    def hello(self, conn: Any, slot: InstrumentSlot, c: ClientInfo, h: dict) -> dict:
         """A program opens the board: what the answer says besides the usual."""
         if h.get("aux_io") != IO_VERSION:
             raise DsoError(f"{slot.config.id} is an I/O board, used through {CAPABILITY}, which this program does not "
                            "speak: update it to the MetriDeck version of the running service")
-        conn.io, conn.io_session = slot.board, slot.board.open_session(c.name, pid=c.pid, keep_outputs_on=c.keep_outputs_on)
+        def on_wait() -> None:
+            if _has_gone(conn):
+                self.gone(conn)
+        conn.io_urgent = bool(h.get("io_urgent"))
+        conn.io, conn.io_session = slot.board, slot.board.open_session(c.name, pid=c.pid, on_wait=on_wait,
+                                                                       keep_outputs_on=c.keep_outputs_on)
         return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
 
     @staticmethod
     def gone(conn: Any) -> None:
         """Its connection has ended. Without `io_end` before, the program has crashed."""
         if conn.io_ended:
+            return
+        conn.io_ended = True
+        if conn.io_urgent:                                      # it was there for one Safe State
+            conn.io.end_session(conn.io_session, clean=True)
             return
         log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
         try:
@@ -147,6 +173,12 @@ class Boards:
     def _view(self, conn: Any, _h: dict, _payload: bytes):
         io, _session = self._of(conn)
         return {"ok": True, "view": to_wire(io.view())}, b""
+
+    def _describe(self, conn: Any, _h: dict, _payload: bytes):
+        """The description that is in force: its file may say something else by now."""
+        io, _session = self._of(conn)
+        return ({"ok": True, "source": io.profile.source, "options": conn.slot.config.options_dict},
+                io.profile.text.encode("utf-8"))
 
     def _refresh(self, conn: Any, _h: dict, _payload: bytes):
         io, session = self._of(conn)
@@ -214,6 +246,20 @@ def make_safe_and_close(io: IoController, why: str) -> None:
         return
     for r in failed:
         log.error("%s: %s %s (%s)", io.instrument_id, r.channel, r.detail, why)
+
+
+def _has_gone(conn: Any) -> bool:
+    """Called by the connection's own thread while it waits for the board: nobody else reads the socket meanwhile. What
+    the program has sent ahead is kept for later."""
+    try:
+        while select.select([conn.sock], [], [], 0)[0]:
+            data = conn.sock.recv(65536)
+            if not data:
+                return True
+            conn.prebuf += data
+        return False
+    except (OSError, ValueError):
+        return True
 
 
 def _text_of(profile: IoProfile) -> str | None:

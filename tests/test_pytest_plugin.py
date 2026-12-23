@@ -337,3 +337,26 @@ def test_a_board_that_was_taken_away_is_opened_again_for_the_next_test(pytester,
             assert instrument("bench-fixture") is not seen[0]
     """)
     pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+def test_a_test_fails_if_nobody_can_say_that_its_board_is_safe(pytester, board_files):
+    """The service has died in the middle of the test, for example."""
+    pytester.makepyfile("""
+        from metrideck.errors import ServiceGone
+
+        def gone(*args, **kwargs):
+            raise ServiceGone("the MetriDeck service has gone")
+
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io._backend.view = gone
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.read("lid").value == "closed"
+            io._backend.view = gone                     # it has only looked: nothing to say
+    """)
+    result = pytester.runpytest("--metrideck-fake")
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines(["*SafeStateError*bench-fixture*may not be*"])

@@ -28,7 +28,7 @@ class Worker:
         self._urgent: deque[tuple[Callable[[], Any], Future]] = deque()
         self._others: deque[tuple[Callable[[], Any], Future]] = deque()
         self._due_at = float("-inf")
-        self.closing = False
+        self.closing = self._on_urgent = False
         self._thread = threading.Thread(target=self._run, name=f"io-{name}", daemon=True) if start else None
 
     def begin(self) -> None:
@@ -38,8 +38,8 @@ class Worker:
 
     @property
     def urgent(self) -> bool:
-        """Something urgent is waiting."""
-        return bool(self._urgent)
+        """Something urgent is waiting for work that is not urgent itself."""
+        return bool(self._urgent) and not self._on_urgent
 
     def closed_error(self) -> DsoError:
         return DsoError(f"{self.name}: the connection to this board was closed")
@@ -93,11 +93,13 @@ class Worker:
                 if self.closing:
                     waiting = [done for _work, done in (*self._urgent, *self._others)]
                     break
+                self._on_urgent = bool(self._urgent)
                 waiting_first = self._urgent or self._others
                 job = waiting_first.popleft() if waiting_first else None
                 self._due_at = float("inf")
             if job is not None:
                 _carry_out(*job)
+                self._on_urgent = False
             try:
                 after = self._due()
             except Exception:

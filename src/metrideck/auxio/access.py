@@ -20,6 +20,7 @@ class Session:
     keep: bool                          # its outputs may stay as they are even if it ends badly
     ended: str = ""                     # why its control has been taken away
     over: bool = False                  # it has ended
+    on_wait: Callable[[], None] = lambda: None      # called now and then while a request of it is being worked on
 
 
 class Access:
@@ -82,6 +83,13 @@ class Access:
         if self.controller is s:
             self.controller, self._changed_at = None, self._clock()
 
+    def words(self) -> str:
+        """What a person should know about it."""
+        if self.latch is None:
+            return self.why
+        return (f"Safe State by {self.latch['by']} at {hms(self.latch['at'])}: nothing is changed until the board is "
+                "enabled again.")
+
     def lock(self, by: str) -> dict:
         """A Safe State: whoever was in control is not any more, and nobody else gets it before `rearm`."""
         self.revision += 1
@@ -93,4 +101,6 @@ class Access:
         if revision != self.revision:
             raise StaleDecision(f"{self._board}: there has been another Safe State since (number {self.revision}, not "
                                 f"{revision}): look again before you enable it")
-        self.latch, self._changed_at, s.ended, self.why = None, self._clock(), "", ""
+        if self.latch is not None:              # (otherwise nothing changes for the program in control)
+            self.latch, self._changed_at = None, self._clock()
+        s.ended = self.why = ""

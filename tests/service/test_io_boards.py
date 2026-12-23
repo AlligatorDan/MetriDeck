@@ -12,6 +12,7 @@ import pytest
 
 from metrideck import open_instrument
 from metrideck.auxio.contact import steady
+from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
                               VerificationFailed)
 from metrideck.service import app
@@ -344,3 +345,112 @@ def test_a_real_board_through_the_service(io, monkeypatch):
         io.service.stop()
         1 / 0
     assert io.board.outputs["dut_power"] == "off"
+
+
+# ---- a program that dies while its request is being worked on -----------------------------------------------------
+def test_nothing_is_done_for_a_program_that_died_meanwhile(io):
+    """The board restarts when it is connected; the script is killed while it waits for that."""
+    io.board.restarts_on_connect = 2.0
+    a, b = io.client("a"), io.client("b")
+    work = [threading.Thread(target=lambda: pytest.raises(DsoError, a.set, "dut_power", "on")),
+            threading.Thread(target=lambda: pytest.raises(DsoError, b.run, "move", {"steps": 200}))]
+    for thread in work:
+        thread.start()
+    time.sleep(0.5)
+    a.abort()
+    b.abort()
+    for thread in work:
+        thread.join(5)
+    wait_until(lambda: "STATUS?" in io.board.received or not io.service._conns, timeout=10)
+    time.sleep(0.5)
+    assert not {"K1 1", "MOVE 200"} & set(io.board.received) and io.board.history == []
+
+
+def test_a_program_that_dies_during_a_long_request_is_noticed_at_once(make_io):
+    io = make_io(timer=False)
+    c = io.client()
+    c.set("dut_power", "on")
+    work = threading.Thread(target=lambda: pytest.raises(DsoError, c.check_timer, 20))
+    work.start()
+    time.sleep(0.3)
+    c.abort()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=2)
+    work.join(5)
+
+
+def test_requests_sent_ahead_are_all_answered(io):
+    """What the service reads while it looks whether the program is still there is not lost."""
+    from metrideck.service.protocol import recv_msg, send_msg
+
+    io.board.restarts_on_connect = 1.0
+    sock = connect(io.endpoint)
+    try:
+        call(sock, hello_header(io.endpoint, protocol=2, instrument="fixture", aux_io=1))
+        for channel in ("fan", "lid", "t_board"):
+            send_msg(sock, {"op": "io_read", "channel": channel})
+        assert [recv_msg(sock)[0]["reading"]["channel"] for _ in range(3)] == ["fan", "lid", "t_board"]
+    finally:
+        sock.close()
+
+
+# ---- the description that is in force -----------------------------------------------------------------------------
+def test_a_program_gets_the_description_that_is_in_force(io):
+    c = io.client()
+    c.set("dut_power", "on")
+    io.edit("safe: 100", "safe: 20")
+    REGISTRY.reload()                                       # as in a program that starts now
+    with open_instrument("fixture") as board:
+        assert board.profile.outputs["fan"].safe == 100.0
+    c.set("dut_power", "off")
+    c.close()
+    with open_instrument("fixture") as board:
+        assert board.profile.outputs["fan"].safe == 20.0
+
+
+def test_a_slow_output_is_waited_for(make_io, monkeypatch):
+    from auxio.rig import described
+    from metrideck.auxio import client
+
+    outputs = described()["outputs"]
+    outputs["dut_power"]["settle_ms"] = 1500
+    monkeypatch.setattr(client, "_WAIT_S", 2.0)             # shorter than two of them
+    c = make_io(outputs=outputs).client()
+    assert c.set("dut_power", "on").output.value == "on"    # (the first change makes everything safe before)
+
+
+# ---- a note that nobody can act on ----------------------------------------------------------------------------------
+def test_a_board_whose_file_is_broken_after_a_crash_is_not_forgotten(make_io, caplog, capsys):
+    io = make_io(keepalive=None)
+    io.client().set("dut_power", "on")
+    io.dies()
+    io.edit("outputs:", "outputs: [")
+    REGISTRY.reload()
+    from functools import partial
+
+    from metrideck.fake import FakeTransport
+    from metrideck.instruments.registry import load_instruments
+
+    io.service, io.endpoint = io.make_service(lambda _r, _m: FakeTransport(), instruments=load_instruments(),
+                                              load_registry=partial(load_instruments, strict=True))
+    assert any(r.levelname == "ERROR" and "bench-fixture" in r.message and "dut_power" in r.message
+               for r in caplog.records)
+    left = io.service.status_v2()["io_left"]
+    assert [(e["model"], e["endpoint"], e["outputs"]) for e in left] == [("bench-fixture", "COM7", ["dut_power"])]
+    from click.testing import CliRunner
+
+    from metrideck.cli import main
+
+    out = CliRunner().invoke(main, ["status"]).output
+    assert "bench-fixture on COM7" in out and "dut_power" in out and "may not be at" in out
+
+
+# ---- the log --------------------------------------------------------------------------------------------------------
+def test_only_a_program_that_crashed_is_said_to_have_crashed(io, caplog):
+    caplog.set_level("INFO")
+    c = io.client("good script")
+    c.safe_state()
+    c.close()
+    wait_until(lambda: not io.service._conns, timeout=5)
+    assert not [r for r in caplog.records if "without closing" in r.message]
+    io.client("bad script").abort()
+    wait_until(lambda: any("bad script" in r.message and "without closing" in r.message for r in caplog.records), timeout=5)

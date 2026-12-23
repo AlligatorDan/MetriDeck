@@ -399,6 +399,7 @@ class IoProfile:
     safe: Exchange | None
     source: str
     fingerprint: str
+    text: str = field(repr=False, compare=False, default="")                # the file, word for word
     data: dict = field(repr=False, compare=False, default_factory=dict)      # the file as it was read
 
     @property
@@ -425,7 +426,8 @@ class IoProfile:
         _only(given, _SETTINGS, f"{self.id}: options")
         if not given:
             return self
-        return replace(parse_io_profile({**self.data, **given}, source=self.source), fingerprint=self.fingerprint)
+        return replace(parse_io_profile({**self.data, **given}, source=self.source), fingerprint=self.fingerprint,
+                       text=self.text)
 
     def to_model_description(self) -> ModelDescription:
         return ModelDescription(
@@ -469,6 +471,8 @@ def _output(name: str, data: object, channels: list[str]) -> Output:
     exchange = _exchange({k: v for k, v in data.items() if k in ("send", *_REPLY)}, name, fields={"value": ""},
                          names=channels)
     common = _channel(name, data, name, limits=True, decimals=_decimals(exchange.send, "value"))
+    if common["decimals"] is not None and any(_parsed(word) is None for word in (common["values"] or {}).values()):
+        raise ValueError(f"{name}: send can only say how many decimals {{value}} has if every one of its values is a number")
     if data.get("safe") is None:
         raise ValueError(f"{name}: `safe` is missing: the value it is to have when something fails")
     span = 0.0 if common["values"] is not None else common["max"] - common["min"]
@@ -592,7 +596,7 @@ def io_profile_from_text(text: str, *, source: str) -> IoProfile:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ValueError(f"the file is not valid YAML: {exc}") from None
-    return replace(parse_io_profile(data, source=source), fingerprint=fingerprint(text))
+    return replace(parse_io_profile(data, source=source), fingerprint=fingerprint(text), text=text)
 
 
 def fingerprint(text: str) -> str:

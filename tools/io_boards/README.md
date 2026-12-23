@@ -36,4 +36,13 @@ metrideck io status mega
 metrideck io check mega dut_power=on fan=40
 ```
 
+The Pi has an address instead of a port (put in its own):
+
+```bash
+metrideck io try tools/io_boards/pi-text.yaml tcp://192.168.1.60:5020
+metrideck instruments add pi-text --address tcp://192.168.1.60:5020 --id pi
+metrideck io status pi
+metrideck io check pi dut_power=on fan=40
+```
+
 The rest is in the table at the end of the guide: pull the cable, kill the service, and swap the two COM ports, each time with the LED on.

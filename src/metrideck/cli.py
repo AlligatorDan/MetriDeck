@@ -1362,11 +1362,17 @@ def status(ctx: click.Context):
             return
         if "instruments" in current:
             data = {"instruments": current["instruments"]}
+            if current.get("io_left"):
+                data["io_left"] = current["io_left"]
         else:
             hantek = {key: current.get(key) for key in ("usb", "resource", "holder", "waiting")}
             data = {"protocol": 1, "instruments": {HANTEK.id: hantek}}
             click.echo(_OLD_SERVICE_NOTICE, err=True)
-        _emit(ctx, data, "\n".join(_status_line(*item) for item in data["instruments"].items()))
+        lines = [_status_line(*item) for item in data["instruments"].items()]
+        lines += [f"{b['model']} on {b['endpoint']}: {', '.join(b['outputs'])} may not be at the safe value, and nobody looks "
+                  "after that board: correct its description file, or add it again (metrideck instruments add)"
+                  for b in data.get("io_left", ())]
+        _emit(ctx, data, "\n".join(lines))
 
 
 def _tell_service() -> None:

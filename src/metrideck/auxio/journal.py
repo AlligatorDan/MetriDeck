@@ -1,11 +1,12 @@
 """What is kept about a board: its errors, and the note on disk for a restarted service."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 
 from .types import ErrorEntry
@@ -14,6 +15,7 @@ log = logging.getLogger(__name__)
 
 _KEPT = 100
 _SAME_WITHIN_S = 60.0           # the same error again within this time is counted, not written again
+_WRITE_AGAIN_S = 10.0           # what could not be written is tried again so often
 
 
 def hms(at: float) -> str:
@@ -70,22 +72,19 @@ class BoardNote:
     """On disk before the first output leaves its safe value: which outputs may be away from it, and the lock of a Safe
     State. It only grows until everything is safe again, so that most changes need no disk."""
 
-    def __init__(self, write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None) -> None:
-        self._write = write
+    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None]],
+                 write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None,
+                 clock: Callable[[], float]) -> None:
+        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already."""
+        self._name, self._state, self._write, self._clock = name, state, write, clock
         self.records: list[dict] = list((inherited or {}).get("records") or [])
         self.latch: dict | None = (inherited or {}).get("latch") or None
         self._disk = threading.Lock()
+        self._again_at = float("-inf")
 
     @property
     def outputs(self) -> set[str]:
         return {name for record in self.records for name in record.get("outputs", ())}
-
-    @property
-    def busy(self) -> bool:
-        return self._disk.locked()
-
-    def is_new(self, away: Iterable[str], latch: dict | None) -> bool:
-        return self._records(away) != self.records or latch != self.latch
 
     def _records(self, away: Iterable[str]) -> list[dict]:
         away = set(away)
@@ -96,14 +95,34 @@ class BoardNote:
         return [{"away": True, "since": self.records[0]["since"] if self.records else time.time(),
                  "outputs": sorted(away | self.outputs)}]
 
-    def save(self, state: Callable[[], tuple[Iterable[str], dict | None]]) -> None:
-        """`state()` says which outputs may be away and what the lock is, at the moment it is written. May raise
-        `OSError`: then the disk still says what it said."""
+    def save(self) -> None:
+        """May raise `OSError`: then the disk still says what it said."""
         with self._disk:
-            away, latch = state()
+            away, latch = self._state()
             records = self._records(away)
             if (records, latch) == (self.records, self.latch):
                 return
             if self._write is not None:
                 self._write(records, latch)
             self.records, self.latch = records, latch
+
+    @contextlib.contextmanager
+    def saved_afterwards(self) -> Iterator[None]:
+        """What has changed in here is on disk afterwards. (That it is not only means more care after a restart.)"""
+        try:
+            yield
+        finally:
+            try:
+                self.save()
+            except OSError as exc:
+                log.warning("%s: the note about its outputs cannot be written: %s", self._name, exc)
+
+    def catch_up(self) -> None:
+        """What has changed by itself, or could not be written before. Never while somebody else waits for the disk."""
+        if self._clock() < self._again_at or self._disk.locked():
+            return
+        away, latch = self._state()
+        if (self._records(away), latch) != (self.records, self.latch):
+            self._again_at = self._clock() + _WRITE_AGAIN_S
+            with self.saved_afterwards():
+                pass

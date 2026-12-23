@@ -21,7 +21,6 @@ from .types import Reading, Value, shown
 
 _OPEN_WITHIN_S = 10.0           # a board that restarts when it is connected needs a few seconds
 _ASK_EVERY_S = 1.0
-_SAME_WRONG_ANSWER = 3          # so many times in a row: it is another board, not one that is still starting
 _LONGEST_LINE = 4096
 _QUIET_S = 0.2
 
@@ -68,8 +67,8 @@ class TextLink:
     def _ask_who_it_is(self) -> None:
         identify = self.profile.identify
         assert identify is not None
-        started, others = self._clock(), []
-        while self._clock() - started < _OPEN_WITHIN_S:
+        started, other = self._clock(), ""
+        while self._clock() - started < _OPEN_WITHIN_S:         # (what it says while it starts may look like an answer)
             self._check_given_up()
             self._write(identify.render())
             until = self._clock() + _ASK_EVERY_S
@@ -78,19 +77,16 @@ class TextLink:
                     self._note("<", line)
                     return
                 if not self._is_printed(line):
-                    others.append(line)
-                    if others[-_SAME_WRONG_ANSWER:] == [line] * _SAME_WRONG_ANSWER:
-                        raise self._another(line)
-        if others:
-            raise self._another(others[-1])
+                    self._note("?", line)
+                    other = line
+        if other:
+            expected = identify.reply
+            raise InstrumentMismatch(
+                f"another board answers here, or this one has not started within {_OPEN_WITHIN_S:.0f} s: it says "
+                f"{excerpt(other)!r}, not {getattr(expected, 'template', None) or getattr(expected, 'example', '')!r} "
+                f"({self.profile.display_name})")
         raise ExchangeFailed(f"the board did not say who it is within {_OPEN_WITHIN_S:.0f} s (asked: {identify.render()})",
                              kind="lost", wanted="connect", sent=identify.render())
-
-    def _another(self, line: str) -> InstrumentMismatch:
-        expected = self.profile.identify.reply
-        return InstrumentMismatch(f"another board answers here: it says {excerpt(line)!r}, not "
-                                  f"{getattr(expected, 'template', None) or getattr(expected, 'example', '')!r} "
-                                  f"({self.profile.display_name})")
 
     def give_up(self) -> None:
         """Stop waiting for a board that is just being opened (from another thread)."""
@@ -134,6 +130,11 @@ class TextLink:
     def keepalive(self, timeout_ms: int) -> None:
         if isinstance(self.profile.keepalive, Exchange):
             self._exchange(self.profile.keepalive, {"timeout_ms": timeout_ms}, "", "sign of life")
+
+    def ask_who(self) -> None:
+        """Is it still there? For a board that is asked nothing else."""
+        assert self.profile.identify is not None
+        self._exchange(self.profile.identify, {}, "", "who are you")
 
     def listen(self, timeout: float) -> dict[str, Reading]:
         """What the board has printed by itself since the last time, waiting `timeout` for it at most."""

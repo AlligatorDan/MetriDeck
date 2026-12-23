@@ -60,6 +60,11 @@ class ObligationStore:
         entry.setdefault("records", [])
         return entry
 
+    def entries(self) -> dict[str, dict]:
+        """Everything on record, by key."""
+        with self._lock:
+            return {key: entry for key, entry in self._read().items() if isinstance(entry, dict)}
+
     def save_state(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict],
                    latch: dict | None) -> None:
         """Replace `key`'s records (none: forget them) and its Safe State latch (None: enabled again) in one write, so

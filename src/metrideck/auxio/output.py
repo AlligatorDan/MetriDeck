@@ -9,7 +9,7 @@ from .access import Session
 from .profile import Output
 from .types import OutputView, Reading, Value, shown
 
-RESEND_AT_MOST, RESEND_WITHIN_S = 3, 30.0       # how often a safe value is sent again by itself
+RESEND_AT_MOST, RESEND_WITHIN_S = 3, 30.0       # how often a safe value is sent by itself, on one connection
 
 
 @dataclass
@@ -21,7 +21,7 @@ class OutputState:
     reading: Reading | None = None      # what the board said last, on this connection
     safe_streak: int = 0                # so many times in a row it said safe (negative: something else)
     differs: int = 0                    # so many times in a row it was not as expected
-    unread_since: float | None = None   # it could not be read since then
+    unread_since: float | None = None   # the board has said nothing about it since then, although it should have
     held: bool = False
     owed: bool = False
     accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
@@ -69,8 +69,16 @@ class OutputState:
         """What was read before no longer says how it is now."""
         self.reading, self.safe_streak, self.differs, self.unread_since = None, 0, 0, None
 
-    def may_send_again(self, now: float) -> bool:
-        return len(self.resent) < RESEND_AT_MOST or now - self.resent[0] >= RESEND_WITHIN_S
+    def wait_to_send(self, now: float) -> float:
+        """Seconds until its safe value may be sent by itself: an output that does not stay there is not fought without
+        end. (A program that sets it, and a new connection, start the count anew.)"""
+        return 0.0 if len(self.resent) < RESEND_AT_MOST else max(0.0, self.resent[0] + RESEND_WITHIN_S - now)
+
+    def does_not_stay(self, sent_again: str = "") -> None:
+        self.trouble = f"does not stay at {self.safe}: it reads {self.says()}"
+        if sent_again:
+            self.owed = True
+            self.trouble += f", and that is sent again at {sent_again}"
 
     def result(self, why: str) -> SafeStateResult:
         """What became of making it safe. `why`: the reason if it was not tried to the end."""

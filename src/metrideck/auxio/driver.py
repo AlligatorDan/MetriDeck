@@ -203,4 +203,16 @@ def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: boo
                        "service started (metrideck service --stop, then try again)")
     client = IoClient.connect(found[0], instrument_id, name=name, keep_outputs_on=keep,
                               expect={"model": profile.id, "endpoint": where})
-    return IoDriver(profile, client, instrument_id=instrument_id)
+    return IoDriver(client.profile, client, instrument_id=instrument_id)
+
+
+def open_running_board(instrument_id: str, *, name: str) -> IoDriver | None:
+    """The board of that name in the running service, whatever the instrument list and the description file say by now.
+    None if no service runs, or it has no such board."""
+    from ..service import launch
+
+    found = launch.service_entry(instrument_id)
+    if found is None or not found[1].get("io"):
+        return None
+    client = IoClient.connect(found[0], instrument_id, name=name)
+    return IoDriver(client.profile, client, instrument_id=instrument_id)

@@ -10,6 +10,7 @@ from click.testing import CliRunner
 
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
+from metrideck.drivers.loader import REGISTRY
 from metrideck.instruments.registry import add_instrument
 
 from auxio.rig import TEXT, described
@@ -137,6 +138,38 @@ def test_errors(io, run):
     line = run("io", "errors", "fixture").output
     assert re.search(r"^\d\d:\d\d:\d\d  dut_power = on: the board said: interlock  \[sent: K1 1\]  "
                      r"\[received: ERR interlock\]  3 times since \d\d:\d\d:\d\d$", line.strip()), line
+
+
+# ---- the file in force is not the one on disk --------------------------------------------------------------------
+def test_safe_while_the_file_is_being_edited(io, run):
+    c = io.client("long test")
+    c.set("dut_power", "on")
+    c.set("fan", 40)
+    io.edit("safe: 100", "safe: 20")
+    REGISTRY.reload()
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 0 and "fan: 100 % (confirmed)" in r.output and "20" not in r.output, r.output
+
+
+def test_safe_with_a_file_that_is_saved_half_way(io, run):
+    io.client("long test").set("dut_power", "on")
+    io.edit("outputs:", "outputs: [")
+    REGISTRY.reload()
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 0 and "dut_power: off (confirmed)" in r.output, r.output
+    assert io.board.outputs["dut_power"] == "off"
+    r = run("io", "status", "fixture")
+    assert r.exit_code == 0 and "dut_power  off" in r.output, r.output
+
+
+def test_an_output_that_has_another_name_in_the_new_file(io, run):
+    io.client("long test").set("fan", 40)
+    io.edit("dut_power", "relay")
+    REGISTRY.reload()
+    assert run("io", "read", "fixture", "dut_power").output == "fixture dut_power: off\n"
+    r = run("io", "read", "fixture", "relay")
+    assert r.exit_code == 2 and "relay" in r.output
+    assert io.board.outputs["fan"] == 40.0
 
 
 # ---- the wrong instrument ---------------------------------------------------------------------------------------

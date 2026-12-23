@@ -116,6 +116,21 @@ def test_another_board_gets_nothing_but_the_question(link):
     assert set(link.sent) == {"ID?"}
 
 
+def test_what_a_board_says_while_it_starts_is_no_answer(link):
+    """The same line over and over is not yet another board."""
+    link.scripted.silent_for = 6.0
+    connect = link.scripted.connect
+
+    def starts():
+        stream = connect()
+        for n in range(12):
+            stream.prints(0.5 * n + 0.1, b"Connecting to WiFi...\n")
+        return stream
+    link._connect = starts
+    link.open()
+    assert set(link.sent) == {"ID?"}
+
+
 def test_no_answer_at_all_is_said_after_ten_seconds(link):
     link.scripted.silent_for = 1e9
     before = link.time.now

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import click
 
-from .auxio.driver import IoDriver, open_io_driver
+from .auxio.driver import IoDriver, open_io_driver, open_running_board
 from .auxio.profile import IoProfile, load_io_profile
 from .auxio.sim import SimBoard, VirtualClock
 from .auxio.stream import open_stream
@@ -54,8 +54,12 @@ def _open(ctx: click.Context, target: str, fake: bool) -> IoDriver:
     """The board of that name, or for `--fake` also a description file's id."""
     config = find_instrument(target)
     model = target if config is None else config.model
-    registration = REGISTRY.get(model)
+    registration, name = REGISTRY.get(model), f"metrideck io {ctx.info_name}"
     if registration is None or registration.io is None:
+        # its file may be broken just now: the service still has the board
+        running = None if _is_fake(ctx, fake) or registration is not None else open_running_board(target, name=name)
+        if running is not None:
+            return running
         known = registration.model if registration is not None else all_models().get(model)
         if known is not None:
             raise DsoError(f"{target!r} is a {known.display_name}, not an I/O board")
@@ -63,7 +67,7 @@ def _open(ctx: click.Context, target: str, fake: bool) -> IoDriver:
         raise DsoError(f"no instrument named {target!r} (I/O boards: {', '.join(boards) or 'none'})")
     return open_io_driver(registration.io, None if config is None else config.endpoint, fake=_is_fake(ctx, fake),
                           options={} if config is None else config.options_dict,
-                          instrument_id=None if config is None else config.id, name=f"metrideck io {ctx.info_name}")
+                          instrument_id=None if config is None else config.id, name=name)
 
 
 def _with_unit(value: Value | None, unit: str) -> str:
@@ -126,7 +130,7 @@ def _where(drv: IoDriver) -> str:
     if drv.sim is not None:
         return "simulated"
     config = find_instrument(drv.instrument_id)
-    return str(config.endpoint) if config is not None else "?"
+    return str(config.endpoint) if config is not None else "in the running service"
 
 
 @io.command()

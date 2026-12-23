@@ -151,6 +151,8 @@ def _changed(*path, to):
     (_changed("outputs", "dut_power", "send", to="K1 {state}"), "dut_power.*state"),
     (_changed("outputs", "dut_power", "send", to="K1 1"), "dut_power.*value"),
     (_changed("outputs", "fan", "send", to="FAN {value:>9}"), "fan.*format"),
+    (_changed("outputs", "dut_power", to={"send": "K1 {value:.0f}", "reply": "OK", "values": {"off": "OFF", "on": "ON"},
+                                          "safe": "off"}), "dut_power.*decimals.*number"),
     (_changed("reads", 0, "reply", to="{dut_power}{fan} {t_board} {lid}"), "between"),
     (_changed("reads", 0, "reply", to="{dut_power} {fan} {t_bord} {lid}"), "t_bord.*t_board"),
     (_changed("reads", 0, to={"send": "S", "regex": r"^(?P<dut_power>\d)$", "example": "x"}), "example"),
