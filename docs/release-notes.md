@@ -20,6 +20,7 @@ Fixes for captures and logs that could be lost, and for imports that came in wit
 - **Siglent and Rigol waveforms:** Siglent's 16-bit samples were read in the wrong byte order, and the trigger could be on the wrong side in Siglent captures with a delay and in Rigol files. Siglent's two programming guides disagree on the sign of the delay; MetriDeck follows the newer one.
 - **CSV imports** use the units in the headings (`mV`, `A`, `ms`).
 - **Signal generator after an error or Ctrl+C:** `preserved()` switches the generator off first if it was off before, even if another setting cannot be restored, and switches it on again only if its own settings were. Ctrl+C in the middle of a request no longer breaks the connection that this needs. If the interrupted reply never arrives in time, the generator can still stay on.
+- **Analyse:** now and then a capture dropped out of the tab for a moment while its analysis was being saved, and the result was not shown. It was in the library all the same.
 - A capture that cannot be written no longer destroys the file it was to replace (`metrideck fluke capture --npz`), and two captures saved at the same moment in different formats no longer share a name.
 
 ## v0.3.1 — Fluke 199C capture depth and Replay
