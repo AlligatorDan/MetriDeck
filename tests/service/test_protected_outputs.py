@@ -217,7 +217,7 @@ def test_override_switches_off_what_the_other_answers_for(rig):
         a.apply("CH1", on=True)
         view = b.status()
         result = b.override(expected_controller=view.controller, expected_epoch=view.epoch)
-        assert not rig.sim.is_on("CH1") and result.auth.session == b.session
+        assert result.granted and not rig.sim.is_on("CH1") and result.auth.session == b.session
         b.apply("CH2", volts=1.0)
     finally:
         a.close()

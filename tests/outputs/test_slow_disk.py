@@ -233,3 +233,18 @@ def test_a_listener_told_by_it_cannot_wait_for_the_engine_either(disk):
     disk.free.set()
     disk.join()
     assert [type(g) for g in got] == [WaitsForItself, WaitsForItself, bool] and got[2]
+
+
+def test_an_on_waits_for_its_record_if_only_a_read_is_waiting_behind_it(disk, monkeypatch):
+    monkeypatch.setattr(engine_module, "_RECORD_FIRST_S", 0.05)
+    a, poll = disk.session("A"), disk.session("poll")
+    disk.hang()
+    on = disk.runs(lambda: disk.told(a, disk.apply(a, "CH1", on=True)))
+    assert disk.writing.wait(SOON)
+    read = disk.engine.submit_status(poll)
+    time.sleep(0.3)
+    assert not on and ON1 not in disk.at
+    disk.free.set()
+    disk.join()
+    read.result(5)
+    assert not isinstance(on[0], Exception) and disk.sim.is_on("CH1")

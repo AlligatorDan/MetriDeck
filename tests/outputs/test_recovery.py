@@ -231,3 +231,19 @@ def test_a_safe_state_that_had_not_finished_is_done_again_after_a_restart(bench)
         assert view.last_stop.results[0].outcome == "confirmed"
     finally:
         engine.close()
+
+
+def test_a_restart_with_only_a_setting_in_doubt_blocks_nothing_and_switches_nothing(bench):
+    s = bench.session("A")
+    bench.sim.fail("CH1:VOLTage 30.0000", when="after", exc=OSError("cable"))
+    with pytest.raises(DsoError):
+        bench.engine.apply(s, bench.auth(s), "CH1", volts=30.0)
+    records = bench.engine._obligations_locked()
+    assert [(r["channel"], r["settings_uncertain"]) for r in records] == [("CH1", True)]
+    bench.engine.close()
+    engine = _restarted(bench.sim, records)
+    try:
+        assert engine.status(engine.open_session("probe")).blocked is None
+        assert bench.writes("OUTPut CH1,OFF") == 0
+    finally:
+        engine.close()

@@ -6,10 +6,12 @@ and from there asks for a Safe State (or anything else) the way another client w
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
 from metrideck.drivers.loader import REGISTRY
+from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import (ControlDenied, ControlEnded, DsoError, InstrumentMismatch, Interrupted,
                               SafeStateLatched, StaleDecision, UncertainExecution, VerificationFailed)
 from metrideck.outputs.engine import OutputEngine
@@ -567,3 +569,74 @@ def test_keep_outputs_on_can_be_changed_after_opening(bench):
     bench.engine.set_keep_outputs_on(a, True)
     bench.engine.end_session(a, clean=False)
     assert bench.sim.is_on("CH1")
+
+
+# ---- while it is being switched ----------------------------------------------------------------------------
+@pytest.mark.parametrize("on", [True, False])
+def test_an_output_that_is_being_switched_is_neither_shown_on_nor_off(bench, on):
+    s = bench.session()
+    if not on:
+        bench.on(s)
+    seen = []
+    bench.at(f"OUTPut CH1,{'ON' if on else 'OFF'}", lambda: seen.append(bench.engine.view().output("CH1")))
+    bench.engine.apply(s, bench.auth(s), "CH1", on=on)
+    assert seen[0].state == "unknown" and seen[0].uncertain is on     # (an ON on its way is in doubt)
+    assert bench.engine.view().output("CH1").state == ("on" if on else "off")
+
+
+def test_a_program_that_ended_cannot_confirm_an_output_off(bench):
+    a, gone = bench.session("A"), bench.session("gone")
+    bench.on(a, "CH3")
+    bench.engine.apply(a, bench.auth(a), "CH3", on=False)
+    bench.engine.end_session(gone, clean=True)
+    for session in (gone, "never-opened"):
+        with pytest.raises(DsoError):
+            bench.engine.acknowledge_off(session, "CH3")
+    assert bench.engine.view().output("CH3").responsible == "A"
+
+
+def test_an_override_that_is_done_in_time_is_granted(bench):
+    a, b = bench.session("A"), bench.session("B")
+    bench.on(a)
+    result = bench.engine.override(b, expected_controller=a, expected_epoch=bench.engine.view().epoch,
+                                   deadline=time.perf_counter() + 60)
+    assert result.granted and bench.engine.view().controller == b
+
+
+# ---- the service is stopping ---------------------------------------------------------------------------------
+def test_a_service_that_is_stopping_switches_off_but_not_on(bench):
+    s = bench.session()
+    bench.on(s)
+    told = []
+    bench.engine.add_listener(told.append)
+    bench.engine.stop_admitting("the service is stopping")
+    assert told, "the programs are told"
+    with pytest.raises(ControlDenied, match="stopping"):
+        bench.on(s, "CH2")
+    bench.engine.apply(s, None, "CH1", on=False)
+    assert not bench.sim.is_on("CH1") and not bench.sim.is_on("CH2")
+
+
+def test_an_on_under_way_when_the_service_stops_is_not_told_to_its_program(bench):
+    """So it is not left on for it, however its session ends."""
+    s = bench.session()
+    stop = threading.Thread(target=lambda: bench.engine.stop_admitting("the service is stopping"))
+
+    def on_is_being_checked():          # (after the ON went out: stopping waits for a write)
+        bench.at("SYSTem:STATus?", lambda: (stop.start(), stop.join(5)))
+    bench.at("OUTPut CH1,ON", on_is_being_checked)
+    with pytest.raises(Interrupted, match="stopping"):
+        bench.on(s)
+    bench.engine.end_session(s, clean=True)
+    assert bench.sim.on_history("CH1") == [True, False]
+
+
+def test_a_level_that_is_not_a_number_is_refused_and_the_off_with_it_goes_out(load):
+    s = load.session()
+    with pytest.raises(ValueError, match="must be a number"):
+        load.engine.apply_load(s, load.auth(s), level="2")
+    assert not load.sim.trace, "refused before anything is asked of the instrument"
+    load.engine.apply_load(s, load.auth(s), on=True)
+    with pytest.raises(ValueError, match="must be a number"):
+        load.engine.apply_load(s, load.auth(s), level="2", on=False)
+    assert not load.sim.is_on(LOAD_INPUT)

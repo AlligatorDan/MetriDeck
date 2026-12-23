@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import ControlDenied, DsoError, StaleDecision, UncertainExecution, VerificationFailed
 
 from .test_engine import Bench
@@ -14,6 +15,13 @@ WINDOW = 3.0
 @pytest.fixture
 def bench():
     b = Bench()
+    yield b
+    b.engine.close()
+
+
+@pytest.fixture
+def load():
+    b = Bench("siglent-sdl1020x")
     yield b
     b.engine.close()
 
@@ -114,3 +122,25 @@ def test_ch3_switched_off_right_after_on_is_sent_off_again_after_the_window(benc
     assert bench.writes("OUTPut CH3,OFF") == 2
     bench.engine.acknowledge_off(s, "CH3")
     assert bench.engine.view().output("CH3").responsible is None
+
+
+def test_a_small_change_that_the_readback_cannot_show_stays_in_doubt(bench):
+    """Within the tolerance of what was asked for, and just as it was before: the write may still take effect."""
+    s = bench.session()
+    bench.sim.ignore("CH1:VOLTage 5.0004")
+    bench.engine.apply(s, bench.auth(s), "CH1", volts=5.0004)
+    with pytest.raises(UncertainExecution, match="setting"):
+        bench.on(s)
+    assert bench.writes("OUTPut CH1,ON") == 0
+
+
+def test_a_mode_that_did_not_change_when_asked_stays_in_doubt(load):
+    s = load.session()
+    write = load.engine.profile.mode_write("CR")
+    load.sim.ignore(write)
+    with pytest.raises(VerificationFailed, match="mode readback mismatch"):
+        load.engine.apply_load(s, load.auth(s), mode="CR")
+    assert load.writes(write) == 1
+    with pytest.raises(UncertainExecution, match="setting"):
+        load.engine.apply_load(s, load.auth(s), on=True)
+    assert not load.sim.is_on(LOAD_INPUT)

@@ -1,10 +1,15 @@
 """`preserved()` in the engine: a snapshot it holds, restored in three phases, never by a stale snapshot."""
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
+from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import ControlDenied, DsoError, SafeStateLatched
 
+from .test_control_and_ends import _catch
 from .test_engine import Bench
 
 
@@ -241,3 +246,43 @@ def test_an_output_whose_settings_cannot_be_read_back_is_not_switched_back_on():
         assert not sim.is_on("CH1") and any("cannot be read back" in e for e in report.errors)
     finally:
         engine.close()
+
+
+def test_a_load_over_the_profile_limit_is_refused_too(load):
+    s = load.session()
+    mode = load.engine.status(s).output(LOAD_INPUT).mode
+    load.sim.levels[mode] = 1e6
+    with pytest.raises(DsoError, match="could not be restored safely"):
+        load.engine.begin_preserve(s, load.auth(s))
+
+
+def test_two_blocks_asked_for_at_once_do_not_nest(bench):
+    """The second is admitted before the first has its snapshot."""
+    s = bench.session()
+    auth, real, out = bench.auth(s), bench.engine._run_begin_preserve, []
+    second = threading.Thread(target=lambda: out.append(_catch(lambda: bench.engine.begin_preserve(s, auth))))
+
+    def first(job):
+        bench.engine._run_begin_preserve = real
+        second.start()
+        end = time.perf_counter() + 5
+        while bench.engine._queue.empty() and time.perf_counter() < end:
+            time.sleep(0.001)
+        return real(job)
+    bench.engine._run_begin_preserve = first
+    handle = bench.engine.begin_preserve(s, auth)
+    second.join(5)
+    assert isinstance(out[0], DsoError) and "already open" in str(out[0])
+    assert bench.engine.finish_preserve(s, handle, normal=True).errors == ()
+
+
+def test_whoever_stops_waiting_for_a_block_that_was_just_opened_gets_it(bench):
+    """Not: "no block was opened", with one that stays open."""
+    s = bench.session()
+    real, go = bench.engine._run_begin_preserve, threading.Event()
+    bench.engine._run_begin_preserve = lambda job: (real(job), go.wait(5))[0]
+    try:
+        handle = bench.engine.begin_preserve(s, bench.auth(s), timeout=0.3)
+    finally:
+        go.set()
+    assert bench.engine.finish_preserve(s, handle, normal=True).errors == ()
