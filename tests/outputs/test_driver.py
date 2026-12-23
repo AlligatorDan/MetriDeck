@@ -6,14 +6,35 @@ import logging
 import pytest
 
 from metrideck.drivers.loader import REGISTRY
+from metrideck.drivers.protocols import ElectronicLoad, PowerStimulus
 from metrideck.errors import ControlEnded, DsoError, SafeStateLatched
-from metrideck.outputs.driver import LocalBackend, SupplyDriver, open_output_driver
+from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver, open_output_driver
 
 from .rig import LOAD, ON1, SUPPLY, Bench
 
 
 def _open(model: str = SUPPLY, **kw):
     return open_output_driver(REGISTRY.get(model).profile, fake=True, **kw)
+
+
+def test_a_simulated_supply_is_a_power_stimulus():
+    with _open() as psu:
+        assert isinstance(psu, SupplyDriver) and isinstance(psu, PowerStimulus)
+        psu.set_voltage("CH1", 5.0)
+        psu.set_current("ch1", 0.4)
+        psu.set_output("CH1", True)
+        reading = psu.read_output("CH1")
+        assert reading.output_on is True and reading.voltage_set_v == pytest.approx(5.0)
+        assert psu.sim.is_on("CH1")
+        assert psu.output_state("CH1").on is True and psu.last_command("CH1") is True
+
+
+def test_a_simulated_load_is_an_electronic_load():
+    with _open(LOAD) as load:
+        assert isinstance(load, LoadDriver) and isinstance(load, ElectronicLoad)
+        load.apply_input(mode="CC", level=0.5, on=True)
+        reading = load.read_input()
+        assert reading.input_on is True and reading.mode == "CC" and reading.level_set == pytest.approx(0.5)
 
 
 def test_limits_are_value_errors():
@@ -119,6 +140,28 @@ def test_a_supply_is_a_log_source():
         assert src.lost is None and src.identity().startswith("Siglent")
         with src.hold(1.0):
             pass
+
+
+def test_metrideck_status_says_who_controls_a_supply_and_what_needs_attention():
+    """`metrideck status` reads the engine's view that the service publishes for a supply or load."""
+    from metrideck.cli import _status_line
+    from metrideck.outputs.wire import to_wire
+
+    drv = open_output_driver(REGISTRY.get(SUPPLY).profile, fake=True, name="python")
+    try:
+        drv.set_output("CH1", True)
+        drv.set_output("CH3", True)
+        drv.set_output("CH3", False)
+        entry = {"port": "tcp://192.0.2.1:5025", "state": "open", "holder": None, "waiting": [],
+                 "outputs": to_wire(drv.view())}
+        line = _status_line("spd1", entry)
+        assert "controlled by python (PID " in line
+        assert "CH1 ON by python" in line and "CH3 OFF sent, not confirmed" in line and "CH2" not in line
+        drv.safe_state()
+        line = _status_line("spd1", {**entry, "outputs": to_wire(drv.view())})
+        assert "after a Safe State" in line and "CH1" not in line
+    finally:
+        drv.close()
 
 
 def test_output_state_after_a_failed_on_is_not_the_old_off():

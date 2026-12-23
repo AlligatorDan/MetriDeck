@@ -38,7 +38,8 @@ CLOSER = "MetriDeck service (closing port)"
 REMOVED = "instrument 'fluke123' was removed"
 V1_KEYS = {"usb", "resource", "holder", "waiting", "clients"}
 PUBLIC_KEYS = {"id", "name", "pid", "kind", "share"}
-SLOT_KEYS = ["id", "model", "port", "state", "error", "identity", "holder", "since", "waiting", "retiring"]
+SLOT_KEYS = ["id", "model", "port", "state", "error", "identity", "holder", "since", "waiting",
+             "retiring"]
 SETTLE_S = 0.2          # for the tests that need a settle time: far above what the rest of an op takes
 
 

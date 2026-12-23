@@ -6,7 +6,6 @@ instruments by capability rather than hardcoding vendor classes.
 """
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -20,7 +19,6 @@ class Measurement:
     value: float | None
     unit: str = ""
     mode: str = ""
-    level_set: float | None = None
     overload: bool = False
     raw: str = ""
 
@@ -71,6 +69,7 @@ class LoadReading:
     power_w: float | None = None
     input_on: bool | None = None
     mode: str = ""
+    level_set: float | None = None
 
 
 @runtime_checkable
@@ -127,7 +126,7 @@ class SignalGenerator(Protocol):
 
 @runtime_checkable
 class PowerStimulus(Protocol):
-    """Programmable DC power supply with guaranteed `safe_state()` and `preserved()` rollback."""
+    """Programmable DC power supply with guaranteed `safe_state()`."""
 
     channels: tuple[str, ...]
 
@@ -139,16 +138,14 @@ class PowerStimulus(Protocol):
 
     def read_output(self, channel: str) -> PowerReading: ...
 
-    def safe_state(self) -> None: ...
-
-    def preserved(self) -> contextlib.AbstractContextManager[Any]: ...
+    def safe_state(self) -> list[SafeStateResult]: ...
 
     def close(self) -> None: ...
 
 
 @runtime_checkable
 class ElectronicLoad(Protocol):
-    """Programmable DC electronic load with guaranteed `safe_state()` and `preserved()` rollback."""
+    """Programmable DC electronic load with guaranteed `safe_state()`."""
 
     def set_mode(self, mode: str) -> None: ...
 
@@ -158,9 +155,7 @@ class ElectronicLoad(Protocol):
 
     def read_input(self) -> LoadReading: ...
 
-    def safe_state(self) -> None: ...
-
-    def preserved(self) -> contextlib.AbstractContextManager[Any]: ...
+    def safe_state(self) -> list[SafeStateResult]: ...
 
     def close(self) -> None: ...
 

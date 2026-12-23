@@ -60,6 +60,19 @@ class _HeldInterrupts:
             self.deliver()
 
 
+class _Release:
+    """Releases a lock that was acquired (with a timeout) before the `with`."""
+
+    def __init__(self, lock) -> None:
+        self._lock = lock
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+
 class RemoteTransport:
     """Client side of the scope service (same interface as the direct transports, plus `hold`)."""
 
@@ -90,6 +103,7 @@ class RemoteTransport:
         self.protocol = 1                       # what the hello negotiated
         self.model: str | None = None           # the instrument's model (a protocol-2 hello says)
         self.features: list[str] = []           # what the service offers beyond its protocol (an older one says none)
+        self.hello_reply: dict = {}
         self._ep: Endpoint | None = None
         self._subs: list[Callable[[], None]] = []      # unsubscribe functions of open subscriptions
 
@@ -102,15 +116,17 @@ class RemoteTransport:
                 instrument: str | None = None, protocol: int = 1, serial_port: str | None = None,
                 cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None,
-                expect: dict[str, str | None] | None = None) -> "RemoteTransport":
-        """Connect and say hello. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
-        protocol 2) the service refuses the hello unless it has the instrument on that port. `expect`: the `model`
-        and `endpoint` this client believes `instrument` has; the service refuses the hello if it knows another
-        instrument by that name.
+                keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None,
+                extra: dict | None = None, hello_deadline_s: float | None = None) -> "RemoteTransport":
+        """Connect and say hello. `keep_outputs_on`: the service leaves a supply's or load's outputs on if this
+        client ends without closing. `expect`: the `model` and `endpoint` this client believes `instrument` has;
+        the service refuses the hello if it knows another instrument by that name. `instrument` (None: the Hantek) needs `protocol` 2. With `serial_port` (also
+        protocol 2) the service refuses the hello unless it has the instrument on that port.
 
         `cancel` and `on_socket` let another thread end a connect that is blocked, a `hello` queued for the
         lock included: it sets `cancel`, then closes every socket `on_socket` was given, and the connect
-        raises `DsoError("cancelled")`."""
+        raises `DsoError("cancelled")`. `hello_deadline_s`: the hello must be answered within it (queued or not),
+        or `ScopeTimeout`."""
         check_cancel(cancel)
         try:
             sock = socket.create_connection(("127.0.0.1", ep.port), timeout=5)
@@ -129,9 +145,13 @@ class RemoteTransport:
             header["instrument"] = instrument       # left out for the default: null is no instrument
         if serial_port is not None:
             header["port"] = serial_port
+        if keep_outputs_on:
+            header["keep_outputs_on"] = True
         header.update({f"expect_{what}": value for what, value in (expect or {}).items() if value is not None})
+        header.update(extra or {})
         try:
-            reply, _ = self._request(header, waits=True)
+            reply, _ = self._request(header, waits=True, total_s=hello_deadline_s)
+            self.hello_reply = reply
             self.client_id = reply.get("client_id")
             self.protocol = reply.get("protocol", 1)
             self.model = reply.get("model")
@@ -196,16 +216,27 @@ class RemoteTransport:
         return max(_MIN_SOCKET_TIMEOUT_S, 3 * self._timeout_ms / 1000)
 
     def _request(self, header: dict, payload: bytes = b"", *, waits: bool = False,
-                 allow_closing: bool = False, deadline_s: float | None = None) -> tuple[dict, bytes]:
+                 allow_closing: bool = False, deadline_s: float | None = None,
+                 before_send: Callable[[dict], None] | None = None,
+                 total_s: float | None = None) -> tuple[dict, bytes]:
         """One request and its reply. `waits`: the service may queue us (no socket timeout, `waiting` notice).
+
+        `before_send(header)` runs once the connection is this request's, just before it goes out (the age of
+        a decision is measured up to there).
 
         `deadline_s`, for an operation that sends `started` once any queueing is over (the Fluke ones): the
         wait is unbounded until that frame; from it, the reply must arrive within `deadline_s`, or the
         connection is dropped with `ScopeTimeout` (the service still finishes the transaction).
 
+        `total_s`: the whole request, from now (waiting for the connection, any queueing, sending, and the
+        reply), however it is otherwise waited for. Raises `ScopeTimeout` once it is over: before the request
+        went out, it was not sent; after, the connection is dropped (a late reply would be read as the next
+        one's), and the service may still do it.
+
         The socket carries one request/reply at a time: `_lock` holds the traffic. A queued `acquire` can
         take minutes, so it must not keep the client from being closed - `close()` never waits for it.
         """
+        until = None if total_s is None else time.monotonic() + total_s
         with self._state:
             if self._preempted is not None:
                 raise self._preempted
@@ -213,7 +244,10 @@ class RemoteTransport:
                 raise ServiceGone("lost connection to the scope service: connection closed")
             self._in_flight += 1
         try:
-            with self._lock:
+            if not self._lock.acquire(timeout=-1 if until is None else max(0.0, until - time.monotonic())):
+                raise ScopeTimeout(f"{header['op']} was not sent: the connection to the MetriDeck service was busy "
+                                   f"for all of {total_s:g} s")
+            with _Release(self._lock):
                 if self._reply_owed:
                     self._take_owed_reply()
                 notified = started = False
@@ -223,7 +257,14 @@ class RemoteTransport:
                 # an interrupted `acquire` gives the connection up whenever that comes: no need to hold it back
                 with _HeldInterrupts(hold=not waits) as interrupts:
                     try:
-                        self._sock.settimeout(self._socket_timeout())
+                        if until is not None and time.monotonic() >= until:
+                            raise ScopeTimeout(f"{header['op']} was not sent: its deadline of {total_s:.3g} s "
+                                               "passed first")
+                        # sending, too, keeps to the deadline
+                        self._sock.settimeout(self._socket_timeout() if until is None else
+                                              max(0.001, min(self._socket_timeout(), until - time.monotonic())))
+                        if before_send is not None:
+                            before_send(header)
                         send_msg(self._sock, header, payload)
                         deadline = None if unbounded else time.monotonic() + self._socket_timeout()
                         while True:
@@ -231,15 +272,24 @@ class RemoteTransport:
                             between_frames = True
                             while True:
                                 interrupts.deliver()
-                                if select.select([self._sock], [], [], _POLL_S)[0]:
+                                wait = _POLL_S       # no longer than what is left of either deadline
+                                for t in (deadline, until):
+                                    if t is not None:
+                                        wait = min(wait, max(0.0, t - time.monotonic()))
+                                if select.select([self._sock], [], [], wait)[0]:
                                     break
                                 if deadline is not None and time.monotonic() >= deadline:
                                     raise socket.timeout("timed out")
+                                if until is not None and time.monotonic() >= until:
+                                    raise socket.timeout("over its deadline")
                             between_frames = False
                             if not unbounded:
                                 deadline = time.monotonic() + self._socket_timeout()
                             # once started, the deadline holds for the whole of each frame, however it trickles in
-                            reply, data = recv_msg(self._sock, deadline if started else None)
+                            frame_by = deadline if started else None
+                            if until is not None:
+                                frame_by = until if frame_by is None else min(frame_by, until)
+                            reply, data = recv_msg(self._sock, frame_by)
                             if "ok" in reply:
                                 break
                             if "waiting" in reply:
@@ -254,6 +304,11 @@ class RemoteTransport:
                                 deadline = time.monotonic() + deadline_s
                     except BaseException as e:
                         # the socket is out of step with the service (a late reply would be read as the next one)
+                        if until is not None and isinstance(e, socket.timeout) and time.monotonic() >= until:
+                            why = (f"the MetriDeck service did not answer {header['op']} within {total_s:.3g} s; it "
+                                   "may still do it")
+                            self._drop_socket(why)
+                            raise ScopeTimeout(why) from e
                         if started and isinstance(e, socket.timeout):
                             why = (f"the MetriDeck service did not finish {header['op']} within "
                                    f"{deadline_s:g} s of starting it")
@@ -333,7 +388,8 @@ class RemoteTransport:
         self._request({"op": "timeout", "ms": int(value)})
         self._timeout_ms = int(value)
 
-    def close(self) -> None:
+    def close(self, *, total_s: float | None = None) -> None:
+        """Say bye and drop the connection. `total_s`: the bye is waited for no longer than that."""
         for unsub in list(self._subs):
             unsub()
         with self._state:
@@ -350,7 +406,7 @@ class RemoteTransport:
         elif not preempted:
             try:
                 self._request({"op": "bye", "restore_depth": self.restore_depth_on_close},
-                              allow_closing=True)
+                              allow_closing=True, total_s=total_s)
             except DsoError:
                 pass
         self._drop_socket()
@@ -635,6 +691,12 @@ class RemoteScpiTransport:
         A service that is too old to know how sends nothing."""
         if "scpi_on_release" in self._remote.features:
             self._scpi({"op": "scpi_on_release", "cmd": cmd})
+
+    def override(self) -> dict | None:
+        """MetriDeck only (`kind="gui"`): end the client that holds the instrument, for good."""
+        revoked = self._remote.override()
+        self._remote.release()
+        return revoked
 
     def close(self) -> None:
         self._remote.close()

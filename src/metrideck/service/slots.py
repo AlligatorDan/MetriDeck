@@ -1,4 +1,4 @@
-"""One configured Fluke meter in the service: its own lock, I/O mutex and serial link.
+"""One configured meter, supply, load or LAN scope in the service: its own lock, I/O mutex and link.
 
 Lock order, never taken the other way round: `ScopeService._state` -> `InstrumentSlot.state_lock` ->
 `ScopeService._pub_lock`. `io` guards the link and is never held while taking any of those three, so a
@@ -9,6 +9,9 @@ screen transfer of 20 s blocks neither `status` nor discovery nor events: what i
 the link is closed. A hand-over of the lock waits for it, so no override or drop interrupts an op, and the
 state changes are made one at a time. It is not an I/O mutex: the state is published while it is held.
 Nothing that holds one of the three locks above may wait for it.
+
+A power supply or electronic load has an output engine instead (`metrideck.outputs`): it does all of that
+instrument's I/O on its own thread and makes every decision, so the slot only counts the sessions that use it.
 """
 from __future__ import annotations
 
@@ -41,6 +44,10 @@ def _joined(error: str | None, unrestored: str | None) -> str | None:
     return note if error is None else f"{error}; {note}"
 
 
+def _who(c: ClientInfo) -> str:
+    return f"{c.name} (PID {c.pid})"
+
+
 class InstrumentSlot:
     """`run` is the slot's equivalent of the service's `_usb_op`. A connection passed to it has `client`
     (its `ClientInfo`) and `implicit` (it holds a lock for the length of one op)."""
@@ -67,12 +74,18 @@ class InstrumentSlot:
         self.active_ops = 0                     # admitted and not finished (queued ones included)
         self._in_use = threading.Lock()         # see the module docstring
         self._link: FlukeLink | None = None     # changed with `_in_use` and `io` both held
-        # What to send when a client's lock ends, such as RUN after a capture that stopped a LAN scope
-        self._on_release: dict[ClientInfo, str] = {}            # under `state_lock`
+        self._control = threading.Condition(self.state_lock)    # `_sessions` below
+        # A LAN scope: what to send when a client's lock ends, such as RUN after a capture that stopped it
+        self._on_release: dict[ClientInfo, str] = {}
+        self._gone = False                      # retired and closed: never opened again; `_in_use` held
         self._timer_lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._closer = ClientInfo(id=0, name="MetriDeck service (closing port)", pid=os.getpid(),
                                   kind="client")
+        # A supply or load (`metrideck.outputs`): its engine does all of its I/O and makes every decision; the
+        # link above is not used. `_sessions`: connections using it.
+        self.engine = None
+        self._sessions = 0
 
     # ---- ops --------------------------------------------------------------------------------------
 
@@ -82,6 +95,15 @@ class InstrumentSlot:
 
         `started()` is called once any queueing is over. `powers_off`: `fn` switches the meter off, so the
         link is closed once it has."""
+        return self._admit(conn, lambda: self._open_and_run(conn.client, fn, powers_off), started)
+
+    def _open_and_run(self, c: ClientInfo, fn: Callable[[FlukeLink], T], powers_off: bool = False) -> T:
+        if self._link is None:
+            self._open(c)
+        return self._transaction(fn, powers_off)
+
+    def _admit(self, conn, body: Callable[[], T], started: Callable[[], None] | None) -> T:
+        """Run `body()` with `_in_use` held, once the client has the lock."""
         with self.state_lock:
             if self.stopping:
                 raise DsoError("the MetriDeck service is stopping")
@@ -103,7 +125,7 @@ class InstrumentSlot:
                         if self.broker.holder is not c:
                             conn.implicit = False
                             raise DsoError("lost the instrument lock")
-                    return self._open_and_run(c, fn, powers_off)
+                    return body()
             finally:
                 if conn.implicit:
                     conn.implicit = False
@@ -115,14 +137,10 @@ class InstrumentSlot:
             if stopping:
                 self._changed()                 # the service tracks which ports it is still waiting for
 
-    def _open_and_run(self, c: ClientInfo, fn: Callable[[FlukeLink], T], powers_off: bool = False) -> T:
-        """With `_in_use` held."""
-        if self._link is None:
-            self._open(c)
-        return self._transaction(fn, powers_off)
-
     def _open(self, c: ClientInfo) -> None:
         """With `_in_use` held. The state says "open" before the first transaction, which may take 20 s."""
+        if self._gone:
+            raise DsoError(f"instrument '{self.config.id}' was removed")
         failure: Exception | None = None
         with self.io:
             try:
@@ -175,12 +193,23 @@ class InstrumentSlot:
             raise failure
         return result
 
+    def scpi_write(self, conn, cmd: str, *, started: Callable[[], None] | None = None) -> None:
+        """Send a command (a meter or a LAN scope: a supply or load is switched only by its engine)."""
+        self._admit(conn, lambda: self._open_and_run(conn.client, lambda link: link.write(cmd)), started)
+
+    def scpi_query(self, conn, cmd: str, fn: Callable[[FlukeLink], T], *,
+                   started: Callable[[], None] | None = None) -> T:
+        """Run the query `fn`."""
+        return self._admit(conn, lambda: self._open_and_run(conn.client, fn), started)
+
     # ---- what a job leaves to be done -------------------------------------------------------------
 
     def send_on_release(self, c: ClientInfo, cmd: str | None) -> None:
         """Send `cmd` when the lock that `c` holds ends, however it does: a crash, an override or a release.
         None: there is nothing to do any more."""
         self.broker.check(c)
+        if self.engine is not None:
+            raise DsoError(f"{self.config.id} is a power supply or load: it is changed only through its engine")
         if cmd is not None and self.broker.holder is not c:
             raise DsoError(f"hold {self.config.id} first")
         with self.state_lock:
@@ -196,13 +225,12 @@ class InstrumentSlot:
             for client in due:
                 del self._on_release[client]
         for client, cmd in due.items():
-            who = f"{client.name} (PID {client.pid})"
             try:
                 with self._in_use:
                     self._open_and_run(client, lambda link, cmd=cmd: link.write(cmd))
-                log.info("%s: sent %s for %s", self.config.id, cmd, who)
+                log.info("%s: sent %s for %s", self.config.id, cmd, _who(client))
             except Exception as e:  # noqa: BLE001 - the hand-over it is part of must go on
-                log.warning("%s: could not send %s for %s: %s", self.config.id, cmd, who, e)
+                log.warning("%s: could not send %s for %s: %s", self.config.id, cmd, _who(client), e)
 
     # ---- the link ---------------------------------------------------------------------------------
 
@@ -244,10 +272,38 @@ class InstrumentSlot:
 
     def retire(self, reason: str) -> bool:
         """The meter was removed or re-pointed: only the holder is served from now on, until it lets go.
-        True if there was no holder (see `Broker.retire`): `close_when_free` then waits for no client."""
+        True if there was no holder (see `Broker.retire`): `close_when_free` then waits for no client.
+        A protected slot serves the sessions it has until they end."""
         with self.state_lock:
             self.retiring = True
-        return self.broker.retire(reason)
+            sessions = self._sessions
+        return self.broker.retire(reason) and not sessions
+
+    # ---- a protected supply or load ----------------------------------------------------------------
+    def attach(self) -> None:
+        with self.state_lock:
+            self._sessions += 1
+
+    def detach(self) -> None:
+        with self._control:
+            self._sessions -= 1
+            self._control.notify_all()
+
+    def close_engine(self, *, until_stopped: bool = False) -> bool:
+        """Stop the engine (after what it is doing). Outputs stay as they are; what somebody still answers for
+        stays on record for the next engine at this endpoint. False if it has not stopped after six tries (about
+        a minute); `until_stopped`: keep trying, however long that takes, until the service stops."""
+        if self.engine is None:
+            return True
+        tries = 0
+        while not self.engine.close():
+            tries += 1
+            if tries % 6 == 1:
+                log.warning("%s: its output engine is still finishing a request", self.config.id)
+            if (tries >= 6 and not until_stopped) or (until_stopped and self.stopping):
+                log.error("%s: its output engine has not stopped; no other is started for it", self.config.id)
+                return False
+        return True
 
     def close_when_free(self) -> bool:
         """For a retired slot: wait for its holder to let go, then close the link for good (nobody can become
@@ -256,6 +312,16 @@ class InstrumentSlot:
         Blocks, so never call it with any of the three locks of the module docstring held."""
         if not self.broker.wait_free():
             return False
+        if self.engine is not None:
+            with self._control:
+                while self._sessions and not self.stopping:
+                    self._control.wait(1.0)
+                if self.stopping:
+                    return False
+            if not self.close_engine(until_stopped=True):
+                return False        # never two engines for one instrument (the service is stopping)
+        with self._in_use:
+            self._gone = True
         self.close()
         return True
 
@@ -333,4 +399,10 @@ class InstrumentSlot:
             return {"id": self.config.id, "model": self.config.model, "port": self.config.port or self.config.address,
                     "state": self.state, "error": self.error, "identity": self.identity,
                     "holder": None if holder is None else holder.public(), "since": since,
-                    "waiting": [w.public() for w in waiting], "retiring": self.retiring}
+                    "waiting": [w.public() for w in waiting], "retiring": self.retiring,
+                    **({} if self.engine is None else {"outputs": self._outputs_public()})}
+
+    def _outputs_public(self) -> dict:
+        from ..outputs.wire import to_wire
+
+        return to_wire(self.engine.view())

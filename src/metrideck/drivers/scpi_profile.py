@@ -8,28 +8,34 @@ Supports firmware quirk hooks:
 - Per-channel / per-mode setpoint `limits`, strict `readback_verify` checks (rejecting `None` /
   unparseable readbacks).
 
-`metrideck.outputs` (an output engine) runs the same supply and load profiles, more strictly: there an output counts as
-OFF only once the instrument itself has said so. Nothing uses it yet.
+`ScpiProfileDriver` runs meter profiles. Supply and load profiles are parsed and checked here, and run only by
+`metrideck.outputs` (an output engine in the service), where an output counts as OFF only once the instrument
+itself has said so.
 """
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import re
 import string
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
 from ..errors import DsoError, ProtocolError
 from ..instruments.models import ModelDescription
 from ..transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
-from .protocols import LoadReading, Measurement, PowerReading
+from .protocols import Measurement, SafeStateResult
+
+if TYPE_CHECKING:
+    from ..service.launch import ServiceWatch
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +50,18 @@ _STANDALONE_FLOAT_RE = re.compile(r"(?:^|[\s,=])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:
 _FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 LOAD_INPUT = "input"        # what an electronic load's one switch is called where a supply has a channel name
+_LOAD_MODES = ("CC", "CV", "CR", "CP")
+
+
+def _operation():
+    """A method that is one operation: no other thread's commands come between its own."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def run(self, *args, **kwargs):
+            with self._one_operation():
+                return fn(self, *args, **kwargs)
+        return run
+    return wrap
 
 
 @dataclass(frozen=True)
@@ -197,6 +215,46 @@ def _normalize_safe_state(raw: object) -> dict[str, Any]:
     return out
 
 
+def _check_supply_or_load(profile: ScpiProfile, *, source: str) -> None:
+    """Refuse a supply or load that could not be switched off, or whose limits would silently not apply."""
+    supply = profile.archetype == "power_stimulus"
+    name = "set_output" if supply else "set_input"
+    spec = profile.commands.get(name)
+    if spec is None or not spec.write:
+        raise ValueError(f"{source}: a {profile.archetype} profile must define {name!r} with a 'write' command, "
+                         "or its outputs could not be switched off")
+    if len(set(profile.switches)) != len(profile.switches):
+        raise ValueError(f"{source}: a channel is named twice: {', '.join(profile.switches)}")
+    on_commands = [profile.switch_command(ch, True) for ch in profile.switches]
+    off_commands = [profile.switch_command(ch, False) for ch in profile.switches]
+    if set(on_commands) & set(off_commands):
+        raise ValueError(f"{source}: command {name!r} write must contain {{on_off}} or {{on_10}}")
+    if len(set(off_commands)) != len(profile.switches):
+        raise ValueError(f"{source}: command {name!r} write must contain {{ch}} when there are several channels")
+    told = {ch: spec for ch in profile.switches if (spec := profile.state_spec(ch)) is not None}
+    if len({(spec.bitmask.get(ch), " ".join(spec.query.format(ch=ch).split()).upper())
+            for ch, spec in told.items()}) != len(told):
+        raise ValueError(f"{source}: several channels have the same state query and answer, so one could be taken "
+                         "for another: the query must contain {ch}, or have a bitmask with a bit for each")
+
+    key = "outputs" if supply else "input"
+    for k, v in profile.safe_state.items():
+        if k != key:
+            raise ValueError(f"{source}: safe_state has unknown key {k!r} (expected {key!r})")
+        if v != "off":
+            raise ValueError(f"{source}: safe_state {k!r} must be off, not {v!r}")
+
+    scopes = (*(profile.channels or ("CH1",)), "default") if supply else tuple({*_LOAD_MODES, *profile.modes})
+    bounds = ("v_max", "i_max") if supply else ("max",)
+    for scope, limits in profile.limits.items():
+        if scope not in scopes:
+            raise ValueError(f"{source}: limits are for {scope!r}, which is not one of {', '.join(sorted(scopes))}")
+        for bound in limits:
+            if bound not in bounds:
+                raise ValueError(f"{source}: limits[{scope!r}] has unknown key {bound!r} "
+                                 f"(expected {' or '.join(bounds)})")
+
+
 def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
     """Validate and parse a raw YAML/TOML mapping into a `ScpiProfile`."""
     if not isinstance(data, dict):
@@ -326,6 +384,14 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
         notes=str(data.get("notes") or ""),
         late_command_window_ms=int(data.get("late_command_window_ms", 3000)),
     )
+    if archetype != "scalar_meter":
+        _check_supply_or_load(profile, source=source)
+        from ..outputs.profile import compiled   # the output engine's stricter checks, also at load time
+
+        try:
+            compiled(profile)
+        except ValueError as e:
+            raise ValueError(f"{source}: {e}") from e
     return profile
 
 
@@ -407,23 +473,36 @@ def _parse_bitmask_state(reply: str, bit: int, *, base: int = 16) -> bool:
     return bool((val >> int(bit)) & 1)
 
 
-def _validate_finite_setpoint(name: str, value: float, *, maximum: float | None = None, unit: str = "") -> float:
-    fval = float(value)
-    if not math.isfinite(fval):
-        raise ValueError(f"{name} must be finite, not {value!r}")
-    if fval < 0.0:
-        raise ValueError(f"{name} must be >= 0{(' ' + unit) if unit else ''}, got {fval:g}")
-    if maximum is not None and fval > maximum:
-        raise ValueError(f"{name} {fval:g}{(' ' + unit) if unit else ''} exceeds profile limit {maximum:g}{(' ' + unit) if unit else ''}")
-    return fval
+def checked_safe_state_results(results: Iterable[SafeStateResult] | None,
+                               channels: Iterable[str]) -> list[SafeStateResult]:
+    """One result for each of `channels`. An output that nothing (or nothing sensible) was reported about may
+    still be on: it is `failed`. A driver that returns None, as older ones do, has reported nothing. Of several
+    results for one output the worst counts."""
+    known = ("confirmed", "unconfirmed")        # from good to bad; anything else is worse
+    by_channel: dict[str, SafeStateResult] = {}
+    for r in results or ():
+        worst = by_channel.get(r.channel)
+        if worst is None or (worst.outcome in known and (
+                r.outcome not in known or known.index(r.outcome) > known.index(worst.outcome))):
+            by_channel[r.channel] = r
+    channels = list(dict.fromkeys([*channels, *by_channel])) or ["output"]
+    checked = []
+    for ch in channels:
+        r = by_channel.get(ch)
+        if r is None:
+            r = SafeStateResult(ch, "failed", "OFF was asked for, but the driver did not say what became of it")
+        elif r.outcome not in ("confirmed", "unconfirmed", "failed"):
+            r = SafeStateResult(ch, "failed", f"the driver reported {r.outcome!r}")
+        checked.append(r)
+    return checked
 
 
 class ScpiProfileDriver:
-    """Runtime driver executing a declarative `ScpiProfile` over any `Transport`.
+    """Runtime driver executing a declarative `ScpiProfile` over any `Transport`: a `ScalarMeter`.
 
-    Implements `ScalarMeter`, `PowerStimulus`, or `ElectronicLoad` depending on the profile's
-    archetype while enforcing `pacing_ms`, per-command `settle_ms`, quirk transforms, setpoint
-    limits, `idn_match` verification, and `safe_state()` / setpoint-restoring `preserved()`.
+    Enforces `pacing_ms`, per-command `settle_ms`, quirk transforms and `idn_match` verification. A power supply
+    or electronic load profile is never run by this class: `open()` and `make_fake_profile_driver()` hand it to
+    `metrideck.outputs` (`SupplyDriver`, `LoadDriver`), which switches it only through its output engine.
     """
 
     def __init__(
@@ -435,6 +514,9 @@ class ScpiProfileDriver:
         sleep: Callable[[float], None] | None = None,
         verify_idn: bool = False,
     ) -> None:
+        if profile.archetype in ("power_stimulus", "electronic_load"):
+            raise DsoError(f"{profile.display_name} is a power supply or load: open it with metrideck.open_instrument "
+                           "(it is switched only through its output engine)")
         self.profile = profile
         self.transport = transport
         self._clock = clock or time.monotonic
@@ -444,7 +526,10 @@ class ScpiProfileDriver:
         self._model_desc = profile.to_model_description()
         self.channels: tuple[str, ...] = profile.channels
         self.reading_fields: tuple[str, ...] = self._model_desc.readings
-        self._active_load_mode: str = "CC"
+        self._reopen: Callable[[], Transport] | None = None     # opens the same link again
+        self._watch: ServiceWatch | None = None                 # of a direct connection: for a service that has it
+        self._op_lock = threading.RLock()           # one operation at a time
+        self._in_operation = False
         if verify_idn:
             self._verify_identity()
 
@@ -467,72 +552,126 @@ class ScpiProfileDriver:
         options: dict[str, Any] | None = None,
         instrument_id: str | None = None,
     ) -> "ScpiProfileDriver":
+        if profile.archetype in ("power_stimulus", "electronic_load"):
+            from ..outputs.driver import open_output_driver       # a supply or load: only through its engine
+
+            return open_output_driver(profile, endpoint, fake=fake, timeout_ms=timeout_ms, options=options,
+                                      instrument_id=instrument_id)
+        opts = dict(options or {})
         if fake:
             return make_fake_profile_driver(profile)
-        opts = dict(options or {})
-        skip_idn = bool(opts.get("skip_idn_check", False))
 
-        # Route through a running ScopeService slot when configured & available (H6).
-        # Fall back to direct I/O ONLY if service discovery fails or the service has no slot for this
-        # instrument; never swallow post-connect slot/IDN failures or leak the remote connection.
+        def open_link() -> Transport:
+            return cls._open_link(profile, endpoint, timeout_ms=timeout_ms, opts=opts, instrument_id=instrument_id)
+
+        tr = open_link()
+        try:
+            drv = cls(profile, tr, verify_idn=not bool(opts.get("skip_idn_check", False)))
+        except BaseException:
+            tr.close()
+            raise
+        drv._reopen = open_link
         if instrument_id and not opts.get("direct", False):
-            service_ep = None
-            try:
-                from ..service import launch
+            from ..service.launch import ServiceWatch
 
-                ep = launch.find_service()
-                if ep is not None:
-                    st = launch.fetch_status(ep, protocol=2)
-                    slots = (st or {}).get("instruments") or {}
-                    if instrument_id in slots and not (slots[instrument_id] or {}).get("retiring"):
-                        service_ep = ep
-            except Exception as exc:  # noqa: BLE001 - service discovery unavailable -> direct fallback
-                log.debug("service discovery unavailable for %s: %s", instrument_id, exc)
+            drv._watch = ServiceWatch(instrument_id, model=profile.id, endpoint=cls._registered_endpoint(profile, endpoint))
+        return drv
 
-            if service_ep is not None:
-                from ..service.client import RemoteScpiTransport
+    @staticmethod
+    def _service_link(instrument_id: str | None, *, model: str | None, endpoint: str | None, timeout_ms: int,
+                      opts: dict[str, Any]) -> Any:
+        """A connection through the running service, or None if none runs or it does not have the instrument."""
+        if not instrument_id or opts.get("direct", False):
+            return None
+        from ..service import launch
+        from ..service.client import RemoteScpiTransport
 
-                tr: Transport = RemoteScpiTransport.connect(
-                    service_ep,
-                    instrument_id,
-                    share=True,
-                    timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
-                )
-                try:
-                    return cls(profile, tr, verify_idn=not skip_idn)
-                except BaseException:
-                    tr.close()
-                    raise
+        found = launch.service_entry(instrument_id, model=model, endpoint=endpoint)
+        if found is None:
+            return None
+        return RemoteScpiTransport.connect(
+            found[0],
+            instrument_id,
+            share=True,
+            timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
+            expect={"model": model, "endpoint": endpoint},      # it may change between the question and the hello
+        )
 
+    @staticmethod
+    def _registered_endpoint(profile: ScpiProfile, endpoint: str | None) -> str | None:
+        from ..instruments.registry import normal_endpoint      # which imports the models, and they the drivers
+
+        return normal_endpoint(endpoint, connection=profile.connection, default_port=profile.default_port)
+
+    @staticmethod
+    def _open_link(profile: ScpiProfile, endpoint: str | None, *, timeout_ms: int, opts: dict[str, Any],
+                   instrument_id: str | None) -> Transport:
+        remote = ScpiProfileDriver._service_link(
+            instrument_id, model=profile.id, endpoint=ScpiProfileDriver._registered_endpoint(profile, endpoint),
+            timeout_ms=timeout_ms, opts=opts)
+        if remote is not None:
+            return remote
         if not endpoint:
             raise ValueError(f"{profile.display_name} requires a connection port or address")
         if profile.connection == "tcp":
-            tr = TcpSocketTransport.open(
+            return TcpSocketTransport.open(
                 endpoint,
                 timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
                 default_port=profile.default_port or 5025,
             )
-        elif profile.connection == "serial":
-            tr = SerialScpiTransport.open(
+        if profile.connection == "serial":
+            return SerialScpiTransport.open(
                 endpoint,
                 baudrate=int(opts.get("baudrate", profile.baudrate)),
                 timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
                 eol=profile.eol.encode("ascii"),
                 dtr=opts.get("dtr", profile.dtr),
             )
-        else:
-            backend = opts.get("backend", "auto")
-            tr = VisaTransport.open(
-                endpoint,
-                timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
-                backend=backend,
-                eol=profile.eol,
-            )
-        try:
-            return cls(profile, tr, verify_idn=not skip_idn)
-        except BaseException:
-            tr.close()
-            raise
+        return VisaTransport.open(
+            endpoint,
+            timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
+            backend=opts.get("backend", "auto"),
+            eol=profile.eol,
+        )
+
+    @property
+    def link_lost(self) -> bool:
+        """The connection can no longer be used: `reconnect()` opens it again."""
+        return bool(getattr(self.transport, "lost", False))
+
+    def reconnect(self) -> None:
+        """Open the same connection again."""
+        if self._reopen is None:
+            raise DsoError(f"{self.profile.display_name}: this connection cannot be opened again")
+        with self._op_lock:
+            with contextlib.suppress(Exception):
+                self.transport.close()
+            self._last_io_at = None
+            self.transport = self._reopen()
+
+    @contextlib.contextmanager
+    def _one_operation(self) -> Iterator[None]:
+        """No other thread's commands come between this operation's own. A service started since that has this
+        instrument too is gone through from now on: two programs must not be on it without either knowing."""
+        with self._op_lock:
+            if self._in_operation:
+                yield
+                return
+            self._in_operation = True
+            try:
+                self._go_through_service()
+                yield
+            finally:
+                self._in_operation = False
+
+    def _go_through_service(self) -> None:
+        if self._watch is None or self._reopen is None or not self._watch.appeared():
+            return
+        with contextlib.suppress(Exception):
+            self.transport.close()                  # first: the service may want the same port
+            self.transport.lost = True              # if that is all that comes of it: `reconnect()` opens it again
+        self.transport = self._reopen()
+        log.info("%s goes through %s from now on", self.profile.display_name, self.transport.resource_name)
 
     def _pace(self) -> None:
         if self.profile.pacing_ms <= 0 or self._last_io_at is None:
@@ -573,6 +712,7 @@ class ScpiProfileDriver:
         return self.identity
 
     # ---- ScalarMeter -----------------------------------------------------------------------------
+    @_operation()
     def set_function(self, function: str) -> None:
         cmd = self.profile.functions.get(function)
         if cmd is None:
@@ -583,6 +723,7 @@ class ScpiProfileDriver:
         wire = spec.write.format(cmd=cmd) if (spec is not None and spec.write) else cmd
         self._write(wire, settle_ms=settle)
 
+    @_operation()
     def read_measurement(self, field_name: str = "primary") -> Measurement:
         cmd_key = f"read_{field_name}" if f"read_{field_name}" in self.profile.commands else field_name
         spec = self._spec(cmd_key)
@@ -593,361 +734,14 @@ class ScpiProfileDriver:
         reply = self._query(spec.query, settle_ms=spec.settle_ms)
         return parse_scpi_measurement(reply, spec, identity=self.identity or None)
 
+    @_operation()
     def read_measurements(self, fields: tuple[str, ...] | list[str] | None = None) -> dict[str, Measurement]:
         wanted = tuple(fields) if fields is not None else self.reading_fields
-        if self.profile.archetype == "power_stimulus":
-            # Query each requested channel at most once.
-            out: dict[str, Measurement] = {}
-            wanted_chs: list[str] = []
-            for name in wanted:
-                ch = name.split(".", 1)[0] if "." in name else (self.channels[0] if self.channels else "CH1")
-                if ch not in wanted_chs:
-                    wanted_chs.append(ch)
-            for ch in wanted_chs:
-                r = self.read_output(ch)
-                if f"{ch}.voltage" in wanted or fields is None:
-                    out[f"{ch}.voltage"] = Measurement(r.voltage_v, unit="V", mode="DC V")
-                if f"{ch}.current" in wanted or fields is None:
-                    out[f"{ch}.current"] = Measurement(r.current_a, unit="A", mode="DC A")
-            return out
-        if self.profile.archetype == "electronic_load":
-            lr = self.read_input()
-            all_vals = {
-                "voltage": Measurement(lr.voltage_v, unit="V", mode=lr.mode),
-                "current": Measurement(lr.current_a, unit="A", mode=lr.mode),
-                "power": Measurement(lr.power_w, unit="W", mode=lr.mode),
-            }
-            return {k: all_vals[k] for k in wanted if k in all_vals}
-        out = {}
-        for name in wanted:
-            out[name] = self.read_measurement(name)
-        return out
-
-    # ---- PowerStimulus ---------------------------------------------------------------------------
-    def _check_channel(self, channel: str) -> str:
-        ch = str(channel).strip()
-        if self.channels and ch not in self.channels:
-            raise ValueError(f"unknown channel {ch!r} for {self.profile.display_name} (valid: {', '.join(self.channels)})")
-        return ch
-
-    def _channel_limit(self, ch: str, key: str) -> float | None:
-        ch_lim = self.profile.limits.get(ch) or self.profile.limits.get("default") or {}
-        return ch_lim.get(key)
-
-    def set_voltage(self, channel: str, volts: float) -> None:
-        ch = self._check_channel(channel)
-        v = _validate_finite_setpoint(f"{ch} voltage", volts, maximum=self._channel_limit(ch, "v_max"), unit="V")
-        spec = self._spec("set_voltage")
-        assert spec.write is not None
-        self._write(spec.write.format(ch=ch, value=v), settle_ms=spec.settle_ms)
-        if spec.readback_verify and spec.query:
-            rb = parse_scpi_measurement(self._query(spec.query.format(ch=ch)), spec, identity=self.identity or None)
-            if rb.value is None or abs(rb.value - v) > spec.verify_tol:
-                raise DsoError(
-                    f"{self.profile.display_name} {ch} voltage readback mismatch: asked {v} V, got {rb.value!r} V"
-                )
-
-    def set_current(self, channel: str, amps: float) -> None:
-        ch = self._check_channel(channel)
-        a = _validate_finite_setpoint(f"{ch} current", amps, maximum=self._channel_limit(ch, "i_max"), unit="A")
-        spec = self._spec("set_current")
-        assert spec.write is not None
-        self._write(spec.write.format(ch=ch, value=a), settle_ms=spec.settle_ms)
-        if spec.readback_verify and spec.query:
-            rb = parse_scpi_measurement(self._query(spec.query.format(ch=ch)), spec, identity=self.identity or None)
-            if rb.value is None or abs(rb.value - a) > spec.verify_tol:
-                raise DsoError(
-                    f"{self.profile.display_name} {ch} current readback mismatch: asked {a} A, got {rb.value!r} A"
-                )
-
-    def set_output(self, channel: str, on: bool) -> None:
-        ch = self._check_channel(channel)
-        spec = self._spec("set_output")
-        assert spec.write is not None
-        on_off = "ON" if on else "OFF"
-        on_10 = "1" if on else "0"
-        self._write(spec.write.format(ch=ch, on_off=on_off, on_10=on_10), settle_ms=spec.settle_ms)
-
-    def _query_output_state(self, ch: str) -> bool | None:
-        so = self.profile.commands.get("read_output_state") or self.profile.commands.get("set_output")
-        if so is None or not so.query:
-            return None
-        raw_state = self._query(so.query.format(ch=ch)).strip()
-        if so.bitmask:
-            bit = so.bitmask.get(ch)
-            if bit is None:
-                return None
-            return _parse_bitmask_state(raw_state, bit)
-        upper = raw_state.upper()
-        if upper in ("1", "ON", "TRUE"):
-            return True
-        if upper in ("0", "OFF", "FALSE"):
-            return False
-        return None
-
-    def read_output(self, channel: str) -> PowerReading:
-        ch = self._check_channel(channel)
-        v_spec = self._spec("read_voltage")
-        i_spec = self._spec("read_current")
-        assert v_spec.query and i_spec.query
-        v_meas = parse_scpi_measurement(self._query(v_spec.query.format(ch=ch), settle_ms=v_spec.settle_ms), v_spec)
-        i_meas = parse_scpi_measurement(self._query(i_spec.query.format(ch=ch), settle_ms=i_spec.settle_ms), i_spec)
-        power = (
-            v_meas.value * i_meas.value
-            if (v_meas.value is not None and i_meas.value is not None)
-            else None
-        )
-        v_set: float | None = None
-        i_set: float | None = None
-        sv = self.profile.commands.get("set_voltage")
-        if sv and sv.query:
-            v_set = parse_scpi_measurement(self._query(sv.query.format(ch=ch)), sv).value
-        si = self.profile.commands.get("set_current")
-        if si and si.query:
-            i_set = parse_scpi_measurement(self._query(si.query.format(ch=ch)), si).value
-        out_on = self._query_output_state(ch)
-        return PowerReading(
-            channel=ch,
-            voltage_v=v_meas.value,
-            current_a=i_meas.value,
-            power_w=power,
-            output_on=out_on,
-            voltage_set_v=v_set,
-            current_set_a=i_set,
-        )
-
-    # ---- ElectronicLoad --------------------------------------------------------------------------
-    def _canonical_load_mode(self, raw: str) -> str:
-        token = str(raw or "").strip().upper()
-        if not token:
-            return ""
-        if token in ("CC", "CV", "CR", "CP"):
-            return token
-        for canon, scpi_word in self.profile.modes.items():
-            if token == scpi_word.upper() or scpi_word.upper().startswith(token):
-                return canon.upper()
-        # Standard SCPI short/long mode names
-        prefix_map = {"CURR": "CC", "VOLT": "CV", "RES": "CR", "POW": "CP"}
-        for pref, canon in prefix_map.items():
-            if token.startswith(pref):
-                return canon
-        return token
-
-    def _level_spec_for_mode(self, mode: str) -> CommandSpec:
-        key = f"set_level_{mode.lower()}"
-        if key in self.profile.commands:
-            return self.profile.commands[key]
-        return self._spec("set_level")
-
-    def set_mode(self, mode: str) -> None:
-        canon = self._canonical_load_mode(mode)
-        if self.profile.modes and canon not in self.profile.modes:
-            allowed = ", ".join(sorted(self.profile.modes))
-            raise ValueError(f"unknown load mode {mode!r} for {self.profile.display_name} (choose from: {allowed})")
-        scpi_word = self.profile.modes.get(canon, canon)
-        spec = self._spec("set_mode")
-        assert spec.write is not None
-        self._write(spec.write.format(mode=scpi_word), settle_ms=spec.settle_ms)
-        if spec.readback_verify and spec.query:
-            rb_raw = self._query(spec.query).strip()
-            rb_canon = self._canonical_load_mode(rb_raw)
-            if rb_canon != canon:
-                raise DsoError(
-                    f"{self.profile.display_name} mode readback mismatch: asked {canon} ({scpi_word}), got {rb_raw!r}"
-                )
-        self._active_load_mode = canon
-
-    def set_level(self, value: float, *, mode: str | None = None) -> None:
-        active = self._canonical_load_mode(mode) if mode is not None else self._active_load_mode
-        lim = (self.profile.limits.get(active) or {}).get("max")
-        spec = self._level_spec_for_mode(active)
-        val = _validate_finite_setpoint(f"{active} level", value, maximum=lim, unit=spec.unit)
-        assert spec.write is not None
-        self._write(spec.write.format(value=val), settle_ms=spec.settle_ms)
-        if spec.readback_verify and spec.query:
-            rb = parse_scpi_measurement(self._query(spec.query), spec, identity=self.identity or None)
-            if rb.value is None or abs(rb.value - val) > spec.verify_tol:
-                raise DsoError(
-                    f"{self.profile.display_name} {active} level readback mismatch: asked {val}, got {rb.value!r}"
-                )
-
-    def set_input(self, on: bool) -> None:
-        spec = self._spec("set_input")
-        assert spec.write is not None
-        on_off = "ON" if on else "OFF"
-        on_10 = "1" if on else "0"
-        self._write(spec.write.format(on_off=on_off, on_10=on_10), settle_ms=spec.settle_ms)
-
-    def read_input(self) -> LoadReading:
-        v_spec = self._spec("read_voltage")
-        i_spec = self._spec("read_current")
-        assert v_spec.query and i_spec.query
-        v_m = parse_scpi_measurement(self._query(v_spec.query, settle_ms=v_spec.settle_ms), v_spec)
-        i_m = parse_scpi_measurement(self._query(i_spec.query, settle_ms=i_spec.settle_ms), i_spec)
-        p_val: float | None = None
-        if "read_power" in self.profile.commands and self.profile.commands["read_power"].query:
-            p_spec = self.profile.commands["read_power"]
-            p_val = parse_scpi_measurement(self._query(p_spec.query or ""), p_spec).value
-        elif v_m.value is not None and i_m.value is not None:
-            p_val = v_m.value * i_m.value
-        in_on: bool | None = None
-        si = self.profile.commands.get("set_input")
-        if si and si.query:
-            raw_s = self._query(si.query).strip().upper()
-            if raw_s in ("1", "ON"):
-                in_on = True
-            elif raw_s in ("0", "OFF"):
-                in_on = False
-        mode = self._active_load_mode
-        sm = self.profile.commands.get("set_mode")
-        if sm and sm.query:
-            mode = self._canonical_load_mode(self._query(sm.query).strip()) or mode
-            self._active_load_mode = mode
-        return LoadReading(voltage_v=v_m.value, current_a=i_m.value, power_w=p_val, input_on=in_on, mode=mode)
-
-    # ---- Safe-state & rollback -------------------------------------------------------------------
-    def safe_state(self) -> None:
-        """Put ALL controllable outputs/inputs into their declared fail-safe state.
-
-        Always attempts every channel even if an earlier channel raises, then raises a combined
-        `DsoError` if any channel failed (C2).
-        """
-        errors: list[str] = []
-        if self.profile.archetype == "power_stimulus":
-            want_on = str(self.profile.safe_state.get("outputs", "off")).strip().lower() == "on"
-            for ch in (self.channels or ("CH1",)):
-                try:
-                    self.set_output(ch, want_on)
-                except Exception as exc:  # noqa: BLE001 - continue turning remaining channels off!
-                    errors.append(f"{ch}: {exc}")
-        elif self.profile.archetype == "electronic_load":
-            want_on = str(self.profile.safe_state.get("input", "off")).strip().lower() == "on"
-            try:
-                self.set_input(want_on)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"input: {exc}")
-        if errors:
-            raise DsoError(f"{self.profile.display_name} safe_state failed on: {'; '.join(errors)}")
-
-    def _snapshot_preserved_state(self) -> dict[str, Any]:
-        saved: dict[str, Any] = {}
-        if self.profile.archetype == "power_stimulus":
-            ch_saved: dict[str, dict[str, Any]] = {}
-            for ch in (self.channels or ("CH1",)):
-                r = self.read_output(ch)
-                ch_saved[ch] = {
-                    "v_set": r.voltage_set_v,
-                    "i_set": r.current_set_a,
-                    "on": r.output_on,
-                }
-            saved["channels"] = ch_saved
-        elif self.profile.archetype == "electronic_load":
-            lr = self.read_input()
-            level_val: float | None = None
-            lspec = self._level_spec_for_mode(lr.mode or self._active_load_mode)
-            if lspec.query:
-                level_val = parse_scpi_measurement(self._query(lspec.query), lspec).value
-            saved["load"] = {"mode": lr.mode or self._active_load_mode, "level": level_val, "on": lr.input_on}
-        return saved
-
-    def _restore_preserved_state(self, saved: dict[str, Any], *, keep_outputs_off: bool) -> list[str]:
-        errors: list[str] = []
-        # Step 1: always force outputs/inputs OFF first before changing setpoints.
-        try:
-            self.safe_state()
-        except Exception as exc:  # noqa: BLE001
-            errors.append(str(exc))
-
-        # Step 2: restore saved setpoints (and original output state if normal exit).
-        if "channels" in saved:
-            for ch, st in reversed(list(saved["channels"].items())):
-                if st.get("v_set") is not None:
-                    try:
-                        self.set_voltage(ch, float(st["v_set"]))
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"restore {ch} V: {exc}")
-                if st.get("i_set") is not None:
-                    try:
-                        self.set_current(ch, float(st["i_set"]))
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"restore {ch} I: {exc}")
-                if not keep_outputs_off and st.get("on") is True:
-                    try:
-                        self.set_output(ch, True)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"restore {ch} output: {exc}")
-        elif "load" in saved:
-            st = saved["load"]
-            if st.get("mode"):
-                try:
-                    self.set_mode(str(st["mode"]))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"restore mode: {exc}")
-            if st.get("level") is not None:
-                try:
-                    self.set_level(float(st["level"]), mode=st.get("mode"))
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"restore level: {exc}")
-            if not keep_outputs_off and st.get("on") is True:
-                try:
-                    self.set_input(True)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"restore input: {exc}")
-        return errors
-
-    @contextlib.contextmanager
-    def preserved(self):
-        """Snapshot setpoints & output state on entry; restore setpoints and safe state on exit.
-
-        To avoid glitching the DUT with stale setpoints, teardown always forces outputs OFF via
-        `safe_state()`, restores saved setpoints, and (on normal exit only) re-enables outputs that
-        were ON at entry. Note that an output that was ON before entering `preserved()` will briefly
-        power-cycle OFF during restoration. Never masks an exception raised by the body: if teardown
-        also fails, the original body exception is re-raised with teardown errors logged / attached.
-        """
-        saved = self._snapshot_preserved_state()
-        body_exc: BaseException | None = None
-        try:
-            yield self
-        except BaseException as exc:
-            body_exc = exc
-            raise
-        finally:
-            teardown_errors = self._restore_preserved_state(saved, keep_outputs_off=body_exc is not None)
-            if teardown_errors:
-                summary = "; ".join(teardown_errors)
-                if body_exc is not None:
-                    log.error("%s preserved() teardown also failed after %r: %s", self.profile.display_name, body_exc, summary)
-                    if hasattr(body_exc, "add_note"):
-                        body_exc.add_note(f"{self.profile.display_name} teardown errors: {summary}")
-                else:
-                    raise DsoError(f"{self.profile.display_name} preserved() restore failed: {summary}")
+        return {name: self.read_measurement(name) for name in wanted}
 
     def snapshot(self) -> dict[str, str]:
         """Settings snapshot for logging & library metadata."""
-        out: dict[str, str] = {"Model": self.profile.display_name}
-        if self.profile.archetype == "power_stimulus":
-            for ch in (self.channels or ("CH1",)):
-                try:
-                    r = self.read_output(ch)
-                    if r.voltage_set_v is not None:
-                        out[f"{ch} V set"] = f"{r.voltage_set_v:g} V"
-                    if r.current_set_a is not None:
-                        out[f"{ch} I limit"] = f"{r.current_set_a:g} A"
-                    if r.output_on is not None:
-                        out[f"{ch} output"] = "on" if r.output_on else "off"
-                except Exception:  # noqa: BLE001
-                    pass
-        elif self.profile.archetype == "electronic_load":
-            try:
-                lr = self.read_input()
-                if lr.mode:
-                    out["Mode"] = lr.mode
-                if lr.input_on is not None:
-                    out["Input"] = "on" if lr.input_on else "off"
-            except Exception:  # noqa: BLE001
-                pass
-        return out
+        return {"Model": self.profile.display_name}
 
     def close(self) -> None:
         self.transport.close()
@@ -955,7 +749,7 @@ class ScpiProfileDriver:
     def __enter__(self) -> "ScpiProfileDriver":
         return self
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, exc_type, _exc, _tb) -> None:
         self.close()
 
 
@@ -994,18 +788,16 @@ def make_fake_profile_driver(
     profile: ScpiProfile,
     *,
     virtual_clock: bool = True,
-) -> ScpiProfileDriver:
-    """Create a deterministic `--fake` `ScpiProfileDriver` matching `profile`'s SCPI dialect & quirks."""
+) -> Any:
+    """Create a deterministic `--fake` `ScpiProfileDriver` matching `profile`'s SCPI dialect & quirks. A supply or
+    load gets a `SupplyDriver` or `LoadDriver` on a simulator instead."""
+    if profile.archetype in ("power_stimulus", "electronic_load"):
+        from ..outputs.driver import open_output_driver
+
+        return open_output_driver(profile, fake=True)
     fake_idn = _fake_idn_for_profile(profile)
     state: dict[str, Any] = {
         "mode": "VDC",
-        "load_mode": "CC",
-        "load_levels": {"CC": 0.5, "CV": 12.0, "CR": 100.0, "CP": 6.0},
-        "load_on": False,
-        "channels": {
-            ch: {"v_set": 5.0, "i_set": 1.0, "on": False}
-            for ch in (profile.channels or ("CH1",))
-        },
         "dmm_values": {
             "primary": 3.301,
             "vdc": 3.301,
@@ -1025,116 +817,6 @@ def make_fake_profile_driver(
         upper = cmd.strip().upper()
         if upper == "*IDN?":
             return fake_idn
-
-        # Power stimulus commands
-        if profile.archetype == "power_stimulus":
-            ros = profile.commands.get("read_output_state")
-            if ros and ros.query and ros.bitmask and upper == ros.query.strip().upper():
-                reg = 0
-                for ch, bit in ros.bitmask.items():
-                    if state["channels"].get(ch, {}).get("on"):
-                        reg |= 1 << int(bit)
-                return f"0x{reg:04x}"
-
-            for ch, ch_state in state["channels"].items():
-                sv = profile.commands.get("set_voltage")
-                si = profile.commands.get("set_current")
-                so = profile.commands.get("set_output")
-                rv = profile.commands.get("read_voltage")
-                ri = profile.commands.get("read_current")
-                if sv and sv.query and upper == sv.query.format(ch=ch).upper():
-                    return f"{ch_state['v_set']:.4f}"
-                if si and si.query and upper == si.query.format(ch=ch).upper():
-                    return f"{ch_state['i_set']:.4f}"
-                if rv and rv.query and upper == rv.query.format(ch=ch).upper():
-                    v_out = ch_state["v_set"] if ch_state["on"] else 0.0
-                    return _raw_for_cmd(rv, v_out)
-                if ri and ri.query and upper == ri.query.format(ch=ch).upper():
-                    i_out = min(ch_state["i_set"], ch_state["v_set"] / 10.0) if ch_state["on"] else 0.0
-                    return _raw_for_cmd(ri, i_out)
-                if (ros and ros.query and not ros.bitmask and upper == ros.query.format(ch=ch).upper()) or (
-                    so and so.query and upper == so.query.format(ch=ch).upper()
-                ):
-                    return "ON" if ch_state["on"] else "OFF"
-                # Writes: match voltage / current / output
-                if sv and sv.write:
-                    prefix = sv.write.split("{value")[0].format(ch=ch).upper()
-                    if upper.startswith(prefix):
-                        m = _FLOAT_RE.search(cmd[len(prefix):])
-                        if m:
-                            ch_state["v_set"] = float(m.group(0))
-                        return None
-                if si and si.write:
-                    prefix = si.write.split("{value")[0].format(ch=ch).upper()
-                    if upper.startswith(prefix):
-                        m = _FLOAT_RE.search(cmd[len(prefix):])
-                        if m:
-                            ch_state["i_set"] = float(m.group(0))
-                        return None
-                if so and so.write:
-                    for val, flag in (("ON", True), ("OFF", False), ("1", True), ("0", False)):
-                        if upper == so.write.format(ch=ch, on_off=val, on_10=val).upper():
-                            ch_state["on"] = flag
-                            return None
-
-        # Electronic load commands
-        if profile.archetype == "electronic_load":
-            rv = profile.commands.get("read_voltage")
-            ri = profile.commands.get("read_current")
-            rp = profile.commands.get("read_power")
-            sm = profile.commands.get("set_mode")
-            si = profile.commands.get("set_input")
-            cur_mode = state["load_mode"]
-            cur_level = state["load_levels"].get(cur_mode, 0.5)
-            v_sim = cur_level if (cur_mode == "CV" and state["load_on"]) else (12.0 if state["load_on"] else 12.05)
-            i_sim = (
-                cur_level if cur_mode == "CC"
-                else (v_sim / max(cur_level, 0.1) if cur_mode == "CR" else (cur_level / max(v_sim, 0.1) if cur_mode == "CP" else 0.5))
-            ) if state["load_on"] else 0.0
-
-            if rv and rv.query and upper == rv.query.upper():
-                return _raw_for_cmd(rv, v_sim)
-            if ri and ri.query and upper == ri.query.upper():
-                return _raw_for_cmd(ri, i_sim)
-            if rp and rp.query and upper == rp.query.upper():
-                return _raw_for_cmd(rp, v_sim * i_sim)
-            if sm and sm.query and upper == sm.query.upper():
-                return profile.modes.get(cur_mode, cur_mode)
-            if si and si.query and upper == si.query.upper():
-                return "1" if state["load_on"] else "0"
-
-            # Per-mode and generic level queries/writes
-            for m_key in ("CC", "CV", "CR", "CP"):
-                lspec = profile.commands.get(f"set_level_{m_key.lower()}") or (
-                    profile.commands.get("set_level") if m_key == cur_mode else None
-                )
-                if lspec is None:
-                    continue
-                if lspec.query and upper == lspec.query.upper():
-                    return f"{state['load_levels'][m_key]:.4f}"
-                if lspec.write:
-                    prefix = lspec.write.split("{value")[0].upper()
-                    if upper.startswith(prefix):
-                        m = _FLOAT_RE.search(cmd[len(prefix):])
-                        if m:
-                            state["load_levels"][m_key] = float(m.group(0))
-                        return None
-
-            if sm and sm.write:
-                prefix = sm.write.split("{mode")[0].upper()
-                if upper.startswith(prefix):
-                    raw_mode = cmd[len(prefix):].strip().upper()
-                    for canon, word in profile.modes.items():
-                        if raw_mode == word.upper() or raw_mode == canon.upper():
-                            state["load_mode"] = canon.upper()
-                            return None
-                    state["load_mode"] = raw_mode
-                    return None
-            if si and si.write:
-                for val, flag in (("ON", True), ("OFF", False), ("1", True), ("0", False)):
-                    if upper == si.write.format(on_off=val, on_10=val).upper():
-                        state["load_on"] = flag
-                        return None
 
         # Scalar meter commands
         for fn_name, fn_cmd in profile.functions.items():

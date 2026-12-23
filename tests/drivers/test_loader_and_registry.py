@@ -178,16 +178,16 @@ def test_service_scpi_ops_gating_and_remote_scpi_transport(tmp_path, monkeypatch
             return reply, data
 
     monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
-    scpi_cfg = InstrumentConfig("spd1", "siglent-spd3303x", port=None, address="tcp://127.0.0.1:5025")
+    scpi_cfg = InstrumentConfig("dmm1", "siglent-sdm3045x", port=None, address="tcp://127.0.0.1:5025")
     fluke_cfg = InstrumentConfig("fluke123", "fluke123", port="COM6")
     fake_scpi = FakeScpiTransport(
         lambda cmd: b"\xAA\xBB\xCC" if cmd == "BIN?" else (
-            "Siglent Technologies,SPD3303X-E,SN1,1.0" if cmd == "*IDN?" else None
+            "Siglent Technologies,SDM3045X,SN1,1.0" if cmd == "*IDN?" else None
         ),
     )
 
     def open_link(config: InstrumentConfig):
-        if config.id == "spd1":
+        if config.id == "dmm1":
             return fake_scpi
         raise RuntimeError("unexpected open")
 
@@ -201,13 +201,13 @@ def test_service_scpi_ops_gating_and_remote_scpi_transport(tmp_path, monkeypatch
     endpoint = svc.start()
     try:
         # 1. RemoteScpiTransport round-trips through the service slot broker (H6)
-        rtr = RemoteScpiTransport.connect(endpoint, "spd1", share=True, timeout_ms=2000)
+        rtr = RemoteScpiTransport.connect(endpoint, "dmm1", share=True, timeout_ms=2000)
         try:
             with rtr.hold():
-                assert rtr.query("*IDN?") == "Siglent Technologies,SPD3303X-E,SN1,1.0"
-                rtr.write("CH1:VOLTage 5.0")
+                assert rtr.query("*IDN?") == "Siglent Technologies,SDM3045X,SN1,1.0"
+                rtr.write("CONFigure:VOLTage:DC")
                 assert rtr.query_binary("BIN?") == b"\xAA\xBB\xCC"
-            assert "CH1:VOLTage 5.0" in fake_scpi.commands
+            assert "CONFigure:VOLTage:DC" in fake_scpi.commands
         finally:
             rtr.close()
 

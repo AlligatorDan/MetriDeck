@@ -10,7 +10,7 @@
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Import & Library -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
 - **Latest release:** `v0.3.1` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
-- **Links:** [Release notes](docs/release-notes.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [ADR 001: Meter Workspace](docs/adr/001-meter-workspace.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
+- **Links:** [Release notes](docs/release-notes.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [ADR 001: Meter Workspace](docs/adr/001-meter-workspace.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
 
@@ -112,6 +112,7 @@ metrideck find ch1 pulses width_lt=400u --from sim.parquet
 metrideck drivers list
 metrideck meter read owon-xdm1041 --fake
 metrideck psu set siglent-spd3303x --channel CH1 --voltage 5.0 --current 0.5 --on --fake
+metrideck psu safe siglent-spd3303x --fake         # every output off, with a result for each
 metrideck import bench_capture.wfm --name "3V3 Rail" --storage parquet
 ```
 
