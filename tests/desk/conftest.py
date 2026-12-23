@@ -181,3 +181,57 @@ def int_digit_limit():
         yield True
     finally:
         sys.set_int_max_str_digits(old)
+
+
+# ---- supplies and loads ----------------------------------------------------------------------------
+
+@pytest.fixture
+def make_instrument(monkeypatch):
+    """`make_instrument(model)`: a simulated supply (or load); the panel's next connection goes to it."""
+    pytest.importorskip("PySide6")
+    from .output_rig import SUPPLY, Instrument
+
+    made = []
+
+    def make(model: str = SUPPLY) -> Instrument:
+        made.append(Instrument(monkeypatch, model))
+        return made[-1]
+    yield make
+    for inst in made:
+        inst.close()
+
+
+@pytest.fixture
+def make_panel(qtbot, make_instrument):
+    from .output_rig import Panel
+
+    made = []
+
+    def make(inst) -> Panel:
+        made.append(Panel(qtbot, inst))
+        return made[-1]
+    yield make
+    for panel in made:
+        panel.close()
+
+
+@pytest.fixture
+def spd(make_instrument):
+    return make_instrument()
+
+
+@pytest.fixture
+def panel(make_panel, spd):
+    return make_panel(spd)
+
+
+@pytest.fixture
+def sdl(make_instrument):
+    from .output_rig import LOAD
+
+    return make_instrument(LOAD)
+
+
+@pytest.fixture
+def load(make_panel, sdl):
+    return make_panel(sdl)
