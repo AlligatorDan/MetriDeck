@@ -6,8 +6,10 @@ Supports firmware quirk hooks:
   (e.g. OWON XDM1041 `FREQ` bug gated on firmware IDN), hex `bitmask` status decoding (e.g. Siglent
   SPD3303X `SYSTem:STATus?`), and anchored `overload_pattern` detection (`9.9E37`, `OL`, etc.).
 - Per-channel / per-mode setpoint `limits`, strict `readback_verify` checks (rejecting `None` /
-  unparseable readbacks), and guaranteed multi-channel `safe_state()` / setpoint-restoring
-  `preserved()` rollback for `PowerStimulus` and `ElectronicLoad` profiles.
+  unparseable readbacks).
+
+`metrideck.outputs` (an output engine) runs the same supply and load profiles, more strictly: there an output counts as
+OFF only once the instrument itself has said so. Nothing uses it yet.
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ _ALLOWED_TEMPLATE_FIELDS = frozenset({"ch", "value", "on_off", "on_10", "mode", 
 _STANDALONE_FLOAT_RE = re.compile(r"(?:^|[\s,=])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)(?=$|[\s,A-Za-zΩ°%])")
 _FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+LOAD_INPUT = "input"        # what an electronic load's one switch is called where a supply has a channel name
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class ScpiProfile:
     tested_firmware: str | None = None
     pacing_ms: int = 0
     channels: tuple[str, ...] = ()
+    switch_only_channels: tuple[str, ...] = ()      # can be switched, but neither set nor measured
     readings: tuple[str, ...] = ()
     functions: dict[str, str] = field(default_factory=dict)
     modes: dict[str, str] = field(default_factory=dict)
@@ -86,6 +90,39 @@ class ScpiProfile:
     commands: dict[str, CommandSpec] = field(default_factory=dict)
     safe_state: dict[str, Any] = field(default_factory=dict)
     notes: str = ""
+    late_command_window_ms: int = 3000      # how long a command on a dropped link may still take effect
+
+    @property
+    def switches(self) -> tuple[str, ...]:
+        """Everything `safe_state()` switches off: a supply's channels, or a load's one input."""
+        if self.archetype == "power_stimulus":
+            return (self.channels or ("CH1",)) + self.switch_only_channels
+        return (LOAD_INPUT,) if self.archetype == "electronic_load" else ()
+
+    def switch_command(self, channel: str, on: bool) -> str:
+        """The command that switches `channel` on or off."""
+        spec = self.commands["set_input" if self.archetype == "electronic_load" else "set_output"]
+        assert spec.write is not None
+        return spec.write.format(ch=channel, on_off="ON" if on else "OFF", on_10="1" if on else "0")
+
+    def state_spec(self, channel: str) -> CommandSpec | None:
+        """The query that reports this output, or None if the instrument has none for it."""
+        if self.archetype == "electronic_load":
+            spec = self.commands.get("read_input_state") or self.commands.get("set_input")
+        else:
+            spec = self.commands.get("read_output_state") or self.commands.get("set_output")
+        if spec is None or not spec.query or (spec.bitmask and channel not in spec.bitmask):
+            return None
+        return spec
+
+    def parse_state(self, channel: str, reply: str) -> bool | None:
+        """What the reply to `state_spec(channel)`'s query says. None: it was not understood."""
+        spec = self.state_spec(channel)
+        assert spec is not None
+        if spec.bitmask:
+            return _parse_bitmask_state(reply, spec.bitmask[channel])
+        return {"1": True, "ON": True, "TRUE": True, "0": False, "OFF": False, "FALSE": False}.get(
+            reply.strip().upper())
 
     def to_model_description(self) -> ModelDescription:
         if self.archetype == "scalar_meter":
@@ -253,16 +290,20 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
             if not math.isfinite(fval) or fval < 0:
                 raise ValueError(f"{source}: limits[{scope_key!r}][{bk!r}] must be finite >= 0")
             parsed_bounds[str(bk)] = fval
-        limits[str(scope_key)] = parsed_bounds
+        limits[str(scope_key).upper() if archetype == "electronic_load" else str(scope_key)] = parsed_bounds
 
-    raw_channels = data.get("channels") or ()
+    for name in ("channels", "switch_only_channels", "readings"):
+        if not isinstance(data.get(name) or [], (list, tuple)):
+            raise ValueError(f"{source}: {name} must be a list, e.g. [CH1], not {data[name]!r}")
+    # one output without a name is CH1: its limits and checks apply to exactly that name
+    raw_channels = data.get("channels") or (("CH1",) if archetype == "power_stimulus" else ())
     raw_readings = data.get("readings") or ()
     raw_functions = data.get("functions") or {}
     raw_modes = data.get("modes") or {}
     default_port = data.get("default_port")
     tested_fw = data.get("tested_firmware")
     dtr_raw = data.get("dtr")
-    return ScpiProfile(
+    profile = ScpiProfile(
         id=ident,
         display_name=display_name,
         archetype=archetype,  # type: ignore[arg-type]
@@ -275,6 +316,7 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
         tested_firmware=None if tested_fw in (None, "") else str(tested_fw),
         pacing_ms=max(0, int(data.get("pacing_ms", 0))),
         channels=tuple(str(c) for c in raw_channels),
+        switch_only_channels=tuple(str(c) for c in data.get("switch_only_channels") or ()),
         readings=tuple(str(r) for r in raw_readings),
         functions={str(k): str(v) for k, v in raw_functions.items()},
         modes={str(k).upper(): str(v) for k, v in raw_modes.items()},
@@ -282,7 +324,9 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
         commands=commands,
         safe_state=_normalize_safe_state(data.get("safe_state")),
         notes=str(data.get("notes") or ""),
+        late_command_window_ms=int(data.get("late_command_window_ms", 3000)),
     )
+    return profile
 
 
 def load_profile_file(path: Path) -> ScpiProfile:
