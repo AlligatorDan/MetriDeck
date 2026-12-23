@@ -24,8 +24,8 @@ def record_key(model: str, endpoint: str) -> str:
 
 
 class ObligationStore:
-    def __init__(self, directory: Path) -> None:
-        self.path = Path(directory) / OBLIGATIONS_FILE
+    def __init__(self, directory: Path, filename: str = OBLIGATIONS_FILE) -> None:
+        self.path = Path(directory) / filename
         self._lock = threading.Lock()
 
     def _read(self) -> dict:

@@ -1,12 +1,16 @@
 """What the tests of I/O boards share: the two example files of the design, word for word."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import yaml
 
+from metrideck.auxio.contact import steady
+from metrideck.auxio.controller import IoController
 from metrideck.auxio.profile import IoProfile, parse_io_profile
-from metrideck.auxio.sim import VirtualClock
+from metrideck.auxio.sim import SimBoard, VirtualClock
+from metrideck.auxio.textlink import TextLink
 
 TEXT = """\
 format: 1
@@ -70,6 +74,8 @@ inputs:
   t_sink: { input_register: 1, type: int16, scale: 0.1, unit: degC, min: -40, max: 150 }
 """
 
+KEEPALIVE = {"send": "ALIVE {timeout_ms}", "reply": "OK"}       # the line of TEXT
+
 
 def described(text: str = TEXT, **changes: Any) -> dict:
     """The file's data with top-level keys replaced; None takes one out."""
@@ -128,3 +134,54 @@ class Scripted:
 
     def close(self) -> None:
         self._coming.clear()
+
+
+class Rig:
+    """A controller on a simulated board, in virtual time and on the test's own thread."""
+
+    def __init__(self, text: str = TEXT, *, timer: bool | None = None, **changes: Any) -> None:
+        self.profile = profile(text, **changes)
+        self.clock = VirtualClock()
+        self.board = SimBoard(self.profile, clock=self.clock, timer=timer)
+        self.saved: list[tuple[list[dict], dict | None]] = []       # what was written to disk, the newest last
+        self.disk_full = False
+        self.io = self._controller(None)
+
+    def _controller(self, inherited: dict | None) -> IoController:
+        link = TextLink(self.profile, lambda: self.board.connect(), clock=self.clock, sleep=self.clock.sleep)
+        return IoController(self.profile, lambda: link, instrument_id="fixture", on_state=self._save, inherited=inherited,
+                            clock=self.clock, sleep=self.clock.sleep, start=False)
+
+    def _save(self, records: list[dict], latch: dict | None) -> None:
+        if self.disk_full:
+            raise OSError("no space left on the disk")
+        self.saved.append((records, latch))
+
+    def session(self, name: str = "script", **kw: Any) -> str:
+        return self.io.open_session(name, **kw)
+
+    def pass_time(self, seconds: float) -> None:
+        until = self.clock.now + seconds
+        while self.clock.now < until - 1e-9:
+            wait = self.io.run_due()
+            self.clock.sleep(min(max(wait, 0.01), 0.1, max(0.0, until - self.clock.now)))
+
+    def restart_of_the_service(self) -> Rig:
+        """It died without cleaning up, and the next one knows what is on disk. The board has had power all along."""
+        again = object.__new__(Rig)
+        again.__dict__.update(self.__dict__)
+        again.saved = list(self.saved)
+        records, latch = self.saved[-1] if self.saved else ([], None)
+        again.io = again._controller({"records": records, "latch": latch} if records or latch else None)
+        return again
+
+    def swap_board(self, board: SimBoard) -> None:
+        self.board = board
+
+
+class RealClock:
+    __call__ = staticmethod(steady)
+
+    @staticmethod
+    def sleep(seconds: float) -> None:
+        time.sleep(max(0.0, seconds))

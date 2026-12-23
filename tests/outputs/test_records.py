@@ -466,3 +466,10 @@ def test_a_listener_told_by_it_cannot_wait_for_the_engine_either(disk):
     disk.free.set()
     disk.join()
     assert [type(g) for g in got] == [WaitsForItself, WaitsForItself, bool] and got[2]
+
+
+def test_two_kinds_of_instruments_keep_their_records_apart(tmp_path):
+    supplies, boards = ObligationStore(tmp_path), ObligationStore(tmp_path, "io-boards.json")
+    boards.save_state("k", model="m", endpoint="COM7", identity=None, records=[{"away": True}], latch=None)
+    assert supplies.load("k") is None and boards.load("k")["records"] == [{"away": True}]
+    assert not (tmp_path / OBLIGATIONS_FILE).exists()

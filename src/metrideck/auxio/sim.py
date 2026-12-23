@@ -56,12 +56,17 @@ class SimBoard:
         self.before: Callable[[int, str], None] | None = None
         self.delay = 0.002                      # s, to answer
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
+        self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
+        self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says
+        self.stuck: dict[str, Value] = {}       # what an output does from now on, whatever it is told
         self._lock = threading.RLock()
         self._outputs: dict[str, Value] = dict(self.firmware_safe)
         self._inputs: dict[str, str] = {name: _first(channel) for name, channel in profile.inputs.items()}
         self._alive_until: float | None = None
         self._silent_until = float("-inf")
         self._hung = False
+        self._plugged_in = True
+        self._streams: list[SimStream] = []
         self._commands = [(kind, name, _pattern(exchange.send), exchange) for kind, name, exchange in _known(profile)]
         self.prints = [x.reply for x in profile.reads if x.send is None and x.reply is not None]
 
@@ -69,7 +74,7 @@ class SimBoard:
     @property
     def outputs(self) -> dict[str, Value]:
         with self._lock:
-            self._look_at_the_timer()
+            self._look_at_the_pins()
             return self._outputs
 
     def set_input(self, name: str, value: Value) -> None:
@@ -92,12 +97,26 @@ class SimBoard:
 
     def connect(self) -> SimStream:
         with self._lock:
+            if not self._plugged_in:
+                raise ExchangeFailed("no connection to the board", kind="lost", wanted="connect")
             if self.restarts_on_connect:
                 self.restart(self.restarts_on_connect)
-            return SimStream(self)
+            self._streams = [s for s in self._streams if not s.broken] + [SimStream(self)]
+            return self._streams[-1]
+
+    def unplug(self) -> None:
+        """The cable is pulled; the board keeps its power."""
+        with self._lock:
+            self._plugged_in = False
+            for stream in self._streams:
+                stream.broken = True
+
+    def plug_in(self) -> None:
+        self._plugged_in = True
 
     # ---- its firmware ----------------------------------------------------------------------------------------
     def _change(self, name: str, value: Value, at: float) -> None:
+        value = self.stuck.get(name, value)
         if self._outputs[name] != value:
             self._outputs[name] = value
             self.history.append((at, name, value))
@@ -106,7 +125,10 @@ class SimBoard:
         for name, value in self.firmware_safe.items():
             self._change(name, value, at)
 
-    def _look_at_the_timer(self) -> None:
+    def _look_at_the_pins(self) -> None:
+        """What has happened to them since the last time: the timer of its firmware, a fault."""
+        for name in self.stuck:
+            self._change(name, self._outputs[name], self.clock())
         if self._alive_until is not None and not self._hung and self.clock() >= self._alive_until:
             at, self._alive_until = self._alive_until, None
             self._all_safe(at)
@@ -118,7 +140,7 @@ class SimBoard:
     def take(self, line: str, stream: SimStream) -> None:
         """A command has been sent to it."""
         with self._lock:
-            self._look_at_the_timer()
+            self._look_at_the_pins()
             n = len(self.received)
             self.received.append(line)
             if self.before is not None:
@@ -131,9 +153,12 @@ class SimBoard:
                 self.restart()
             if fault == "hang":
                 self._hung = True
-            if fault == "lost_command" or self._hung or self.clock() < self._silent_until:
+            if fault == "lost_command" or self._hung or self.silent or self.clock() < self._silent_until:
                 return
-            answer = self._do(line, really=fault != "ignored", wrong=fault == "wrong_reply")
+            if line in self.refuses:
+                answer = self._error(self.refuses[line])
+            else:
+                answer = self._do(line, really=fault != "ignored", wrong=fault == "wrong_reply")
             if self.profile.keepalive == "any" and self.timer:
                 self._alive_until = self.clock() + self.profile.settings.timeout_s
             if answer is None or fault == "lost_reply":

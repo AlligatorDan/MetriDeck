@@ -407,13 +407,17 @@ class IoProfile:
         return self.keepalive is not None
 
     def channel(self, name: str) -> Channel:
-        found = self.outputs.get(name) or self.inputs.get(name)
-        if found is None:
-            known = [*self.outputs, *self.inputs]
-            near = difflib.get_close_matches(name, known, 1, 0.5)
-            raise ValueError(f"{self.id} has no channel {name!r}" + (f"; did you mean {near[0]!r}?" if near else
-                                                                     f" (it has: {', '.join(known)})"))
-        return found
+        return self._find("channel", name, {**self.outputs, **self.inputs})
+
+    def action(self, name: str) -> Action:
+        return self._find("action", name, self.actions)
+
+    def _find(self, kind: str, name: str, known: Mapping[str, Any]) -> Any:
+        if name in known:
+            return known[name]
+        near = difflib.get_close_matches(name, known, 1, 0.5)
+        raise ValueError(f"{self.id} has no {kind} {name!r}" + (f"; did you mean {near[0]!r}?" if near else
+                                                                f" (it has: {', '.join(known) or 'none'})"))
 
     def with_options(self, options: Mapping[str, Any]) -> IoProfile:
         """The same board with other settings, as they are given when one is added (`--option KEY=VAL`)."""

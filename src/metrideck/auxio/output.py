@@ -1,0 +1,109 @@
+"""What the controller knows about one output, and what each reading of it means."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
+from ..drivers.protocols import SafeStateResult
+from .profile import Output
+from .types import OutputView, Reading, Value, shown
+
+RESEND_AT_MOST, RESEND_WITHIN_S = 3, 30.0       # how often a safe value is sent again by itself
+
+
+@dataclass
+class Session:
+    """A program that has opened the board."""
+
+    id: str
+    name: str
+    pid: int
+    keep: bool                          # its outputs may stay as they are even if it ends badly
+    ended: str = ""                     # why its control has been taken away
+    over: bool = False                  # it has ended
+
+
+@dataclass
+class OutputState:
+    """`held`: it was moved away from safe and has not been confirmed safe since. `owed`: it has to be made safe."""
+
+    spec: Output
+    expected: Value | None = None       # what it was told last; None: whatever it says next
+    reading: Reading | None = None      # what the board said last, on this connection
+    safe_streak: int = 0                # so many times in a row it said safe (negative: something else)
+    differs: int = 0                    # so many times in a row it was not as expected
+    unread_since: float | None = None   # it could not be read since then
+    held: bool = False
+    owed: bool = False
+    accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
+    trouble: str = ""                   # why it could not be made safe
+    by: Session | None = None           # who set it last
+    serial: int = 0
+    told: bool = True                   # that program has acknowledged it
+    resent: deque[float] = field(default_factory=lambda: deque(maxlen=RESEND_AT_MOST))
+
+    @property
+    def name(self) -> str:
+        return self.spec.name
+
+    @property
+    def safe(self) -> str:
+        return shown(self.spec.safe)
+
+    def with_unit(self, value: Value | None) -> str:
+        return value if isinstance(value, str) else f"{shown(value)} {self.spec.unit}".rstrip()
+
+    def says(self) -> str:
+        return "nothing" if self.reading is None else str(self.reading)
+
+    def heard(self, reading: Reading) -> None:
+        value, self.reading, self.unread_since = reading.value, reading, None
+        if value is None:
+            self.safe_streak = 0
+        elif self.spec.same(value, self.spec.safe):
+            self.safe_streak = max(self.safe_streak, 0) + 1
+        else:
+            self.safe_streak = min(self.safe_streak, 0) - 1
+        if self.expected is None and self.held:
+            self.expected = value
+        self.differs = 0 if self.expected is None or self.spec.same(value, self.expected) else self.differs + 1
+        self.settle()
+
+    def settle(self) -> None:
+        """Once it has said twice that it is safe, and is to be, nobody has to answer for it any more."""
+        done = self.safe_streak >= 2 if self.spec.readback else self.accepted
+        if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
+            self.held = self.owed = False
+            self.trouble = ""
+
+    def forget_reading(self) -> None:
+        """What was read before no longer says how it is now."""
+        self.reading, self.safe_streak, self.differs, self.unread_since = None, 0, 0, None
+
+    def may_send_again(self, now: float) -> bool:
+        return len(self.resent) < RESEND_AT_MOST or now - self.resent[0] >= RESEND_WITHIN_S
+
+    def result(self, why: str) -> SafeStateResult:
+        """What became of making it safe. `why`: the reason if it was not tried to the end."""
+        if self.owed:
+            if why:
+                self.trouble = f"is not confirmed at {self.safe}: {why}"
+            return SafeStateResult(self.name, "failed", self.trouble or f"is not confirmed at {self.safe}")
+        if self.spec.readback:
+            return SafeStateResult(self.name, "confirmed", f"reads {self.safe}")
+        return SafeStateResult(self.name, "unconfirmed", f"set to {self.safe}; it cannot report itself, please check")
+
+    def view(self, reading: Reading) -> OutputView:
+        """`reading`: its last one, if that still counts."""
+        spec = self.spec
+        if not spec.readback:
+            state = "unknown" if self.expected is None else "sent"
+        elif reading.value is None:
+            state = "unknown"
+        elif self.held or not spec.same(reading.value, spec.safe):
+            state = "away"
+        else:
+            state = "safe" if self.safe_streak >= 2 else "unknown"
+        by = self.by if self.held else None
+        return OutputView(self.name, state, reading.value, self.expected, spec.safe, spec.unit, spec.when,
+                          by.name if by else None, by.pid if by else 0)

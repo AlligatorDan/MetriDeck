@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from ..errors import ExchangeFailed, InstrumentMismatch
+from .contact import steady
 from .profile import Exchange, IoProfile, Reply
 from .stream import Stream
 from .types import Reading, Value, shown
@@ -31,7 +32,7 @@ def excerpt(text: str, limit: int = 200) -> str:
 
 class TextLink:
     def __init__(self, profile: IoProfile, connect: Callable[[], Stream], *,
-                 clock: Callable[[], float] = time.perf_counter, sleep: Callable[[float], None] = time.sleep) -> None:
+                 clock: Callable[[], float] = steady, sleep: Callable[[float], None] = time.sleep) -> None:
         self.profile = profile
         self._connect, self._clock, self._sleep = connect, clock, sleep
         self._asked = tuple(x for x in profile.reads if x.send is not None)
