@@ -1,0 +1,325 @@
+"""I/O boards in the service, in real time: programs that end well or badly, the service that stops or crashes, a
+description file that changes."""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from decimal import Decimal
+
+import pytest
+
+from metrideck.auxio.contact import steady
+from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
+                              VerificationFailed)
+from metrideck.service import app
+
+from auxio.rig import TEXT
+
+from .conftest import call, connect, hello_header, wait_until
+from .io_rig import PtyBoard, TcpBoard
+
+SAFE = {"dut_power": "off", "fan": 100.0}
+
+
+# ---- how a program ends ----------------------------------------------------------------------------------------
+def test_a_program_that_crashes_leaves_nothing_on(io):
+    c = io.client()
+    assert c.set("dut_power", "on").output.value == "on"
+    c.abort()                                                   # its socket is gone, without a word
+    wait_until(lambda: io.board.outputs["dut_power"] == "off")
+
+
+def test_a_program_that_crashes_may_have_asked_for_its_outputs_to_stay(io):
+    c = io.client(keep_outputs_on=True)
+    c.set("dut_power", "on")
+    c.abort()
+    wait_until(lambda: not io.service._conns and not io.io._access.sessions)
+    assert io.board.outputs["dut_power"] == "on" and io.io.away()
+
+
+def test_a_program_that_ends_well_leaves_what_it_was_told_of(io):
+    c = io.client()
+    c.set("dut_power", "on")
+    assert c.close() == []
+    assert io.board.outputs["dut_power"] == "on"
+    assert io.io.away()
+
+
+def test_what_a_program_was_never_told_of_is_made_safe_when_it_ends_well(io):
+    with io.raw() as send:
+        assert send("io_set", output="dut_power", value="on", decided_at=steady())["ok"]
+        results = send("io_end", clean=True)["results"]         # and never `io_told`
+    assert [(r["channel"], r["outcome"]) for r in results] == [("dut_power", "confirmed")]
+    assert io.board.outputs == SAFE
+
+
+# ---- how the service ends --------------------------------------------------------------------------------------
+def test_the_service_makes_it_safe_before_it_stops(io):
+    c = io.client()
+    c.set("dut_power", "on")
+    c.set("fan", 40)
+    c.close()
+    io.service.stop()
+    assert io.board.outputs == SAFE
+    assert io.note() == {}
+
+
+def test_a_board_that_does_not_answer_does_not_hold_up_the_stop(make_io):
+    io = make_io(poll_s=0.1)
+    io.client().set("dut_power", "on")
+    io.board.silent = True
+    started = time.perf_counter()
+    io.service.stop()
+    assert time.perf_counter() - started < 7.0
+    assert io.note()                                            # the next service knows
+
+
+def test_the_service_does_not_stop_for_being_idle_while_something_is_on(make_io):
+    io = make_io(idle_s=0.2)
+    c = io.client()
+    c.set("dut_power", "on")
+    c.close()
+    assert not io.service.wait(1.0)
+    c = io.client()
+    c.all_safe()
+    c.close()
+    assert io.service.wait(5.0)
+
+
+def test_after_a_crash_of_the_service_the_next_one_makes_it_safe(make_io):
+    io = make_io(keepalive=None)                                # its firmware does nothing by itself
+    io.client().set("dut_power", "on")
+    io.dies()
+    assert io.board.outputs["dut_power"] == "on" and io.note()
+    io.start()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
+    wait_until(lambda: not io.note(), timeout=5)
+
+
+# ---- the description file --------------------------------------------------------------------------------------
+def test_a_changed_file_counts_once_the_board_is_free_and_safe(io):
+    c = io.client()
+    c.set("dut_power", "on")
+    io.edit("safe: 100", "safe: 80")
+    other = io.client("other")
+    assert other.view().output("fan").safe == 100.0
+    assert "description file has changed" in other.view().note
+    c.all_safe()
+    io.close_all()
+    view = io.client().view()
+    assert view.output("fan").safe == 80.0 and view.note == ""
+
+
+def test_a_changed_file_does_not_enable_a_locked_board(io):
+    c = io.client()
+    c.safe_state()
+    io.close_all()
+    io.edit("safe: 100", "safe: 80")
+    c = io.client()
+    assert c.view().output("fan").safe == 80.0
+    with pytest.raises(SafeStateLatched) as e:
+        c.set("dut_power", "on")
+    c.rearm(e.value.revision)
+    assert c.set("dut_power", "on").output.value == "on"
+
+
+def test_a_file_that_was_broken_meanwhile(io):
+    io.edit("safe: 100", "safe: 200")
+    with pytest.raises(DsoError, match="fan.*0 to 100"):
+        io.client()
+    io.edit("safe: 200", "safe: 90")
+    assert io.client().view().output("fan").safe == 90.0
+
+
+def test_a_file_that_describes_another_board_now(io):
+    io.edit("bench-fixture", "something-else")
+    with pytest.raises(DsoError, match="something-else"):
+        io.client()
+
+
+def test_the_settings_given_when_it_was_added_outlast_a_change_of_the_file(io):
+    import dataclasses
+
+    io.configs[1] = dataclasses.replace(io.configs[1], options=(("timeout_s", 1.0),))
+    from metrideck.instruments.registry import _save, instruments_path
+
+    _save(instruments_path(), io.configs[1:])
+    io.service.reload_instruments()
+    assert io.client().view().timeout_s == 1.0
+    io.close_all()
+    io.edit("safe: 100", "safe: 80")
+    view = io.client().view()
+    assert (view.timeout_s, view.output("fan").safe) == (1.0, 80.0)
+
+
+def test_a_board_added_while_the_service_runs(io):
+    io.add_file("second", TEXT.replace("bench-fixture", "second"))
+    io.register("two", "second", port="COM8")
+    assert io.client(instrument="two").view().model == "second"
+
+
+def test_removing_it_waits_for_the_program_that_uses_it_and_makes_it_safe(io):
+    c = io.client()
+    c.set("dut_power", "on")
+    board = io.board
+    io.remove()
+    assert c.set("fan", 40).output.value == 40.0
+    assert [r.outcome for r in c.safe_state().results] == ["confirmed"] * 2        # also when no new connection is taken
+    c.rearm(c.view().stop_revision)
+    c.set("dut_power", "on")
+    c.close()                                                                       # that leaves it on
+    wait_until(lambda: "fixture" not in io.service._slots, timeout=5)
+    assert board.outputs == SAFE
+
+
+# ---- who may, and what a program is told ----------------------------------------------------------------------
+def test_raw_text_is_refused(io):
+    with io.raw() as send:
+        reply = send("scpi_write", cmd="K1 1")
+        assert not reply["ok"] and "io_" not in reply["message"]     # in words a user knows
+        connections = len(io.board._streams)
+        assert not send("fluke_identity")["ok"] and not send("scpi_query", cmd="STATUS?")["ok"]
+        assert len(io.board._streams) == connections                 # nobody else connects to it
+    assert "K1 1" not in io.board.received
+
+
+@pytest.mark.parametrize("fields", [{}, {"aux_io": 99}, {"protocol": 1}])
+def test_a_program_that_does_not_know_io_boards_is_refused(io, fields):
+    s = connect(io.endpoint)
+    try:
+        reply = call(s, hello_header(io.endpoint, **{"protocol": 2, "instrument": "fixture", **fields}))[0]
+    finally:
+        s.close()
+    assert not reply["ok"]
+    if fields.get("protocol") != 1:
+        assert "update" in reply["message"]
+    assert not io.io._access.sessions
+
+
+def test_another_instrument_by_the_same_name_is_refused(io):
+    with pytest.raises(DsoError, match="COM7"):
+        io.client(expect={"model": "bench-fixture", "endpoint": "COM9"})
+
+
+def test_errors_arrive_as_they_are(io):
+    c, other = io.client(), io.client("other")
+    io.board.refuses["K1 1"] = "interlock"
+    with pytest.raises(ExchangeFailed, match="interlock"):
+        c.set("dut_power", "on")
+    assert c.errors()[-1].why and "interlock" in c.errors()[-1].why
+    io.board.refuses.clear()
+    io.board.stuck["fan"] = 100.0
+    with pytest.raises(VerificationFailed, match="was set to 40 %, but still reads 100 %"):
+        c.set("fan", 40)
+    with pytest.raises(ControlDenied, match="controlled by script"):
+        other.set("dut_power", "on")
+    with pytest.raises(ValueError, match="fan.*0 to 100"):
+        c.set("fan", 400)
+    with pytest.raises(ValueError, match="did you mean"):
+        c.read("t_bord")
+    stop = other.safe_state()
+    with pytest.raises(SafeStateLatched, match="Safe State of other") as e:
+        c.set("dut_power", "on")
+    assert e.value.revision == stop.revision
+
+
+def test_every_call_of_a_program(io):
+    c = io.client()
+    io.board.set_input("t_board", "open")
+    assert c.refresh().outputs[0].state == "safe"
+    assert c.read("t_board").fault == "open"
+    assert c.read("lid").value == "closed"
+    assert c.run("move", {"steps": 5}) == {}
+    assert "MOVE 5" in io.board.received
+    assert [r.outcome for r in c.all_safe()] == ["confirmed", "confirmed"]
+    readings = c.check_timer(0.1)
+    assert readings["fan"].value == 100.0 and set(readings) == {"dut_power", "fan", "t_board", "lid"}
+    assert c.set("fan", Decimal("40")).output.value == 40.0
+    with pytest.raises(ValueError, match="neither a number nor a word"):
+        c.set("fan", None)
+    for seconds in (-1, float("nan"), "long", 1e9):
+        with pytest.raises(DsoError, match="seconds"):
+            c.check_timer(seconds)
+
+
+def test_the_time_of_a_decision_is_when_the_program_took_it(io):
+    c, seen = io.client(), []
+    real = io.service._ops["io_set"]
+    io.service._ops["io_set"] = lambda conn, h, payload: (seen.append(h["decided_at"]), real(conn, h, payload))[1]
+    with c._remote._lock:                                       # its connection is busy
+        t = threading.Thread(target=c.set, args=("dut_power", "on"))
+        started = steady()
+        t.start()
+        time.sleep(0.2)
+    t.join(5)
+    assert started <= seen[0] < started + 0.15
+    with io.raw() as send:
+        assert "decided" in send("io_set", output="dut_power", value="on")["message"]
+        assert "decided" in send("io_run", action="move", params={"steps": 1}, decided_at="now")["message"]
+
+
+def test_a_safe_state_does_not_wait_for_what_the_same_program_is_doing(io):
+    c, ended = io.client(), []
+
+    def long():
+        try:
+            c.check_timer(20)
+        except DsoError as exc:
+            ended.append(exc)
+    t = threading.Thread(target=long)
+    t.start()
+    wait_until(lambda: io.io._silence, timeout=5)
+    started = time.perf_counter()
+    stop = c.safe_state()
+    assert time.perf_counter() - started < 2.0 and [r.outcome for r in stop.results] == ["confirmed"] * 2
+    assert stop.by == "script"
+    t.join(5)
+    assert isinstance(ended[0], Interrupted)
+
+
+def test_an_answer_that_was_set_but_could_not_be_acknowledged_is_still_given(io):
+    c = io.client()
+    io.service._ops["io_told"] = lambda conn, _h, _p: conn.sock.close()
+    assert c.set("dut_power", "on").output.value == "on"        # the program never hears that this failed
+    wait_until(lambda: io.board.outputs["dut_power"] == "off")
+    with pytest.raises(ServiceGone):
+        c.view()
+
+
+def test_closing_twice_and_leaving_a_block(io):
+    with io.client() as c:
+        c.set("dut_power", "on")
+    assert io.board.outputs["dut_power"] == "on" and c.close() == []
+    with pytest.raises(ZeroDivisionError), io.client() as c:
+        c.set("dut_power", "on")
+        raise ZeroDivisionError
+    assert io.board.outputs["dut_power"] == "off"
+
+
+def test_the_status_of_the_service_says_how_it_is(io, capsys):
+    io.client().set("dut_power", "on")
+    assert app.main(["--status"]) == 0
+    entry = json.loads(capsys.readouterr().out)["instruments"]["fixture"]
+    assert (entry["model"], entry["port"], entry["state"]) == ("bench-fixture", "COM7", "open")
+    assert (entry["io"]["contact"], entry["io"]["controller_name"]) == ("open", "script")
+    io.board.unplug()
+    wait_until(lambda: io.slot.public()["state"] == "error", timeout=5)
+    assert "No contact since" in io.slot.public()["error"]
+
+
+# ---- real connections -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("served", [
+    pytest.param(TcpBoard, id="tcp"),
+    pytest.param(PtyBoard, id="serial", marks=pytest.mark.skipif(sys.platform == "win32", reason="no pseudo-terminals")),
+])
+def test_a_whole_run_over_a_real_connection(make_io, served):
+    io = make_io(served=served, connection="tcp" if served is TcpBoard else "serial")
+    io.board.set_input("t_board", 31.5)
+    c = io.client()
+    assert c.set("dut_power", "on").output.value == "on"
+    assert str(c.read("t_board")) == "31.5 degC"
+    assert io.board.outputs["dut_power"] == "on"
+    c.abort()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)

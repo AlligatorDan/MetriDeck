@@ -69,6 +69,7 @@ class IoController:
         self._unused_since = clock()
         self._silence = False                   # on purpose: `check_timer`
         self._making_safe = 0
+        self.remark = ""                        # what the service adds to the view's note
         # what is kept
         self._errors = ErrorLog(instrument_id)
         self._note = BoardNote(on_state, inherited)
@@ -78,6 +79,7 @@ class IoController:
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
         self._worker = Worker(instrument_id, self._periodic, clock=clock, sleep=sleep, start=start)
+        self._worker.begin()
 
     # ---- programs ----------------------------------------------------------------------------------------------
     def open_session(self, name: str, *, pid: int = 0, keep_outputs_on: bool = False) -> str:
@@ -196,6 +198,8 @@ class IoController:
                          "enabled again.")
         elif why:
             parts.append(why)
+        if self.remark:
+            parts.append(self.remark)
         return " ".join(parts)
 
     def errors(self) -> list[ErrorEntry]:
@@ -210,6 +214,10 @@ class IoController:
     def idle(self) -> bool:
         with self._lock:
             return not self._needed_locked()
+
+    @property
+    def latch(self) -> dict | None:
+        return self._access.latch
 
     # ---- changing ----------------------------------------------------------------------------------------------
     def set(self, session: str, output: str, value: object, *, decided_at: float | None = None) -> SetResult:
@@ -415,15 +423,19 @@ class IoController:
         finally:
             self.close()
 
-    def close(self) -> None:
-        """Without making anything safe. Returns soon, also if the board does not answer."""
+    def close(self, *, only_if_idle: bool = False) -> bool:
+        """Without making anything safe. Returns soon, also if the board does not answer. `only_if_idle`: False, and
+        nothing is done, if a program uses it or something is away from its safe value."""
         with self._lock:
+            if only_if_idle and self._needed_locked():
+                return False
             self._worker.closing, link = True, self._link
         if link is not None:
             link.give_up()
         self._worker.close()
         self._disconnect()
         self._errors.over()
+        return True
 
     # ---- who may -----------------------------------------------------------------------------------------------
     def _check_open(self) -> None:

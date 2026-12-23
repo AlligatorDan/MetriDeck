@@ -125,11 +125,14 @@ def registration_from_profile(profile: ScpiProfile, *, source: str = "yaml") -> 
 def registration_from_io_profile(profile: IoProfile, *, source: str = "yaml") -> DriverRegistration:
     """Build a `DriverRegistration` for an I/O board from its description file."""
 
+    def _only_its_controller(_config: Any):
+        raise DsoError(f"{profile.display_name} is an I/O board: only its controller in the MetriDeck service talks to it")
+
     def _not_yet(*_args: Any, **_kwargs: Any):
         raise DsoError(f"{profile.display_name}: opening an I/O board comes with Task 8")
 
-    return DriverRegistration(model=profile.to_model_description(), open_link=_not_yet, open_driver=_not_yet, io=profile,
-                              source=source, default_port=profile.settings.default_port)
+    return DriverRegistration(model=profile.to_model_description(), open_link=_only_its_controller, open_driver=_not_yet,
+                              io=profile, source=source, default_port=profile.settings.default_port)
 
 
 def _registration_from_file(path: Path, *, source: str) -> DriverRegistration:

@@ -1,0 +1,253 @@
+"""I/O boards in the service: one controller for each (`auxio.controller`), and what programs ask of it (`io_*`).
+
+A program that says hello to a board gets a session with its controller. However the connection ends, the controller is
+told: after `io_end` that is an orderly end, otherwise the program has crashed and everything is made safe."""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..auxio.contact import steady
+from ..auxio.controller import BOARDS_FILE, IoController
+from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
+from ..auxio.stream import Stream, open_stream
+from ..auxio.textlink import TextLink
+from ..auxio.wire import CAPABILITY, IO_VERSION
+from ..errors import DsoError
+from ..instruments.registry import InstrumentConfig
+from ..outputs.records import ObligationStore, record_key
+from ..outputs.wire import to_wire
+from .broker import ClientInfo
+
+if TYPE_CHECKING:
+    from .slots import InstrumentSlot
+
+log = logging.getLogger("metrideck.service")
+
+_OK = {"ok": True}
+_STOP_WITHIN_S = 5.0            # for all boards together, when the service stops
+_LONGEST_SILENCE_S = 3600.0
+
+
+class Boards:
+    def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None) -> None:
+        """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests)."""
+        self._folder, self._open_board = folder, open_board
+        self._notes: ObligationStore | None = None
+        self.ops = {
+            "io_view": self._view, "io_refresh": self._refresh, "io_read": self._read, "io_errors": self._errors,
+            "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
+            "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
+            "io_end": self._end,
+        }
+
+    # ---- controllers -------------------------------------------------------------------------------------------
+    def controller(self, config: InstrumentConfig) -> IoController | None:
+        """The controller of a board (None for any other instrument). It knows what the last one left on record."""
+        from ..drivers.loader import REGISTRY
+
+        registration = REGISTRY.get(config.model)
+        if registration is None or registration.io is None:
+            return None
+        return self._controller(config, registration.io.with_options(config.options_dict))
+
+    def _controller(self, config: InstrumentConfig, profile: IoProfile, latch: dict | None = None) -> IoController:
+        if self._notes is None:
+            self._notes = ObligationStore(self._folder(), BOARDS_FILE)
+        notes, key = self._notes, record_key(config.model, config.endpoint)
+
+        def connect() -> TextLink:
+            return TextLink(profile, lambda: open_stream(profile, config.endpoint) if self._open_board is None
+                            else self._open_board(config))
+
+        def write(records: list[dict], latch: dict | None) -> None:
+            notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, records=records,
+                             latch=latch)
+        return IoController(profile, connect, instrument_id=config.id, on_state=write,
+                            inherited=notes.load(key) or {"latch": latch})
+
+    def after_a_change_of_its_file(self, slot: InstrumentSlot) -> IoController | None:
+        """The description file is looked at whenever a program opens the board. If it has changed, a new controller for
+        it, which the caller puts in the place of the old one, now closed. While a program uses the board, or something is
+        away from its safe value, the old description stays in force, and the view says so. With the reload lock held."""
+        io = slot.board
+        text = _text_of(io.profile)
+        if text is None or fingerprint(text) == io.profile.fingerprint:
+            io.remark = ""
+            return None
+        if not io.idle():
+            io.remark = "Its description file has changed: that counts once no program uses the board and everything is safe."
+            return None
+        try:
+            profile = io_profile_from_text(text, source=io.profile.source).with_options(slot.config.options_dict)
+        except ValueError as exc:
+            raise DsoError(str(exc)) from exc
+        if profile.id != slot.config.model:
+            raise DsoError(f"{profile.source} describes {profile.id!r} now, and no longer {slot.config.model!r}, which "
+                           f"{slot.config.id} is: change it back, or remove the instrument and add it again")
+        latch = io.latch
+        if not io.close(only_if_idle=True):
+            return None                                         # somebody has just opened it
+        from ..drivers.loader import REGISTRY
+
+        REGISTRY.reload()
+        log.info("%s: its description file has changed, and is read again", slot.config.id)
+        return self._controller(slot.config, profile, latch)
+
+    @staticmethod
+    def make_all_safe_and_close(ios: Iterable[IoController], why: str) -> None:
+        """Side by side, and not longer than `_STOP_WITHIN_S`: what is not safe by then is on record."""
+        until = time.monotonic() + _STOP_WITHIN_S
+        threads = [(io, threading.Thread(target=make_safe_and_close, args=(io, why), daemon=True)) for io in ios]
+        for _io, thread in threads:
+            thread.start()
+        for io, thread in threads:
+            thread.join(max(0.0, until - time.monotonic()))
+            if thread.is_alive():
+                log.error("%s: the service stops before the board has been made safe", io.instrument_id)
+                io.close()
+
+    # ---- programs ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def hello(conn: Any, slot: InstrumentSlot, c: ClientInfo, h: dict) -> dict:
+        """A program opens the board: what the answer says besides the usual."""
+        if h.get("aux_io") != IO_VERSION:
+            raise DsoError(f"{slot.config.id} is an I/O board, used through {CAPABILITY}, which this program does not "
+                           "speak: update it to the MetriDeck version of the running service")
+        conn.io, conn.io_session = slot.board, slot.board.open_session(c.name, pid=c.pid, keep_outputs_on=c.keep_outputs_on)
+        return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
+
+    @staticmethod
+    def gone(conn: Any) -> None:
+        """Its connection has ended. Without `io_end` before, the program has crashed."""
+        if conn.io_ended:
+            return
+        log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
+        try:
+            for r in conn.io.end_session(conn.io_session, clean=False):
+                log.info("%s %s after %s: %s %s", conn.io.instrument_id, r.channel, conn.client.name, r.outcome, r.detail)
+        except DsoError as exc:                                 # the service is stopping, and has made it safe
+            log.info("%s: %s", conn.io.instrument_id, exc)
+
+    # ---- what they ask: each gets the connection, the request and its payload ----------------------------------
+    @staticmethod
+    def _of(conn: Any) -> tuple[IoController, str]:
+        if conn.io is None:
+            raise DsoError("this connection is not to an I/O board")
+        if conn.io_ended:
+            raise DsoError("this program has closed the board")
+        return conn.io, conn.io_session
+
+    def _view(self, conn: Any, _h: dict, _payload: bytes):
+        io, _session = self._of(conn)
+        return {"ok": True, "view": to_wire(io.view())}, b""
+
+    def _refresh(self, conn: Any, _h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        return {"ok": True, "view": to_wire(io.refresh(session))}, b""
+
+    def _read(self, conn: Any, h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        return {"ok": True, "reading": to_wire(io.read(session, _word(h, "channel")))}, b""
+
+    def _errors(self, conn: Any, _h: dict, _payload: bytes):
+        io, _session = self._of(conn)
+        return _OK, json.dumps(to_wire(io.errors())).encode("utf-8")        # (too much for a header)
+
+    def _set(self, conn: Any, h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        result = io.set(session, _word(h, "output"), h.get("value"), decided_at=_decided(h))
+        return {"ok": True, "result": to_wire(result)}, b""
+
+    def _told(self, conn: Any, h: dict, _payload: bytes):
+        """The program has the answer to that `io_set`. That an answer was sent does not say that it arrived."""
+        io, session = self._of(conn)
+        io.acknowledge(session, _whole(h, "serial"))
+        return _OK, b""
+
+    def _run(self, conn: Any, h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        params = h.get("params")
+        if not isinstance(params, dict):
+            raise DsoError("the parameters of an action are names with values (params)")
+        return {"ok": True, "values": io.run(session, _word(h, "action"), params, decided_at=_decided(h))}, b""
+
+    def _check_timer(self, conn: Any, h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        seconds = _number(h, "seconds")
+        if seconds is None or not 0 < seconds <= _LONGEST_SILENCE_S:
+            raise DsoError(f"the silence must be more than 0 and at most {_LONGEST_SILENCE_S:.0f} seconds")
+        readings = io.check_timer(session, seconds)
+        return {"ok": True, "readings": {name: to_wire(r) for name, r in readings.items()}}, b""
+
+    def _all_safe(self, conn: Any, _h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        return {"ok": True, "results": to_wire(io.all_safe(session))}, b""
+
+    def _safe_state(self, conn: Any, _h: dict, _payload: bytes):
+        io, _session = self._of(conn)
+        return {"ok": True, "result": to_wire(io.safe_state(conn.client.name))}, b""
+
+    def _rearm(self, conn: Any, h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        io.rearm(session, _whole(h, "revision"))
+        return _OK, b""
+
+    def _end(self, conn: Any, h: dict, _payload: bytes):
+        """The program has ended by itself: well (`clean`), or because of an error."""
+        io, session = self._of(conn)
+        conn.io_ended = True
+        return {"ok": True, "results": to_wire(io.end_session(session, clean=h.get("clean") is not False))}, b""
+
+
+def make_safe_and_close(io: IoController, why: str) -> None:
+    try:
+        failed = [r for r in io.make_safe_and_close(why) if r.outcome == "failed"]
+    except DsoError as exc:                                     # it was closed already
+        log.info("%s: %s", io.instrument_id, exc)
+        return
+    for r in failed:
+        log.error("%s: %s %s (%s)", io.instrument_id, r.channel, r.detail, why)
+
+
+def _text_of(profile: IoProfile) -> str | None:
+    """What its description file says now. None: it is gone, or there never was one."""
+    try:
+        return Path(profile.source).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _number(h: dict, key: str) -> float | None:
+    value = h.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _whole(h: dict, key: str) -> int:
+    value = h.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DsoError(f"{key} must be a whole number, not {value!r}")
+    return value
+
+
+def _word(h: dict, key: str) -> str:
+    value = h.get(key)
+    if not isinstance(value, str):
+        raise DsoError(f"which {key}?")
+    return value
+
+
+def _decided(h: dict) -> float:
+    """When the program decided this, on the clock that all programs of this PC share; never later than now."""
+    at = _number(h, "decided_at")
+    if at is None:
+        raise DsoError("the request does not say when it was decided (decided_at)")
+    return min(at, steady())

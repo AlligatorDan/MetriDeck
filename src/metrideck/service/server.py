@@ -32,6 +32,7 @@ from ..instruments.fluke.profiles import PROFILE_123, PROFILES
 from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, normalize_port,
                                     registry_lock)
 from ..transport import Transport
+from .boards import Boards
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
 from .events import EventHub, Subscriber
@@ -119,6 +120,9 @@ class _Conn:
         self.out_session: str | None = None     # its session with the slot's output engine
         self.out_urgent = False        # a second connection of that session, for a Safe State: never ends it
         self.out_ended = False         # `out_end` ended the session
+        self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
+        self.io_session: str | None = None
+        self.io_ended = False          # `io_end` ended the session
         self.received_at = 0.0         # time.perf_counter() when the request being served was read
 
     def recv(self, n: int) -> bytes:
@@ -194,6 +198,7 @@ class ScopeService:
         # reloads publish in the order they read. Taken in this order: this, the service folder's lock
         # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
+        self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link)
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._add_wanted_slots_locked()             # nothing else sees this object yet
@@ -222,6 +227,7 @@ class ScopeService:
             "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_end": self._op_out_end,
             "out_told": self._op_out_told,
+            **self._boards.ops,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -231,6 +237,7 @@ class ScopeService:
                               acquire=lambda conn: self._acquire(conn, conn.wait_s, notify=True),
                               ended=self._meter_lock_ended)
         slot.engine = self._new_engine(config, open_link)
+        slot.board = self._boards.controller(config)
         return slot
 
     def _new_engine(self, config: InstrumentConfig, open_link: Callable[[InstrumentConfig], FlukeLink]):
@@ -324,6 +331,8 @@ class ScopeService:
                 if left:
                     log.error("%s: the service stops with %s possibly still on (on record for its next start)",
                               engine.instrument_id, ", ".join(left))
+            self._boards.make_all_safe_and_close([slot.board for slot in slots if slot.board is not None],
+                                                 "the MetriDeck service is stopping")
             if self._listener is not None:
                 try:
                     self._listener.close()
@@ -380,14 +389,16 @@ class ScopeService:
 
     def _idle_fire(self, timer: threading.Timer) -> None:
         """The idle timer fired: stop the service, unless a newer timer was armed in the meantime, or an OFF is still
-        to be delivered to a supply or load that cannot be reached at present: nobody else would do that."""
+        to be delivered to a supply or load that cannot be reached at present: nobody else would do that. An I/O board is
+        looked after as long as an output is, or may be, away from its safe value."""
         with self._state:
             if self._stopping or self._conns or self._idle is not timer:
                 return
             waits_for = [slot.config.id for slot in self._slots.values()
-                         if slot.engine is not None and slot.engine.has_undelivered()]
+                         if slot.engine is not None and slot.engine.has_undelivered()
+                         or slot.board is not None and slot.board.away()]
             if waits_for:
-                log.info("no clients for %s s, but %s has not had its OFF yet: not stopping", self._idle_s,
+                log.info("no clients for %s s, but %s is not known to be off or safe: not stopping", self._idle_s,
                          ", ".join(waits_for))
                 self._arm_idle_locked()
                 return
@@ -575,7 +586,7 @@ class ScopeService:
                 with instance_lock(self._endpoint_dir, wait_s=_REGISTRY_LOCK_WAIT_S), registry_lock(
                         self._registry_path, wait_s=max(0.0, deadline - time.monotonic())):
                     try:
-                        configs = self._load_registry()
+                        configs = self._registered()
                     except (OSError, ValueError, DsoError) as e:
                         raise DsoError(f"the instruments were not reloaded: {e}") from e
                     changes, closing = self._publish_instruments(configs)
@@ -585,6 +596,17 @@ class ScopeService:
                 raise DsoError(f"the instruments were not reloaded: {e}") from e
         self._join_closing(closing)             # with no lock held: closing a port takes time
         return changes
+
+    def _registered(self) -> list[InstrumentConfig]:
+        """What the registry says. An instrument may have been added together with its profile or description file, which
+        this process has not read yet: then all of those are read again, once."""
+        from ..drivers.loader import REGISTRY
+
+        try:
+            return self._load_registry()
+        except ValueError:
+            REGISTRY.reload()
+            return self._load_registry()
 
     def _publish_instruments(
             self, configs: list[InstrumentConfig]) -> tuple[dict, list[tuple[InstrumentSlot, threading.Thread]]]:
@@ -788,6 +810,14 @@ class ScopeService:
         if conn.out_session is not None:
             self._end_output_session(conn)
             return
+        if conn.io is not None:
+            self._boards.gone(conn)
+            conn.slot.detach()
+            with self._state:
+                if not self._conns and not self._stopping:
+                    self._arm_idle_locked()
+            self._changed()
+            return
         self._broker_of(conn).drop(conn.client)
         if conn.slot is not None:           # a meter's client never waits for the USB mutex
             with self._state:
@@ -984,6 +1014,8 @@ class ScopeService:
                        keep_outputs_on=bool(h.get("keep_outputs_on", False)))
         conn.timeout_ms = int(h.get("timeout_ms") or 3000)
         conn.wait_s = h.get("wait_s")
+        if not h.get("io_urgent"):      # (a Safe State waits for no file)
+            self._look_at_the_file_of(instrument)
         with self._state:
             if self._stopping:
                 raise _Closed()
@@ -998,6 +1030,10 @@ class ScopeService:
             engine = None if slot is None else slot.engine
             if engine is not None:
                 self._open_output_session(conn, engine, c, h)
+                slot.attach()
+            board = {}
+            if slot is not None and slot.board is not None:
+                board = self._boards.hello(conn, slot, c, h)
                 slot.attach()
             conn.slot = slot
             conn.protocol = protocol
@@ -1015,6 +1051,8 @@ class ScopeService:
                              view=to_wire(engine.view()))
                 if not conn.out_urgent:     # what the urgent connection of this session proves itself with
                     reply["urgent_key"] = engine.session_key(conn.out_session)
+            if board:
+                reply.update(board, features=[*FEATURES, *board["features"]])
             self._conns.append(conn)
             self._pending.discard(conn.sock)
             if self._idle is not None:
@@ -1022,13 +1060,27 @@ class ScopeService:
                 self._idle = None
         self._changed()
         log.info("client %s (PID %s, %s%s) connected", c.name, c.pid, kind, ", share" if c.share else "")
-        if c.lifetime and conn.out_session is None:     # an output engine is never held through the broker
+        if c.lifetime and conn.out_session is None and conn.io is None:     # (neither is held through the broker)
             try:
                 self._acquire(conn, conn.wait_s, notify=True)
             except DsoError as e:
                 conn.send(error_header(e))
                 raise _Closed() from e
         return reply, b""
+
+    def _look_at_the_file_of(self, instrument: object) -> None:
+        """An I/O board is about to be opened: if its description file has changed, that counts from now on."""
+        with self._state:
+            slot = self._slots.get(instrument) if isinstance(instrument, str) else None
+        if slot is None or slot.board is None:
+            return
+        with self._reload_lock:         # (no slot is retired meanwhile)
+            if slot.retiring:
+                return
+            new = self._boards.after_a_change_of_its_file(slot)
+            if new is not None:
+                with self._state:
+                    slot.board = new
 
     @staticmethod
     def _open_output_session(conn: _Conn, engine, c: ClientInfo, h: dict) -> None:
@@ -1346,6 +1398,9 @@ class ScopeService:
         if conn.slot.engine is not None:
             raise DsoError(f"{conn.slot.config.id} is a protected supply or load: it is switched and set only "
                            "through its output engine (out_* operations)")
+        if conn.slot.board is not None:
+            raise DsoError(f"{conn.slot.config.id} is an I/O board: nothing is sent to it but what its description file "
+                           "names, and that by its controller")
 
     def _op_scpi_write(self, conn: _Conn, h: dict, payload: bytes):
         self._scpi_slot_only(conn)

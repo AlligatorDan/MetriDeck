@@ -10,8 +10,9 @@ the link is closed. A hand-over of the lock waits for it, so no override or drop
 state changes are made one at a time. It is not an I/O mutex: the state is published while it is held.
 Nothing that holds one of the three locks above may wait for it.
 
-A power supply or electronic load has an output engine instead (`metrideck.outputs`): it does all of that
-instrument's I/O on its own thread and makes every decision, so the slot only counts the sessions that use it.
+A power supply or electronic load has an output engine instead (`metrideck.outputs`), and an I/O board a controller
+(`metrideck.auxio`): it does all of that instrument's I/O on its own thread and makes every decision, so the slot only
+counts the sessions that use it.
 """
 from __future__ import annotations
 
@@ -85,6 +86,7 @@ class InstrumentSlot:
         # A supply or load (`metrideck.outputs`): its engine does all of its I/O and makes every decision; the
         # link above is not used. `_sessions`: connections using it.
         self.engine = None
+        self.board = None                       # the same for an I/O board: its `auxio.controller.IoController`
         self._sessions = 0
 
     # ---- ops --------------------------------------------------------------------------------------
@@ -141,6 +143,8 @@ class InstrumentSlot:
         """With `_in_use` held. The state says "open" before the first transaction, which may take 20 s."""
         if self._gone:
             raise DsoError(f"instrument '{self.config.id}' was removed")
+        if self.board is not None:
+            raise DsoError(f"{self.config.id} is an I/O board: only its controller talks to it")
         failure: Exception | None = None
         with self.io:
             try:
@@ -312,7 +316,7 @@ class InstrumentSlot:
         Blocks, so never call it with any of the three locks of the module docstring held."""
         if not self.broker.wait_free():
             return False
-        if self.engine is not None:
+        if self.engine is not None or self.board is not None:
             with self._control:
                 while self._sessions and not self.stopping:
                     self._control.wait(1.0)
@@ -320,6 +324,10 @@ class InstrumentSlot:
                     return False
             if not self.close_engine(until_stopped=True):
                 return False        # never two engines for one instrument (the service is stopping)
+            if self.board is not None:
+                from .boards import make_safe_and_close
+
+                make_safe_and_close(self.board, f"{self.config.id} was removed")
         with self._in_use:
             self._gone = True
         self.close()
@@ -394,6 +402,8 @@ class InstrumentSlot:
             return self.active_ops > 0 or self.state == "open"
 
     def public(self) -> dict:
+        if self.board is not None:
+            return self._board_public()
         holder, since, waiting = self.broker.holder, self.broker.since, self.broker.waiting
         with self.state_lock:
             return {"id": self.config.id, "model": self.config.model, "port": self.config.port or self.config.address,
@@ -401,6 +411,15 @@ class InstrumentSlot:
                     "holder": None if holder is None else holder.public(), "since": since,
                     "waiting": [w.public() for w in waiting], "retiring": self.retiring,
                     **({} if self.engine is None else {"outputs": self._outputs_public()})}
+
+    def _board_public(self) -> dict:
+        from ..outputs.wire import to_wire
+
+        view = self.board.view()
+        lost = view.contact == "lost"
+        return {"id": self.config.id, "model": self.config.model, "port": self.config.endpoint,
+                "state": "error" if lost else view.contact, "error": view.note if lost else None, "identity": None,
+                "holder": None, "since": None, "waiting": [], "retiring": self.retiring, "io": to_wire(view)}
 
     def _outputs_public(self) -> dict:
         from ..outputs.wire import to_wire

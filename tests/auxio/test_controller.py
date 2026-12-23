@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -273,3 +274,14 @@ def test_a_board_that_only_has_a_sign_of_life(make_rig):
     assert rig.board.outputs["dut_power"] == "on"
     sent = rig.board.received.count("ALIVE 2000")
     assert 38 <= sent <= 45                                     # four in every 2 s
+
+
+def test_its_thread_begins_once_everything_is_there(threaded, monkeypatch, caplog):
+    start = threading.Thread.start
+
+    def started_and_running(thread):
+        start(thread)
+        time.sleep(0.05)
+    monkeypatch.setattr(threading.Thread, "start", started_and_running)
+    threaded()
+    assert "failed" not in caplog.text

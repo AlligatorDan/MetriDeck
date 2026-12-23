@@ -30,6 +30,9 @@ class Worker:
         self._due_at = float("-inf")
         self.closing = False
         self._thread = threading.Thread(target=self._run, name=f"io-{name}", daemon=True) if start else None
+
+    def begin(self) -> None:
+        """Once whatever `due` uses is there."""
         if self._thread is not None:
             self._thread.start()
 
