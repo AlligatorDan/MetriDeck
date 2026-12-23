@@ -1,0 +1,361 @@
+# I/O boards: relays, fans and sensors
+
+MetriDeck can switch and read whatever is wired to a microcontroller or a Raspberry Pi: a relay in the supply line of the board under test, a fan, a temperature probe, a lid switch. You write the firmware, in any language. A short **description file** tells MetriDeck what to send, how to read the answer and what is safe.
+
+What you get for it:
+
+- the same board in the command line, in Python and in `pytest`;
+- every output back at its **safe value** when a script crashes, and on a Safe State;
+- a simulated board (`--fake`) from the same file, so that a test can be written before the hardware exists.
+
+> [!WARNING]
+> **This is not a safety device.** MetriDeck believes what the board says, and a relay contact can stick. For anything that could cause harm, use a hardware cut-off as well.
+
+**Contents:** [A board in ten minutes](#a-board-in-ten-minutes) · [The description file](#the-description-file) · [What the firmware has to do](#what-the-firmware-has-to-do) · [What happens when something fails](#what-happens-when-something-fails) · [Commands, Python and pytest](#commands-python-and-pytest) · [The rules](#the-rules) · [When something does not work](#when-something-does-not-work) · [Checked on the bench](#checked-on-the-bench)
+
+---
+
+## A board in ten minutes
+
+Serial ports need `pip install "metrideck[io]"`. Boards on the network need nothing extra.
+
+**1. Write the file.** This one is for a board that switches a relay and a fan and reads a temperature and a lid switch. Save it in your profile folder (`%APPDATA%\MetriDeck\profiles\` on Windows, `~/.config/MetriDeck/profiles/` on Linux):
+
+```yaml
+format: 1
+id: bench-fixture
+display_name: Bench fixture (Mega)
+archetype: io
+connection: serial                # or tcp
+baudrate: 115200
+
+identify: { send: "ID?", reply: "bench-fixture" }        # is this the right board?
+timeout_s: 2                                             # without contact for this long: everything safe
+keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }   # only if the firmware goes safe by itself
+error: "ERR {message}"
+
+outputs:
+  dut_power:
+    send: "K1 {value}"
+    reply: "OK"
+    values: { off: 0, on: 1 }
+    safe: off
+  fan:
+    send: "FAN {value:.0f}"
+    reply: "OK"
+    min: 0
+    max: 100
+    unit: "%"
+    tolerance: 1
+    safe: 100
+
+inputs:
+  t_board: { unit: degC, min: -40, max: 150, faults: { open: OPEN } }
+  lid: { values: { closed: 0, open: 1 } }
+
+reads:
+  - send: "STATUS?"
+    reply: "K1={dut_power} FAN={fan} T={t_board} LID={lid}"
+
+actions:
+  move:
+    send: "MOVE {steps:.0f}"
+    reply: "OK"
+    params: { steps: { min: -5000, max: 5000 } }
+```
+
+With it, this goes over the wire:
+
+```text
+MetriDeck      board
+ID?            bench-fixture
+K1 1           OK
+STATUS?        K1=1 FAN=40 T=24.6 LID=0
+ALIVE 2000     OK
+```
+
+**2. Try it.** `io try` asks the board and shows every line. It switches nothing, and the board does not have to be registered:
+
+```bash
+metrideck io try bench-fixture.yaml COM7
+```
+
+```text
+> ID?
+< bench-fixture
+> STATUS?
+< K1=0 FAN=100 T=24.6 LID=0
+  dut_power = off    fan = 100 %    t_board = 24.6 degC    lid = closed
+```
+
+`>` was sent, `<` was understood, and `?` marks a line that fits nothing in the file.
+
+**3. Register it and use it:**
+
+```bash
+metrideck instruments add bench-fixture COM7 --id fixture
+metrideck io status fixture
+metrideck io set fixture dut_power on
+metrideck io read fixture t_board
+metrideck io safe fixture                    # everything safe, and locked
+metrideck io rearm fixture                   # until this
+```
+
+A board on the network has `connection: tcp` in its file, and an address instead of a port: `metrideck instruments add bench-fixture --address tcp://192.168.1.60:5020 --id fixture`.
+
+**4. Test the finished board.** `io check` sets the outputs you name, reads them back, then says nothing to the board for longer than `timeout_s` and looks whether it has gone safe by itself. **It really switches,** so name only what may be switched now:
+
+```bash
+metrideck io check fixture dut_power=on fan=40
+```
+
+---
+
+## The description file
+
+### Outputs
+
+A thing with a state that MetriDeck sets. It has either named `values` or a number between `min` and `max`.
+
+| Key | Meaning |
+| --- | --- |
+| `send` | The command. `{value}` is where the value goes; `{value:.1f}` sends one decimal |
+| `reply` | What the board answers. Leave it out if it does not answer to this command |
+| `values` | Its names, and the board's word for each: `{ off: 0, on: 1 }` |
+| `min`, `max`, `unit` | For a number. Nothing outside the limits is ever sent |
+| `safe` | **Required.** The value it is to have when something fails |
+| `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
+| `settle_ms` | How long the output takes until it reads its new value |
+| `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed |
+| `when: now` | For the coming Safe State of the whole bench: at once, not only after supplies and loads are off. For a fan |
+
+Every output has to appear in one of the `reads`, so that MetriDeck can confirm it, or say `readback: none`.
+
+**Words need quotes if YAML has a meaning for them.** The names `on` and `off` on the left are fine. The board's own word on the right has to be quoted if it is `on`, `off`, `yes`, `no`, `true` or `false`:
+
+```yaml
+outputs:
+  dut_power:
+    send: "RELAY {value}"
+    reply: "OK"
+    values: { off: "off", on: "on" }
+    safe: off
+  fan: { send: "FAN {value:.0f}", reply: "OK", min: 0, max: 100, safe: 100 }
+```
+
+### Inputs
+
+Things that are only read. A bad value is a **fault and never a number**: `range` (outside `min` and `max`), `invalid` (no number at all, such as `nan`), `stale` (nothing new for `stale_s`), or one of the words you list under `faults`.
+
+### Reads
+
+What to ask, and where in the answer each channel stands. One question can fill many channels. The answer is described by an example with names in it: `"K1={dut_power} T={t_board}"`. There are two other ways, for boards that need them:
+
+```yaml
+reads:
+  - { send: "STATUS?", json: true, channels: [dut_power, fan] }        # {"dut_power": 1, "fan": 40}
+  - { send: "TEMP?", regex: 'T\s*=\s*(?P<t_board>\S+)', example: "T = 24.6" }
+  - { send: "LID?", reply: "LID={lid}" }
+```
+
+**Without `send`, the board prints its values by itself,** and MetriDeck only listens:
+
+```yaml
+reads:
+  - { send: "OUT?", reply: "K1={dut_power} FAN={fan}" }
+  - { reply: "T={t_board} LID={lid}" }                    # comes once a second, unasked
+```
+
+### Actions
+
+Commands without a state of their own, such as "move 200 steps" or "start a measurement". Values named in the reply are returned. An action is never sent twice by itself.
+
+**An action that leaves something switched on is really an output** and has to be described as one. MetriDeck cannot tell the difference: what an action switched on is not made safe by anything.
+
+### Identify
+
+`identify` is required as soon as there are outputs. COM numbers change places, and with two boards connected the wrong one would be switched. Give each board a name of its own.
+
+### Settings
+
+They stand in the file, and each can be given for one board when it is added: `metrideck instruments add bench-fixture COM9 --id second --option timeout_s=5`.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `baudrate`, `parity`, `stopbits` | The serial port | 9600, `none`, 1 |
+| `dtr` | `false` keeps the DTR line off when the port is opened, if your system allows that | as the system does it |
+| `default_port` | The TCP port, if the address has none | 5025 |
+| `eol` | The end of a line that is sent: `"\n"`, `"\r\n"` or `"\r"`. When reading, all are understood | `"\n"` |
+| `timeout_s` | Without contact for this long, everything is to be safe (0.5 or more) | 2 |
+| `reply_timeout_ms` | How long an answer may take, a quarter of `timeout_s` at most | 500 |
+| `pacing_ms` | A pause after each command, for slow firmware | 0 |
+| `boot_delay_ms` | A pause after connecting, before anything is sent | 0 |
+| `poll_s` | How often outputs and inputs are read | 1 |
+| `stale_s` | A value older than this is a fault | 5 |
+
+### Everything safe with one command
+
+If the firmware has one line that makes everything safe, MetriDeck can use it. Otherwise it sets each output, in the order of the file.
+
+```yaml
+safe: { send: "SAFE", reply: "OK" }
+```
+
+---
+
+## What the firmware has to do
+
+1. **Start with every output at its safe value.**
+2. **Answer each line with one line, in order, within half a second.** A job that takes longer answers at once and reports its progress through an input. Anything else that you print is ignored, if it does not look like an answer.
+3. **Go safe when nobody is there any more.** This is recommended for anything that carries power, and it is the only thing that helps when the PC dies. `ALIVE 2000` means: if the next one does not come within 2000 ms, set everything to safe. Then wait for new commands, and do not go back to the old values.
+4. Recommended: answers that name what they are about (`K1=1`, not `1`).
+
+The third one in an Arduino sketch:
+
+```cpp
+unsigned long lastAlive = 0, aliveFor = 0;      // aliveFor 0: the timer does not run
+
+void loop() {
+  if (aliveFor != 0 && millis() - lastAlive > aliveFor) {
+    aliveFor = 0;
+    allSafe();                                  // your function: every output to its safe value
+  }
+  // ... read a line; for "ALIVE <ms>":  lastAlive = millis();  aliveFor = <ms>;  answer "OK"
+}
+```
+
+**The safe values are now in two places,** the file and the firmware. `metrideck io check` finds out whether they agree.
+
+Never use `delay()` for longer than a few milliseconds: while it waits, the timer does not run and nothing is answered.
+
+A program on the network should accept a new connection even if it still has one: after a pulled cable the old connection looks alive for a long time.
+
+### Three facts about hardware that no software changes
+
+- **While a board restarts, its pins are undefined.** Each output needs a resistor that holds it at its safe value.
+- **Connecting to an Arduino Mega usually restarts it.** MetriDeck waits until it answers `identify`, and keeps the connection open from then on.
+- **If the firmware hangs, its timer hangs too.** The chip's own watchdog helps against that. Try it on your board before you rely on it: some older Mega bootloaders do not start again after a watchdog reset.
+
+### The network
+
+A board on Wi-Fi or Ethernet obeys anybody who can reach it. There is no password and no encryption. Use a network you trust, or USB.
+
+---
+
+## What happens when something fails
+
+After `timeout_s` without contact, everything is to be safe. Who sees to it depends on whether the firmware has the timer (`keepalive` in the file):
+
+| What fails | With the timer | Without |
+| --- | --- | --- |
+| Your script crashes | MetriDeck makes the board safe | The same |
+| The service is stopped | MetriDeck makes the board safe first | The same |
+| The service crashes | **The board does, after 2 s** | Its outputs stay as they are until the service runs again, which then makes it safe |
+| The PC dies or sleeps, or the cable is pulled | **The board does, after 2 s** | **Its outputs stay as they are** until there is contact again |
+| The firmware hangs | Nobody, unless the chip has a watchdog | Nobody |
+
+A board without the timer may have outputs; existing firmware rarely has one. `io status` then always says "Stays on if this PC fails".
+
+One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
+
+When contact comes back within `timeout_s` and every output still reads as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted), everything is made safe and the script is told with an exception.
+
+---
+
+## Commands, Python and pytest
+
+| Command | What it does |
+| --- | --- |
+| `metrideck io status fixture` | Every output and input, who controls the board, what happens if the PC fails, the last error |
+| `metrideck io set fixture fan 40` | Sets an output and shows what the board then reads back. It stays so when the command ends |
+| `metrideck io read fixture t_board lid` | Reads channels. A fault ends with exit code 2 |
+| `metrideck io run fixture move steps=200` | Carries out an action |
+| `metrideck io safe fixture` | Safe State: every output to its safe value, whoever controls the board, and locked until `io rearm` |
+| `metrideck io rearm fixture` | Lets the board be used again. It switches nothing on |
+| `metrideck io errors fixture` | What went wrong lately: what was sent, what came back, and why that was wrong |
+| `metrideck io check fixture dut_power=on` | Tests a finished board, see above |
+| `metrideck io try FILE PORT` | Tries a file while you are writing it, see above |
+
+Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe.
+
+If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
+
+```python
+from metrideck import open_instrument
+
+with open_instrument("fixture") as io:          # fake=True for the simulated board
+    io.set("dut_power", "on")
+    io.set("fan", 40)
+    io.run("move", steps=200)
+    board = io.read("t_board")                  # .value, .unit, or .fault and no value
+    print(board)                                # "24.6 degC" or "fault: open"
+```
+
+After an exception in the block every output is made safe. At its normal end the outputs stay as they are.
+
+In `pytest` every output is back at its safe value after each test. If one may not be, that test fails. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
+
+```python
+import pytest
+
+
+def test_the_board_under_test_starts(instrument):
+    io = instrument("fixture")
+    io.set("dut_power", "on")
+    assert io.read("dut_power").value == "on"
+
+
+def test_an_open_probe_is_a_fault(instrument):
+    io = instrument("fixture")
+    if io.sim is None:
+        pytest.skip("only on the simulated board")
+    io.sim.set_input("t_board", "open")
+    assert io.read("t_board").fault == "open"
+```
+
+---
+
+## The rules
+
+They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-state), a little simpler:
+
+- **A real board is reached only through the MetriDeck service,** which is started if it is not running.
+- **One program controls the whole board.** The first one that changes something is in control until it ends. Others can read the board and make it safe.
+- **A crashed program's outputs go to their safe values.** To keep them anyway, for a long test for example, open the board with `options={"keep_outputs_on": True}`.
+- **Safe means that the board has said so twice in a row.** If an output later reads something else, the safe value is sent again.
+- **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
+- **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
+- **A changed description file** is used as soon as nobody controls the board and every output is safe.
+
+---
+
+## When something does not work
+
+| What you see | What to do |
+| --- | --- |
+| `another board answers here` | The COM numbers have changed places, or `identify` does not say what the board answers |
+| `the board did not say who it is` | Wrong port, wrong `baudrate`, or a wrong end of line (`eol`). `io try` shows what does come |
+| `no reply that fits`, and a line with `?` in `io try` | The `reply` in the file does not look like that line. Spaces count as one, everything else has to be the same |
+| `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short |
+| The first commands after connecting are lost | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
+| `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
+| `did NOT go safe by itself` from `io check` | The timer in the firmware does not work, or it does not cover that output |
+| `the board set it to 0 %, the file says 100 %` | The safe values of firmware and file differ |
+
+`metrideck io errors fixture` lists what went wrong lately, with what was sent and received. The same is in `service.log`.
+
+---
+
+## Checked on the bench
+
+Three small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check. They are examples, not firmware that MetriDeck supports.
+
+| Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
+| --- | --- | --- | --- |
+| Connected by | USB | USB (ST-LINK) | network |
+| `io try`, `instruments add`, `io status` | not yet | not yet | not yet |
+| `io check fixture dut_power=on fan=40` | not yet | not yet | not yet |
+| Restarts when it is connected | not yet | not yet | not yet |
+| Cable or network pulled with the LED on | not yet | not yet | not yet |
+| Service killed with the LED on | not yet | not yet | not yet |
+| COM ports of the two swapped | not yet | not yet | - |

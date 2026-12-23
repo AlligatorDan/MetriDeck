@@ -55,6 +55,8 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck psu confirm-off <target> --ch CH3` | Say, having looked at the supply, that an output which cannot report itself is off |
 | `metrideck load status\|on\|off\|safe\|rearm <target> [--fake]` | Read or switch an electronic load's input; `safe` and `rearm` as for `psu` |
 | `metrideck load set <target> [--mode CC\|CV\|CR\|CP] [--level 1.5] [--on/--off] [--fake]` | Set mode and level; a live load changes mode with its input off |
+| `metrideck io status\|set\|read\|run\|safe\|rearm\|errors <target> ...` | Relays, fans and sensors on a microcontroller or a Raspberry Pi, by a description file (see [I/O boards](bench-io.md)) |
+| `metrideck io try <file> <port>` / `io check <target> [output=value ...]` | Try a description file while writing it; test a finished board, its timer included |
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck log --read hantek:ch1.freq --read fluke123:A.main --every 8 --duration 30m` | Synchronized multi-instrument logging (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
@@ -286,6 +288,20 @@ The same functions work on any NumPy array (`metrideck.analysis.pulses`, `cycles
 - **Stale frames:** Capture metadata is checked against current scope settings; stale frames are retried once and rejected.
 - **Stopped scope:** Checks on a stopped scope error; `capture()` returns the frozen frame with `capture.fresh == False`. Saved captures preserve `fresh` (`None` on legacy NPZ files).
 - **Read-back & retry:** Settings that a scope clamps or drops are read back, retried, and logged (`Scope.open(strict=True)` raises `SettingMismatch`).
+
+---
+
+## I/O boards
+
+```python
+from metrideck import open_instrument
+
+with open_instrument("fixture") as io:      # a relay, a fan, a probe on a board of your own
+    io.set("dut_power", "on")
+    print(io.read("t_board"))               # "24.6 degC" or "fault: open"
+```
+
+The board is described by a file, and the same rules hold as for supplies and loads, a little simpler. Everything about it is in the guide [I/O boards: relays, fans and sensors](bench-io.md).
 
 ---
 

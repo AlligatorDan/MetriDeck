@@ -164,6 +164,8 @@ Add support for a new SCPI bench DMM, power supply, or electronic load **without
 
 See the complete **[Writing Instrument Drivers & Plugins Guide](docs/guides/writing-drivers-and-plugins.md)** for the full YAML schema, quirk hooks (`settle_ms`, conditional `idn_match` scaling, `bitmask` decoding, `safe_state`), capability protocols, and `--fake` testing steps.
 
+To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**, describe it in a file of the same folder: see **[I/O boards](docs/guides/bench-io.md)**.
+
 ---
 
 ## Documentation & guides
@@ -171,6 +173,7 @@ See the complete **[Writing Instrument Drivers & Plugins Guide](docs/guides/writ
 | Guide / Document | Contents |
 | --- | --- |
 | **[Writing Drivers & Plugins](docs/guides/writing-drivers-and-plugins.md)** | Declarative YAML SCPI profiles, quirk hooks, and Python `metrideck.drivers` plugins |
+| **[I/O boards](docs/guides/bench-io.md)** | Relays, fans and sensors on your own Arduino, STM32 or Raspberry Pi: the description file, what the firmware has to do, `metrideck io` |
 | **[CLI, Python API & `pytest` Reference](docs/guides/cli-and-python-api.md)** | Full CLI command table, `Scope`/LAN scope/storage/importer APIs, deep capture, errors, `pytest` fixtures |
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |

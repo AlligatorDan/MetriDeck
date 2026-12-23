@@ -1,0 +1,34 @@
+format: 1
+id: mega-text
+display_name: Test board (Mega)
+archetype: io
+connection: serial
+baudrate: 115200
+
+identify: { send: "ID?", reply: "mega-text" }
+timeout_s: 2
+keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }
+error: "ERR {message}"
+
+outputs:
+  dut_power:                      # the LED
+    send: "K1 {value}"
+    reply: "OK"
+    values: { off: 0, on: 1 }
+    safe: off
+  fan:                            # only a number in these programs
+    send: "FAN {value:.0f}"
+    reply: "OK"
+    min: 0
+    max: 100
+    unit: "%"
+    safe: 100
+    when: now
+
+inputs:
+  t_board: { unit: degC, min: -40, max: 150 }      # always 24.6
+  lid: { values: { closed: 0, open: 1 } }          # the wire to ground
+
+reads:
+  - send: "STATUS?"
+    reply: "K1={dut_power} FAN={fan} T={t_board} LID={lid}"
