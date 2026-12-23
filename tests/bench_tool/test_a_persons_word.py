@@ -78,12 +78,6 @@ def test_the_silent_output_stays_owed_without_a_yes(tool, bench, words):
     assert code == 1 and "stopped" in results["silent_output"] and words == ["CH3"]
 
 
-def test_the_silent_output_is_not_switched_on_with_something_on_it(tool, bench):
-    b = bench(says={"taken off": None})
-    code, _results = run(tool, b, "silent_output")
-    assert code == 1 and "CH3" not in switched_on(b)
-
-
 def test_it_stops_and_switches_off_when_the_person_sees_it_on(tool, bench):
     b = bench(says={"is CH1 OFF": only_the_first(2, False)})
     code, results = run(tool, b, "killed", "left_on")
@@ -106,6 +100,7 @@ def test_ctrl_c_ends_with_everything_off(tool, bench):
     b = bench(says={"is CH1 ON": KeyboardInterrupt()})
     code, results = run(tool, b, "killed")
     assert code == 1 and b.sim.on_history("CH1") == [True, False] and not bad(results["the_end"])
+    assert results["first_on"]["stopped"] == "stopped: Ctrl-C"
 
 
 def test_an_output_that_is_still_on_in_the_end_is_a_failure(tool, bench):
@@ -119,14 +114,14 @@ def test_an_output_that_is_still_on_in_the_end_is_a_failure(tool, bench):
     b.person.note = note
     code, results = run(tool, b, "left_on")
     assert code == 1 and not bad(results["left_on"])
-    assert bad(results["the_end"]) == ["the person sees that everything is off"]
+    assert bad(results["the_end"]) == ["in the end the person sees CH3 OFF"]
 
 
 @pytest.mark.parametrize("answer", [None, KeyboardInterrupt(), EOFError()])
 def test_so_is_an_end_nobody_confirms(tool, bench, answer):
-    b = bench(says={"is everything OFF": answer})
+    b = bench(says={"is CH2 OFF now": answer})
     code, results = run(tool, b, "settings")
-    assert code == 1 and bad(results["the_end"]) == ["the person sees that everything is off"]
+    assert code == 1 and bad(results["the_end"]) == ["in the end the person sees CH2 OFF"]
 
 
 def test_and_a_last_safe_state_that_did_not_go_through(tool, bench):

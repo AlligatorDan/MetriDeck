@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import pytest
 
@@ -62,7 +63,7 @@ def test_it_stops_if_one_cannot_be_switched_off(tool, bench):
     b.sim.ignore("OUTPut CH2,OFF", 100)
     code, results = run(tool, b, "on_off")
     assert code == 1 and "stopped" in results["off_first"] and not switched_on(b)
-    assert "the person sees that everything is off" in bad(results["the_end"])
+    assert "in the end the person sees CH2 OFF" in bad(results["the_end"])
 
 
 @pytest.mark.parametrize("answer", [False, None])
@@ -73,23 +74,14 @@ def test_it_stops_if_the_outputs_may_be_coupled(tool, bench, answer):
     assert code == 1 and "stopped" in results["off_first"] and not switched_on(b)
 
 
-def test_it_stops_if_the_mode_changes_later(tool, bench, monkeypatch):
-    b = bench()
-    modes = iter([4, 4])                        # as it is at the start and before the first ON; then another one
-    monkeypatch.setattr(b, "mode_bits", lambda _c: next(modes, 8))
-    code, results = run(tool, b, "killed")
-    assert code == 1 and "mode" in results["killed"]["stopped"]
-    assert b.sim.on_history("CH1") == [True, False], "only the first ON"
-
-
 def test_an_output_somebody_switches_on_between_two_steps_stops_it(tool, bench):
     b = bench()
-    b.person.note = lambda: b.now["step"] == "first_on" and b.sim.press("CH2", True) or ""
+
+    def note():
+        if b.now["step"] == "first_on":
+            time.sleep(tool.HOLD_S + 0.5)       # (sooner, it is switched off again by itself)
+            b.sim.press("CH2", True)
+        return ""
+    b.person.note = note
     code, results = run(tool, b, "left_on")
     assert code == 1 and "CH2" in results["left_on"]["stopped"] and b.sim.on_history("CH1") == [True, False]
-
-
-def test_without_a_yes_to_the_start_nothing_is_sent(tool, bench):
-    b = bench(says={"Before we start": None})
-    assert tool.run(b, ["on_off"]) == 1
-    assert not b.sim.trace

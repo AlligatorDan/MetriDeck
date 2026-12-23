@@ -1,8 +1,11 @@
 """`tools/bench_outputs.py`, the guided bench test, on a simulated instrument and with a person who answers what a test
-wants. The rules (thirteenth review):
+wants. The rules (thirteenth and fourteenth review):
 
 * Only a clear yes is a person's word that an output is off. Without it nothing is confirmed, and nothing goes on again.
-* Nothing is switched on before all of it is seen to be off, in independent mode, whichever steps are chosen.
+* Nothing is switched on before all of it is seen to be off, independent and without a timer, whichever steps are chosen,
+  and nothing at more than the limits.
+* What is to be seen and does not agree with what is reported ends the test.
+* Whatever happens, everything is switched off first; then it is shown, asked and saved.
 * How it ended is a result too: what the last Safe State did, and what the person said then.
 * Only looking sends nothing but questions, also when something goes wrong.
 
@@ -45,7 +48,7 @@ def bench(tool, tmp_path):
     part of a question -> the answer (or an exception, or something to call for it)."""
     made = []
 
-    def make(model: str = SPD, **says):
+    def make(model: str = SPD, *, says=None, volts: float = 3.3, amps: float | None = None):
         class Says(tool.Person):
             def ask(self, text, sim=None):
                 for part, answer in self.says.items():
@@ -58,11 +61,13 @@ def bench(tool, tmp_path):
 
         sim = tool.SimServer(model)
         person = Says(sim)
-        person.says, person.asked = says.pop("says", {}), []
-        b = tool.Bench(tmp_path / f"run{len(made)}", model, sim.address, person, 0.1, 3.3)
+        person.says, person.asked = dict(says or {}), []
+        b = tool.Bench(tmp_path / f"run{len(made)}", model, sim.address, person, amps, volts)
         b.sim = sim.sim
-        made.append(sim)
+        made.append((sim, b))
         return b
     yield make
-    for sim in made:
+    for sim, b in made:
         sim.plug(False)
+        if b.host is not None and b.host.poll() is None:
+            b.kill_service()

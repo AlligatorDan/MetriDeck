@@ -1,0 +1,156 @@
+"""Whatever goes wrong, everything is switched off first, and only then anything is shown, asked or saved. A second Ctrl-C
+does not get in between. Everything that went wrong on the way is a result (fourteenth review, R4 and R5)."""
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import signal
+import subprocess
+import sys
+
+import pytest
+
+from .helpers import bad, run
+
+
+def ctrl_c():
+    signal.raise_signal(signal.SIGINT)
+
+
+def test_ctrl_c_twice_still_switches_off(tool, bench, monkeypatch):
+    """The first one while the service is dead and CH1 is on, the second one right after it."""
+    b = bench(says={"is CH1 ON": lambda: b.now["step"] == "service_killed" and ctrl_c() or True})
+    real = b.start
+
+    def start():
+        if b.now["step"] == "service_killed":
+            ctrl_c()
+        real()
+    monkeypatch.setattr(b, "start", start)
+    code, results = run(tool, b, "service_killed")
+    assert code == 1 and b.sim.on_history("CH1") == [True, False, True, False]
+    assert not [w for w in bad(results["the_end"]) if "CH1" in w]
+
+
+def test_an_error_where_the_end_begins_does_not_keep_it_from_switching_off(tool, bench, monkeypatch):
+    b = bench(says={"is CH1 ON": lambda: b.now["step"] == "service_killed" and ctrl_c() or True})
+    real = b.begin
+
+    def begin(name, title):
+        real(name, title)
+        if name == "the_end":
+            raise KeyboardInterrupt
+    monkeypatch.setattr(b, "begin", begin)
+    assert tool.run(b, ["service_killed"]) == 1
+    assert b.sim.on_history("CH1") == [True, False, True, False]
+
+
+def test_nor_does_a_window_that_is_gone(tool, bench, monkeypatch):
+    """Nothing can be printed any more: the test stops, and switches off."""
+    b = bench()
+    real, gone = builtins.print, []
+
+    def shown(*args, **kw):
+        if gone:
+            raise BrokenPipeError("the window is closed")
+        real(*args, **kw)
+
+    def look():
+        if b.now["step"] == "service_killed":
+            gone.append(True)
+        return True
+    b.person.says["is CH1 ON"] = look
+    monkeypatch.setattr(builtins, "print", shown)
+    assert tool.run(b, ["service_killed"]) == 1
+    assert b.sim.on_history("CH1") == [True, False, True, False]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere it is a session of its own")
+def test_the_service_does_not_go_with_the_window(tool):
+    """Windows ends every program of a console that is closed. The service has to live on, and to switch off."""
+    who = ("import ctypes; got = (ctypes.c_uint * 64)(); n = ctypes.windll.kernel32.GetConsoleProcessList(got, 64); "
+           "print(list(got[:n]))")
+    outer = subprocess.CREATE_NEW_CONSOLE       # (these tests may have none)
+    script = (f"import subprocess, sys; print(subprocess.run([sys.executable, '-c', {who!r}], creationflags="
+              f"{tool.APART['creationflags']}, capture_output=True, text=True).stdout); exec({who!r})")
+    info = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW)
+    got = subprocess.run([sys.executable, "-c", script], creationflags=outer, startupinfo=info, stdout=subprocess.PIPE, text=True)
+    service, window = [set(json.loads(line)) for line in got.stdout.split("\n") if line.strip()]
+    assert service and window and not service & window
+
+
+def test_each_try_that_went_wrong_is_a_result(tool, bench, monkeypatch):
+    b = bench()
+    real, tries = b.drop_clients, []
+
+    def drop():
+        if b.ending and not tries:
+            tries.append(True)
+            raise RuntimeError("the first try failed")
+        real()
+    monkeypatch.setattr(b, "drop_clients", drop)
+    code, results = run(tool, b, "off_first")
+    assert tries and code == 1 and "the first try failed" in json.dumps(results["the_end"]["checks"])
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_service_that_does_not_start_is_a_result_and_the_person_looks(tool, bench, monkeypatch, on):
+    b = bench()
+    b.sim.press("CH1", on)
+
+    def start():
+        raise tool.Stop("the service did not start")
+    monkeypatch.setattr(b, "start", start)
+    code, results = run(tool, b, "first_on")
+    assert code == 1 and "the service did not start" in json.dumps(results)
+    assert ("in the end the person sees CH1 OFF" in bad(results["the_end"])) is on
+
+
+def test_but_only_looking_asks_for_nothing_then(tool, bench, monkeypatch):
+    b = bench()
+
+    def start():
+        raise tool.Stop("the service did not start")
+    monkeypatch.setattr(b, "start", start)
+    code, results = run(tool, b, "look")
+    assert code == 1 and "the_end" not in results and "the service did not start" in json.dumps(results)
+    assert not b.sim.trace
+
+
+def test_results_that_cannot_be_saved_are_not_said_to_be(tool, bench, capsys):
+    b = bench()
+    (b.folder / "results.json").mkdir()
+    assert tool.run(b, ["off_first"]) == 1
+    said = capsys.readouterr().out
+    assert "could not be saved" in said and f"Everything is in {b.folder}" not in said
+
+
+def test_the_last_look_is_at_each_output(tool, bench):
+    """One yes for all of them is too easily said."""
+    b = bench()
+
+    def note():
+        b.sim.press("CH3", True)
+        b.sim.ignore("OUTPut CH3,OFF", 100)
+        return ""
+    b.person.note = note
+    b.person.says["everything OFF"] = True
+    code, results = run(tool, b, "off_first")
+    assert code == 1 and bad(results["the_end"]) == ["in the end the person sees CH3 OFF"]
+
+
+def test_what_is_still_on_then_is_tried_once_more(tool, bench):
+    """The cable is out when it ends; the person is asked to help, and plugs it in."""
+    b = bench(says={"is CH1 ON": lambda: not b.person.sim.plugged and ctrl_c() or True})
+    real = b.person.do
+
+    def do(text, sim=None):
+        if b.now["step"] == "the_end" and "cable" in text:
+            b.person.sim.plug(True)
+        else:
+            real(text, sim)
+    b.person.do = do
+    code, results = run(tool, b, "cable")
+    assert code == 1 and b.sim.on_history("CH1") == [True, False, True, False]
+    assert results["the_end"]["found"]["off after that"] is True
