@@ -123,15 +123,6 @@ class ScpiProfile:
         assert spec.write is not None
         return spec.write.format(ch=channel, on_off="ON" if on else "OFF", on_10="1" if on else "0")
 
-    def switched_by(self, cmd: str) -> tuple[str, bool] | None:
-        """`(channel, on)` if `cmd` is one of this profile's own switch commands."""
-        wanted = " ".join(cmd.split()).upper()
-        for ch in self.switches:
-            for on in (True, False):
-                if wanted == " ".join(self.switch_command(ch, on).split()).upper():
-                    return ch, on
-        return None
-
     def state_spec(self, channel: str) -> CommandSpec | None:
         """The query that reports this output, or None if the instrument has none for it."""
         if self.archetype == "electronic_load":
@@ -150,19 +141,6 @@ class ScpiProfile:
             return _parse_bitmask_state(reply, spec.bitmask[channel])
         return {"1": True, "ON": True, "TRUE": True, "0": False, "OFF": False, "FALSE": False}.get(
             reply.strip().upper())
-
-    def states_reported_by(self, cmd: str, reply: str) -> dict[str, bool]:
-        """The outputs whose state this exchange reports, if `cmd` is one of this profile's state queries."""
-        wanted, states = " ".join(cmd.split()).upper(), {}
-        for ch in self.switches:
-            spec = self.state_spec(ch)
-            if spec is None or wanted != " ".join((spec.query or "").format(ch=ch).split()).upper():
-                continue
-            with contextlib.suppress(DsoError):
-                state = self.parse_state(ch, reply)
-                if state is not None:
-                    states[ch] = state
-        return states
 
     def to_model_description(self) -> ModelDescription:
         if self.archetype == "scalar_meter":

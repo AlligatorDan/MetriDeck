@@ -608,10 +608,8 @@ class RemoteScpiTransport:
     clients share a single hardware connection cleanly under the slot's broker lock.
     """
 
-    def __init__(self, remote: RemoteTransport, *, instrument_id: str, timeout_ms: int = 3000,
-                 connect_again: Callable[[], "RemoteScpiTransport"] | None = None) -> None:
+    def __init__(self, remote: RemoteTransport, *, instrument_id: str, timeout_ms: int = 3000) -> None:
         self._remote = remote
-        self._connect_again = connect_again
         self.instrument_id = instrument_id
         self.resource_name = f"service://{instrument_id}"
         self._timeout_ms = int(timeout_ms)
@@ -629,7 +627,6 @@ class RemoteScpiTransport:
         timeout_ms: int = 3000,
         wait_s: float | None = None,
         on_wait: Callable[[dict], None] | None = None,
-        keep_outputs_on: bool = False,
         expect: dict[str, str | None] | None = None,
     ) -> "RemoteScpiTransport":
         remote = RemoteTransport.connect(
@@ -642,30 +639,13 @@ class RemoteScpiTransport:
             wait_s=wait_s,
             on_wait=on_wait,
             timeout_ms=timeout_ms,
-            keep_outputs_on=keep_outputs_on,
             expect=expect,
         )
-        return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms,
-                   connect_again=lambda: cls.connect(endpoint, instrument_id, name=name, timeout_ms=timeout_ms,
-                                                     expect=expect))
-
-    @property
-    def client_id(self) -> int | None:
-        return self._remote.client_id
-
-    @property
-    def service(self) -> tuple[int, int] | None:
-        """Which service this is: one that was started since knows nothing of what this client did."""
-        ep = self._remote._ep
-        return None if ep is None else (ep.pid, ep.port)
+        return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
 
     @property
     def lost(self) -> bool:
         return not self._remote.usable
-
-    @property
-    def taken_over(self) -> str | None:
-        return self._remote.taken_over
 
     max_payload_bytes: int = MAX_PAYLOAD - 64
 
