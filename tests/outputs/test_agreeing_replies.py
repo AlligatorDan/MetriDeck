@@ -252,7 +252,7 @@ def test_one_wrong_identity_does_not_make_it_another_instrument(bench):
 
 
 def test_an_instrument_is_asked_twice_who_it_is_on_every_connection(bench):
-    """Also one that is known: one reply that says so may be the wrong one (`test_hold_and_identity.py`)."""
+    """Also one that is known: one reply that says so may be the wrong one."""
     e, a = bench.engine, bench.session()
     e.status(a)
     e.link.drop("a test")
