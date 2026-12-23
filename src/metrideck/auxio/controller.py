@@ -706,7 +706,7 @@ class IoController:
         except Exception as exc:
             with self._lock:
                 self._check_contact_locked()
-                self._contact.failed(started, self._needed_locked())
+                self._contact.failed(started, self._needed_locked(), self.away())
             why = getattr(exc, "why", None) or str(exc) or type(exc).__name__
             if not self._worker.closing:
                 self._errors.add("", "connect", why, sent=getattr(exc, "sent", ""), received=getattr(exc, "received", ""))

@@ -319,8 +319,10 @@ def test_relays_follow_as_soon_as_the_power_is_off(rig):
 
 
 # ---- contact -----------------------------------------------------------------------------------------------------
-def test_how_often_it_tries_again(rig):
-    rig.io.set(rig.session(), "dut_power", "on")
+@pytest.mark.parametrize("value, pauses", [("on", [2, 2, 2, 2]), ("off", [2, 5, 10, 30])])
+def test_how_often_it_tries_again(rig, value, pauses):
+    """Often while an output may be away from its safe value, and with longer and longer pauses otherwise."""
+    rig.io.set(rig.session(), "dut_power", value)
     tries = []
     connect = rig.board.connect
     rig.board.unplug()
@@ -334,7 +336,7 @@ def test_how_often_it_tries_again(rig):
     early, late = [t for t in tries if t < 2], [t for t in tries if t >= 2]
     gaps = [b - a for a, b in zip(late, late[1:])]
     assert 6 <= len(early) <= 11
-    assert [round(g) for g in gaps[:4]] == [2, 5, 10, 30] and round(gaps[-1]) == 30
+    assert [round(g) for g in gaps[:4]] == pauses and round(gaps[-1]) == pauses[-1]
 
 
 def test_nobody_needs_it_any_more(rig):

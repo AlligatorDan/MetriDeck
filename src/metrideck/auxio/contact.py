@@ -8,6 +8,7 @@ from typing import Literal
 _NEVER = float("-inf")
 _AGAIN_S = 0.2                          # a connection that broke is tried again this often, until contact counts as lost
 _RETRY_S = (1.0, 2.0, 5.0, 10.0, 30.0)  # and after that (the last one over and over)
+_RETRY_AWAY_S = 2.0                     # but never later than this while an output may be away from its safe value
 
 
 def steady() -> float:
@@ -55,15 +56,16 @@ class Contact:
         self.lost_since = since if needed else None
         self._tries, self.next_try = 0, self._clock() + (0.0 if self.up else _RETRY_S[0])
 
-    def failed(self, started: float, needed: bool) -> None:
-        """It could not be opened."""
+    def failed(self, started: float, needed: bool, away: bool) -> None:
+        """It could not be opened. `away`: an output may be away from its safe value."""
         if self.last_good is not None:
             self.next_try = self._clock() + _AGAIN_S
             return
         if self.lost_since is None and needed:
             self.lost_since = started
         self._tries += 1
-        self.next_try = self._clock() + _RETRY_S[min(self._tries, len(_RETRY_S) - 1)]
+        wait = _RETRY_S[min(self._tries, len(_RETRY_S) - 1)]
+        self.next_try = self._clock() + (min(wait, _RETRY_AWAY_S) if away else wait)
 
     def try_now(self) -> None:
         self.next_try = _NEVER

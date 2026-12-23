@@ -46,6 +46,38 @@ def test_a_safe_value_that_never_arrived_does_not_count(make_rig):
     assert len(breaks) == 6 and rig.board.outputs["dut_power"] == "off"
 
 
+def test_an_output_that_was_found_safe_is_no_longer_said_to_have_its_old_value(rig):
+    """Contact is lost while something else is made safe. The fan goes safe by its own timer, so nothing is sent to it."""
+    s = rig.session()
+    rig.io.acknowledge(s, rig.io.set(s, "fan", 40).serial)      # (stays when the program ends)
+
+    def before(n: int, line: str) -> None:
+        if line == "K1 1":
+            rig.board.faults.update(dict.fromkeys(range(n + 1, n + 7), "lost_command"))
+    rig.board.before = before
+    with pytest.raises(DsoError):
+        rig.io.set(s, "dut_power", "on")
+    sent = len(rig.board.received)
+    rig.io.end_session(s, clean=True)
+    rig.pass_time(6)
+    fan = next(o for o in rig.io.view().outputs if o.channel == "fan")
+    assert "FAN 100" not in rig.board.received[sent:] and not rig.io.away()
+    assert (fan.state, fan.value, fan.asked) == ("safe", 100.0, 100.0)
+
+
+@pytest.mark.parametrize("away", [True, False])
+def test_how_soon_a_cable_that_was_out_for_long_is_noticed(make_rig, away):
+    """While an output may still be on, at most 2 s after it is plugged in again; if not, there is no hurry."""
+    rig = make_rig(keepalive=None, timer=False)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on" if away else "off")
+    rig.board.unplug()
+    rig.pass_time(300)
+    rig.board.plug_in()
+    rig.pass_time(2.5)
+    assert rig.io.view().contact == ("open" if away else "lost") and rig.board.outputs["dut_power"] == "off"
+
+
 def test_an_output_that_changes_by_itself_all_the_time(rig):
     """Its safe value is not sent without end; what is said about it is true, and says when it is sent again."""
     s = rig.session()

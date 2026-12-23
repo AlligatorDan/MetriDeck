@@ -63,7 +63,7 @@ class OutputState:
         done = self.safe_streak >= 2 if self.spec.readback else self.accepted
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
             self.held = self.owed = False
-            self.trouble = ""
+            self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)
 
     def forget_reading(self) -> None:
         """What was read before no longer says how it is now."""

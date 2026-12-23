@@ -271,6 +271,8 @@ A board without the timer may have outputs; existing firmware rarely has one. `i
 
 One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
 
+While an output may still be on, MetriDeck tries to reach a lost board every 2 seconds; otherwise less and less often, every 30 seconds in the end.
+
 When contact comes back within `timeout_s` and every output still reads as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted), everything is made safe and the script is told with an exception.
 
 ---

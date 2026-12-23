@@ -2,8 +2,8 @@
 
 A run has one fault: a command or a reply that is lost, late, garbled, ignored or wrong, a board that restarts or hangs,
 a cable, contact lost for 1 or 5 s, an answer the program never gets, the program or the service dying. Or two: such a
-fault, and one believable wrong reply soon after it. The faults also come while nothing is going on, after the program
-has ended. There are two kinds of program: one stops at the first error, one goes on as if nothing had happened and then
+fault, and one believable wrong reply soon after it. Or the same fault again and again, six times in all. The faults also
+come while nothing is going on, after the program has ended. There are two kinds of program: one stops at the first error, one goes on as if nothing had happened and then
 ends properly."""
 from __future__ import annotations
 
@@ -17,9 +17,12 @@ from metrideck.errors import DsoError
 
 from .rig import Rig
 
+PRINTED = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
 BOARDS: dict[str, Callable[[], Rig]] = {
     "text": Rig,
     "text-without-timer": lambda: Rig(keepalive=None),
+    "printing": lambda: Rig(reads=PRINTED),
+    "printing-without-timer": lambda: Rig(reads=PRINTED, keepalive=None),
 }
 SWITCHES = {("dut_power", "on"): "K1 1", ("fan", 40): "FAN 40", ("move", 200): "MOVE 200"}
 PROGRAM = [("set", "dut_power", "on"), ("set", "fan", 40), ("run", "move", 200), ("read", "t_board", None),
@@ -100,12 +103,14 @@ class Run:
         assert rig.io.away() == bool(away) == bool(noted) and away <= noted, f"on disk: {noted}, on: {away}"
 
 
-def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, lie: int | None = None) -> Run:
+def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, lie: int | None = None, again: int = 0) -> Run:
+    """`again`: the fault comes back after so many exchanges, five times."""
     rig = make()
     r = Run(rig, fault, None if lie is None else at + lie)
+    when = {at + again * i for i in range(6)}
 
     def before(n: int, _line: str) -> None:
-        if n != at:
+        if n not in when:
             return
         r.happened = True
         if fault == "service dies":
@@ -116,12 +121,12 @@ def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, l
             rig.board.faults[n] = "cable"
     rig.board.before = before
     if fault in FAULTS:
-        rig.board.faults[at] = fault
+        rig.board.faults.update(dict.fromkeys(when, fault))
     if r.lie_at is not None:
         rig.board.faults[r.lie_at] = "wrong_reply"
     try:
         r.program(goes_on=goes_on)
-        for _ in range(60):
+        for _ in range(60 if not again else 120):
             rig.pass_time(1)
             r.check_what_is_called_safe()
     except ServiceDies:
@@ -160,6 +165,18 @@ def test_every_fault(board, at):
                 except AssertionError as exc:
                     raise AssertionError(f"{fault} at exchange {at}" + ("" if lie is None else f", a lie at {at + lie}") +
                                          f", {'going on' if goes_on else 'stopping'}: {exc}") from exc
+
+
+@pytest.mark.parametrize("board, at", everything())
+def test_every_fault_again_and_again(board, at):
+    for fault in (*(f for f in FAULTS if f not in ("wrong_reply", "hang")), "gone for 1 s", "gone for 5 s"):
+        for goes_on in (False, True):
+            for again in (1, 2, 5):
+                try:
+                    run(BOARDS[board], fault, at, goes_on=goes_on, again=again)
+                except AssertionError as exc:
+                    raise AssertionError(f"{fault} at exchange {at} and each {again} later, "
+                                         f"{'going on' if goes_on else 'stopping'}: {exc}") from exc
 
 
 @pytest.mark.parametrize("board", BOARDS)
