@@ -500,6 +500,71 @@ def spd_panel(qtbot, monkeypatch):
     spd.engine.close()
 
 
+@pytest.mark.parametrize("busy_with", ["read", "connect"])
+def test_desk_scpi_panel_closed_while_busy_still_runs_a_clicked_safe_state(qtbot, spd_panel, busy_with):
+    spd, panel = spd_panel
+    spd.hold(busy_with)
+    panel.request_psu_read("CH1")
+    assert spd.entered.wait(timeout=5.0)
+    panel.safe_state_button.click()
+
+    assert panel.shutdown() is False, "the window must wait for the safe state"
+    assert panel.shutdown() is False, "asked again by the window's retry timer"
+    with qtbot.waitSignal(panel.saves_finished, timeout=5000):
+        spd.release.set()
+
+    assert not any(spd.on.values())
+    assert panel.shutdown() is True
+    assert panel._driver is None, "the connection is closed once the outputs are off"
+
+
+def test_desk_scpi_panel_closed_before_a_started_safe_state_runs_still_turns_outputs_off(qtbot, spd_panel):
+    spd, panel = spd_panel
+    with panel._driver_lock:                     # the safe state is with the thread pool, not yet at the supply
+        panel.safe_state_button.click()
+        assert panel.shutdown() is False
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
+
+    assert not any(spd.on.values())
+    assert panel._driver is None
+
+
+def test_desk_scpi_panel_closed_while_busy_drops_queued_output_on(qtbot, spd_panel):
+    spd, panel = spd_panel
+    spd.on = dict.fromkeys(spd.CHANNELS, False)
+    spd.hold("read")
+    panel.request_psu_read("CH1")
+    assert spd.entered.wait(timeout=5.0)
+    panel.safe_state_button.click()
+    panel.request_psu_output("CH1", True)        # clicked after Safe State, then the panel is closed
+
+    panel.shutdown()
+    spd.release.set()
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
+
+    assert not any(spd.on.values())
+    assert "OUTPut CH1,ON" not in spd.heard
+
+
+def test_desk_scpi_panel_reports_a_safe_state_that_fails_after_closing(qtbot, spd_panel, monkeypatch):
+    from metrideck.outputs.driver import OutputDriver
+
+    spd, panel = spd_panel
+    messages: list[str] = []
+    panel.message.connect(messages.append)
+
+    def refuse(_self) -> None:
+        raise DsoError("relay refused")
+
+    monkeypatch.setattr(OutputDriver, "urgent_off", refuse)
+    with panel._driver_lock:
+        panel.safe_state_button.click()
+        panel.shutdown()
+    qtbot.waitUntil(lambda: not panel.saves_pending(), timeout=5000)
+
+    assert any("relay refused" in m for m in messages)
+
+
 def test_desk_add_dialog_tcp_model_and_meters_page(qtbot, tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
