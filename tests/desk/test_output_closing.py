@@ -26,7 +26,7 @@ YES, NO, CANCEL = (getattr(QMessageBox.StandardButton, name) for name in ("Yes",
 
 class Window:
     """The desktop's window (`w`) with the supply's panel (`p`), and what its questions are answered with (`answers`:
-    one after another, the last one from then on)."""
+    one after another, the last one from then on). `while_asked`: what happens while the next question is open."""
 
     def __init__(self, qtbot, spd, tmp_path, monkeypatch) -> None:
         registry.add_instrument(SUPPLY, address="tcp://192.168.1.50:5025")
@@ -42,7 +42,8 @@ class Window:
 
     def _ask(self, question: str):
         self.asked.append(question)
-        self.while_asked()
+        happens, self.while_asked = self.while_asked, lambda: None      # once: closing at the end may ask as well
+        happens()
         return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 
     @property
