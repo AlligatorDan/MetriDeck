@@ -414,7 +414,9 @@ def _check_current(rec: CaptureRecord) -> None:
         raise OSError(f"{rec.npz.name} changed on disk. Reopen it from the library and try again.")
 
 
-def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
+def _record_for(npz: Path, bare_cache: dict | None = None, *, tries: int = 1) -> CaptureRecord:
+    """`tries`: how often a sidecar that is there but cannot be opened (it is being replaced, or locked for a
+    moment) is read, `READ_DELAY` apart. More than once is not for the GUI thread."""
     try:
         version = _file_version(npz)
     except OSError:
@@ -425,9 +427,17 @@ def _record_for(npz: Path, bare_cache: dict | None = None) -> CaptureRecord:
         # label the old bytes with the new file's stamp, and the freshness check would take the old
         # bytes as current (review, fix round 2). Stamp-then-read can only ever leave the stamp
         # older than the disk, which the next freshness check rejects - the safe direction.
-        stamp = _sidecar_stamp(side)
-        rec = _parse_sidecar(npz, side.read_bytes())
-        return replace(rec, _file_version=version, _sidecar_version=stamp)
+        while True:
+            stamp = _sidecar_stamp(side)
+            try:
+                raw = side.read_bytes()
+                break
+            except OSError:
+                tries -= 1
+                if tries <= 0 or not side.exists():
+                    raise
+                time.sleep(READ_DELAY)
+        return replace(_parse_sidecar(npz, raw), _file_version=version, _sidecar_version=stamp)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     hit = bare_cache.get(npz) if bare_cache is not None else None
@@ -671,7 +681,7 @@ class Library:
             p for suffix in CAPTURE_SUFFIXES for p in self.dir.glob(f"*{suffix}")
             if p not in saving and p.is_file() and not _reserved(p) and not p.name.startswith(TMP_PREFIX)
         ]
-        recs = [_record_for(p, self._bare) for p in candidates]
+        recs = [_record_for(p, self._bare, tries=READ_TRIES) for p in candidates]
         recs.sort(key=lambda r: (r.created_epoch_seconds, r.npz.name), reverse=True)
         return recs
 
