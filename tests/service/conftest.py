@@ -49,6 +49,31 @@ def fake_service(make_service):
     yield service, fake, endpoint
 
 
+@pytest.fixture
+def make_supply(make_service, tmp_path):
+    """`make_supply(model)`: a simulated supply (or load) behind a service of its own."""
+    from .supply_rig import Rig
+
+    rigs = []
+
+    def make(model: str = "siglent-spd3303x") -> Rig:
+        rigs.append(Rig(make_service, tmp_path, model))
+        return rigs[-1]
+    yield make
+    for r in rigs:
+        r.close()
+
+
+@pytest.fixture
+def supply(make_supply):
+    return make_supply()
+
+
+@pytest.fixture
+def load(make_supply):
+    return make_supply("siglent-sdl1020x")
+
+
 def call(sock: socket.socket, header: dict, payload: bytes = b"", waits: list | None = None):
     """Send one request; returns (reply header, payload). Interim `waiting` messages go to `waits`."""
     send_msg(sock, header, payload)

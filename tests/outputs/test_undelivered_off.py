@@ -1,5 +1,5 @@
-"""An OFF that could not reach the instrument (a cable, a network, its mains) goes out by itself once it can (decided by
-the user on 2026-12-22, after the thirteenth review; until then it stayed owed until somebody asked again, K24).
+"""An OFF that could not reach the instrument (a cable, a network, its mains) goes out by itself once it can (decided
+by the user on 2026-12-22; until then it stayed owed until somebody asked again).
 
 * Whoever asked for it: the end of a program, a program itself, a Safe State, a service that was started again.
 * As soon as anything reaches the instrument again; and if nobody asks for anything, the engine tries by itself.
@@ -17,10 +17,7 @@ from metrideck.errors import DsoError, InstrumentMismatch
 from metrideck.outputs import engine as engine_module
 from metrideck.outputs.engine import OutputEngine
 
-from .test_acknowledged import Raw
-from .test_control_and_ends import _catch
-
-ON1, OFF1, OFF3, STATE = "OUTPut CH1,ON", "OUTPut CH1,OFF", "OUTPut CH3,OFF", "SYSTem:STATus?"
+from .rig import OFF1, OFF3, Raw, caught
 
 
 class Cable(Raw):
@@ -45,7 +42,7 @@ class Cable(Raw):
             raise DsoError("the cable")
 
     def on(self, s: str, ch: str = "CH1") -> None:
-        self.told(s, self.apply(s, ch, on=True))
+        self.told(s, super().on(s, ch))
 
     def pull(self) -> None:
         self.plugged = False
@@ -60,9 +57,6 @@ class Cable(Raw):
                 return True
             time.sleep(0.005)
         return False
-
-    def writes(self, text: str) -> int:
-        return sum(1 for e in self.sim.trace if e.kind == "recv" and e.detail == text)
 
     def owes(self, ch: str = "CH1") -> bool:
         return self.engine.view().output(ch).needs_off
@@ -97,7 +91,7 @@ def _script_is_gone(b, *, clean: bool = False) -> None:
     assert clean or [r.outcome for r in results] == ["failed"]
 
 
-# ---- it goes out ------------------------------------------------------------------------------------------------------
+# ---- it goes out ----------------------------------------------------------------------------------------------------
 def test_it_goes_out_by_itself_with_nobody_there(tries):
     _script_is_gone(tries)
     time.sleep(0.1)
@@ -125,7 +119,7 @@ def test_also_the_off_a_program_asked_for_itself(b):
     a = b.session()
     b.on(a)
     b.pull()
-    assert isinstance(_catch(lambda: b.engine.apply(a, None, "CH1", on=False)), DsoError)
+    assert isinstance(caught(lambda: b.off(a)), DsoError)
     b.plug()
     b.engine.status(a, measure=False)
     b.idle()
@@ -180,7 +174,7 @@ def test_an_output_that_cannot_report_itself_too(b, written):
                 return
         b._hook(cmd, conn)
     b.sim.hook = hook
-    out = _catch(lambda: b.engine.apply(a, None, "CH3", on=False))
+    out = caught(lambda: b.off(a, "CH3"))
     assert isinstance(out, DsoError) and b.sim.is_on("CH3") and b.owes("CH3")
     b.plug()
     b.sim.hook = b._hook
@@ -196,7 +190,7 @@ def test_that_of_an_end_also_if_an_off_before_it_arrived_and_did_not_work(tries)
     a = tries.session()
     tries.on(a)
     tries.sim.ignore(OFF1, 50)
-    assert isinstance(_catch(lambda: tries.engine.apply(a, None, "CH1", on=False)), DsoError)
+    assert isinstance(caught(lambda: tries.off(a)), DsoError)
     tries.sim._faults.clear()
     assert tries.owes() and not tries.engine.has_undelivered()
     tries.pull()
@@ -224,7 +218,7 @@ def test_it_tries_again_if_the_cable_goes_again_meanwhile(tries):
     assert tries.wait(lambda: not tries.owes()) and not tries.sim.is_on("CH1")
 
 
-# ---- and it does not --------------------------------------------------------------------------------------------------
+# ---- and it does not ------------------------------------------------------------------------------------------------
 def test_one_that_arrived_and_did_not_work_stays_owed(tries):
     a = tries.session()
     tries.on(a)
@@ -241,14 +235,14 @@ def test_one_that_arrived_and_did_not_work_stays_owed(tries):
 def test_not_to_another_unit(tries):
     """The right one is not looked for without end either: somebody else's instrument is not disturbed."""
     _script_is_gone(tries)
-    off, asked = tries.writes(OFF1), tries.writes("*IDN?")
+    off, idn = tries.writes(OFF1), tries.writes("*IDN?")
     tries.sim.replace_unit(serial="SIM-009")
     tries.plug()
-    assert tries.wait(lambda: tries.writes("*IDN?") == asked + 2)
+    assert tries.wait(lambda: tries.writes("*IDN?") == idn + 2)
     time.sleep(0.2)
-    assert (tries.writes(OFF1), tries.writes("*IDN?")) == (off, asked + 2) and tries.owes()
+    assert (tries.writes(OFF1), tries.writes("*IDN?")) == (off, idn + 2) and tries.owes()
     assert not tries.engine.has_undelivered()       # (nothing it still does about it)
-    assert isinstance(_catch(lambda: tries.engine.status(tries.session("B"), raise_errors=True)), InstrumentMismatch)
+    assert isinstance(caught(lambda: tries.engine.status(tries.session("B"), raise_errors=True)), InstrumentMismatch)
     tries.sim.serial = "SIM-001"
     tries.sim._physical("CH1", True)
     tries.engine.status(tries.session("C"), measure=False)
@@ -260,9 +254,9 @@ def test_not_once_its_program_wants_it_on_again(b):
     a = b.session()
     b.on(a)
     b.pull()
-    _catch(lambda: b.engine.apply(a, None, "CH1", on=False))
+    caught(lambda: b.off(a))
     b.plug()
-    b.told(a, b.apply(a, on=True))
+    b.on(a)
     b.engine.status(a, measure=False)
     b.idle()
     assert b.sim.is_on("CH1") and not b.owes()
@@ -283,7 +277,7 @@ def test_its_own_off_that_is_sent_again_still_binds_only_the_others(b):
     a = b.session()
     b.on(a)
     b.pull()
-    _catch(lambda: b.engine.apply(a, None, "CH1", on=False))
+    caught(lambda: b.off(a))
     b.plug()
     b.sim.ignore(OFF1, 50)
     b.engine.status(a, measure=False)
@@ -291,7 +285,7 @@ def test_its_own_off_that_is_sent_again_still_binds_only_the_others(b):
     assert b.writes(OFF1) > 0 and b.owes() and b.engine._outputs["CH1"].off.exempt == a
 
 
-# ---- how it tries -----------------------------------------------------------------------------------------------------
+# ---- how it tries ---------------------------------------------------------------------------------------------------
 def test_it_does_not_try_all_the_time(monkeypatch):
     monkeypatch.setattr(engine_module, "_RETRY_S", (0.05, 0.1, 0.4))
     b = Cable()

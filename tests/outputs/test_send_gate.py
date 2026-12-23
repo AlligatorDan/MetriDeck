@@ -1,270 +1,274 @@
-"""Fourth review, engine: nothing but an OFF goes out once it is no longer wanted or allowed, checked right before
-the write; a restore changes nothing about an output that is not proven off; and what is on record agrees with
-what is in memory."""
+"""Nothing goes out for a caller that stopped waiting, or once a Safe State was admitted. The last check is made
+inside the link, after its pacing, immediately before the write; a write past that check is handed over before a stop,
+an end or a give-up is admitted."""
 from __future__ import annotations
 
+import sys
 import threading
-from concurrent.futures import CancelledError
+import time
 
 import pytest
 
-from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import DsoError, Interrupted, UncertainExecution
-from metrideck.outputs.engine import OutputEngine
+from metrideck.errors import Interrupted, UncertainExecution
 
-from .test_control_and_ends import Hold, _catch, _in_thread
-from .test_engine import Bench
+from .rig import AMPS, OFF1, ON1, STATE, VOLTS, Hold, Pause, caught, in_thread
 
 
-@pytest.fixture
-def bench():
-    b = Bench()
-    yield b
-    b.engine.close()
+# ---- wherever it is held up -----------------------------------------------------------------------------------------
+def _at_its_last_read(b, action) -> None:
+    todo = [action]
+
+    def first() -> None:                    # (an ON reads the state, a setting what it is now)
+        if todo:
+            todo.pop()()
+    b.once({STATE: first, VOLTS: first})
 
 
-@pytest.fixture
-def load():
-    b = Bench("siglent-sdl1020x")
-    yield b
-    b.engine.close()
+def _while_it_is_put_on_record(b, action) -> None:
+    todo = [action]
+
+    def writer(records, _latch) -> None:
+        if todo and any(r["uncertain"] or r["settings_uncertain"] for r in records):
+            todo.pop()()
+    b.engine._on_state = writer
 
 
-def _hold_status(bench):
-    """Hold the executor inside its next state read, until `gate` is set."""
-    inside, gate = threading.Event(), threading.Event()
+def _while_the_link_paces_it(b, action) -> None:
+    """Inside the link's pacing sleep before a write, after the engine's own checks."""
+    link, todo = b.engine.link, [action]
+    real = link._pace
 
-    def wait():
-        inside.set()
-        gate.wait(5)
-    bench.at("SYSTem:STATus?", wait)
-    return inside, gate
+    def pace() -> None:
+        real()
+        if todo and sys._getframe(1).f_code.co_name == "write":
+            todo.pop()()
+    link._pace = pace
 
 
-# ---- C1: the last look before an ON is followed by the check, not preceded by it ----------------------
-def test_an_on_does_not_go_out_once_a_safe_state_was_admitted_during_its_last_read(bench):
+def _admit_a_safe_state(b) -> None:
+    x = b.session("X")
+    in_thread(lambda: b.engine.request_safe_state(x))
+    end = time.monotonic() + 5
+    while not b.engine.view().pending_stops:
+        assert time.monotonic() < end
+        time.sleep(0.001)
+
+
+WHERE = (_at_its_last_read, _while_it_is_put_on_record, _while_the_link_paces_it)
+
+
+@pytest.mark.parametrize("what", ["on", "setting"])
+@pytest.mark.parametrize("held_up", WHERE)
+def test_nothing_goes_out_once_a_safe_state_was_admitted(bench, held_up, what):
     a = bench.session("A")
     bench.engine.status(a)
-    bench.at("SYSTem:STATus?", lambda: bench.engine.request_safe_state(a))
-    assert isinstance(_catch(lambda: bench.on(a)), Interrupted)
-    bench.engine.status(a)
-    assert bench.writes("OUTPut CH1,ON") == 0
-    assert bench.sim.on_history("CH1") == []
-
-
-def test_an_on_does_not_go_out_once_its_caller_stopped_waiting_during_its_last_read(bench):
-    a = bench.session("A")
-    bench.engine.status(a)
-    inside, gate = _hold_status(bench)
-    t, out = _in_thread(lambda: bench.on(a, timeout=0.1))
-    assert inside.wait(5)
-    t.join(5)
-    assert isinstance(out[0], (UncertainExecution, TimeoutError))
-    gate.set()
-    bench.engine.status(a)
-    assert bench.writes("OUTPut CH1,ON") == 0
+    done: list = []
+    held_up(bench, lambda: done.append(_admit_a_safe_state(bench)))
+    assert isinstance(caught(lambda: bench.on(a) if what == "on" else bench.apply(a, volts=30)), Interrupted)
+    assert done
+    bench.settle()
+    assert bench.writes(ON1) == bench.writes("CH1:VOLTage 30.0000") == 0
+    assert bench.sim.on_history("CH1") == [] and bench.sim.setting("CH1")[0] == 5.0
     o = bench.engine.view().output("CH1")
     assert o.responsible is None and not o.uncertain
 
 
-# ---- C2: a setting held up while it is put on record is not sent after its caller left -----------------
-def test_a_setting_held_up_on_record_does_not_go_out_after_an_off_timed_out(bench):
+def test_a_change_cut_short_between_its_settings_asks_nothing_more_either(bench):
+    """It makes way for the Safe State at once."""
     a = bench.session("A")
-    bench.on(a)
-    inside, gate = threading.Event(), threading.Event()
-
-    def hold(records, latch):
-        if any(r["settings_uncertain"] for r in records) and not inside.is_set():
-            inside.set()
-            gate.wait(5)
-    bench.engine._on_state = hold
-    t, out = _in_thread(lambda: bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, timeout=0.1))
-    assert inside.wait(5)
-    t.join(5)
-    assert isinstance(out[0], UncertainExecution) and "nothing else" in str(out[0])
-    gate.set()
     bench.engine.status(a)
+    bench.at("CH1:VOLTage 6.0000", lambda: bench.at(VOLTS, lambda: _admit_a_safe_state(bench)))   # as it is read back
+    before = len(bench.sim.trace)
+    assert isinstance(caught(lambda: bench.apply(a, volts=6, amps=0.2)), Interrupted)
+    bench.settle()
+    sent = [e.detail for e in bench.sim.trace[before:] if e.kind == "recv"]
+    assert AMPS not in sent[sent.index("CH1:VOLTage 6.0000"):sent.index(OFF1)], sent
+
+
+def test_nor_does_a_mode(load):
+    a = load.session("A")
+    load.engine.status(a)
+    _while_the_link_paces_it(load, lambda: _admit_a_safe_state(load))
+    assert isinstance(caught(lambda: load.set_load(a, mode="CR", level=80)), Interrupted)
+    load.settle()
+    assert load.sim.load_mode == "CC"
+
+
+@pytest.mark.parametrize("held_up", WHERE)
+def test_an_on_does_not_go_out_once_its_caller_stopped_waiting(bench, held_up):
+    a, pause = bench.session("A"), Pause()
+    bench.engine.status(a)
+    held_up(bench, pause)
+    out = caught(lambda: bench.on(a, timeout=0.5))
+    assert pause.inside.is_set() and isinstance(out, (UncertainExecution, TimeoutError)), out
+    pause.go.set()
+    bench.settle()
+    assert bench.writes(ON1) == 0
+    o = bench.engine.view().output("CH1")
+    assert o.responsible is None and not o.uncertain
+
+
+@pytest.mark.parametrize("held_up", [None, _while_it_is_put_on_record])
+def test_nor_do_the_settings_of_an_off_that_timed_out(bench, held_up):
+    a, pause = bench.session("A"), Pause()
+    bench.on(a)
+    if held_up is None:                     # before anything of it was done
+        bench.at(STATE, pause)
+        bench.engine.submit_status(a)
+    else:
+        held_up(bench, pause)
+    out = caught(lambda: bench.apply(a, on=False, volts=30, timeout=0.5))
+    assert pause.inside.is_set() and isinstance(out, UncertainExecution) and "nothing else" in str(out)
+    pause.go.set()
+    bench.settle()
     assert not bench.sim.is_on("CH1")
-    assert bench.writes("CH1:VOLTage 30.0000") == 0
-    assert bench.sim.setting("CH1")[0] == 5.0
+    assert bench.writes("CH1:VOLTage 30.0000") == 0 and bench.sim.setting("CH1")[0] == 5.0
     assert not bench.engine.view().output("CH1").uncertain
 
 
-def test_a_mode_held_up_on_record_does_not_go_out_after_an_off_timed_out(load):
-    a = load.session("A")
-    inside, gate = threading.Event(), threading.Event()
-
-    def hold(records, latch):
-        if any(r["settings_uncertain"] for r in records) and not inside.is_set():
-            inside.set()
-            gate.wait(5)
-    load.engine._on_state = hold
-    t, out = _in_thread(lambda: load.engine.apply_load(a, load.auth(a), on=False, mode="CV", timeout=0.1))
-    assert inside.wait(5)
-    t.join(5)
-    assert isinstance(out[0], UncertainExecution)
-    gate.set()
-    load.engine.status(a)
+def test_nor_does_its_mode(load):
+    a, pause = load.session("A"), Pause()
+    _while_it_is_put_on_record(load, pause)
+    out = caught(lambda: load.set_load(a, on=False, mode="CV", timeout=0.5))
+    assert pause.inside.is_set() and isinstance(out, UncertainExecution)
+    pause.go.set()
+    load.settle()
     assert load.sim.load_mode == "CC"
     assert load.writes(load.engine.profile.mode_write("CV")) == 0
 
 
-# ---- M1: an ON seen to land is not a reason to doubt a later OFF ---------------------------------------
-def test_an_off_after_a_lost_on_that_was_then_seen_on_is_confirmed(bench):
+# ---- a write past its last check is handed over first ---------------------------------------------------------------
+def test_a_safe_state_before_the_last_check_still_stops_the_on(bench):
     a = bench.session("A")
-    bench.sim.fail("OUTPut CH1,ON", when="after", exc=OSError("lost"))
-    assert isinstance(_catch(lambda: bench.on(a)), UncertainExecution)
-    assert bench.engine.status(a).output("CH1").state == "on"
-    result = {r.channel: r for r in bench.engine.safe_state(a).results}["CH1"]
-    assert result.outcome == "confirmed"
-    assert not bench.engine.view().output("CH1").contradicted
+    bench.engine.status(a)
+    bench.around_last_check(before=lambda: bench.engine.request_safe_state(a))
+    caught(lambda: bench.on(a))
+    bench.engine.status(a)
+    assert bench.writes(ON1) == 0
 
 
-# ---- C5: a number too big for a float refuses the settings, not the OFF --------------------------------
-def test_an_off_with_a_voltage_too_big_for_a_float_still_switches_off(bench):
+def _meanwhile(b, action) -> list:
+    """Run `action` in another thread once the last check has let a write through, and give it time to get as far as it
+    can: its (thread, out)."""
+    started: list = []
+
+    def start() -> None:
+        started.append(in_thread(action))
+        started[0][0].join(0.3)
+    b.around_last_check(after=start)
+    return started
+
+
+def test_a_safe_state_asked_for_between_the_last_check_and_the_write_comes_after_the_write(bench):
     a = bench.session("A")
-    bench.on(a)
-    out = _catch(lambda: bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=10**400))
-    assert isinstance(out, ValueError)
-    assert not bench.sim.is_on("CH1")
+    bench.engine.status(a)
+    started = _meanwhile(bench, lambda: bench.engine.request_safe_state(a))
+    pending: list = []
+    bench.at(ON1, lambda: pending.append(bench.engine.view().pending_stops))
+    caught(lambda: bench.on(a))
+    started[0][0].join(5)
+    started[0][1][0].result(5)
+    assert pending == [0]                           # not admitted while the ON was being handed over
+    assert bench.sim.on_history("CH1") == [True, False]
 
 
-def test_a_load_off_with_a_level_too_big_for_a_float_still_switches_off(load):
-    a = load.session("A")
-    load.engine.apply_load(a, load.auth(a), on=True)
-    out = _catch(lambda: load.engine.apply_load(a, load.auth(a), on=False, mode="CC", level=10**400))
-    assert isinstance(out, ValueError)
-    assert not load.sim.is_on(LOAD_INPUT)
-
-
-# ---- M2: the future of an OFF whose settings were refused cannot be called back ------------------------
-def test_an_off_whose_settings_were_refused_cannot_be_cancelled_and_its_retry_says_why(bench):
+def test_a_caller_that_stops_waiting_between_the_last_check_and_the_write_is_told_it_went_out(bench):
     a = bench.session("A")
-    bench.on(a)
+    bench.engine.status(a)
+    jobs: list = []
+    real = bench.engine._submit
+    bench.engine._submit = lambda job: (jobs.append(job), real(job))[1]
+    started = _meanwhile(bench, lambda: (bench.engine._give_up(jobs[-1]), bench.writes(ON1)))
+    got = caught(lambda: bench.on(a))
+    started[0][0].join(5)
+    # whichever was first, the end of the ON or the give-up: told that it is on, or that nobody waits to be told
+    assert not isinstance(got, Exception) or isinstance(got, Interrupted) and "is on, but" in str(got)
+    assert started[0][1][0][1] == 1                 # the give-up was admitted only after the ON had gone out
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_a_session_ending_while_its_on_is_handed_over_has_it_switched_off(bench, clean):
+    """Its program is told the ON was cut short, so it did not leave it on: it goes off, clean end or not."""
+    a, pause, ended_in = bench.session(), Pause(), threading.Event()
+    bench.engine.status(a)
+    bench.around_last_check(after=pause)
+
+    def after_on(cmd, _conn):      # the job goes on only once the end has been admitted
+        if cmd == STATE and bench.sim.is_on("CH1") and not ended_in.is_set():
+            ended_in.wait(5)
+    bench.sim.hook = after_on
+    t, out = in_thread(lambda: bench.on(a, timeout=20))
+    assert pause.inside.wait(5)
+    real = bench.engine._submit_end
+
+    def submit_end(*args, **kw):
+        try:
+            return real(*args, **kw)
+        finally:
+            ended_in.set()
+    bench.engine._submit_end = submit_end
+    u, _ = in_thread(lambda: bench.engine.end_session(a, clean=clean))
+    u.join(0.3)
+    assert u.is_alive()                     # it waits for the ON that is being handed over
+    pause.go.set()
+    t.join(5)
+    u.join(5)
+    bench.sim.hook = None
+    assert isinstance(out[0], Exception), out[0]
+    bench.engine.status(bench.session("B"))
+    assert bench.sim.on_history("CH1") == [True, False]
+
+
+@pytest.mark.parametrize("what", ["letting go", "stopping the service"])
+def test_these_wait_for_a_write_being_handed_over(bench, what):
+    a, pause = bench.session(), Pause()
+    bench.engine.status(a)
+    bench.around_last_check(after=pause)
+    t, _ = in_thread(lambda: bench.apply(a, volts=30, timeout=20))
+    assert pause.inside.wait(5)
+    u, _ = in_thread(lambda: bench.engine.release_control(a) if what == "letting go"
+                     else bench.engine.stop_admitting("stopping"))
+    u.join(0.3)
+    assert u.is_alive()
+    pause.go.set()
+    t.join(5)
+    u.join(5)
+    assert bench.sim.setting("CH1")[0] == 30.0
+
+
+# ---- a caller that stopped waiting ----------------------------------------------------------------------------------
+def test_a_change_that_timed_out_before_it_started_is_not_done_later(bench):
+    s = bench.session()
     with Hold(bench):
-        f = bench.engine.submit_apply(a, None, "CH1", on=False, volts=-1, op_id="bad")
-        assert f.cancel() is False
-    assert isinstance(_catch(lambda: f.result(10)), ValueError)
-    assert not bench.sim.is_on("CH1")
-    again = _catch(lambda: bench.engine.apply(a, None, "CH1", on=False, volts=-1, op_id="bad"))
-    assert isinstance(again, ValueError) and not isinstance(again, CancelledError)
+        with pytest.raises(TimeoutError, match="nothing was sent"):
+            bench.on(s, timeout=0.1)
+    bench.engine.status(s)
+    assert not bench.sim.is_on("CH1") and bench.writes(ON1) == 0
 
 
-# ---- H2: a Safe State asked for again is answered, not done again --------------------------------------
-def test_a_safe_state_asked_for_again_after_its_session_ended_is_not_done_again(bench):
-    a, b = bench.session("A"), bench.session("B")
-    first = bench.engine.request_safe_state(a, request_id="same").result(10)
-    bench.engine.end_session(a, clean=False)
-    bench.engine.rearm(b, first.revision)
-    bench.engine.acknowledge_off(b, "CH3")
-    bench.on(b)
-    again = bench.engine.request_safe_state(a, request_id="same").result(10)
-    assert again.duplicate and again.revision == first.revision
-    assert bench.engine.view().stop_revision == first.revision
-    assert bench.sim.is_on("CH1")
+def test_a_change_that_timed_out_while_running_says_it_may_take_effect(bench):
+    """Held at the read after its ON went out: not decided yet when its caller stops waiting. (Held inside the
+    write, the caller's giving up waits for the write, and the change may be decided by then: its caller is told
+    what was decided, `test_interleavings`.)"""
+    s = bench.session()
+    release = threading.Event()
 
-
-def test_a_safe_state_asked_for_first_after_its_session_ended_is_not_done_twice(bench):
-    a, b = bench.session("A"), bench.session("B")
-    bench.engine.end_session(a, clean=False)
-    first = bench.engine.request_safe_state(a, request_id="late").result(10)
-    bench.engine.rearm(b, first.revision)
-    bench.engine.acknowledge_off(b, "CH3")
-    bench.on(b)
-    again = bench.engine.request_safe_state(a, request_id="late").result(10)
-    assert again.duplicate and again.revision == first.revision
-    assert bench.sim.is_on("CH1")
-
-
-# ---- H5: a rearm is on record exactly as it is in memory -----------------------------------------------
-def _restarted_latched(bench, disk) -> bool:
-    records, latch = disk[-1]
-    e = OutputEngine(bench.engine.profile, bench.sim.connect, instrument_id="restart", clock=bench.clock,
-                     sleep=bench.clock.sleep, inherited=records, latch=latch)
+    def hold(cmd, _conn):
+        if cmd == STATE and bench.sim.is_on("CH1"):
+            release.wait(5)
+    bench.sim.hook = hold
     try:
-        return e.view().latched
+        with pytest.raises(UncertainExecution, match="may take effect"):
+            bench.on(s, timeout=0.2)
     finally:
-        e.close()
+        release.set()
 
 
-def test_a_rearm_whose_session_ended_while_it_was_written_is_on_record_as_it_is_in_memory(bench):
+def test_an_off_whose_caller_gave_up_waiting_still_goes_out(bench):
     a = bench.session("A")
-    stop = bench.engine.safe_state(a)
-    disk, inside, gate = [], threading.Event(), threading.Event()
-
-    def writer(records, latch):
-        if latch and latch.get("latched") is False and not inside.is_set():
-            inside.set()
-            gate.wait(5)
-            disk.append((records, latch))
-            return
-        if inside.is_set():
-            raise OSError("repair failed")
-        disk.append((records, latch))
-    bench.engine._on_state = writer
-    t, out = _in_thread(lambda: bench.engine.rearm(a, stop.revision))
-    assert inside.wait(5)
-    t2, _ = _in_thread(lambda: bench.engine.end_session(a, clean=False))
-    threading.Event().wait(0.05)
-    gate.set()
-    t.join(5)
-    t2.join(5)
-    assert bench.engine.view().latched == _restarted_latched(bench, disk)
-
-
-def test_a_rearm_that_cannot_be_written_stays_latched(bench):
-    a = bench.session("A")
-    stop = bench.engine.safe_state(a)
-
-    def fail(records, latch):
-        raise OSError("disk")
-    bench.engine._on_state = fail
-    out = _catch(lambda: bench.engine.rearm(a, stop.revision))
-    assert isinstance(out, DsoError) and "disk" in str(out)
-    assert bench.engine.view().latched
-
-
-def test_nothing_goes_on_between_a_rearm_and_its_record(bench):
-    """Until the rearm is on record, an ON (which is put on record first) waits; if the rearm cannot be written,
-    the ON is refused."""
-    a, b = bench.session("A"), bench.session("B")
-    stop = bench.engine.safe_state(a)
-    inside, gate = threading.Event(), threading.Event()
-
-    def writer(records, latch):
-        if latch and latch.get("latched") is False:
-            inside.set()
-            gate.wait(5)
-            raise OSError("disk")
-    bench.engine._on_state = writer
-    t, out = _in_thread(lambda: bench.engine.rearm(a, stop.revision))
-    assert inside.wait(5)
-    on = _catch(lambda: bench.engine.submit_apply(b, bench.engine.auth(b), "CH1", on=True))
-    gate.set()
-    t.join(5)
-    assert isinstance(out[0], DsoError)
-    if not isinstance(on, Exception):
-        assert isinstance(_catch(lambda: on.result(10)), Exception)
-    bench.engine._on_state = None
-    assert bench.writes("OUTPut CH1,ON") == 0
-    assert bench.engine.view().latched
-
-
-# ---- L1: a time too long to print is no answer, and no exception ---------------------------------------
-def test_a_safe_state_answer_with_a_time_too_long_to_print_confirms_nothing():
-    from metrideck.outputs.wire import checked_stop_from
-
-    stop = checked_stop_from({"revision": 1, "by": "X", "at": 10 ** 5000, "results": []}, ["CH1"])
-    assert [r.outcome for r in stop.results] == ["failed"]
-
-
-def test_a_generation_without_its_engine_is_refused_by_the_local_backend(bench):
-    from metrideck.outputs.driver import LocalBackend
-
-    backend = LocalBackend(bench.engine, name="A", owns_engine=False)
-    backend.apply("CH3", on=False)
-    gen = backend.last_view.output("CH3").off_generation
-    with pytest.raises(ValueError, match="incarnation"):
-        backend.acknowledge_off("CH3", generation=gen)
-    backend.acknowledge_off("CH3", generation=gen, incarnation=bench.engine.incarnation)
-    assert not bench.engine.view().output("CH3").needs_off
+    bench.on(a, "CH1")
+    with Hold(bench):
+        with pytest.raises(UncertainExecution):
+            bench.apply(a, on=False, timeout=0.1)
+    bench.engine.status(a)
+    assert not bench.sim.is_on("CH1")

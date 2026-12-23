@@ -25,10 +25,10 @@ ends cleanly at the end, if it has not ended), the rules:
 * stopped before it goes out: at `reserved`, no event lets the ON go out.
 * the event says what became of CH1; a Safe State is latched, control is handed over only if CH1 is off, and A's 30 V are
   taken only if CH1 is off and A is still in control.
-* an end is done once what it switched off has gone out, and says what was not confirmed (U9, V2).
-* nothing but an OFF reaches an output that has to go off (U5, V8): judged from what was asked of the engine and what
+* an end is done once what it switched off has gone out, and says what was not confirmed.
+* nothing but an OFF reaches an output that has to go off: judged from what was asked of the engine and what
   the simulated instrument does, not from what the engine thinks.
-* a program that has ended and answers for nothing is forgotten, and nothing is on record (U6).
+* a program that has ended and answers for nothing is forgotten, and nothing is on record.
 
 An event that did not happen, a thread that did not finish, a future without an outcome and an exception that is not
 the engine's own are failures of the case.
@@ -46,7 +46,7 @@ from metrideck.outputs.engine import NORMAL, ApplyResult, OutputEngine
 from metrideck.outputs.profile import compiled
 from metrideck.outputs.sim import SimInstrument
 
-from .test_engine import Bench, Clock
+from .rig import Bench, Clock
 
 HOWS = ("on", "found-on")
 POINTS = ("reserved", "on-read", "recorded", "decided", "answered", "acknowledged")
@@ -399,7 +399,7 @@ def test_an_on_against_what_can_happen_while_it_is_under_way(how, point, event, 
 
 # ---- the same rules, for what a session answers for besides one ON ---------------------------------------------
 def test_programs_that_ended_are_forgotten_once_a_person_confirmed_their_output_off():
-    """U6: five programs each switch CH3 (which cannot report itself) on and end abnormally; B confirms it off
+    """Five programs each switch CH3 (which cannot report itself) on and end abnormally; B confirms it off
     each time. None of them is kept."""
     b = Bench()
     e = b.engine
@@ -425,7 +425,7 @@ def _catch(fn):
 
 
 def test_a_caller_that_stops_waiting_just_after_its_on_was_decided_is_told_it_is_on():
-    """U3, the other side: the ON was settled as told a moment before its caller stopped waiting. The caller is
+    """The ON was settled as told a moment before its caller stopped waiting. The caller is
     told what was decided, as if it had waited, and a clean end leaves it on."""
     b = Bench()
     e = b.engine

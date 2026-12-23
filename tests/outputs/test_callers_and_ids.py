@@ -1,6 +1,5 @@
-"""Eleventh review, what callers can do to the engine (X4, X5, X7, X11): wait for it from inside its own callback,
-change a result it keeps, send a request again long after its first answer, and acknowledge an ON they were never told
-of."""
+"""What callers can do to the engine: wait for it from inside its own callback, change a result it keeps, and send a
+request again, also long after its first answer."""
 from __future__ import annotations
 
 import threading
@@ -14,33 +13,10 @@ from metrideck.outputs import engine
 from metrideck.outputs.driver import LocalBackend, SupplyDriver, open_output_driver
 from metrideck.outputs.engine import _RESULTS_KEPT
 
-from .test_acknowledged import Raw
-from .test_control_and_ends import _catch
-from .test_engine import Bench
+from .rig import OFF1, Bench, caught
 
 
-@pytest.fixture
-def bench():
-    b = Bench()
-    yield b
-    b.engine.close()
-
-
-@pytest.fixture
-def load():
-    b = Bench("siglent-sdl1020x")
-    yield b
-    b.engine.close()
-
-
-@pytest.fixture
-def raw():
-    r = Raw()
-    yield r
-    r.engine.close()
-
-
-# ---- X4: from inside a callback -----------------------------------------------------------------------------------
+# ---- from inside a callback -----------------------------------------------------------------------------------------
 def _in_callback(b, ask):
     """What `ask()` gives when a listener calls it on the executor's own thread."""
     e, got, done = b.engine, [], threading.Event()
@@ -48,7 +24,7 @@ def _in_callback(b, ask):
     def listener(_view) -> None:
         if threading.current_thread() is e._thread and not done.is_set():
             done.set()
-            got.append(_catch(ask))
+            got.append(caught(ask))
     remove = e.add_listener(listener)
     e.submit_status(b.session("observer")).result(5)
     assert done.wait(5)
@@ -97,8 +73,8 @@ def test_a_load_is_switched_off_after_the_callback_that_asked_for_it(load):
 
 @pytest.mark.parametrize("on", [True, None])
 def test_anything_else_a_callback_asks_of_a_load_is_refused_and_not_done(load, on):
-    e, a = load.engine, load.session("A")
-    out = _in_callback(load, lambda: e.apply_load(a, e.auth(a), on=on, mode="CC", level=0.7, timeout=5))
+    a = load.session("A")
+    out = _in_callback(load, lambda: load.set_load(a, on=on, mode="CC", level=0.7, timeout=5))
     assert isinstance(out, WaitsForItself), out
     assert not [ev for ev in load.sim.trace if ev.kind == "recv" and "?" not in ev.detail]
 
@@ -120,9 +96,9 @@ def test_what_is_asked_for_with_an_off_in_a_callback_is_not_done(bench):
 
 
 def test_nor_what_is_asked_of_a_load_with_it(load):
-    e, a = load.engine, load.session("A")
-    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5)
-    out = _in_callback(load, lambda: e.apply_load(a, e.auth(a), on=False, mode="CR", level=10, timeout=5))
+    a = load.session("A")
+    load.set_load(a, on=True, mode="CC", level=0.5)
+    out = _in_callback(load, lambda: load.set_load(a, on=False, mode="CR", level=10, timeout=5))
     assert isinstance(out, WaitsForItself), out
     assert not load.sim.is_on(LOAD_INPUT) and load.sim.load_mode == "CC"
 
@@ -154,7 +130,7 @@ def test_an_engine_closed_from_a_callback_stops_after_it(bench):
 
     def listener(_view) -> None:
         if threading.current_thread() is e._thread and not done.is_set():
-            got.append(_catch(e.close))
+            got.append(caught(e.close))
             done.set()
     e.add_listener(listener)
     e.submit_status(bench.session())
@@ -182,7 +158,7 @@ def test_whoever_waits_for_a_close_that_a_callback_asked_for_gets_its_outcome(be
 
     def end_session(*args, **kw):
         if threading.current_thread() is bench.engine._thread:
-            t = threading.Thread(target=lambda: others.append(_catch(lambda: d.close())))
+            t = threading.Thread(target=lambda: others.append(caught(lambda: d.close())))
             t.start()
             others.append(t)
             inside.wait(0.2)                            # it is waiting for this one by now
@@ -223,7 +199,7 @@ def test_a_close_from_within_the_same_close_does_not_wait_for_itself(bench):
     def listener(_view) -> None:
         if threading.current_thread() is t and not got:
             got.append(None)
-            got[0] = _catch(d.close)
+            got[0] = caught(d.close)
     bench.engine.add_listener(listener)
     results = []
     t = threading.Thread(target=lambda: results.extend(d.close(clean=False)), daemon=True)
@@ -240,7 +216,7 @@ def test_a_driver_with_an_engine_of_its_own_can_be_closed_from_a_callback():
 
     def listener(_view) -> None:
         if threading.current_thread() is e._thread and not done.is_set():
-            got.append(_catch(lambda: d.close(clean=False)))
+            got.append(caught(lambda: d.close(clean=False)))
             done.set()
     e.add_listener(listener)
     d.status()
@@ -249,26 +225,26 @@ def test_a_driver_with_an_engine_of_its_own_can_be_closed_from_a_callback():
     assert not e._thread.is_alive()
 
 
-# ---- X5: the remembered end ---------------------------------------------------------------------------------------
+# ---- the remembered end ---------------------------------------------------------------------------------------------
 def test_what_a_caller_does_to_an_ends_results_changes_nobody_elses(bench):
     e, a = bench.engine, bench.session("A")
     bench.on(a)
-    bench.sim.ignore("OUTPut CH1,OFF", 50)
+    bench.sim.ignore(OFF1, 50)
     first = e.end_session(a, clean=False)
     first.clear()
     assert [r.outcome for r in e.end_session(a, clean=False)] == ["failed"]
 
 
-# ---- X7: a request sent again after its result is gone --------------------------------------------------------------
+# ---- a request sent again after its result is gone ------------------------------------------------------------------
 def _churn(b, s) -> None:
     for i in range(_RESULTS_KEPT):
-        b.engine.apply(s, b.auth(s), "CH2", volts=5 + (i % 2), op_id=f"other-{i}")
+        b.apply(s, "CH2", volts=5 + (i % 2), op_id=f"other-{i}")
 
 
 def test_an_on_sent_again_after_its_result_is_gone_is_not_done_again(bench):
-    e, a = bench.engine, bench.session("A")
+    a = bench.session("A")
     bench.on(a, op_id="x")
-    e.apply(a, None, "CH1", on=False)
+    bench.off(a)
     _churn(bench, a)
     with pytest.raises(DsoError, match="no longer kept"):
         bench.on(a, op_id="x")
@@ -278,20 +254,20 @@ def test_an_on_sent_again_after_its_result_is_gone_is_not_done_again(bench):
 @pytest.mark.parametrize("kw", [{"volts": 7}, {"volts": 7, "on": True}, {"volts": 8}])
 def test_nor_is_a_setting(bench, kw):
     a = bench.session("A")
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=7, op_id="x")
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
+    bench.apply(a, volts=7, op_id="x")
+    bench.apply(a, volts=6)
     _churn(bench, a)
     with pytest.raises(DsoError, match="no longer kept"):
-        bench.engine.apply(a, bench.auth(a), "CH1", op_id="x", **kw)
+        bench.apply(a, op_id="x", **kw)
     assert bench.sim.setting("CH1")[0] == 6 and not bench.sim.is_on("CH1")
 
 
 def test_its_result_is_given_again_as_long_as_it_is_kept(bench):
-    e, a = bench.engine, bench.session("A")
+    a = bench.session("A")
     bench.on(a, op_id="x")
-    e.apply(a, None, "CH1", on=False)
+    bench.off(a)
     for i in range(_RESULTS_KEPT - 2):
-        e.apply(a, bench.auth(a), "CH2", volts=5 + (i % 2), op_id=f"other-{i}")
+        bench.apply(a, "CH2", volts=5 + (i % 2), op_id=f"other-{i}")
     assert bench.on(a, op_id="x").duplicate and bench.sim.on_history("CH1") == [True, False]
 
 
@@ -299,61 +275,61 @@ def test_the_ids_of_a_session_that_goes_on_for_weeks_do_not_fill_the_memory(benc
     monkeypatch.setattr(engine, "_IDS_KEPT", 100)
     a = bench.session("A")
     for i in range(120):
-        bench.engine.apply(a, bench.auth(a), "CH2", volts=5 + (i % 2), op_id=f"op-{i}")
+        bench.apply(a, "CH2", volts=5 + (i % 2), op_id=f"op-{i}")
     used = bench.engine._sessions[a].used
     assert len(used) == 100 and "op-119" in used and "op-19" not in used
 
 
-# a late copy that comes after even its id is forgotten (Z10)
+# a late copy that comes after even its id is forgotten
 def _until_forgotten(b, s, monkeypatch, name: str = "later") -> None:
     monkeypatch.setattr(engine, "_IDS_KEPT", 70)
     for i in range(70):
-        b.engine.apply(s, b.auth(s), "CH2", volts=5 + (i % 2), op_id=f"{name}-{i}", decided_at=time.perf_counter())
+        b.apply(s, "CH2", volts=5 + (i % 2), op_id=f"{name}-{i}", decided_at=time.perf_counter())
 
 
 @pytest.mark.parametrize("kw", [{"volts": 30, "on": True}, {"volts": 30}])
 def test_a_late_copy_is_not_done_again_even_when_its_id_is_forgotten(bench, monkeypatch, kw):
     a, then = bench.session("A"), time.perf_counter()
-    bench.engine.apply(a, bench.auth(a), "CH1", op_id="x", decided_at=then, **kw)
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=5)
+    bench.apply(a, op_id="x", decided_at=then, **kw)
+    bench.apply(a, volts=5)
     _until_forgotten(bench, a, monkeypatch)
     assert "x" not in bench.engine._sessions[a].used
     with pytest.raises(DsoError, match="too old"):
-        bench.engine.apply(a, bench.auth(a), "CH1", op_id="x", decided_at=then, **kw)
+        bench.apply(a, op_id="x", decided_at=then, **kw)
     assert bench.sim.setting("CH1")[0] == 5
 
 
 def test_nor_is_a_late_copy_for_a_load(load, monkeypatch):
     monkeypatch.setattr(engine, "_IDS_KEPT", 1)
-    e, a, then = load.engine, load.session("A"), time.perf_counter()
-    e.apply_load(a, load.auth(a), mode="CC", level=2.0, op_id="x", decided_at=then)
-    e.apply_load(a, load.auth(a), level=0.5, op_id="y", decided_at=time.perf_counter())
+    a, then = load.session("A"), time.perf_counter()
+    load.set_load(a, mode="CC", level=2.0, op_id="x", decided_at=then)
+    load.set_load(a, level=0.5, op_id="y", decided_at=time.perf_counter())
     for i in range(_RESULTS_KEPT):
-        e.apply_load(a, load.auth(a), level=0.5, op_id=f"later-{i}", decided_at=time.perf_counter())
+        load.set_load(a, level=0.5, op_id=f"later-{i}", decided_at=time.perf_counter())
     with pytest.raises(DsoError, match="too old"):
-        e.apply_load(a, load.auth(a), mode="CC", level=2.0, op_id="x", decided_at=then)
+        load.set_load(a, mode="CC", level=2.0, op_id="x", decided_at=then)
     assert load.sim.levels["CC"] == 0.5
 
 
 def test_an_off_that_old_goes_out_but_its_settings_do_not(bench, monkeypatch):
     a, then = bench.session("A"), time.perf_counter()
-    bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, op_id="x", decided_at=then)
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=5, on=True)
+    bench.apply(a, on=False, volts=30, op_id="x", decided_at=then)
+    bench.apply(a, volts=5, on=True)
     _until_forgotten(bench, a, monkeypatch)
     with pytest.raises(DsoError, match="too old.*it was switched off"):
-        bench.engine.apply(a, bench.auth(a), "CH1", on=False, volts=30, op_id="x", decided_at=then)
+        bench.apply(a, on=False, volts=30, op_id="x", decided_at=then)
     assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
 
 
 def test_an_id_used_again_by_an_off_is_not_forgotten_before_its_time(bench, monkeypatch):
     """The OFF moves the id to the newest: what is forgotten first is what was asked for first."""
     a, then = bench.session("A"), time.perf_counter()
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6, op_id="x", decided_at=then)
+    bench.apply(a, volts=6, op_id="x", decided_at=then)
     _until_forgotten(bench, a, monkeypatch)
     late = time.perf_counter()
-    bench.engine.apply(a, bench.auth(a), "CH1", on=False, op_id="later-0", decided_at=time.perf_counter())
-    bench.engine.apply(a, bench.auth(a), "CH2", volts=6, op_id="one more", decided_at=time.perf_counter())
-    assert bench.engine.apply(a, bench.auth(a), "CH1", volts=7, op_id="on its way for a while",
+    bench.apply(a, on=False, op_id="later-0", decided_at=time.perf_counter())
+    bench.apply(a, "CH2", volts=6, op_id="one more", decided_at=time.perf_counter())
+    assert bench.apply(a, volts=7, op_id="on its way for a while",
                               decided_at=late).output.v_set == 7
 
 
@@ -367,58 +343,58 @@ def test_a_session_of_any_length_goes_on(bench, monkeypatch):
 
 
 def test_an_off_goes_out_whatever_its_id(bench):
-    e, a = bench.engine, bench.session("A")
-    e.apply(a, None, "CH1", on=False, op_id="x")
+    a = bench.session("A")
+    bench.off(a, op_id="x")
     _churn(bench, a)
     bench.on(a)
-    assert e.apply(a, None, "CH1", on=False, op_id="x").output.state == "off"
+    assert bench.off(a, op_id="x").output.state == "off"
     assert not bench.sim.is_on("CH1")
 
 
 def test_an_off_with_settings_sent_again_only_switches_off(bench):
-    e, a = bench.engine, bench.session("A")
-    e.apply(a, bench.auth(a), "CH1", on=False, volts=9, op_id="x")
-    e.apply(a, bench.auth(a), "CH1", volts=5)
+    a = bench.session("A")
+    bench.apply(a, on=False, volts=9, op_id="x")
+    bench.apply(a, volts=5)
     _churn(bench, a)
     bench.on(a)
     with pytest.raises(DsoError, match="switched off"):
-        e.apply(a, bench.auth(a), "CH1", on=False, volts=9, op_id="x")
+        bench.apply(a, on=False, volts=9, op_id="x")
     assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
 
 
 def test_a_safe_state_goes_out_whatever_its_id(bench):
     e, a = bench.engine, bench.session("A")
-    e.apply(a, bench.auth(a), "CH1", volts=6, op_id="x")
+    bench.apply(a, volts=6, op_id="x")
     _churn(bench, a)
     assert not e.safe_state(a, request_id="x").failed
 
 
-# an id that another request has used (Y8)
+# an id that another request has used
 def test_an_off_goes_out_also_with_an_id_that_another_request_has_used(bench):
-    e, a = bench.engine, bench.session("A")
+    a = bench.session("A")
     first = bench.on(a, op_id="x")
-    assert e.apply(a, None, "CH1", on=False, op_id="x").output.state == "off"
+    assert bench.off(a, op_id="x").output.state == "off"
     assert not bench.sim.is_on("CH1")
     bench.on(a, op_id="y")
-    assert not e.apply(a, None, "CH1", on=False, op_id="x").duplicate       # sent again: it goes out again
+    assert not bench.off(a, op_id="x").duplicate       # sent again: it goes out again
     assert not bench.sim.is_on("CH1")
     again = bench.on(a, op_id="x")                                          # the id is still the first one's
     assert again.duplicate and again.view.seq == first.view.seq and not bench.sim.is_on("CH1")
 
 
 def test_but_not_what_was_asked_for_with_it(bench):
-    e, a = bench.engine, bench.session("A")
+    a = bench.session("A")
     bench.on(a, op_id="x")
     with pytest.raises(DsoError, match="already used.*it was switched off"):
-        e.apply(a, bench.auth(a), "CH1", on=False, volts=9, op_id="x")
+        bench.apply(a, on=False, volts=9, op_id="x")
     assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
 
 
 def test_nor_what_was_asked_of_a_load_with_it(load):
-    e, a = load.engine, load.session("A")
-    e.apply_load(a, load.auth(a), on=True, mode="CC", level=0.5, op_id="x")
+    a = load.session("A")
+    load.set_load(a, on=True, mode="CC", level=0.5, op_id="x")
     with pytest.raises(DsoError, match="already used.*it was switched off"):
-        e.apply_load(a, load.auth(a), on=False, mode="CR", level=10, op_id="x")
+        load.set_load(a, on=False, mode="CR", level=10, op_id="x")
     assert not load.sim.is_on(LOAD_INPUT) and load.sim.load_mode == "CC"
 
 
@@ -442,41 +418,23 @@ def test_a_request_that_was_refused_may_be_sent_again(bench):
     assert bench.sim.is_on("CH1")
 
 
-# ---- X11: an ON that was never told ---------------------------------------------------------------------------------
-def test_an_on_that_was_not_told_cannot_be_acknowledged(raw):
-    a = raw.session("A")
-    raw.times_out(a, on=True)                           # switched on, and its caller was not told so
-    with pytest.raises(ValueError, match="was not told"):
-        raw.engine.acknowledge_on(a, [("CH1", 1)])
-    raw.engine.end_session(a, clean=True)
-    assert not raw.sim.is_on("CH1")
+# ---- an id says which request it was --------------------------------------------------------------------------------
+def test_an_operation_id_is_not_taken_for_another_request(bench):
+    s = bench.session()
+    bench.apply(s, volts=1.0, op_id="x1")
+    with pytest.raises(DsoError, match="already used"):
+        bench.apply(s, volts=2.0, op_id="x1")
+    with pytest.raises(DsoError, match="already used"):
+        bench.on(s, op_id="x1")
+    assert not bench.sim.is_on("CH1")
+    assert bench.apply(s, volts=1.0, op_id="x1").duplicate
 
 
-def test_nor_can_somebody_elses(raw):
-    a, other = raw.session("A"), raw.session("B")
-    got = raw.apply(a, on=True)
-    with pytest.raises(ValueError, match="was not told"):
-        raw.engine.acknowledge_on(other, got.on)
-    raw.told(a, got)
-    raw.engine.end_session(a, clean=True)
-    assert raw.sim.is_on("CH1")
-
-
-def test_one_good_and_one_bad_acknowledge_nothing(raw):
-    a = raw.session("A")
-    got = raw.apply(a, on=True)
-    with pytest.raises(ValueError):
-        raw.engine.acknowledge_on(a, [*got.on, ("CH2", 1)])
-    raw.engine.end_session(a, clean=True)
-    assert not raw.sim.is_on("CH1")
-
-
-def test_an_acknowledgement_may_come_late_and_more_than_once(raw):
-    a = raw.session("A")
-    first = raw.apply(a, on=True)
-    raw.apply(a, on=False)
-    second = raw.apply(a, on=True)
-    for got in (second, first, second, first):
-        raw.told(a, got)
-    raw.engine.end_session(a, clean=True)
-    assert raw.sim.is_on("CH1")
+def test_a_generation_without_its_engine_is_refused_by_the_local_backend(bench):
+    backend = LocalBackend(bench.engine, name="A", owns_engine=False)
+    backend.apply("CH3", on=False)
+    gen = backend.last_view.output("CH3").off_generation
+    with pytest.raises(ValueError, match="incarnation"):
+        backend.acknowledge_off("CH3", generation=gen)
+    backend.acknowledge_off("CH3", generation=gen, incarnation=bench.engine.incarnation)
+    assert not bench.engine.view().output("CH3").needs_off
