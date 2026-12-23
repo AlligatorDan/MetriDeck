@@ -293,7 +293,7 @@ def test_v2_status_lists_instruments(rig):
     h = rig.scope("H")
     g = raw_client(rig.ep, name="G", kind="gui", protocol=2)
     st = ok(call(g, {"op": "status"}))[0]["status"]
-    assert set(st) == V1_KEYS | {"protocol", "instruments", "reserved_ports"} and st["protocol"] == 2
+    assert set(st) == V1_KEYS | {"protocol", "instruments", "reserved_ports", "io_left"} and st["protocol"] == 2
     assert sorted((c["name"], c["instrument"]) for c in st["clients"]) == [
         ("G", "hantek"), ("H", "hantek"), ("Meter", "fluke123")]
     assert st["holder"]["name"] == "H"                       # the v1 fields stay the Hantek's

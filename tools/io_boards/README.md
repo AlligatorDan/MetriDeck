@@ -20,7 +20,7 @@ Small programs for an Arduino Mega, an STM32 Nucleo and a Raspberry Pi Zero, wit
 ## Loading
 
 - **Mega:** open the folder `text_board` in the Arduino IDE, choose *Arduino Mega or Mega 2560* and its port, and upload.
-- **Nucleo:** the same, with the board package *STM32 MCU based boards* and *Nucleo-64* (or -32, -144) and the exact part number. Its serial port is the one of the ST-LINK.
+- **Nucleo:** the same, with the board package *STM32 MCU based boards* and *Nucleo-64* (or -32, -144) and the exact part number. Its serial port is the one of the ST-LINK. On a small Nucleo-32, D7 may not be connected to the chip as delivered: use another pin there and change `LED` in the sketch.
 - **Pi Zero:** copy `text_board.py` to it and start it with `python3 text_board.py`. It needs `gpiozero`, which Raspberry Pi OS has; on the Lite version `sudo apt install python3-gpiozero`. It listens on port 5020, for everybody on the network.
 
 Without a Pi, `python tools/io_boards/text_board.py --simulate-pins --host 127.0.0.1` runs on any computer and prints what the LED would do.
