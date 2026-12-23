@@ -1150,6 +1150,7 @@ def test_analyse_disables_unverified_library_row_and_recovers(rig, monkeypatch):
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", fail_each_read_once)
+    monkeypatch.setattr("metrideck.desk.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
     rig.tab._rebuild(rig.win.library.list_captures())
     assert failed == ["Library listing", "cached latest"]
     assert [combo.itemData(i).npz for i in range(combo.count())] == [rec.npz, rec.npz]
@@ -1185,6 +1186,7 @@ def test_analyse_disables_latest_when_listing_read_fails_without_stamp_change(ri
         return real_read(path)
 
     monkeypatch.setattr(Path, "read_bytes", fail_once)
+    monkeypatch.setattr("metrideck.desk.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
     rig.win.lister.refresh()
     assert rig.win.lister.wait()
     after = rec.sidecar.stat()
