@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -61,30 +60,15 @@ class ObligationStore:
         entry.setdefault("records", [])
         return entry
 
-    def save(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict]) -> None:
-        """Replace `key`'s records (none: forget them). Raises `OSError` if it cannot be written."""
-        self._update(key, model=model, endpoint=endpoint, identity=identity, records=records)
-
-    def save_latch(self, key: str, *, model: str, endpoint: str, identity: str | None, latch: dict | None) -> None:
-        """Replace `key`'s Safe State latch (None: enabled again). Raises `OSError` if it cannot be written."""
-        self._update(key, model=model, endpoint=endpoint, identity=identity, latch=latch)
-
     def save_state(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict],
                    latch: dict | None) -> None:
-        """Replace both in one write, so that neither is ever on record without the other. Raises `OSError` if
-        it cannot be written."""
-        self._update(key, model=model, endpoint=endpoint, identity=identity, records=records, latch=latch)
-
-    _UNSET = object()
-
-    def _update(self, key: str, *, model: str, endpoint: str, identity: str | None, records: Any = _UNSET,
-                latch: Any = _UNSET) -> None:
+        """Replace `key`'s records (none: forget them) and its Safe State latch (None: enabled again) in one write, so
+        that neither is ever on record without the other. Raises `OSError` if it cannot be written."""
         with self._lock:
             data = self._read()
             old = data.get(key) if isinstance(data.get(key), dict) else {}
             new = {"model": model, "endpoint": endpoint, "identity": identity or old.get("identity"),
-                   "records": (old.get("records") or []) if records is self._UNSET else (records or []),
-                   "latch": old.get("latch") if latch is self._UNSET else latch}
+                   "records": records, "latch": latch}
             if new["records"] or new["latch"]:
                 if data.get(key) == new:
                     return

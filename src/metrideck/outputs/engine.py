@@ -298,8 +298,7 @@ class _Output:
 
     def answered(self) -> bool:
         """May it be on, or is something about it still open? Then whoever answers for it keeps answering."""
-        return (self.state is not False or self.needs_off or self.on_pending or self.uncertain_since is not None
-                or self.contradicted)
+        return self.state is not False or self.needs_off or self.on_doubt()
 
     def on_doubt(self) -> bool:
         """An ON may have taken effect, or may still, whatever the instrument says now."""
@@ -434,16 +433,13 @@ class OutputEngine:
     def __init__(self, profile: ProtectedProfile, open_transport: Callable[[], Any], *, instrument_id: str,
                  expected_identity: str | None = None, clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], None] | None = None,
-                 on_obligations: Callable[[list[dict]], None] | None = None,
                  inherited: Iterable[dict] | None = None,
-                 on_latch: Callable[[dict | None], None] | None = None,
                  latch: dict | None = None,
                  on_state: Callable[[list[dict], dict | None], None] | None = None) -> None:
         """`on_state(records, latch)`: what a restarted service must know, in one write, whenever it changes (and
         before an ON or a setting goes out): the outputs somebody still answers for, and the Safe State latch
         (None: nothing latched). Writes are made one at a time, each of the state as it is when it starts, so an
         older one never lands after a newer one; a result is given once what it changed is written.
-        `on_obligations(records)` and `on_latch(record)`: the same as two writes, where `on_state` is not given.
         `inherited`, `latch`: such records from before a restart: changes are refused until those outputs are
         switched off, and a latched Safe State stays latched."""
         self.profile = profile
@@ -453,8 +449,6 @@ class OutputEngine:
         self._sleep = sleep or time.sleep
         self.link = ProtectedLink(open_transport, profile, expected_identity=expected_identity,
                                   clock=self._clock, sleep=self._sleep)
-        self._on_obligations = on_obligations
-        self._on_latch = on_latch
         self._on_state = on_state
         self._persist_lock = threading.RLock()  # one write at a time; taken before `_lock`, never inside it
         # held from a write's last check until the transport has it: what stops a write (a Safe State, an OFF, an
@@ -555,11 +549,6 @@ class OutputEngine:
     def session_key(self, session: str) -> str:
         with self._lock:
             return self._session(session).key
-
-    def session_name(self, session: str) -> str:
-        with self._lock:
-            s = self._sessions.get(session)
-            return s.name if s is not None else session
 
     def auth(self, session: str, *, decided_ago: float = 0.0, decided_at: float | None = None) -> Auth:
         """The authorization for a decision taken now, on what is known now. `decided_at` (`time.perf_counter()`)
@@ -2638,15 +2627,9 @@ class OutputEngine:
                     self._record_failed = None
                     return
                 records, latch = self._obligations_locked(), self._latch_record_locked()
-                sent_records, sent_latch = self._sent_obligations, self._sent_latch
             try:
                 if self._on_state is not None:
                     self._on_state(records, latch)
-                else:
-                    if self._on_obligations is not None and records != sent_records:
-                        self._on_obligations(records)
-                    if self._on_latch is not None and latch != sent_latch:
-                        self._on_latch(latch)
             except Exception as exc:
                 why = (f"what a restarted service must know could not be written ({exc}): nothing more is "
                        "switched on or changed until it can be")
@@ -2742,8 +2725,7 @@ class OutputEngine:
             granted = not refusal
             if granted:
                 self._controller = session
-                if me is not None:
-                    me.ended_why = None
+                me.ended_why = None
             t = self._sessions.get(target)
             name = t.name if t is not None else target
             job.outcome = OverrideResult(name, results, Auth(session, self._epoch), granted, open_, refusal)

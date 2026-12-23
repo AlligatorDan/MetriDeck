@@ -165,13 +165,9 @@ class ProtectedProfile:
             raise ProtocolError(f"{self.name}: {reply!r} is not one of its modes") from None
 
     # ---- raw access -------------------------------------------------------------------------------
-    def allows_query(self, cmd: str) -> bool:
-        """One of the profile's own queries, alone: the only raw SCPI a protected instrument takes."""
-        return self.canonical_query(cmd) is not None
-
     def canonical_query(self, cmd: str) -> str | None:
         """The profile's own text of `cmd` (what is sent), if it is one of its queries written on one line with
-        nothing else; else None."""
+        nothing else (the only raw SCPI a protected instrument takes); else None."""
         if not isinstance(cmd, str) or ";" in cmd or not cmd.isascii() or not cmd.isprintable():
             return None
         return self.queries.get(_normal(cmd))

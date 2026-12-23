@@ -121,10 +121,10 @@ def test_a_setpoint_reply_with_anything_else_in_it_is_refused(reply):
 def test_only_the_profiles_own_single_queries_may_be_sent_raw():
     p = _compile(_supply())
     for ok in ("SYSTem:STATus?", "system:status?", "CH2:VOLTage?", "MEASure:CURRent? CH1", "*IDN?"):
-        assert p.allows_query(ok), ok
+        assert p.canonical_query(ok), ok
     for bad in ("OUTPut CH1,ON", "SYSTem:STATus?;OUTPut CH1,ON", "CH9:VOLTage?", "*RST", "OUTPut CH1,ON?",
                 "MEAS:VOLT? CH1"):
-        assert not p.allows_query(bad), bad
+        assert p.canonical_query(bad) is None, bad
 
 
 def test_commands_come_out_formatted():
@@ -175,7 +175,6 @@ def test_a_query_with_a_second_line_is_refused_and_never_taken_raw():
         _compile(data)
     p = _compile(_supply())
     own = next(q for q in p.queries.values() if q.startswith("MEAS"))
-    assert p.allows_query(own) and p.allows_query(own.lower())
-    assert p.canonical_query(own.lower()) == own                # what is sent is the profile's own text
+    assert p.canonical_query(own) == p.canonical_query(own.lower()) == own                # what is sent is the profile's own text
     for raw in (own + "\nOUTPut CH1,ON", own + "\r", own + "\x00", own + ";*RST"):
-        assert not p.allows_query(raw)
+        assert p.canonical_query(raw) is None

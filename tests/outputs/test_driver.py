@@ -27,7 +27,6 @@ def test_a_simulated_supply_is_a_power_stimulus():
         assert reading.output_on is True and reading.voltage_set_v == pytest.approx(5.0)
         assert psu.sim.is_on("CH1")
         assert psu.output_state("CH1").on is True and psu.last_command("CH1") is True
-        assert not psu.can_report("CH3")
 
 
 def test_a_simulated_load_is_an_electronic_load():

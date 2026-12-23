@@ -279,9 +279,6 @@ class OutputDriver:
     def last_command(self, channel: str = LOAD_INPUT) -> bool | None:
         return self._output(channel).last_command
 
-    def can_report(self, channel: str = LOAD_INPUT) -> bool:
-        return self.protected.reportable(self._channel(channel))
-
     def _channel(self, channel: str) -> str:
         ch = str(channel).strip()
         for known in self.protected.outputs:
