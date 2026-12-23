@@ -1,0 +1,227 @@
+"""`metrideck io ...`, with a service and a simulated board, or a board behind a real socket."""
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from metrideck.auxio.profile import load_io_profile
+from metrideck.cli import main
+from metrideck.instruments.registry import add_instrument
+
+from auxio.rig import TEXT, described
+
+from .io_rig import TcpBoard
+
+
+@pytest.fixture
+def run():
+    return lambda *args: CliRunner().invoke(main, list(args))
+
+
+@pytest.fixture
+def tcp_board(tmp_path):
+    """A board that answers at `address`, and its description, `file`. No service has it."""
+    file = tmp_path / "fixture.yaml"
+    file.write_text(TEXT.replace("connection: serial", "connection: tcp"), "utf-8")
+    board = TcpBoard(load_io_profile(file))
+    board.file = file
+    board.set_input("t_board", 24.6)
+    yield board
+    board.switch_off()
+
+
+# ---- set, status, safe ------------------------------------------------------------------------------------------
+def test_set_leaves_it_on_and_status_says_what_happens_if_the_pc_fails(io, run):
+    assert run("io", "set", "fixture", "dut_power", "on").output == "fixture dut_power: on\n"
+    r = run("io", "status", "fixture")
+    assert r.exit_code == 0, r.output
+    assert "dut_power  on" in r.output and "safe: off" in r.output
+    assert "Goes safe by itself after 2 s without contact" in r.output
+    assert "24" not in r.output or "t_board" in r.output
+    assert io.board.outputs["dut_power"] == "on"
+
+
+def test_status_of_a_board_without_a_timer(make_io, run):
+    make_io(keepalive=None)
+    assert "Stays on if this PC fails" in run("io", "status", "fixture").output
+
+
+def test_status_shows_the_last_error_and_how_many_there_were(io, run):
+    io.board.refuses["K1 1"] = "interlock"
+    for _ in range(2):
+        r = run("io", "set", "fixture", "dut_power", "on")
+        assert r.exit_code == 2 and "interlock" in r.output
+    out = run("io", "status", "fixture").output
+    assert "2 errors, the last" in out and "interlock" in out
+
+
+def test_status_of_a_board_that_is_not_there(io, run):
+    io.board.unplug()
+    r = run("io", "status", "fixture")
+    assert r.exit_code == 2 and "no contact with the board" in r.output
+
+
+def test_as_json(io, run):
+    assert json.loads(run("--json", "io", "set", "fixture", "fan", "40").output) == {
+        "instrument": "fixture", "output": "fan", "value": 40.0, "unit": "%"}
+    status = json.loads(run("--json", "io", "status", "fixture").output)
+    assert status["contact"] == "open" and {o["channel"]: o["value"] for o in status["outputs"]} == {
+        "dut_power": "off", "fan": 40.0}
+    assert json.loads(run("--json", "io", "read", "fixture", "lid").output)["readings"]["lid"]["value"] == "closed"
+    assert json.loads(run("--json", "io", "errors", "fixture").output)["errors"] == []
+
+
+def test_a_value_it_cannot_have(make_io, run):
+    make_io(outputs={"dac": {"send": "DAC {value:.1f}", "reply": "OK", "min": -10, "max": 10, "safe": 0}},
+            reads=[{"send": "DAC?", "reply": "DAC={dac}"}], inputs=None, actions=None)
+    assert run("io", "set", "fixture", "dac", "-5.5").output == "fixture dac: -5.5\n"       # no option of ours
+    r = run("io", "set", "fixture", "dac", "11")
+    assert r.exit_code == 2 and "from -10 to 10" in r.output
+
+
+def test_a_mistake_in_a_command_leaves_the_board_as_it_is(io, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    for args in (("set", "fixture", "fan", "200"), ("set", "fixture", "fam", "20"), ("set", "fixture", "lid", "open"),
+                 ("run", "fixture", "move", "steps=9999"), ("check", "fixture", "fan=20", "lid=open"),
+                 ("check", "fixture", "fan=20", "dut_power=maybe")):
+        assert run("io", *args).exit_code == 2, args
+    assert io.board.outputs == {"dut_power": "on", "fan": 100.0}
+
+
+def test_safe_and_rearm(io, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 0 and "metrideck io rearm fixture" in r.output
+    assert "dut_power: off (confirmed)" in r.output and "fan: 100 % (confirmed)" in r.output
+    r = run("io", "set", "fixture", "dut_power", "on")
+    assert r.exit_code == 2 and "rearm" in r.output
+    assert run("io", "rearm", "fixture").exit_code == 0
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+
+
+def test_safe_when_an_output_does_not_go_there(io, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    io.board.stuck["dut_power"] = "on"
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 2 and re.search(r"dut_power: NOT SAFE: .*reads on", r.output) and "fan: 100 %" in r.output
+
+
+# ---- read, run, errors ------------------------------------------------------------------------------------------
+def test_read(io, run):
+    io.board.set_input("t_board", 24.6)
+    assert run("io", "read", "fixture", "t_board", "lid").output == "fixture t_board: 24.6 degC\nfixture lid: closed\n"
+    io.board.set_input("t_board", "open")
+    r = run("io", "read", "fixture", "t_board")
+    assert r.exit_code == 2 and "t_board: fault: open" in r.output
+    r = run("io", "read", "fixture", "t_bord")
+    assert r.exit_code == 2 and "did you mean" in r.output
+
+
+def test_run_an_action(io, run):
+    assert run("io", "run", "fixture", "move", "steps=200").output == "fixture move: done\n"
+    assert "MOVE 200" in io.board.received
+    for given, words in (("step=200", "no parameter 'step'"), ("steps", "NAME=VALUE"), ("steps=9999", "from -5000")):
+        r = run("io", "run", "fixture", "move", given)
+        assert r.exit_code == 2 and words in r.output, r.output
+
+
+def test_errors(io, run):
+    assert run("io", "errors", "fixture").output == "fixture: no errors\n"
+    io.board.refuses["K1 1"] = "interlock"
+    for _ in range(3):
+        run("io", "set", "fixture", "dut_power", "on")
+    line = run("io", "errors", "fixture").output
+    assert re.search(r"^\d\d:\d\d:\d\d  dut_power = on: the board said: interlock  \[sent: K1 1\]  "
+                     r"\[received: ERR interlock\]  3 times since \d\d:\d\d:\d\d$", line.strip()), line
+
+
+# ---- the wrong instrument ---------------------------------------------------------------------------------------
+def test_a_name_that_is_no_board_says_what_it_is(io, run):
+    r = run("io", "status", "hantek")
+    assert r.exit_code == 2 and "Hantek" in r.output and "not an I/O board" in r.output
+    r = run("io", "status", "nothing")
+    assert r.exit_code == 2 and "no instrument named 'nothing'" in r.output and "fixture" in r.output
+    r = run("psu", "status", "fixture")
+    assert r.exit_code == 2 and "metrideck io" in r.output
+
+
+def test_simulated(board_files, run):
+    assert run("io", "set", "bench-fixture", "dut_power", "on", "--fake").output == "bench-fixture dut_power: on\n"
+    add_instrument("bench-fixture", "COM7", id="mine")
+    assert run("--fake", "io", "read", "mine", "lid").output == "mine lid: closed\n"
+
+
+# ---- try --------------------------------------------------------------------------------------------------------
+def test_try_shows_each_line_and_switches_nothing(tcp_board, run):
+    r = run("io", "try", str(tcp_board.file), tcp_board.address)
+    assert r.exit_code == 0, r.output
+    assert "> STATUS?\n< K1=0 FAN=100 T=24.6 LID=0\n" in r.output
+    assert "dut_power = off    fan = 100 %    t_board = 24.6 degC    lid = closed" in r.output
+    assert set(tcp_board.received) == {"ID?", "STATUS?"}
+
+
+def test_try_shows_what_does_not_fit(tcp_board, run):
+    tcp_board.file.write_text(tcp_board.file.read_text("utf-8").replace("T={t_board}", "TEMP={t_board}"), "utf-8")
+    r = run("io", "try", str(tcp_board.file), tcp_board.address)
+    assert r.exit_code == 2 and "? K1=0 FAN=100 T=24.6 LID=0\n" in r.output and "no reply that fits" in r.output
+
+
+def test_try_waits_for_what_the_board_prints_by_itself(tmp_path, run):
+    file = tmp_path / "printer.yaml"
+    file.write_text(yaml.safe_dump(described(reads=[{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}])), "utf-8")
+    r = run("io", "try", str(file), "--fake")
+    assert r.exit_code == 0 and "dut_power = off    fan = 100 %" in r.output, r.output
+
+
+def test_try_with_a_broken_file_opens_nothing(tcp_board, run):
+    tcp_board.file.write_text(tcp_board.file.read_text("utf-8").replace("safe: 100", "safe: 200"), "utf-8")
+    r = run("io", "try", str(tcp_board.file), tcp_board.address)
+    assert r.exit_code == 2 and "0 to 100" in r.output and tcp_board.received == []
+
+
+def test_try_does_not_disturb_the_service(make_io, run, tmp_path):
+    io = make_io(served=TcpBoard, connection="tcp")
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    before = len(io.board.received)
+    r = run("io", "try", str(io.folder / "fixture.yaml"), io.board.address)
+    assert r.exit_code == 2 and "fixture" in r.output and "in use" in r.output
+    assert "ID?" not in io.board.received[before:]
+
+
+def test_try_of_a_simulated_board(tcp_board, run):
+    r = run("io", "try", str(tcp_board.file), "--fake")
+    assert r.exit_code == 0 and "> STATUS?" in r.output and tcp_board.received == []
+    r = run("io", "try", str(tcp_board.file))
+    assert r.exit_code == 2 and "address" in r.output
+
+
+# ---- check ------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("timer, code, words", [(True, 0, "went safe by itself"), (False, 2, "did NOT go safe by itself")])
+def test_check_finds_out_whether_the_timer_works(make_io, run, timer, code, words):
+    io = make_io(timer=timer, timeout_s=0.5)                    # the file says in both cases that it has one
+    r = run("io", "check", "fixture", "dut_power=on")
+    assert r.exit_code == code and words in r.output, r.output
+    assert io.board.outputs["dut_power"] == "off"
+
+
+def test_check_finds_a_firmware_with_another_safe_value(make_io, run):
+    io = make_io(timeout_s=0.5)
+    io.board.firmware_safe["fan"] = 0.0
+    r = run("io", "check", "fixture", "fan=40")
+    assert r.exit_code == 2 and "fan: the board set it to 0 %, the file says 100 %" in r.output
+
+
+def test_check_without_a_timer_or_without_an_output(make_io, run):
+    make_io(keepalive=None)
+    r = run("io", "check", "fixture", "dut_power=on")
+    assert r.exit_code == 0 and "dut_power: set to on, reads on" in r.output and "stays on if this PC fails" in r.output
+
+
+def test_check_needs_an_output_that_leaves_its_safe_value(io, run):
+    for given in ((), ("dut_power=off",)):
+        r = run("io", "check", "fixture", *given)
+        assert r.exit_code == 0 and "whether it goes safe by itself was not looked at" in r.output, r.output

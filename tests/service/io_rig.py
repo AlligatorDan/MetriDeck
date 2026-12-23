@@ -65,6 +65,7 @@ class IoRig:
         profile = next(p for p in map(load_io_profile, self.folder.glob("*.yaml")) if p.id == model)
         self.boards[ident] = (self._served or partial(SimBoard, clock=RealClock()))(profile, timer=self.timer)
         address = getattr(self.boards[ident], "address", None)
+        address = address and f"tcp://{address}"            # as the instrument list writes it
         config = InstrumentConfig(ident, model, getattr(self.boards[ident], "port", port) if address is None else None,
                                   address)
         self.configs.append(config)

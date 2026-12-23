@@ -194,6 +194,9 @@ def _open_scpi_driver(
         model_id = target
         endpoint = address
         opts = {}
+    described = REGISTRY.get(model_id)
+    if described is not None and described.io is not None:
+        raise DsoError(f"{target!r} ({described.io.display_name}) is an I/O board: use metrideck io")
     drv = REGISTRY.open_driver(
         model_id,
         endpoint,

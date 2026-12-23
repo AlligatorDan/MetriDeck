@@ -81,6 +81,7 @@ class IoDriver:
         self.sim = sim                              # the simulated board, for `fake=True`
         self.instrument_id = instrument_id or profile.id
         self.has_changed = False                    # it has asked for a change, so it was in control
+        self.last_stop: IoStop | None = None        # the last Safe State of this program
 
     @property
     def session(self) -> str:
@@ -126,7 +127,8 @@ class IoDriver:
 
     def safe_state(self) -> list[SafeStateResult]:
         """The same, ahead of everything else, and nobody changes anything until `rearm()`."""
-        return self._checked(list(self._backend.safe_state().results))
+        self.last_stop = self._backend.safe_state()
+        return self._checked(list(self.last_stop.results))
 
     def _checked(self, results: list[SafeStateResult]) -> list[SafeStateResult]:
         failed = [f"{r.channel} {r.detail}" for r in results if r.outcome == "failed"]

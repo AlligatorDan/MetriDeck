@@ -209,6 +209,7 @@ EXPECTED_ROOT_COMMANDS = (
     "import",
     "info",
     "instruments",
+    "io",
     "lcr",
     "load",
     "log",

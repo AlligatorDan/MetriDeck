@@ -27,6 +27,7 @@ import click
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
+from .cli_io import io
 from .cli_lcr import lcr
 from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, import_cmd, load, meter, psu
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
@@ -52,7 +53,7 @@ from .waveform import Capture
 _UNITS = {"scale": "V/div", "offset": "V", "level": "V", "freq": "Hz", "amplitude": "V", "position": "s",
           "srate": "Sa/s", "duty": "%", "width": "s", "time": "s", "holdoff": "s", "high": "V", "low": "V",
           "scl_level": "V", "sda_level": "V", "clk_level": "V", "data_level": "V", "deviation": "Hz", "depth": "%"}
-_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "lcr", "log")     # how "(available: ...)" lists them
+_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "lcr", "log", "io")     # how "(available: ...)" lists them
 _NOT_RUNNING = "MetriDeck service not running"
 _OLD_SERVICE_NOTICE = "The running service is older: restart it to see other instruments."
 _SAVED_NOTICE = "Saved; the running service will use it after a restart."
@@ -1543,6 +1544,7 @@ main.add_command(drivers)                        # YAML profiles & metrideck.dri
 main.add_command(meter)                          # Generic SCPI ScalarMeter CLI
 main.add_command(psu)                            # Generic SCPI PowerStimulus CLI
 main.add_command(load)                           # Generic SCPI ElectronicLoad CLI
+main.add_command(io)                             # I/O boards by a description file: metrideck io ...
 main.add_command(import_cmd, name="import")      # External waveform importer (.csv/.wfm/.bin)
 
 
