@@ -1,6 +1,7 @@
 # Auxiliary bench I/O and its controller: design
 
 Date: 2026-12-23, second version. Status: approved by the owner on 2026-12-23. Roadmap: Phase 3B, `v0.5.0`.
+Plan for steps 1 to 3: [Auxiliary bench I/O, first part](../plans/2026-12-23-aux-io.md).
 
 ## In short
 
@@ -136,7 +137,7 @@ ALIVE 2000     OK
 | Part | What it is |
 | --- | --- |
 | `outputs` | Things with a state that MetriDeck sets. Named `values`, or a number between `min` and `max`. `safe` is required |
-| `inputs` | Things that are only read. A value outside `min` and `max`, a word listed under `faults`, or a value that stopped coming (`stale_s`, 5 s by default) is a fault (`range`, `open`, `stale`), never a number |
+| `inputs` | Things that are only read. A value outside `min` and `max`, a word listed under `faults`, something that is no number (`nan`), or a value that stopped coming (`stale_s`, 5 s by default) is a fault (`range`, `open`, `invalid`, `stale`), never a number |
 | `reads` | What to ask, and where in the answer each channel stands. One question may fill many channels. **Without `send`, the board is one that prints its values by itself**, and MetriDeck only listens |
 | `actions` | Commands without a state of their own, such as "move 200 steps" or "start a measurement". Values in the reply are returned |
 | `safe` (optional) | One line that makes everything safe, if the firmware has one. Otherwise MetriDeck sets each output, in the order of the file |
