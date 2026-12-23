@@ -218,11 +218,12 @@ def drivers_list(ctx: click.Context):
         for ident, reg in sorted(REGISTRY.all().items()):
             m = reg.model
             status = f"tested ({m.tested_firmware})" if m.tested_firmware else "protocol-compatible (untested)"
-            archetype = (
-                reg.profile.archetype
-                if reg.profile
-                else ("oscilloscope" if "waveform_source" in m.capabilities else "plugin")
-            )
+            if reg.io is not None:
+                archetype, status = "io", "described by its file"
+            elif reg.profile is not None:
+                archetype = reg.profile.archetype
+            else:
+                archetype = "oscilloscope" if "waveform_source" in m.capabilities else "plugin"
             rows.append({
                 "id": ident,
                 "display_name": m.display_name,

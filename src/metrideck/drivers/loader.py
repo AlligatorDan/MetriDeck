@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import platformdirs
+import yaml
 
+from ..auxio.profile import IoProfile, load_io_profile
 from ..errors import DsoError
 from ..instruments.models import MODELS, ModelDescription
 from ..transport import SerialScpiTransport, TcpSocketTransport, VisaTransport
@@ -36,6 +38,7 @@ class DriverRegistration:
     profile: ScpiProfile | None = None
     source: str = "builtin"
     default_port: int | None = None
+    io: IoProfile | None = None         # an I/O board (`archetype: io`), which has no `profile`
 
 
 def user_profiles_dir() -> Path:
@@ -117,6 +120,23 @@ def registration_from_profile(profile: ScpiProfile, *, source: str = "yaml") -> 
         source=source,
         default_port=profile.default_port,
     )
+
+
+def registration_from_io_profile(profile: IoProfile, *, source: str = "yaml") -> DriverRegistration:
+    """Build a `DriverRegistration` for an I/O board from its description file."""
+
+    def _not_yet(*_args: Any, **_kwargs: Any):
+        raise DsoError(f"{profile.display_name}: opening an I/O board comes with Task 8")
+
+    return DriverRegistration(model=profile.to_model_description(), open_link=_not_yet, open_driver=_not_yet, io=profile,
+                              source=source, default_port=profile.settings.default_port)
+
+
+def _registration_from_file(path: Path, *, source: str) -> DriverRegistration:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and raw.get("archetype") == "io":
+        return registration_from_io_profile(load_io_profile(path), source=source)
+    return registration_from_profile(load_profile_file(path), source=source)
 
 
 class DriverRegistry:
@@ -215,18 +235,18 @@ class DriverRegistry:
             finally:
                 self._reloading = False
 
-    def load_profile_dir(self, directory: Path, *, source: str = "yaml") -> list[ScpiProfile]:
-        loaded: list[ScpiProfile] = []
+    def load_profile_dir(self, directory: Path, *, source: str = "yaml") -> list[ScpiProfile | IoProfile]:
+        loaded: list[ScpiProfile | IoProfile] = []
         if not directory.is_dir():
             return loaded
         for path in sorted(directory.glob("*.yaml")) + sorted(directory.glob("*.yml")):
             try:
-                prof = load_profile_file(path)
-                self.register(registration_from_profile(prof, source=f"{source}:{path.name}"))
+                reg = _registration_from_file(path, source=f"{source}:{path.name}")
+                self.register(reg)
             except Exception as e:  # noqa: BLE001 - malformed or reserved-id profile never crashes startup
-                log.warning("Skipping invalid SCPI profile %s: %s", path, e)
+                log.warning("Skipping invalid profile %s: %s", path, e)
                 continue
-            loaded.append(prof)
+            loaded.append(reg.profile or reg.io)
         return loaded
 
     def load_entry_points(self, eps: Any = None) -> list[str]:
