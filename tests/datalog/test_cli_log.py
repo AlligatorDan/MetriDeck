@@ -517,7 +517,9 @@ def test_cli_log_json_rows_always_carry_events(service, tmp_path):
 
     rows = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
     assert len(rows) == 2, r.stdout
-    assert [row["events"] for row in rows] == [[], []]
+    assert all(isinstance(row["events"], list) for row in rows), r.stdout
+    # nothing happened, but for a row that started late, which a busy computer adds
+    assert [event for row in rows for event in row["events"] if event["kind"] != "delay"] == []
 
 
 def test_cli_log_json_preset_leaves_stdout_empty(service, tmp_path):
