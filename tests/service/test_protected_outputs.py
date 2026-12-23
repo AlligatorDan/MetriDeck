@@ -352,11 +352,13 @@ def test_safe_state_goes_through_after_the_urgent_connection_was_lost(supply):
 
 
 def test_a_safe_state_goes_out_after_the_session_was_lost_to_a_deadline(supply):
-    a = supply.client("A", deadline_s=0.2, keep_outputs_on=True)
+    a = supply.client("A", keep_outputs_on=True)
     a.apply("CH1", on=True)
+    a.deadline_s = 0.2
     with supply.held("out_status"):
         refused(caught(a.status))
     supply.forgotten(a)
+    a.deadline_s = 10.0
     stop = a.safe_state()
     assert not stop.failed and not supply.sim.is_on("CH1") and supply.engine.view().latched
 
@@ -599,7 +601,7 @@ def test_dropping_waits_for_nothing(supply, side):
 
 def test_closing_keeps_to_a_short_deadline(supply):
     """There is no fixed poll interval on top of the deadline."""
-    a = supply.client(deadline_s=0.05)
+    a = supply.client(gives_up_after=0.05)
     with supply.held("bye") as bye:
         started = time.perf_counter()
         caught(a.close)

@@ -70,7 +70,7 @@ def send_msg(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
 
 
 def _time_left(deadline: float) -> float:
-    left = deadline - time.monotonic()
+    left = deadline - time.perf_counter()
     if left <= 0:                               # (a timeout of 0 would make the socket non-blocking)
         raise socket.timeout("timed out")
     return left
@@ -115,7 +115,7 @@ def drain_payload(sock: socket.socket, n: int) -> None:
 
 
 def recv_msg(sock: socket.socket, deadline: float | None = None) -> tuple[dict, bytes]:
-    """One frame. With `deadline` (a `time.monotonic` time) the whole frame must have arrived by then: each
+    """One frame. With `deadline` (a `time.perf_counter` time) the whole frame must have arrived by then: each
     receive gets only the time left (the socket's timeout is changed), and `socket.timeout` is raised for a
     frame that is not complete in time. Without it, the socket's own timeout applies to each receive."""
     header, plen = recv_header(sock, deadline)

@@ -382,13 +382,13 @@ class OutputClient(SeenViews):
         otherwise what it answers for is switched off, unless it connected with `keep_outputs_on`. It ends once:
         closed again (also from another thread meanwhile), this waits for that, and returns or raises the same."""
         def end() -> list[SafeStateResult]:
-            started = time.monotonic()
+            started = time.perf_counter()
             try:
                 return list(results_from(self._call("out_end", clean=bool(clean))["results"]))
             finally:
                 for remote in (self._urgent, self._remote):
                     try:
-                        remote.close(total_s=max(0.001, started + self.deadline_s - time.monotonic()))
+                        remote.close(total_s=max(0.001, started + self.deadline_s - time.perf_counter()))
                     except Exception:  # noqa: BLE001 - closing never hides what the end said
                         remote.abort()
         return self._end.once(end)
