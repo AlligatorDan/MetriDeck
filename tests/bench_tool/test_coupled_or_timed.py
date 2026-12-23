@@ -127,6 +127,15 @@ def test_an_output_that_came_on_with_the_mode_ends_it(tool, bench, answer):
     assert code == 1 and "stopped" in results["tracking"] and not [t for t in done if "parallel" in t]
 
 
+def test_so_does_one_that_came_on_with_the_last_key(tool, bench):
+    """T3: CH3 cannot say so itself."""
+    b = bench()
+    couple = b.person.sim.couple
+    b.person.sim.couple = lambda bits: (couple(bits), bits == INDEPENDENT and b.sim.press("CH3", True))
+    code, results = run(tool, b, "tracking", "first_on")
+    assert code == 1 and "stopped" in results["tracking"] and "first_on" not in results and not switched_on(b)
+
+
 @pytest.mark.parametrize("stuck", [INDEPENDENT, PARALLEL])
 def test_one_that_always_says_the_same_does_not_pass(tool, bench, stuck):
     """Else a supply that never says "series" would seem to have been checked for it."""

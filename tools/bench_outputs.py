@@ -482,8 +482,8 @@ class Bench:
                 (off if e["cmd"] == self.off_command else on if e["cmd"] == self.on_command else rest).append(k)
         if not (off and on and rest and off[0] < rest[0] and rest[-1] < on[0]):
             return False
-        before = [said for _at, said in self.says(wire[off[0]:rest[0]])]
-        return False in before and all(said is False for said in before[before.index(False):]) \
+        before = [said for _at, said in self.says(wire[off[0]:on[0]])]
+        return False in [said for _at, said in self.says(wire[off[0]:rest[0]])] and True not in before[before.index(False):] \
             and [said for _at, said in self.says(wire[on[-1]:])][-1:] == [True]
 
     def wait_for(self, what, timeout: float, every: float = 0.05):
@@ -511,7 +511,15 @@ class Bench:
     def client(self, name: str = "bench", **kw):
         from metrideck.outputs.client import OutputClient
 
-        c = OutputClient.connect(self.endpoint, self.id, name=name, **{"deadline_s": 40, **kw})
+        class Client(OutputClient):
+            """Where something goes wrong it is dropped, as if this script had crashed: its end is not waited for, which a
+            service that hangs would not answer, and does not take the place of what went wrong (a Ctrl-C)."""
+            def __exit__(self, exc_type, *more) -> None:
+                if exc_type is not None:
+                    self.abort()
+                super().__exit__(exc_type, *more)
+
+        c = Client.connect(self.endpoint, self.id, name=name, **{"deadline_s": 40, **kw})
         self.clients.append(c)
         return c
 
@@ -638,14 +646,11 @@ class Bench:
 
     def recover(self) -> None:
         """After a step that went wrong somewhere: everything off, as before the first one, or nothing else is done."""
-        try:
-            self.drop_clients()
-            with self.client("bench recovery") as c:
-                self.after_safe_state(c, c.safe_state())
-        except Stop:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise Stop(f"and switching everything off after that failed too: {type(exc).__name__}: {exc}") from exc
+        stop, wrong = self.everything_off()
+        if stop is None:
+            raise Stop(f"and switching everything off after that failed too: {'; '.join(wrong)}")
+        with self.client("bench recovery") as c:
+            self.after_safe_state(c, stop)
 
     def not_ready(self) -> list[str]:
         """What is not as it has to be before a step."""
@@ -874,13 +879,16 @@ def settings(b: Bench) -> None:
 def tracking(b: Bench) -> None:
     seen, word = {}, b.word
     with b.client() as c:
-        for mode, bits in (("series", None), ("parallel", word.parallel)):
-            b.person.do(f"All outputs stay OFF. Set the supply to {mode} at its front panel (its Ser or Para key).",
+        for mode, bits in (("series", None), ("parallel", word.parallel), ("independent", word.independent)):
+            keys = "neither its Ser nor its Para key is lit then" if mode == "independent" else "its Ser or Para key"
+            b.person.do(f"All outputs stay OFF. Set the supply to {mode} mode at its front panel ({keys}).",
                         lambda bits=bits: b.person.sim.couple(word.coupling if bits is None else bits))
-            b.must(f"everything stays OFF with the key for {'both' if bits else 'one'}", b.person.ask(
+            b.must(f"everything stays OFF in {mode} mode", b.person.ask(
                 "Is everything still OFF?", lambda: not any(map(b.truth, b.commands.outputs))),
-                "something may be on, and no other key is pressed then")
-            if b.person.ask(f"Is it in {mode} mode now? (n: this mode is left out)") is not True:
+                "something may be on, and nothing goes on after that")
+            if mode == "independent":
+                b.must_be_independent(c)
+            elif b.person.ask(f"Is it in {mode} mode now? (n: this mode is left out)") is not True:
                 b.check(f"it says so itself in {mode} mode", None, "left out")
                 continue
             view = c.status(measure=False)
@@ -892,13 +900,10 @@ def tracking(b: Bench) -> None:
             b.must(f"it says so itself in {mode} mode",
                    says == bits if bits is not None else says not in (word.independent, word.parallel),
                    "what it says of its mode is not its mode, and everything that is switched on relies on that", seen[mode])
-        b.person.do("Set the supply back to independent mode.", lambda: b.person.sim.couple(word.independent))
-        b.must_be_independent(c)
-        seen["independent"] = c.query(word.query)
         b.found("the status word in each mode", seen)
 
 
-@step("One ON and one OFF: do the report, the instrument and the multimeter agree?", needs=OFF)
+@step("One ON and one OFF: is what it reports what is to be seen and measured?", needs=OFF)
 def first_on(b: Bench) -> None:
     if b.source:
         b.source_on = True
@@ -1080,17 +1085,20 @@ def front_panel(b: Bench) -> None:
         if b.person.sim is not None:
             press()
         until, came = confirmed + 2 * HOLD_S, None
-        while now() < until:
+        while True:
             o = c.status(measure=False).output(b.ch)
             if came is None and o.state == "on":
                 came, until = now(), max(until, now() + HOLD_S)     # (so that nobody takes the OFF below for the automatic one)
+            if now() >= until:
+                break                       # (the last thing is a look, not a wait)
             time.sleep(0.15)
         came_on, over = is_on(), now()
         with contextlib.suppress(Exception):
             b.it.switch(c, False)       # before anything is asked: it may be on, whatever it says
         wire = [e for e in b.wire(mark) if confirmed < e["at"] < over]
         came = next((at - confirmed for at, on in b.says(wire) if on), None)
-        offs = [round(e["at"] - confirmed, 2) for e in wire if e["kind"] == "write" and e["cmd"] == b.off_command]
+        offs = [round(e["at"] - confirmed, 2) for e in wire
+                if e["kind"] == "write" and e["cmd"] == b.off_command and "error" not in e]
         b.found("s from the confirmed OFF", {"reads ON": None if came is None else round(came, 2), "OFF again": offs,
                                              "in the end": o.state})
         if came is None:
@@ -1282,8 +1290,10 @@ def go(b: Bench, names: list[str]) -> None:
         except Exception as exc:  # noqa: BLE001 - goes into the results; everything goes off, and the next step may run
             b.check("the step ran to its end", False, f"{type(exc).__name__}: {exc}")
             b.now["traceback"] = traceback.format_exc()
-            if not s.looks:                     # (only looking sends nothing, whatever happens)
+            if not s.looks and not b.ending:    # (only looking sends nothing, whatever happens)
                 b.recover()
+        if b.ending:
+            raise KeyboardInterrupt             # it came, and something else was raised in its place
         b.must_only_have_switched_on({"main": {b.ch}, "": set()}.get(s.on, {s.on}), mark)
         b.save()
         if odd := [c["what"] for c in b.now["checks"] if c["ok"] is not True]:

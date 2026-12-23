@@ -44,14 +44,14 @@ def test_the_source_goes_on_only_when_the_load_is_seen_off_and_off_again_in_the_
     assert [k for k, t in enumerate(texts) if "source OFF" in t][-1] > [k for k, t in enumerate(texts) if "is input OFF" in t][-1]
 
 
-def test_what_a_load_needs_is_said(tool, bench):
+def test_what_a_load_needs_is_said(tool, bench, capsys):
     """Its locked keys, and its source, which is the other way to switch off. It has no multimeter."""
     b = bench(SDL)
     told = _told(b)
     run(tool, b, "service_killed")
     [hand] = [t for t, _ in told if "only you can switch" in t]
     assert "Shift" in hand and "Display" in hand and "source" in hand
-    assert not [t for t, _ in told if "multimeter" in t]
+    assert not [t for t, _ in told if "multimeter" in t] and "multimeter" not in capsys.readouterr().out
 
 
 def test_the_person_is_not_asked_the_same_thing_all_the_time(tool, bench):

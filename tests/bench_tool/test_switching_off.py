@@ -3,9 +3,11 @@ does not get in between. Everything that went wrong on the way is a result (four
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -101,6 +103,73 @@ def test_so_is_one_that_hangs(tool, bench):
     b.client = client
     code, _results = run(tool, b, "left_on")
     assert code == 1 and hangs and b.sim.on_history("CH1") == [True, False, True, False]
+
+
+def test_nor_is_it_waited_for_again_and_again(tool, bench, monkeypatch):
+    """T2: it takes the connection and says nothing. The person hears of it as soon as switching off begins, and it is
+    replaced after one try."""
+    monkeypatch.setattr(tool, "SILENT_S", 0.5)
+    b, says, told = bench(), tool.say, []
+    real, kill = b.client, b.kill_service
+    hangs = socket.create_server(("127.0.0.1", 0))      # (what connects there is never answered)
+
+    def client(name="bench", **kw):
+        if name == "second":
+            b.endpoint = dataclasses.replace(b.endpoint, port=hangs.getsockname()[1])
+        try:
+            return real(name, **{"deadline_s": 3.0, **kw})
+        except Exception:
+            told.append((time.perf_counter(), f"no {name}"))
+            raise
+
+    class Heard(tool.Screen):
+        def __call__(self, text=""):
+            told.append((time.perf_counter(), text))
+            says(text)
+    monkeypatch.setattr(tool, "say", Heard())
+    b.client = client
+    b.kill_service = lambda: (told.append((time.perf_counter(), "replaced")), kill())
+    with hangs:
+        code, _results = run(tool, b, "left_on")
+    at = {what: next(t for t, text in told if what in text) for what in ("no second", "still trying", "replaced")}
+    assert code == 1 and b.sim.on_history("CH1") == [True, False, True, False]
+    assert at["still trying"] - at["no second"] < 1.5 and at["replaced"] - at["no second"] < 4.5
+
+
+def test_a_connection_is_dropped_where_something_goes_wrong(bench):
+    """T1, T2: its end is not waited for, and does not take the place of what went wrong. The service switches off then."""
+    b, ends = bench(), []
+    b.begin("test", "")
+    b.start()
+    with pytest.raises(KeyboardInterrupt), b.client() as c:
+        b.it.set(c, b.hi)
+        b.on(c, b.hi)
+        c.close = lambda **kw: ends.append(kw) or []
+        raise KeyboardInterrupt
+    assert b.wait_for(lambda: not b.sim.is_on("CH1"), 3) and not ends
+
+
+@pytest.mark.parametrize("step", ["look", "live_change"])
+def test_a_ctrl_c_that_was_lost_ends_the_test_all_the_same(tool, bench, step):
+    """T1: something else is raised in its place. Nobody is asked whether to go on, and nothing goes on again."""
+    from metrideck.errors import ServiceGone
+
+    b, during = bench(says={"Go on with": True}), []
+    real = b.client
+
+    def client(name="bench", **kw):
+        if b.now["step"] == step:
+            during.append(name)
+            if len(during) == 1:
+                try:
+                    ctrl_c()
+                except KeyboardInterrupt:
+                    raise ServiceGone("the connection was lost as well") from None
+        return real(name, **kw)
+    b.client = client
+    code, results = run(tool, b, *(["look", "first_on"] if step == "look" else [step, "left_on"]))
+    assert code == 1 and results[step]["stopped"] == "stopped: Ctrl-C" and list(results)[-2:] == [step, "the_end"]
+    assert not [t for t in b.person.asked if "Go on with" in t] and "bench recovery" not in during
 
 
 def test_the_script_does_not_outlive_the_test(tool, bench):

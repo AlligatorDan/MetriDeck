@@ -954,4 +954,10 @@ of them there in the code. R3, R4, R6 and R9 are closed; the others were closed 
 Not known until there is an instrument: whether the SDL and the Owon lock their keys again while they are asked all the
 time; whether a timer of the SPD that is paused keeps its bit; and whether the SDL takes 0.1 W in constant power.
 
-Sixty-five rules of the script were taken out one at a time, and the tests notice each of them.
+Neon's recheck (on 7a21d11): GO for all of it, with four small gaps (T1-T4), closed since. A connection is dropped, not
+closed, where a step goes wrong: a service that hangs had been waited for up to four times 40 s, and what its end raised
+could take the place of a Ctrl-C, after which no further one was heard. Switching off after a step that went wrong is the same as
+at the end. After the key for independent mode the person is asked again whether everything is off, as CH3 cannot say so.
+
+Seventy-two rules of the script were taken out one at a time, and the tests notice each of them. It has still not been run
+on a real instrument.

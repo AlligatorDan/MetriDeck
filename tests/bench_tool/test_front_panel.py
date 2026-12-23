@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,6 +43,33 @@ def test_a_press_right_after_an_off(tool, bench, ignored, late, said):
     if late:
         off = next(e["at"] for e in b.wire() if e.get("cmd") == b.off_command and e["at"] > pressed[-1])
         assert off - pressed[-1] > 2.5 and "stopped" not in results["front_panel"]
+
+
+def test_a_press_at_the_very_end_is_seen_too(tool, bench, monkeypatch):
+    """T4: while the script waits between its last two looks. Else it says that nothing was seen, and the person that it was."""
+    b, asked, pressed = bench(), [], []
+    press = b.sim.press
+    b.sim.press = lambda ch, on: (asked.append(tool.now()), len(asked) == 1 and press(ch, on))
+
+    def sleep(s):
+        time.sleep(s)
+        if len(asked) == 2 and not pressed and tool.now() - asked[1] > 5.5:
+            pressed.append(press("CH1", True))
+            time.sleep(0.7)
+    monkeypatch.setattr(tool, "time", SimpleNamespace(**{**vars(time), "sleep": sleep}))
+    code, results = run(tool, b, "front_panel")
+    assert code == 1 and pressed and "stopped" not in results["front_panel"]
+    assert [w for w in bad(results["front_panel"]) if "seen too late" in w]
+
+
+def test_an_automatic_off_that_was_lost_is_none(tool, bench):
+    """T4: whatever is reported after that."""
+    b = bench()
+    pressed, wire = _pressed_later(b, 0.0), b.wire
+    b.wire = lambda mark=0: [{**e, "error": "lost"} if len(pressed) > 1 and e.get("cmd") == b.off_command and e["at"] > pressed[1]
+                             else e for e in wire(mark)]
+    code, results = run(tool, b, "front_panel")
+    assert code == 1 and "a press right after an OFF: it was switched off again by itself" in bad(results["front_panel"])
 
 
 def test_one_that_never_says_on_is_switched_off_before_that_is_asked(tool, bench):

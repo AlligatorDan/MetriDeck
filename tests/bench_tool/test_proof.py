@@ -27,7 +27,7 @@ def test_other_bits_of_the_status_word_are_not_the_output(tool, bench):
 def test_a_mode_that_was_skipped_is_not_checked(tool, bench):
     b = bench(says={"in series mode": None})
     code, results = run(tool, b, "tracking")
-    assert code == 1 and [c["ok"] for c in results["tracking"]["checks"] if "series" in c["what"]] == [None]
+    assert code == 1 and [c["ok"] for c in results["tracking"]["checks"] if "says so itself in series" in c["what"]] == [None]
 
 
 def test_nothing_goes_on_until_the_supply_is_independent_again(tool, bench):
@@ -66,6 +66,7 @@ IS_OFF, IS_ON = ("query", ":SOURce:INPut:STATe?", "0"), ("query", ":SOURce:INPut
     ([OFF, IS_OFF, MODE, ON, LEVEL, IS_ON], False),
     ([OFF, MODE, LEVEL, IS_OFF, ON, IS_ON], False),
     ([OFF, IS_OFF, IS_OFF, IS_ON, MODE, LEVEL, ON, IS_ON], False),      # on again before the mode
+    ([OFF, IS_OFF, IS_OFF, MODE, IS_ON, LEVEL, ON, IS_ON], False),      # or before its level
     ([OFF, IS_OFF, MODE, (*ON, "lost"), LEVEL, ON, IS_ON], False),      # that ON may have arrived
     ([(*OFF, "lost"), IS_OFF, MODE, LEVEL, ON, IS_ON], False),
     ([OFF, IS_OFF, MODE, LEVEL, ON, IS_OFF], False)])
