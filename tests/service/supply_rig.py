@@ -56,8 +56,11 @@ class Rig:
             caught(c.close)
 
     # ---- programs ------------------------------------------------------------------------------------------
-    def client(self, name: str = "script", **kw) -> OutputClient:
+    def client(self, name: str = "script", *, gives_up_after: float | None = None, **kw) -> OutputClient:
+        """`gives_up_after`: from now on, but not for the connection itself, which a loaded machine takes longer for."""
         self.clients.append(OutputClient.connect(self.endpoint, "psu1", name=name, **kw))
+        if gives_up_after is not None:
+            self.clients[-1].deadline_s = gives_up_after
         return self.clients[-1]
 
     def driver(self, name: str = "A") -> SupplyDriver:

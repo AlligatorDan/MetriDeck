@@ -65,8 +65,23 @@ def test_an_urgent_request_the_service_does_not_answer_gives_up_at_its_deadline(
         refused(out[0], "0.5 s")
 
 
+def test_a_program_waits_until_the_deadline_it_named(supply, monkeypatch):
+    """On Windows `time.monotonic` ticks every 15.6 ms (here: 0.17 s, and the request starts just before a tick). A
+    program that went by it gave up before the deadline that it had sent with its request, and the service still
+    carried the request out."""
+    a, sent, send, now = supply.client("A"), {}, service_client.send_msg, time.perf_counter
+    a.deadline_s = 0.5
+    monkeypatch.setattr(service_client, "send_msg", lambda sock, header, *rest: (sent.update(header),
+                                                                                send(sock, header, *rest))[1])
+    with supply.held("out_status"):
+        start = now()
+        monkeypatch.setattr(service_client.time, "monotonic", lambda: (now() - start + 0.153) // 0.17 * 0.17)
+        refused(caught(a.status), "0.5 s")
+        assert now() >= sent["deadline_at"]
+
+
 def test_a_request_that_cannot_get_the_connection_gives_up_without_sending_it(supply):
-    a = supply.client("A", deadline_s=0.3)
+    a = supply.client("A", gives_up_after=0.3)
     with a._normal:
         t, out = in_thread(lambda: a.apply("CH1", on=True))
         t.join(3)
@@ -76,7 +91,7 @@ def test_a_request_that_cannot_get_the_connection_gives_up_without_sending_it(su
 
 
 def test_a_change_whose_program_stopped_waiting_does_not_go_out(supply):
-    a, b = supply.client("A", deadline_s=0.2), supply.client("B")
+    a, b = supply.client("A", gives_up_after=0.2), supply.client("B")
     instrument = supply.paused_at("SYSTem:STATus?")
     t, _ = in_thread(b.status)
     assert instrument.inside.wait(5)
@@ -89,7 +104,7 @@ def test_a_change_whose_program_stopped_waiting_does_not_go_out(supply):
 
 def test_an_on_held_up_before_it_arrived_is_not_done_after_its_program_gave_up(supply, monkeypatch):
     """The time on the way to the service counts against the deadline, not only the time after."""
-    a = supply.client("A", deadline_s=0.3, keep_outputs_on=True)
+    a = supply.client("A", keep_outputs_on=True)
     arrives, real = Pause(), service_server.recv_msg
 
     def held(*args, **kw):
@@ -99,6 +114,7 @@ def test_an_on_held_up_before_it_arrived_is_not_done_after_its_program_gave_up(s
         return message
     monkeypatch.setattr(service_server, "recv_msg", held)
     a.view()
+    a.deadline_s = 0.3
     t, out = in_thread(lambda: a.apply("CH1", on=True, auth="now"))
     assert arrives.inside.wait(5)
     t.join(5)
@@ -121,11 +137,12 @@ def test_an_expired_rearm_or_confirmation_is_refused(supply):
 
 
 def test_a_rearm_whose_time_ran_out_while_it_waited_enables_nothing(supply, monkeypatch):
-    a, e = supply.client("A", deadline_s=0.15), supply.engine
+    a, e = supply.client("A"), supply.engine
     stop = a.safe_state()
     a.acknowledge_off("CH3")
     inside, real = threading.Event(), e.rearm
     monkeypatch.setattr(e, "rearm", lambda *args, **kw: (inside.set(), real(*args, **kw))[1])
+    a.deadline_s = 0.3
     with e._persist_lock:
         t, out = in_thread(lambda: a.rearm(stop.revision))
         assert inside.wait(2)
@@ -136,9 +153,10 @@ def test_a_rearm_whose_time_ran_out_while_it_waited_enables_nothing(supply, monk
 
 
 def test_an_override_that_waited_past_its_deadline_to_be_admitted_changes_nothing(supply):
-    a, b, e = supply.client("A"), supply.client("B", deadline_s=0.15), supply.engine
+    a, b, e = supply.client("A"), supply.client("B"), supply.engine
     a.apply("CH1", on=True)
     v = b.view()
+    b.deadline_s = 0.15
     with e._lock:
         t, out = in_thread(lambda: b.override(expected_controller=v.controller, expected_epoch=v.epoch))
         t.join(5)

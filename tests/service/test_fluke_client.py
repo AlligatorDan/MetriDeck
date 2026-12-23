@@ -829,7 +829,7 @@ class TimedSocket:
 def timed_socket(monkeypatch, step_s):
     data = frame({"ok": True}, bytes(30))
     sock = TimedSocket([data[:8], data[8:-30], data[-30:-10], data[-10:]], step_s)
-    monkeypatch.setattr(protocol_module, "time", SimpleNamespace(monotonic=lambda: sock.now))
+    monkeypatch.setattr(protocol_module, "time", SimpleNamespace(perf_counter=lambda: sock.now))
     return sock
 
 

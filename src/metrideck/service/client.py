@@ -236,7 +236,9 @@ class RemoteTransport:
         The socket carries one request/reply at a time: `_lock` holds the traffic. A queued `acquire` can
         take minutes, so it must not keep the client from being closed - `close()` never waits for it.
         """
-        until = None if total_s is None else time.monotonic() + total_s
+        # (by `perf_counter`, the clock of the deadline the request names: `monotonic` ticks every 15.6 ms on Windows,
+        # and by it a program gave up that much before its deadline, with the service still free to act)
+        until = None if total_s is None else time.perf_counter() + total_s
         with self._state:
             if self._preempted is not None:
                 raise self._preempted
@@ -244,7 +246,7 @@ class RemoteTransport:
                 raise ServiceGone("lost connection to the scope service: connection closed")
             self._in_flight += 1
         try:
-            if not self._lock.acquire(timeout=-1 if until is None else max(0.0, until - time.monotonic())):
+            if not self._lock.acquire(timeout=-1 if until is None else max(0.0, until - time.perf_counter())):
                 raise ScopeTimeout(f"{header['op']} was not sent: the connection to the MetriDeck service was busy "
                                    f"for all of {total_s:g} s")
             with _Release(self._lock):
@@ -257,16 +259,16 @@ class RemoteTransport:
                 # an interrupted `acquire` gives the connection up whenever that comes: no need to hold it back
                 with _HeldInterrupts(hold=not waits) as interrupts:
                     try:
-                        if until is not None and time.monotonic() >= until:
+                        if until is not None and time.perf_counter() >= until:
                             raise ScopeTimeout(f"{header['op']} was not sent: its deadline of {total_s:.3g} s "
                                                "passed first")
                         # sending, too, keeps to the deadline
                         self._sock.settimeout(self._socket_timeout() if until is None else
-                                              max(0.001, min(self._socket_timeout(), until - time.monotonic())))
+                                              max(0.001, min(self._socket_timeout(), until - time.perf_counter())))
                         if before_send is not None:
                             before_send(header)
                         send_msg(self._sock, header, payload)
-                        deadline = None if unbounded else time.monotonic() + self._socket_timeout()
+                        deadline = None if unbounded else time.perf_counter() + self._socket_timeout()
                         while True:
                             # a blocking recv can't be interrupted by Ctrl-C on Windows: wait for the reply in slices
                             between_frames = True
@@ -275,16 +277,16 @@ class RemoteTransport:
                                 wait = _POLL_S       # no longer than what is left of either deadline
                                 for t in (deadline, until):
                                     if t is not None:
-                                        wait = min(wait, max(0.0, t - time.monotonic()))
+                                        wait = min(wait, max(0.0, t - time.perf_counter()))
                                 if select.select([self._sock], [], [], wait)[0]:
                                     break
-                                if deadline is not None and time.monotonic() >= deadline:
+                                if deadline is not None and time.perf_counter() >= deadline:
                                     raise socket.timeout("timed out")
-                                if until is not None and time.monotonic() >= until:
+                                if until is not None and time.perf_counter() >= until:
                                     raise socket.timeout("over its deadline")
                             between_frames = False
                             if not unbounded:
-                                deadline = time.monotonic() + self._socket_timeout()
+                                deadline = time.perf_counter() + self._socket_timeout()
                             # once started, the deadline holds for the whole of each frame, however it trickles in
                             frame_by = deadline if started else None
                             if until is not None:
@@ -301,10 +303,10 @@ class RemoteTransport:
                                         log.exception("on_wait callback failed")
                             elif deadline_s is not None and not started and reply.get("started"):
                                 started = True
-                                deadline = time.monotonic() + deadline_s
+                                deadline = time.perf_counter() + deadline_s
                     except BaseException as e:
                         # the socket is out of step with the service (a late reply would be read as the next one)
-                        if until is not None and isinstance(e, socket.timeout) and time.monotonic() >= until:
+                        if until is not None and isinstance(e, socket.timeout) and time.perf_counter() >= until:
                             why = (f"the MetriDeck service did not answer {header['op']} within {total_s:.3g} s; it "
                                    "may still do it")
                             self._drop_socket(why)
@@ -335,10 +337,10 @@ class RemoteTransport:
 
     def _take_owed_reply(self) -> None:
         """Read the answer to the request that a Ctrl+C interrupted, so that the next one does not get it."""
-        deadline = time.monotonic() + self._socket_timeout()
+        deadline = time.perf_counter() + self._socket_timeout()
         try:
             while True:
-                left = deadline - time.monotonic()
+                left = deadline - time.perf_counter()
                 if left <= 0 or not select.select([self._sock], [], [], min(left, _POLL_S))[0]:
                     if left <= 0:
                         raise socket.timeout("timed out")
