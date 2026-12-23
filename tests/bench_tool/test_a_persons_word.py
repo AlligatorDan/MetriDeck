@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from .helpers import bad, only_the_first, run, switched_on, writes
+from .helpers import after_each_step, bad, only_the_first, run, switched_on, writes
 
 
 # ---- only a clear yes (Z1) --------------------------------------------------------------------------------------------
@@ -110,8 +110,7 @@ def test_an_output_that_is_still_on_in_the_end_is_a_failure(tool, bench):
         if b.now["step"] == "left_on":
             b.sim.press("CH3", True)
             b.sim.ignore("OUTPut CH3,OFF", 100)
-        return ""
-    b.person.note = note
+    after_each_step(b, note)
     code, results = run(tool, b, "left_on")
     assert code == 1 and not bad(results["left_on"])
     assert bad(results["the_end"]) == ["in the end the person sees CH3 OFF"]
@@ -126,7 +125,7 @@ def test_so_is_an_end_nobody_confirms(tool, bench, answer):
 
 def test_and_a_last_safe_state_that_did_not_go_through(tool, bench):
     b = bench()
-    b.person.note = lambda: b.now["step"] == "settings" and b.person.sim.plug(False) or ""
+    after_each_step(b, lambda: b.now["step"] == "settings" and b.person.sim.plug(False))
     code, results = run(tool, b, "settings")
     assert code == 1 and [w for w in bad(results["the_end"]) if w.startswith("CH1")]
 
@@ -138,7 +137,6 @@ def test_nor_one_that_could_not_even_be_asked_for(tool, bench, monkeypatch):
         if b.now["step"] == "settings":
             b.kill_service()
             monkeypatch.setattr(b, "start", lambda: (_ for _ in ()).throw(tool.Stop("the service did not start")))
-        return ""
-    b.person.note = note
+    after_each_step(b, note)
     code, results = run(tool, b, "settings")
     assert code == 1 and "a last Safe State went through" in bad(results["the_end"])

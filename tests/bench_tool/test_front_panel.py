@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -9,12 +10,16 @@ from .helpers import bad, run
 
 
 def _pressed_later(b, late, ignored=0):
-    """The second press (the one right after an OFF) comes `late`, or never."""
-    press, times = b.sim.press, []
+    """The second press (the one right after an OFF) comes `late`, or never. Returns when each press came."""
+    real, asked, at = b.sim.press, [], []
+
+    def press(ch, on):
+        at.append(time.perf_counter())
+        real(ch, on)
 
     def pressed(ch, on):
-        times.append(ch)
-        if len(times) < 2:
+        asked.append(ch)
+        if len(asked) < 2:
             return press(ch, on)
         if ignored:
             b.sim.ignore("OUTPut CH1,OFF", ignored)
@@ -22,16 +27,21 @@ def _pressed_later(b, late, ignored=0):
             threading.Timer(late, press, (ch, on)).start()
         return None
     b.sim.press = pressed
+    return at
 
 
-@pytest.mark.parametrize("ignored,late,said", [(0, 0.0, True), (4, 0.0, False), (0, 4.0, True), (0, None, None)])
+@pytest.mark.parametrize("ignored,late,said", [(0, 0.0, True), (4, 0.0, False), (0, 4.0, None), (0, 5.2, None), (0, None, None)])
 def test_a_press_right_after_an_off(tool, bench, ignored, late, said):
-    """Z14: seen on in time, it has to go off again; seen on late, it stays on; not seen at all, nothing is proved."""
+    """Z14, S5: seen on in time, it has to go off again; seen on late, or not at all, nothing is shown of that. Nor is the
+    test's own OFF taken for the automatic one then."""
     b = bench()
-    _pressed_later(b, late, ignored)
+    pressed = _pressed_later(b, late, ignored)
     code, results = run(tool, b, "front_panel")
     [check] = [c for c in results["front_panel"]["checks"] if c["what"].startswith("a press")]
     assert check["ok"] is said and code == (0 if said else 1), check
+    if late:
+        off = next(e["at"] for e in b.wire() if e.get("cmd") == b.off_command and e["at"] > pressed[-1])
+        assert off - pressed[-1] > 2.5 and "stopped" not in results["front_panel"]
 
 
 def test_one_that_never_says_on_is_switched_off_before_that_is_asked(tool, bench):

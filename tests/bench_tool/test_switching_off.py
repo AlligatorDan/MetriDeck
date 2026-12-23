@@ -8,10 +8,11 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
-from .helpers import bad, run
+from .helpers import after_each_step, bad, run
 
 
 def ctrl_c():
@@ -31,6 +32,85 @@ def test_ctrl_c_twice_still_switches_off(tool, bench, monkeypatch):
     code, results = run(tool, b, "service_killed")
     assert code == 1 and b.sim.on_history("CH1") == [True, False, True, False]
     assert not [w for w in bad(results["the_end"]) if "CH1" in w]
+
+
+@pytest.mark.parametrize("stalled,ctrl", [(False, True), (True, True), (True, False)])
+def test_a_service_that_is_not_up_yet_is_replaced(tool, bench, monkeypatch, stalled, ctrl):
+    """S1: it is started again while CH1 is on. It hangs in that, or a Ctrl-C comes meanwhile, or both."""
+    b = bench()
+    wait, popen, starts = b.wait_for, subprocess.Popen, []
+
+    def started(args, **kw):
+        if "serve" in args:
+            starts.append(args)
+            if stalled and len(starts) == 2:
+                args = [sys.executable, "-c", "import time; time.sleep(100)"]
+        return popen(args, **kw)
+
+    def waits(what, timeout, every=0.05):
+        if len(starts) == 2 and not b.ending:
+            timeout = 1
+            if ctrl:
+                ctrl_c()
+        return wait(what, timeout, every)
+    monkeypatch.setattr(tool.subprocess, "Popen", started)
+    b.wait_for = waits
+    code, results = run(tool, b, "service_killed")
+    assert code == 1 and len(starts) == 3 and b.sim.on_history("CH1") == [True, False, True, False]
+    assert not [w for w in bad(results["the_end"]) if "CH1" in w]
+
+
+def test_the_person_hears_of_a_try_that_takes_long(tool, bench, monkeypatch, capsys):
+    """S1: a service that says nothing is waited for up to 40 s, and somebody at the instrument is faster than that."""
+    monkeypatch.setattr(tool, "SILENT_S", 0.5)
+    b = bench()
+    real, heard = b.client, []
+
+    def client(name="bench", **kw):
+        if name == "bench end" and not heard:
+            time.sleep(1.5)
+            heard.append(capsys.readouterr().out)
+        return real(name, **kw)
+    b.client = client
+    code, _ = run(tool, b, "on_off")
+    assert code == 0 and "still trying" in heard[0] and "OFF at the instrument itself NOW" in heard[0]
+    assert "still trying" not in capsys.readouterr().out
+
+
+def test_the_end_is_saved_before_the_last_question(tool, bench):
+    """S9: nobody has to answer that one, and a window closed at it takes nothing with it."""
+    b, saved = bench(), []
+    b.person.note = lambda: saved.append((b.folder / "results.json").read_text("utf-8")) or ""
+    code, _ = run(tool, b, "on_off")
+    assert code == 0 and "in the end the person sees CH3 OFF" in saved[-1]
+
+
+def test_so_is_one_that_hangs(tool, bench):
+    """S1: CH1 is on, nobody answers for it, and the service says nothing more."""
+    from metrideck.errors import ServiceGone
+
+    b = bench()
+    real, hangs = b.client, []
+
+    def client(name="bench", **kw):
+        if name == "second":
+            hangs.append(b.host.pid)
+        if b.host.pid in hangs:
+            raise ServiceGone("no answer")
+        return real(name, **kw)
+    b.client = client
+    code, _results = run(tool, b, "left_on")
+    assert code == 1 and hangs and b.sim.on_history("CH1") == [True, False, True, False]
+
+
+def test_the_script_does_not_outlive_the_test(tool, bench):
+    """S2: with the test gone (its window was closed), the other end of the script's input is closed."""
+    b = bench()
+    b.start()
+    p = b.script(b.hi)
+    assert b.sim.is_on("CH1")
+    p.stdin.close()
+    assert b.wait_for(lambda: not b.sim.is_on("CH1"), 10) and p.wait(10) != 0
 
 
 def test_an_error_where_the_end_begins_does_not_keep_it_from_switching_off(tool, bench, monkeypatch):
@@ -133,8 +213,7 @@ def test_the_last_look_is_at_each_output(tool, bench):
     def note():
         b.sim.press("CH3", True)
         b.sim.ignore("OUTPut CH3,OFF", 100)
-        return ""
-    b.person.note = note
+    after_each_step(b, note)
     b.person.says["everything OFF"] = True
     code, results = run(tool, b, "off_first")
     assert code == 1 and bad(results["the_end"]) == ["in the end the person sees CH3 OFF"]

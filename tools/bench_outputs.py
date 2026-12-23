@@ -14,7 +14,8 @@ instrument says that it is set to more than 5 V or 0.5 A.
   asked about each output; before the first one that switches on, one ON and OFF is looked at and measured. These steps are
   added if you do not choose them.
 * What you see counts, not what the instrument reports. That an output is off, on where it has to be, or independent is
-  taken from a clear yes only: with "no" or "can't tell" nothing is confirmed, and the test stops.
+  taken from a clear yes only: with "no" or "can't tell" nothing is confirmed, and the test stops. You are asked wherever
+  an OFF should come by itself, and in the end about each output; after an ordinary OFF only the first time.
 * Before every ON the supply itself has to say that its outputs are independent and that no timer is on.
 * CH3 of a supply has no current limit: its step runs only if you name it (`--only silent_output`).
 * It ends with a Safe State, before anything else, and asks you to look at each output. That is part of the result.
@@ -41,6 +42,7 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve()
 HOLD_S = 3.0                    # an output that reads ON this soon after a confirmed OFF is switched off again
 SEEN_S = 0.5                    # and how exactly that can be told from the wire
+SILENT_S = 10.0                 # the person hears of a try to switch off that takes longer
 MOST = {"V": 5.0, "A": 0.5}     # nothing is switched on at more than that, by what the instrument itself says it is set to
 
 
@@ -127,7 +129,8 @@ def serve(folder: Path, simulated: str | None = None) -> int:
 
 
 def program(name: str, wants: dict) -> int:
-    """A script that switches on, says so, and then does nothing until it is killed."""
+    """A script that switches on, says so, and then does nothing until it is killed, or until the test is gone: its end
+    of the input is closed then, however that came about."""
     from metrideck.outputs.client import OutputClient
     from metrideck.service.endpoint import read_endpoint
 
@@ -138,8 +141,8 @@ def program(name: str, wants: dict) -> int:
         print(f"{type(exc).__name__}: {exc}", flush=True)
         return 1
     print("on", flush=True)
-    time.sleep(600)
-    return 0
+    sys.stdin.read()
+    os._exit(1)                         # (as if killed: what it switched on goes off)
 
 
 # ---- a simulated instrument on a TCP port, for rehearsing ------------------------------------------------------
@@ -369,10 +372,15 @@ def thing_of(wants: dict) -> SupplyOutput:
 
 
 def coupled_or_timed(model: str, c) -> list[str]:
-    """Why an output could come on at something else than what it is set to, by what the supply says itself."""
+    """Why an output could come on at something else than what it is set to, by what the supply says itself: twice in a
+    row, so that one wrong reply does not decide it."""
     if (w := WORD.get(model)) is None:
         return []
-    word = int(c.query(w.query), 16)
+    word, before, tries = int(c.query(w.query), 16), None, 1
+    while before is None or (word ^ before) & (w.coupling | w.timers):
+        if (tries := tries + 1) > 6:
+            return ["it says something else about its mode and its timers each time"]
+        word, before = int(c.query(w.query), 16), word
     return [f"it does not say that its outputs are independent (status word 0x{word:04X})"] * (
         word & w.coupling != w.independent) + [
         f"it says that a timer is on, which changes its settings by itself (status word 0x{word:04X})"] * bool(word & w.timers)
@@ -417,6 +425,7 @@ class Bench:
         self.now: dict = {}
         self.untested: list[str] = []
         self.host: subprocess.Popen | None = None
+        self.endpoint = None                    # where that service answers; None while it does not
         self.others: list[subprocess.Popen] = []
         self.clients: list = []
         self.serial = self.profile.connection == "serial"
@@ -445,8 +454,9 @@ class Bench:
             lines = f.read().decode("utf-8").split("\n")
         return [json.loads(line) for line in lines[:-1]]
 
-    def sent(self, cmd: str, mark: int) -> list[dict]:
-        return [e for e in self.wire(mark) if e["kind"] == "write" and e["cmd"] == cmd]
+    def sent(self, cmd: str, mark: int, tried: bool = False) -> list[dict]:
+        """Each time `cmd` went out. `tried`: also where that failed (it may have arrived)."""
+        return [e for e in self.wire(mark) if e["kind"] == "write" and e["cmd"] == cmd and (tried or "error" not in e)]
 
     def says(self, wire: list[dict]) -> list[tuple[float, bool]]:
         """What it reported about its output: when it was asked, and whether it is on. (Other bits of a status word
@@ -466,12 +476,14 @@ class Bench:
     def went_through_off(self, mark: int) -> bool:
         """OFF went out, and it said that it is off; then all the rest was written; then ON went out, and it said that it is
         on. (A level that is already right is not written.)"""
-        wire = [e for e in self.wire(mark) if "error" not in e]
-        off, on, rest = ([k for k, e in enumerate(wire) if e["kind"] == "write" and which(e["cmd"])] for which in (
-            lambda cmd: cmd == self.off_command, lambda cmd: cmd == self.on_command,
-            lambda cmd: cmd not in (self.off_command, self.on_command)))
-        return bool(off and on and rest) and off[0] < rest[0] and rest[-1] < on[0] \
-            and False in [said for _at, said in self.says(wire[off[0]:rest[0]])] \
+        wire, off, on, rest = self.wire(mark), [], [], []
+        for k, e in enumerate(wire):
+            if e["kind"] == "write" and (e["cmd"] != self.off_command or "error" not in e):
+                (off if e["cmd"] == self.off_command else on if e["cmd"] == self.on_command else rest).append(k)
+        if not (off and on and rest and off[0] < rest[0] and rest[-1] < on[0]):
+            return False
+        before = [said for _at, said in self.says(wire[off[0]:rest[0]])]
+        return False in before and all(said is False for said in before[before.index(False):]) \
             and [said for _at, said in self.says(wire[on[-1]:])][-1:] == [True]
 
     def wait_for(self, what, timeout: float, every: float = 0.05):
@@ -486,11 +498,11 @@ class Bench:
     def start(self) -> None:
         from metrideck.service.endpoint import read_endpoint
 
+        self.endpoint = None
         self.host = subprocess.Popen([sys.executable, str(HERE), "serve", str(self.folder), *self.simulated], **APART)
-        ready = self.wait_for(lambda: (ep := read_endpoint()) and ep.pid == self.host.pid and ep, 30)
-        if not ready:
+        self.endpoint = self.wait_for(lambda: (ep := read_endpoint()) and ep.pid == self.host.pid and ep, 30)
+        if not self.endpoint:
             raise Stop("the service did not start: see service/service.log in the results folder")
-        self.endpoint = ready
 
     def kill_service(self) -> None:
         self.host.kill()
@@ -513,7 +525,8 @@ class Bench:
     def script(self, value: float) -> subprocess.Popen:
         """Another process that has switched it on."""
         wants = json.dumps({"model": self.model, **self.it.wants(value)})
-        p = subprocess.Popen([sys.executable, str(HERE), "program", self.id, wants], stdout=subprocess.PIPE, text=True, **APART)
+        p = subprocess.Popen([sys.executable, str(HERE), "program", self.id, wants], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, **APART)
         self.others.append(p)
         if (said := p.stdout.readline().strip()) != "on":
             raise Stop(f"the test script could not switch it on: {said}")
@@ -553,7 +566,7 @@ class Bench:
 
     def must_see_on(self, why: str = "", ch: str | None = None) -> None:
         ch = ch or self.ch
-        got = self.person.ask(f"Look at the instrument (and the multimeter): is {ch} ON? {why}".rstrip(),
+        got = self.person.ask(f"Look at the instrument{self.meter}: is {ch} ON? {why}".rstrip(),
                               lambda: self.truth(ch))
         self.must(f"the person sees {ch} ON", got, f"{ch} is not seen to be ON where it has to be: what the instrument "
                   "reports is not what is to be seen, and all the rest rests on that")
@@ -561,7 +574,7 @@ class Bench:
     def must_see_off(self, ch: str | None = None) -> None:
         """A person's word: MetriDeck is told that `ch` is off, and anything goes on again, only after a clear yes."""
         ch = ch or self.ch
-        got = self.person.ask(f"Look at the instrument (and the multimeter): is {ch} OFF?", lambda: not self.truth(ch))
+        got = self.person.ask(f"Look at the instrument{self.meter}: is {ch} OFF?", lambda: not self.truth(ch))
         self.must(f"the person sees {ch} OFF", got, f"{ch} is ON where it has to be off" if got is False
                   else f"nobody can say that {ch} is off, and nothing goes on without that")
 
@@ -585,6 +598,10 @@ class Bench:
         self.must_not_be_coupled(c)
 
     @property
+    def meter(self) -> str:
+        return "" if self.load else " (and the multimeter)"
+
+    @property
     def locked(self) -> str:
         return (" (while it is controlled its keys may be locked: Shift, then Display, unlocks them)" if self.load else
                 " (while it is controlled its keys may be locked: unlock them first)")
@@ -596,8 +613,9 @@ class Bench:
 
     def must_be_at_hand(self, what: str) -> None:
         """Asked while it is still off: soon MetriDeck cannot switch it off."""
-        got = self.person.ask(f"{what} From then on only you can switch {self.ch} off, at the instrument{self.locked}, until you are "
-                              "told that it is off. If this window closes or says nothing for a minute, switch it off there. "
+        got = self.person.ask(f"{what} From then on only you can switch {self.ch} off, at the instrument{self.locked}"
+                              f"{' or at its source' if self.source_on else ''}, until you are told that it is off. If this "
+                              "window closes or says nothing for a minute, switch it off there. "
                               "Are you at its OFF key and its mains switch now?")
         self.must("somebody can switch it off by hand", got, "with nobody at the instrument it is not cut off from MetriDeck")
 
@@ -652,7 +670,7 @@ class Bench:
     def must_only_have_switched_on(self, may: set[str], mark: int) -> None:
         """Of each step by itself: what a later one may do is no excuse."""
         stray = [ch for ch in self.commands.outputs if ch not in may
-                 and self.sent(self.commands.switch_command(ch, True), mark)]
+                 and self.sent(self.commands.switch_command(ch, True), mark, tried=True)]
         if stray:
             self.must("nothing was switched on but what this step is about", False,
                       f"{', '.join(stray)} was switched on, and that is no part of this step", stray)
@@ -663,9 +681,15 @@ class Bench:
         now: that is returned, never raised."""
         stop, wrong = None, []
         for _ in range(2):
+            slow = threading.Timer(SILENT_S, say, (f"\n  !! MetriDeck is still trying to switch everything off.\n  {self.by_hand}",))
+            slow.daemon = True
+            with contextlib.suppress(RuntimeError):
+                slow.start()
             try:
                 self.drop_clients()
-                if self.host is None or self.host.poll() is not None:
+                if self.host is None or self.host.poll() is not None or self.endpoint is None:
+                    if self.host is not None:
+                        self.kill_service()     # (it may be there, and still not be up, or hang)
                     self.start()
                 with self.client("bench end") as c:
                     stop = c.safe_state()
@@ -674,7 +698,10 @@ class Bench:
                 wrong.append(f"{type(exc).__name__}: {exc}")
                 if stop is not None:
                     break                       # (only its connection's end went wrong)
+                self.endpoint = None            # the next try is with another service
                 say(f"\n  !! MetriDeck could not switch everything off ({exc}).\n  {self.by_hand}")
+            finally:
+                slow.cancel()
         return stop, wrong
 
     def not_seen_off(self) -> list[str]:
@@ -682,7 +709,7 @@ class Bench:
         left = []
         for ch in self.commands.outputs:
             try:
-                got = self.person.ask(f"Look at the instrument (and the multimeter): is {ch} OFF now?",
+                got = self.person.ask(f"Look at the instrument{self.meter}: is {ch} OFF now?",
                                       lambda ch=ch: not self.truth(ch))
             except (Exception, KeyboardInterrupt):  # noqa: BLE001 - nobody answered
                 got = None
@@ -719,6 +746,9 @@ class Bench:
         if self.source_on:
             with contextlib.suppress(Exception, KeyboardInterrupt):
                 self.person.do("Now switch the source OFF as well, and take it off the load.")
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            self.save()                         # (nobody has to answer the last question)
+            self.now["note"] = self.person.note()
 
 
 @contextlib.contextmanager
@@ -765,6 +795,7 @@ def step(title: str, *, needs: tuple[str, ...] = FIRST, only: str = "", on: str 
 @step("Only looking: does it answer what the profile asks, and does it say what its display shows?", needs=(), on="",
       looks=True)
 def look(b: Bench) -> None:
+    start = b.mark() if b.touched else 0        # (alone, nothing may have gone out since the service started)
     with b.client() as c:
         view = c.status()
         b.found("identity", view.identity)
@@ -783,11 +814,10 @@ def look(b: Bench) -> None:
         for o in c.status().outputs:
             b.found(f"MetriDeck shows {o.channel}", {k: getattr(o, k) for k in (
                 "state", "v_set", "i_set", "v_meas", "i_meas", "p_meas", "mode", "level") if getattr(o, k) is not None})
-        wire = b.wire()
+        wire = b.wire(start)
         failed = [e for e in wire if "error" in e]
         b.check("no exchange failed", not failed, failed[:3])
-        if not b.touched:
-            b.check("nothing but questions went out", not [e for e in wire if e["kind"] == "write"])
+        b.check("nothing but questions went out", not [e for e in wire if e["kind"] == "write"])
     got = b.check("the display agrees with that",
                   b.person.ask("Does the instrument's display show the same settings and states?"))
     if b.switches and got is not True:
@@ -847,7 +877,10 @@ def tracking(b: Bench) -> None:
         for mode, bits in (("series", None), ("parallel", word.parallel)):
             b.person.do(f"All outputs stay OFF. Set the supply to {mode} at its front panel (its Ser or Para key).",
                         lambda bits=bits: b.person.sim.couple(word.coupling if bits is None else bits))
-            if b.person.ask(f"Is it in {mode} mode now, and is everything still OFF? (n: this mode is left out)") is not True:
+            b.must(f"everything stays OFF with the key for {'both' if bits else 'one'}", b.person.ask(
+                "Is everything still OFF?", lambda: not any(map(b.truth, b.commands.outputs))),
+                "something may be on, and no other key is pressed then")
+            if b.person.ask(f"Is it in {mode} mode now? (n: this mode is left out)") is not True:
                 b.check(f"it says so itself in {mode} mode", None, "left out")
                 continue
             view = c.status(measure=False)
@@ -884,7 +917,8 @@ def first_on(b: Bench) -> None:
                                   f"What does the multimeter show on {b.ch}, in V?", lambda: b.hi)
             why = "nobody can say what comes out" if got is None else "what comes out is not what was set"
             if b.load and got is not None and abs(got) < 0.001:
-                why += ": nothing flows. Is the source on, and is the load's Von setting below the source's voltage?"
+                why += (": nothing flows. Is the source on? The load draws nothing below its Von setting, and with Von Latch "
+                        "off it stops again below that: set Von to 0 V")
             b.must(f"it is {b.hi:g} {b.it.unit}, within {off_by:g} {b.it.unit}",
                    None if got is None else math.isfinite(got) and abs(got - b.hi) <= off_by, why,
                    "no reading" if got is None else got)
@@ -912,18 +946,17 @@ def safe_state(b: Bench) -> None:
         b.check("MetriDeck says that a Safe State holds it", view.latched)
         seen, mark, refused = view.output(b.ch), b.mark(), None
         try:
-            b.it.switch(c, True, seen)
+            b.on(c, seen=seen)
         except DsoError as exc:
             refused = exc
         b.check("ON is refused until it is rearmed", isinstance(refused, SafeStateLatched),
                 "it was not refused" if refused is None else f"{type(refused).__name__}: {refused}")
-        b.check("and nothing was sent for it", not b.sent(b.on_command, mark))
+        b.check("and nothing was sent for it", not b.sent(b.on_command, mark, tried=True))
         b.after_safe_state(d, stop)
         c.status()
         o = b.on(c, seen=seen, renew=True)
         b.check("after that it can be switched on again", o.state == "on")
         b.off(c)
-    b.must_see_off()
 
 
 @step("ON and OFF ten times: is the first report after a switch already right?")
@@ -945,7 +978,6 @@ def on_off(b: Bench) -> None:
     b.found("ms from a switch to its first report", {"min": min(times), "max": max(times)})
     b.found("reports after each switch", late)
     b.check("every first report was already right, and nothing had to be sent twice", not wrong, f"{wrong} of 20 were not")
-    b.must_see_off()
 
 
 @step("A setting changed while it is on")
@@ -956,13 +988,12 @@ def live_change(b: Bench) -> None:
         b.check(f"{b.lo:g} {b.it.unit} is set, and it is still on", o.state == "on" and b.it.near(b.it.is_set(o), b.lo),
                 [o.state, b.it.is_set(o)])
         if b.load:
-            mark = b.mark()
-            o = c.apply_load(mode="CR", level=120.0).output
+            mark, ohms = b.mark(), round(max(120.0, 4 / b.hi), 1)      # (less than was chosen, from 3.3 V)
+            o = c.apply_load(mode="CR", level=ohms).output
             b.check("a change of mode: off, and seen off, then the mode and its level, and on again",
-                    o.state == "on" and o.mode == "CR" and abs(o.level - 120) <= 2.4 and b.went_through_off(mark),
+                    o.state == "on" and o.mode == "CR" and abs(o.level - ohms) <= 0.02 * ohms and b.went_through_off(mark),
                     [o.state, o.mode, o.level, *(e["cmd"] for e in b.wire(mark) if e["kind"] == "write")])
         b.off(c)
-    b.must_see_off()
 
 
 @step("A preserved() block: settings come back; an OFF in it stays")
@@ -971,6 +1002,7 @@ def preserved(b: Bench) -> None:
         b.on(c, b.hi)
         h = c.begin_preserve()
         b.it.set(c, b.lo)
+        b.must_not_be_coupled(c)                # (it is switched on again in this, at what it was set to)
         report = c.finish_preserve(h, normal=True)
         o = c.status().output(b.ch)
         b.check(f"{b.hi:g} {b.it.unit} is back, and it is on", o.state == "on" and b.it.near(b.it.is_set(o), b.hi)
@@ -979,7 +1011,6 @@ def preserved(b: Bench) -> None:
         b.off(c)
         report = c.finish_preserve(h, normal=True)
         b.check("an OFF in it stays", c.status().output(b.ch).state == "off", list(report.notes))
-    b.must_see_off()
 
 
 @step("A script that ends as it should: what it left on stays on, and anybody may switch it off")
@@ -993,7 +1024,6 @@ def left_on(b: Bench) -> None:
         b.check("it is still on, and nobody answers for it", o.state == "on" and o.responsible is None,
                 [o.state, o.responsible])
         b.off(d)
-    b.must_see_off()
 
 
 @step("A script that is killed while its output is on")
@@ -1035,13 +1065,13 @@ def front_panel(b: Bench) -> None:
             if seen is not False:
                 raise Stop("it was or may have been on, and it does not report that")
             return
-        b.check("MetriDeck sees it on, and leaves it alone: a person asked for it", not b.sent(b.off_command, mark))
+        b.check("MetriDeck sees it on, and leaves it alone: a person asked for it",
+                not b.sent(b.off_command, mark, tried=True))
         b.off(c)
-        b.must_see_off()
         time.sleep(HOLD_S + 1)
         b.on(c, b.hi)
         say("\n  >> In a moment MetriDeck switches it OFF. As soon as you see OFF, press ON (within 3 seconds), and watch\n"
-            "     whether it goes off again by itself.")
+            f"     whether it goes off again by itself.{b.locked}")
         b.person.ready("Enter when your finger is on the key: ")
         mark = b.mark()
         b.off(c)
@@ -1049,10 +1079,12 @@ def front_panel(b: Bench) -> None:
         say("     OFF now: press ON!")
         if b.person.sim is not None:
             press()
-        while now() - confirmed < 2 * HOLD_S:
-            c.status(measure=False)
+        until, came = confirmed + 2 * HOLD_S, None
+        while now() < until:
+            o = c.status(measure=False).output(b.ch)
+            if came is None and o.state == "on":
+                came, until = now(), max(until, now() + HOLD_S)     # (so that nobody takes the OFF below for the automatic one)
             time.sleep(0.15)
-        o = c.status(measure=False).output(b.ch)
         came_on, over = is_on(), now()
         with contextlib.suppress(Exception):
             b.it.switch(c, False)       # before anything is asked: it may be on, whatever it says
@@ -1066,17 +1098,17 @@ def front_panel(b: Bench) -> None:
             seen = b.person.ask(f"MetriDeck saw no ON after its OFF. Did {b.ch} come ON at the instrument?", lambda: came_on)
             agrees = b.check("and the person saw no ON either", None if seen is None else not seen)
         else:
-            itself = bool(offs) and o.state == "off"
+            off = o.state == "off"
             if came < HOLD_S - SEEN_S:
-                b.check("a press right after an OFF: it was switched off again by itself", itself, [len(offs), o.state])
-            elif came > HOLD_S + SEEN_S:
-                b.check("a press well after an OFF: it was left on", not offs and o.state == "on", [len(offs), o.state])
+                b.check("a press right after an OFF: it was switched off again by itself", bool(offs) and off,
+                        [len(offs), o.state])
             else:
-                b.check("a press about 3 s after an OFF: either would be right, so nothing is shown by it", None)
+                b.check("a press right after an OFF: it was seen too late to go off again, so nothing is shown of that",
+                        False if came > HOLD_S + SEEN_S and (offs or off) else None, [len(offs), o.state])
             seen = b.person.ask("MetriDeck has just sent one more OFF, some seconds after your press. Before that: did it go off "
                                 "again by itself, within about a second of your press?", lambda: not came_on)
-            agrees = b.check(f"the person saw it {'go off by itself' if itself else 'stay on'} too",
-                             None if seen is None else seen == itself)
+            agrees = b.check(f"the person saw it {'go off by itself' if off else 'stay on'} too",
+                             None if seen is None else seen == off)
         if agrees is False:
             raise Stop("what it reports is not what was to be seen")
         b.off(c)
@@ -1137,7 +1169,6 @@ def cable(b: Bench) -> None:
         b.must_be_independent(d)                # (nobody asked it for a while)
         b.check("it can be switched on and off again after that", b.on(d, b.hi).state == "on")
         b.off(d)
-    b.must_see_off()
 
 
 @step("The desktop app: ON, and closing it while something is on")
@@ -1150,16 +1181,19 @@ def desktop(b: Bench) -> None:
     p = subprocess.Popen([sys.executable, "-m", "metrideck.desk"], **APART)
     b.others.append(p)
     shows = b.it.shows(b.hi)
-    b.person.do(f"The desktop app opens. Choose {b.id} and connect. Change no setting, and switch nothing on yet.")
+    b.person.do(f"The desktop app opens. Choose the instrument at {b.at} and connect. Change no setting, and switch nothing on "
+                "yet.")
     b.must(f"the app shows {shows}", b.person.ask(f"Does it show {shows} for {b.ch}, and that it is off?"),
            "the app does not show what is set")
-    b.person.do(f"Switch {b.ch} on there.")
     with b.client() as c:
+        b.must_not_be_coupled(c)
+        b.person.do(f"Switch {b.ch} on there.")
         o = c.status().output(b.ch)
-        if not (as_set := b.it.is_at(o, b.hi)):
-            b.off(c)
-        b.must(f"it is on, at {shows}", as_set and o.state == "on", "it is not on at what was set",
-               [o.state, o.mode, o.level] if b.load else [o.state, o.v_set, o.i_set])
+        if not b.it.is_at(o, b.hi):
+            raise Stop(f"it is not on at what was set: {o}")
+        b.it.must_be_within(o)
+        b.must_not_be_coupled(c)
+        b.must(f"it is on, at {shows}", o.state == "on", "it was switched on there, and does not say so", o.state)
     b.must_see_on()
     b.check("closing the window asks about the output", b.person.ask("Close the window. Does it ask what to do about the "
                                                                      "output that is on? (Choose to switch it off.)"))
@@ -1172,6 +1206,7 @@ def desktop(b: Bench) -> None:
 def silent_output(b: Bench) -> None:
     ch = b.profile.switch_only_channels[0]
     why = f"{ch} is not switched on without that"
+    b.person.do(f"Take the multimeter's leads off {b.ch}, and put them on {ch}.")
     b.must(f"nothing but a multimeter is on {ch}", b.person.ask(
         f"{ch} is set by hand at the instrument (2.5, 3.3 or 5 V), and gives up to 3.2 A. MetriDeck cannot limit that.\n"
         f"     Look at {ch} now: is nothing connected to {ch} but the multimeter?"), why)
@@ -1216,8 +1251,9 @@ def may_begin(b: Bench) -> bool:
         if b.source is None:
             return False
         if b.source:
-            questions.append(f"That source: is it OFF now, set to 3.3 V with a current limit of {b.hi + 0.05:g} A, connected + to + "
-                             "and - to -, and can you switch it off by hand?")
+            questions += ["Is that source OFF now, and can you switch it off by hand at any time?",
+                          f"Is it set to 3.3 V, with a current limit of {b.hi + 0.05:g} A?",
+                          "Is it connected + to + and - to -?"]
     else:
         questions += [f"Is nothing connected to its outputs but a multimeter on {b.ch}?",
                       "Is the multimeter set to VOLTS (DC), and are its leads in the sockets for volts, not in one for amperes?"]
@@ -1248,11 +1284,10 @@ def go(b: Bench, names: list[str]) -> None:
             b.now["traceback"] = traceback.format_exc()
             if not s.looks:                     # (only looking sends nothing, whatever happens)
                 b.recover()
-        if not s.looks:
-            b.must_only_have_switched_on({"main": {b.ch}, "": set()}.get(s.on, {s.on}), mark)
-        b.now["note"] = b.person.note()
+        b.must_only_have_switched_on({"main": {b.ch}, "": set()}.get(s.on, {s.on}), mark)
         b.save()
         if odd := [c["what"] for c in b.now["checks"] if c["ok"] is not True]:
+            b.now["note"] = b.person.note()
             if name in FIRST:
                 raise Stop("without that nothing else can be tested")
             if name != names[-1] and b.person.ask(f"Not as expected, or not known: {'; '.join(odd)}.\n     Go on with "
@@ -1265,7 +1300,9 @@ def run(b: Bench, only: list[str]) -> int:
         print(f"no such step: {', '.join(unknown)}")
         return 2
     say.ending = False
-    names = planned(b, only)
+    if not (names := planned(b, only)):
+        say("There is nothing to do.")
+        return 2
     b.switches = not all(STEPS[n].looks for n in names)
     try:
         begin = may_begin(b)
@@ -1353,8 +1390,8 @@ def main() -> int:
     if not (0.5 <= volts <= MOST["V"] and (amps is None or 0.01 <= amps <= MOST["A"])):
         p.error(f"this test stays between 0.5 and {MOST['V']:g} V, and between 0.01 and {MOST['A']:g} A")
     folder = (a.folder or Path.home() / "metrideck-bench" / time.strftime("%Y-%m-%d_%H%M%S")).resolve()
-    if folder.exists() and any(folder.iterdir()):
-        p.error(f"{folder} is not empty: the service would go on with what an earlier run left there, and switch")
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        p.error(f"{folder} is no empty folder: the service would go on with what an earlier run left there, and switch")
     folder.mkdir(parents=True, exist_ok=True)
     sim = SimServer(a.model) if a.do == "rehearse" else None
     b = Bench(folder, a.model, sim.address if sim else a.at, Person(sim), amps, volts)

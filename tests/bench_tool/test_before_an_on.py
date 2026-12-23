@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from .helpers import bad, run, switched_on, writes
+from .helpers import after_each_step, bad, run, switched_on, writes
 
 SDL = "siglent-sdl1020x"
 
@@ -32,10 +32,12 @@ def test_nor_when_something_goes_wrong(tool, bench, monkeypatch):
     assert not writes(b) and b.sim.is_on("CH1")
 
 
-def test_a_folder_with_what_an_earlier_run_left_is_not_used_again(tool, monkeypatch, tmp_path):
+@pytest.mark.parametrize("name", ["", "a file"])
+def test_a_folder_with_what_an_earlier_run_left_is_not_used_again(tool, monkeypatch, tmp_path, name):
     """Its service would start with the OFFs that one still owed, and send them."""
     (tmp_path / "service").mkdir()
-    monkeypatch.setattr(sys, "argv", ["bench_outputs.py", "rehearse", "--only", "look", "--folder", str(tmp_path)])
+    (tmp_path / "a file").touch()
+    monkeypatch.setattr(sys, "argv", ["bench_outputs.py", "rehearse", "--only", "look", "--folder", str(tmp_path / name)])
     with pytest.raises(SystemExit) as exc:
         tool.main()
     assert exc.value.code == 2
@@ -48,6 +50,28 @@ def test_what_was_on_before_is_not_switched_on_by_a_step(tool, bench):
     b.sim.press("CH2", True)
     code, _results = run(tool, b, "preserved")
     assert code == 0 and switched_on(b) == {"CH1"} and not b.sim.is_on("CH2")
+
+
+@pytest.mark.parametrize("does", [True, False])
+def test_nor_does_it_after_a_step_that_switches(tool, bench, does):
+    """And what that step sent is not held against it (S8)."""
+    b = bench()
+    found = b.found
+
+    def stray(what, value):
+        if does and b.now["step"] == "look" and what == "identity":
+            with b.client("stray") as c:
+                c.apply("CH1", on=False)
+        found(what, value)
+    b.found = stray
+    code, results = run(tool, b, "off_first", "look")
+    assert code == int(does) and bad(results["look"]) == ["nothing but questions went out"] * does
+
+
+@pytest.mark.parametrize("model,step", [(SDL, "tracking"), ("owon-spe6103", "silent_output")])
+def test_nothing_to_do_is_not_a_success(tool, bench, model, step):
+    b = bench(model)
+    assert tool.run(b, [step]) == 2 and not b.sim.trace
 
 
 def test_a_load_is_not_run_through_its_modes_while_it_is_on(tool, bench):
@@ -81,7 +105,6 @@ def test_an_output_somebody_switches_on_between_two_steps_stops_it(tool, bench):
         if b.now["step"] == "first_on":
             time.sleep(tool.HOLD_S + 0.5)       # (sooner, it is switched off again by itself)
             b.sim.press("CH2", True)
-        return ""
-    b.person.note = note
+    after_each_step(b, note)
     code, results = run(tool, b, "left_on")
     assert code == 1 and "CH2" in results["left_on"]["stopped"] and b.sim.on_history("CH1") == [True, False]

@@ -61,10 +61,10 @@ No supply or load profile has been checked on real hardware yet. `tools/bench_ou
 
 - Before anything is sent it asks about the wiring, one question at a time. A supply gets nothing but a multimeter, set to volts and with its leads in the sockets for volts. A load gets nothing, or a source at 3.3 V with a low current limit that stays off until the script asks for it.
 - Whichever steps you choose, it first switches every output off and asks you about each one, and about independent mode on a supply with several channels. Before the first step that switches on, one ON and OFF is compared with the multimeter.
-- Before every ON the supply itself has to say that its outputs are independent and that no timer is on.
+- Before every ON the supply itself has to say, twice in a row, that its outputs are independent and that no timer is on.
 - Only a clear yes counts. With "no", "can't tell" or no reading it stops, and nothing goes on again.
 - CH3 of the SPD3303X has no current limit (up to 3.2 A). Its step is left out unless you name it: `--only silent_output`.
-- Before the service is killed or the cable is pulled it asks whether you are at the OFF key, because MetriDeck cannot switch off then.
+- Before the service is killed or the cable is pulled it asks whether you are at the OFF key, because MetriDeck cannot switch off then. If switching off takes longer than 10 seconds, it tells you to do it by hand and goes on trying.
 - It ends with a Safe State before anything else, also after Ctrl-C, and then asks about each output. If any of that is not clearly fine, the exit code is not 0, and `results.json` says why.
 
 Before you start: close every other program that talks to the instrument, and keep its own OFF key and mains switch in reach. Leave the window open while something is on; Ctrl-C ends the test and switches everything off.

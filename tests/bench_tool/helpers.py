@@ -23,6 +23,12 @@ def bad(result: dict) -> list[str]:
     return [c["what"] for c in result["checks"] if c["ok"] is not True]
 
 
+def after_each_step(b, do) -> None:
+    """`do` runs whenever a step is over (its results are being saved)."""
+    real = b.save
+    b.save = lambda: (do(), real())[1]
+
+
 def only_the_first(times: int, answer):
     """Yes, that many times; then `answer`."""
     left = iter([True] * times)

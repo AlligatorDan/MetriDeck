@@ -20,7 +20,7 @@ def _told(b) -> list[str]:
 
 
 # ---- before anything is sent --------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("model,part", [(SPD, "set to VOLTS"), (SPD, "OFF key"), (SPD, "no other program"), (SDL, "+ to +"),
+@pytest.mark.parametrize("model,part", [(SPD, "set to VOLTS"), (SPD, "OFF key"), (SPD, "no other program"), (SDL, "+ to +"), (SDL, "limit of 0.1 A"), (SDL, "source OFF now"),
                                         (SDL, "OFF key")])
 @pytest.mark.parametrize("answer", [False, None])
 def test_each_of_these_needs_a_yes_before_anything_is_sent(tool, bench, model, part, answer):
@@ -44,11 +44,25 @@ def test_the_source_goes_on_only_when_the_load_is_seen_off_and_off_again_in_the_
     assert [k for k, t in enumerate(texts) if "source OFF" in t][-1] > [k for k, t in enumerate(texts) if "is input OFF" in t][-1]
 
 
-def test_the_locked_keys_of_a_load_are_explained(tool, bench):
+def test_what_a_load_needs_is_said(tool, bench):
+    """Its locked keys, and its source, which is the other way to switch off. It has no multimeter."""
     b = bench(SDL)
     told = _told(b)
     run(tool, b, "service_killed")
-    assert [t for t, _ in told if "Shift" in t and "Display" in t]
+    [hand] = [t for t, _ in told if "only you can switch" in t]
+    assert "Shift" in hand and "Display" in hand and "source" in hand
+    assert not [t for t, _ in told if "multimeter" in t]
+
+
+def test_the_person_is_not_asked_the_same_thing_all_the_time(tool, bench):
+    """Else the answer comes before the look. After an OFF of its own nobody is asked again: the first ON and OFF have shown
+    that such an OFF is reported as it is."""
+    b = bench()
+    told = _told(b)
+    code, _results = run(tool, b, "on_off", "live_change", "preserved", "left_on")
+    texts = [t for t, _ in told]
+    first = max(k for k, t in enumerate(texts) if "in V?" in t)
+    assert code == 0 and [t.split("is ")[-1] for t in texts[first + 1:]] == ["CH1 OFF?", *(f"CH{n} OFF now?" for n in (1, 2, 3))]
 
 
 # ---- before MetriDeck cannot switch it off --------------------------------------------------------------------------------
@@ -104,4 +118,6 @@ def test_ch3_is_seen_off_and_nothing_else_is_on(tool, bench):
     told = _told(b)
     code, _results = run(tool, b, "silent_output")
     assert code == 0 and switched_on(b) == {"CH1", "CH3"} and not b.sim.is_on("CH3")
-    assert [t for t, _ in told if "3.2 A" in t]
+    texts = [t for t, _ in told]
+    [leads], [warned] = ([k for k, t in enumerate(texts) if part in t] for part in ("leads off CH1", "3.2 A"))
+    assert leads < warned

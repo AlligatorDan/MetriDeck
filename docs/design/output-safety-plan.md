@@ -926,3 +926,32 @@ would have switched it off. The service has a console of its own now.
 
 Thirty-six rules of the script were taken out one at a time; the tests in `tests/bench_tool/` notice each of them. The
 script has still not been run on a real instrument.
+
+## The bench test looked at once more (Neon, 2026-12-22, on 67fc581): NO-GO for tests with something on
+
+Neon had not seen the script before. It found the rules of the last section sound, and nine ways around them (S1-S9), all
+of them there in the code. R3, R4, R6 and R9 are closed; the others were closed in part, and the rest of them is here:
+
+- **The service is replaced if it does not answer (S1).** Everything off at the end had only started a new service where
+  the old one had ended. One that was still starting, or hung, was asked twice in vain, and an output stayed on. The
+  person hears of a try that takes longer than 10 s, and is told to switch off by hand meanwhile.
+- **The test script goes with the test (S2).** With its own console (see above) the helper of the step `killed` outlived a
+  closed window and kept its output on for up to 10 minutes. It ends now when the other end of its input is closed.
+- **Every ON (S3, S6).** Three had gone past the one check: what a `preserved()` block restores, the ON in the desktop
+  app, and the one a Safe State should refuse. One wrong reply could decide that the outputs are independent; it takes two
+  in a row that agree. At `--amps 0.01` the change of mode of a load drew more than was chosen.
+- **One question at a time (S4, S9).** "Is it in series mode, and is everything still off?" had one "no" for two answers,
+  and with an output on the test went on. The questions about a load's source were three in one. A load is not measured
+  with a multimeter, and is not asked about one. Fewer questions in all: after an ordinary OFF that MetriDeck sent and saw
+  arrive, only the first time; wherever an OFF should come by itself, and in the end, always.
+- **The press right after an OFF (S5).** Pressed later than 3 s it passed, though nothing had been shown; and the test's
+  own OFF could come so soon after the press that it was taken for the automatic one.
+- **What was sent (S7).** A write that failed counted as an OFF that had gone out. It does not now; an ON that failed
+  counts, as it may have arrived.
+- **What it says in the end (S8).** Nothing to do is not a success (exit code 2), and only looking is checked for having
+  sent nothing also after a step that switches.
+
+Not known until there is an instrument: whether the SDL and the Owon lock their keys again while they are asked all the
+time; whether a timer of the SPD that is paused keeps its bit; and whether the SDL takes 0.1 W in constant power.
+
+Sixty-five rules of the script were taken out one at a time, and the tests notice each of them.
