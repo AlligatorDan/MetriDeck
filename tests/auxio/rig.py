@@ -83,3 +83,60 @@ def described(text: str = TEXT, **changes: Any) -> dict:
 
 def profile(text: str = TEXT, **changes: Any) -> IoProfile:
     return parse_io_profile(described(text, **changes), source="test")
+
+
+class Clock:
+    """Virtual time."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+
+
+class Scripted:
+    """A stream with a scripted board behind it, in virtual time: `board` says what comes for each command, as
+    `(seconds later, bytes)`. Like a real board it works through its commands one after the other, so the answer to
+    `ID?` never overtakes a late `OK`."""
+
+    def __init__(self, clock: Clock, board: dict[str, list[tuple[float, bytes]]]) -> None:
+        self.clock, self.board = clock, board
+        self.sent: list[str] = []
+        self.silent_for = 0.0                   # it restarts when it is connected
+        self.connected = 0
+        self._silent_until = self._busy_until = 0.0
+        self._coming: list[tuple[float, bytes]] = []
+
+    def connect(self) -> Scripted:
+        self.connected += 1
+        self._silent_until = self.clock.now + self.silent_for
+        self._coming.clear()
+        return self
+
+    def write(self, data: bytes) -> None:
+        for line in data.decode().splitlines():
+            self.sent.append(line)
+            if self.clock.now < self._silent_until:
+                continue
+            for delay, answer in self.board.get(line, self.board.get("*", [])):
+                self._busy_until = max(self._busy_until, self.clock.now) + delay
+                self._coming.append((self._busy_until, answer))
+
+    def prints(self, delay: float, line: bytes) -> None:
+        self._coming.append((self.clock.now + delay, line))
+        self._coming.sort(key=lambda c: c[0])
+
+    def read(self, timeout: float) -> bytes:
+        if self._coming and self._coming[0][0] <= self.clock.now + timeout:
+            at, data = self._coming.pop(0)
+            self.clock.now = max(self.clock.now, at)
+            return data
+        self.clock.now += timeout
+        return b""
+
+    def close(self) -> None:
+        self._coming.clear()
