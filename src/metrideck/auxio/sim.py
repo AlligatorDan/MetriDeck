@@ -65,7 +65,7 @@ class SimBoard:
         self._alive_until: float | None = None
         self._silent_until = float("-inf")
         self._hung = False
-        self._plugged_in = True
+        self._unplugged_until = float("-inf")
         self._streams: list[SimStream] = []
         self._commands = [(kind, name, _pattern(exchange.send), exchange) for kind, name, exchange in _known(profile)]
         self.prints = [x.reply for x in profile.reads if x.send is None and x.reply is not None]
@@ -97,22 +97,22 @@ class SimBoard:
 
     def connect(self) -> SimStream:
         with self._lock:
-            if not self._plugged_in:
+            if self.clock() < self._unplugged_until:
                 raise ExchangeFailed("no connection to the board", kind="lost", wanted="connect")
             if self.restarts_on_connect:
                 self.restart(self.restarts_on_connect)
             self._streams = [s for s in self._streams if not s.broken] + [SimStream(self)]
             return self._streams[-1]
 
-    def unplug(self) -> None:
-        """The cable is pulled; the board keeps its power."""
+    def unplug(self, seconds: float = float("inf")) -> None:
+        """The cable is pulled, for so long; the board keeps its power."""
         with self._lock:
-            self._plugged_in = False
+            self._unplugged_until = self.clock() + seconds
             for stream in self._streams:
                 stream.broken = True
 
     def plug_in(self) -> None:
-        self._plugged_in = True
+        self._unplugged_until = float("-inf")
 
     # ---- its firmware ----------------------------------------------------------------------------------------
     def _change(self, name: str, value: Value, at: float) -> None:

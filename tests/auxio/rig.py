@@ -145,6 +145,7 @@ class Rig:
         self.board = SimBoard(self.profile, clock=self.clock, timer=timer)
         self.saved: list[tuple[list[dict], dict | None]] = []       # what was written to disk, the newest last
         self.disk_full = False
+        self.disk_is_gone = False                                   # the service has died: nothing is written any more
         self.io = self._controller(None)
 
     def _controller(self, inherited: dict | None) -> IoController:
@@ -152,7 +153,13 @@ class Rig:
         return IoController(self.profile, lambda: link, instrument_id="fixture", on_state=self._save, inherited=inherited,
                             clock=self.clock, sleep=self.clock.sleep, start=False)
 
+    @property
+    def boards(self) -> list[SimBoard]:
+        return [self.board]
+
     def _save(self, records: list[dict], latch: dict | None) -> None:
+        if self.disk_is_gone:
+            return
         if self.disk_full:
             raise OSError("no space left on the disk")
         self.saved.append((records, latch))
@@ -170,7 +177,6 @@ class Rig:
         """It died without cleaning up, and the next one knows what is on disk. The board has had power all along."""
         again = object.__new__(Rig)
         again.__dict__.update(self.__dict__)
-        again.saved = list(self.saved)
         records, latch = self.saved[-1] if self.saved else ([], None)
         again.io = again._controller({"records": records, "latch": latch} if records or latch else None)
         return again

@@ -5,22 +5,11 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from ..drivers.protocols import SafeStateResult
+from .access import Session
 from .profile import Output
 from .types import OutputView, Reading, Value, shown
 
 RESEND_AT_MOST, RESEND_WITHIN_S = 3, 30.0       # how often a safe value is sent again by itself
-
-
-@dataclass
-class Session:
-    """A program that has opened the board."""
-
-    id: str
-    name: str
-    pid: int
-    keep: bool                          # its outputs may stay as they are even if it ends badly
-    ended: str = ""                     # why its control has been taken away
-    over: bool = False                  # it has ended
 
 
 @dataclass

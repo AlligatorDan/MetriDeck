@@ -9,7 +9,8 @@ import pytest
 
 from metrideck.auxio.contact import steady
 from metrideck.auxio.sim import SimBoard
-from metrideck.errors import ControlEnded, DsoError, Interrupted, SafeStateLatched, StaleDecision
+from metrideck.errors import (ControlEnded, DsoError, Interrupted, SafeStateLatched, StaleDecision,
+                              VerificationFailed)
 
 from .rig import KEEPALIVE, profile
 
@@ -468,3 +469,26 @@ def test_the_clock_goes_on_while_the_pc_sleeps():
     assert steady() - a == pytest.approx(time.time() - b, abs=0.03)
     if hasattr(time, "CLOCK_BOOTTIME"):
         assert abs(steady() - time.clock_gettime(time.CLOCK_BOOTTIME)) < 0.1
+
+
+# ---- found by the fault list ---------------------------------------------------------------------------------------
+def test_an_off_that_could_not_be_delivered_goes_out_later(rig):
+    s = rig.session()
+    rig.io.acknowledge(s, rig.io.set(s, "dut_power", "on").serial)
+    rig.board.unplug(1.0)
+    for _ in range(2):                                          # (the second time it knows that the connection is gone)
+        with pytest.raises(DsoError):
+            rig.io.read(s, "fan")
+    with pytest.raises(DsoError):
+        rig.io.set(s, "dut_power", "off")
+    rig.io.end_session(s, clean=True)
+    rig.pass_time(3)
+    assert rig.board.outputs["dut_power"] == "off" and not rig.io.away()
+
+
+def test_without_a_reply_one_reading_is_not_enough(rig):
+    s = rig.session()
+    rig.io.set(s, "dut_power", "off")
+    rig.board.faults.update({"K1 1": "lost_command", "STATUS?": "wrong_reply"})     # it says on, and is off
+    with pytest.raises(VerificationFailed, match="still reads off"):
+        rig.io.set(s, "dut_power", "on")

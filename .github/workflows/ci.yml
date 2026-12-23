@@ -146,7 +146,7 @@ jobs:
         env:
           METRIDECK_FAULTS: all
           METRIDECK_RANDOM_PROGRAMS: "20000"
-        run: python -m pytest -n auto -p no:pytest-qt tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py --timeout=600 --timeout-method=thread
+        run: python -m pytest -n auto -p no:pytest-qt tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py tests/auxio/test_fault_list.py --timeout=600 --timeout-method=thread
 
   windows-bundle:
     name: Windows standalone bundle
