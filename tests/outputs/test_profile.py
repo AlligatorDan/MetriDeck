@@ -134,14 +134,6 @@ def test_commands_come_out_formatted():
     assert p.setpoint_write("set_current", "CH1", 0.25) == "CH1:CURRent 0.2500"
 
 
-def test_restoring_needs_setpoints_that_can_be_read_back():
-    data = _supply()
-    del data["commands"]["set_current"]["query"]
-    data["commands"]["set_current"]["readback_verify"] = False
-    p = _compile(data)
-    assert not p.restorable("CH1") and not p.restorable("CH3")
-
-
 def test_the_window_for_late_commands_has_a_default_and_can_be_set():
     assert _compile(_supply()).late_command_window_s == 3.0
     assert _compile(_supply(late_command_window_ms=500)).late_command_window_s == 0.5

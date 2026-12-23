@@ -190,21 +190,6 @@ def _said(caplog) -> str:
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_a_block_says_what_it_could_not_confirm_off(drv, caplog, fails):
-    drv.sim.ignore("OUTPut CH3,OFF", 50)
-    try:
-        with drv.preserved():
-            drv.set_output("CH3", True)
-            if fails:
-                raise KeyError("the block's own")
-    except KeyError:
-        assert fails
-    assert "CH3" in _said(caplog) and "look at it" in _said(caplog)
-    assert any("CH3" in note for note in drv.last_preserved.notes)
-    assert drv.sim.is_on("CH3") and drv.view().output("CH3").needs_off
-
-
-@pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("ch, ignored", [("CH3", 50), ("CH1", 50)])
 def test_the_end_of_a_with_block_says_what_may_still_be_on(drv, caplog, fails, ch, ignored):
     """Its result has nowhere to go: `close()` returns it, `with` drops it."""

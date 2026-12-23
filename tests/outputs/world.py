@@ -109,22 +109,6 @@ class _Doubt:
     unclear: bool = False       # it is a matter of care whether it still may (`World._is_known`)
 
 
-@dataclass
-class _Block:
-    who: str
-    handle: str
-    on_before: set[str]         # and nobody has asked for it to be off since
-    unsure: set[str]            # on before it, or to be off: both are right
-    saved: dict[str, dict[str, tuple]]
-    switched_on: set[str] = field(default_factory=set)  # by its program in it (not one that a change of mode only
-                                                        # put back)
-    put_off: set[str] = field(default_factory=set)      # by its program in it, or by others after that had switched it
-                                                        # on, and no program has asked for ON since: if it is on all the
-                                                        # same, and is put back on, the block may count it as its own
-    interrupted: set[str] = field(default_factory=set)  # switched off in it for a change that failed, or by an OFF that
-                                                        # came late: an ON after that is one of the block
-
-
 class World:
     """`faults`: exchange -> what goes wrong with it (`WRITES`, `QUERIES`, `DIES`, or `WRONG` and a reply). `dies_at`: the
     write of the record at which the service dies, and whether before or after it. `lost_answer`: the request whose
@@ -167,7 +151,6 @@ class World:
         self.missed: set[str] = set()           # told that ON went out to it, by one that cannot say whether it is on
         self.made: dict[str, dict] = {ch: {} for ch in self.all}    # settings that a program was told are made, and
                                                                     # nobody asked for others since
-        self.block: _Block | None = None
         self.doubts: dict[str, list[_Doubt]] = {ch: [] for ch in self.all}
         self.gone: set[str] = set()             # programs that ended
         self.keeping: dict[str, bool] = {}
@@ -241,7 +224,6 @@ class World:
             for ch in n.was_either:
                 self.either.add(ch)
                 self.to_be_off.pop(ch, None)
-        self.block = None
         self.confirmed.clear()                  # (a service that is back does not know what the one before it saw)
         self.hidden.clear()                     # (nor what it was told, and could not ask again)
         raise DsoError("the service is dead")
@@ -381,8 +363,6 @@ class World:
                     self.missed.add(ch)         # (nor can anybody know: its program goes on answering for it)
                 else:
                     self.told_on.pop(ch, None)  # nobody can help that
-                if self.block is not None and ch not in self.now.sent_off:     # (else it is what this request wanted)
-                    self.block.interrupted.add(ch)
         for ch in self.channels:
             if self.is_on(ch) and ch not in on and not self.doubts[ch]:
                 self.came_on[ch] = at           # this ON was seen to land before it did: it was on for another reason
@@ -431,9 +411,6 @@ class World:
         """Two replies in a row were the same, and said so."""
         now, doubts = self.clock.now, self.doubts[ch]
         if on:
-            if not self.is_on(ch) and self.block is not None and ch in self.block.interrupted:
-                self.block.interrupted.discard(ch)      # it had just gone off, and one reply was not true: nobody can
-                self.block.unsure.add(ch)               # know that it was off at all
             if doubts and doubts[-1].job is self.engine._job and doubts[-1].link == link:
                 doubts.pop()                    # it landed, and who sent it saw that
             self.unseen.discard(ch)
@@ -463,7 +440,7 @@ class World:
             if cmd == self.commands.switch_command(ch, True):
                 self._judge_on(n, ch, link)
             elif cmd == self.commands.switch_command(ch, False):
-                if ch in self.told_on and n.what != "finish" and not n.mode_change:
+                if ch in self.told_on and not n.mode_change:
                     self.problems.append(f"OFF went out to {ch} in {n}, and nobody had asked for that")
                 n.sent_off.add(ch)
                 self.off_sent[ch] = self.clock.now, link
@@ -475,7 +452,7 @@ class World:
             elif self._is_setting_of(cmd, ch) and self.is_on(ch) and (
                     n.what == "off" or self.came_on.get(ch, 0) <= self.true_at):    # (an OFF with settings looks first)
                 off_for = self.to_be_off.get(ch, set()) - ({n.who} if n.what in ("on", "set") else set())
-                if off_for or n.what == "finish" and ch not in n.sent_on or "FUNCtion" in cmd:
+                if off_for or "FUNCtion" in cmd:
                     self.problems.append(f"{cmd!r} reached {ch} in {n} while it was on")
 
     def _is_setting_of(self, cmd: str, ch: str) -> bool:
@@ -484,8 +461,7 @@ class World:
         return (":LEVel:" in cmd or "FUNCtion" in cmd) if self.load else cmd.startswith((f"{ch}:VOLT", f"{ch}:CURR"))
 
     def _judge_on(self, n: _Request, ch: str, link: int) -> None:
-        asked = (n.what == "on" and n.ch == ch or n.what == "set" and n.mode_change
-                 or n.what == "finish" and ch in n.wants)
+        asked = n.what == "on" and n.ch == ch or n.what == "set" and n.mode_change
         if not asked or ch in self.to_be_off and n.what != "on":
             self.problems.append(f"ON went out to {ch} in {n}, and it was to be off")
         if ch in n.sent_on:
@@ -520,11 +496,6 @@ class World:
             if ch in self.either:
                 self.either.remove(ch)
                 n.was_either.add(ch)
-            if self.block is not None:
-                if by == self.block.who or ch in self.block.switched_on:
-                    self.block.put_off.add(ch)
-                for its in (self.block.on_before, self.block.unsure, self.block.switched_on):
-                    its.discard(ch)
         try:
             got = ask()
         except DsoError as exc:
@@ -590,16 +561,8 @@ class World:
             self.told_on[ch] = s
             self.to_be_off.pop(ch, None)
             self.either.discard(ch)
-            self._count_in_block(s, n, ch)
         if on:
             self.engine.acknowledge_on(s, on)
-
-    def _count_in_block(self, s: str, n: _Request, ch: str) -> None:
-        b = self.block
-        if b is not None and n.what != "set":
-            b.put_off.discard(ch)
-        if b is not None and b.who == s and n.what != "set" and (ch not in b.on_before | b.unsure or ch in b.interrupted):
-            b.switched_on.add(ch)
 
     def _is_lost(self) -> bool:
         return self.answers == self.lost_answer
@@ -626,8 +589,6 @@ class World:
                 or lost and not failed and what == "on" and self.told_on.get(ch, s) != s:
             del self.told_on[ch]                # it was switched off for this, or is another ON, or somebody else's now:
                                                 # nobody was told of that
-        if failed and ch in n.sent_off and self.block is not None:
-            self.block.interrupted.add(ch)
         if not failed:
             for name in ("volts", "amps", "mode", "level"):
                 if name in kw and self.settings(ch)[name] != kw[name]:
@@ -645,8 +606,6 @@ class World:
                 self.problems.append(f"{n} was done, and the answer says that {got.on} is on")
             if not lost:
                 self._told(s, n, got.on)
-            elif got.on:
-                self._count_in_block(s, n, ch)
         self._answer(s, got)
 
     def _made(self, ch: str, settings: dict, failed: bool) -> None:
@@ -681,56 +640,6 @@ class World:
     def look(self, s: str) -> None:
         if not self._over(s):
             self._request(_Request("look", s), lambda: self.engine.status(s))
-
-    def begin(self, s: str) -> str | None:
-        if self._over(s):
-            return None
-        before, at = {ch: self.settings(ch) for ch in self.all}, len(self.sent)
-        got = self._request(_Request("begin", s), lambda: self.engine.begin_preserve(s, self.engine.auth(s)))
-        if not isinstance(got, Exception):
-            on = {ch for ch in self.channels if self.is_on(ch) and ch not in self.to_be_off}
-            unsure = on - set(self.told_on) | {ch for ch in self.channels if self.went_off.get(ch, 0) > at}
-            # (one that cannot say whether it is on is never switched on again by a block, and goes off with it)
-            self.block = _Block(s, got, on - unsure, unsure, {ch: {k: (before[ch][k], v) for k, v in
-                                                                  self.settings(ch).items()} for ch in self.all})
-        answered = self._answer(s, got)
-        return got if answered and not isinstance(got, Exception) else None
-
-    def finish(self, s: str, handle: str | None, *, normal: bool = True) -> None:
-        if handle is None or self._over(s):
-            return
-        b = self.block
-        n = _Request("finish", s, wants={ch: b.saved[ch] for ch in self.channels
-                                         if normal and ch in b.on_before | b.unsure})
-        for made in self.made.values():
-            made.clear()
-        got = self._request(n, lambda: self.engine.finish_preserve(s, handle, normal=normal))
-        if self.life.dead:
-            return self._answer(s, got) and None
-        self.block = None
-        failed, lost = isinstance(got, Exception) or bool(got.errors), self._is_lost()
-        for ch in b.switched_on | b.unsure:     # it goes off with it, whatever becomes of the rest
-            if self.told_on.get(ch) == s:
-                del self.told_on[ch]
-                if ch in b.unsure and ch not in b.switched_on and ch not in n.sent_off:
-                    self.either.add(ch)
-        errors, notes = ((), ()) if isinstance(got, Exception) else (got.errors, got.notes)
-        for ch, who in list(self.told_on.items()):
-            if ch in n.sent_off or who in (s, None) and any(line.startswith(ch) for line in errors):    # (or could not
-                                                                                                # even be sent OFF)
-                if not self.is_on(ch) and not isinstance(got, Exception) and not any(ch in line for line in
-                                                                                     (*errors, *notes)):
-                    self.problems.append(f"{ch} was left off, and that was not said in {got}")
-                if failed or lost or not self.is_on(ch) or ch in self.blind or ch in self.came_on:
-                    del self.told_on[ch]
-        if not failed and normal:
-            for ch in self.channels:
-                wrong = {k: v for k, v in self.settings(ch).items() if v not in b.saved[ch][k]}
-                if wrong:
-                    self.problems.append(f"{ch} has {wrong} after a block that restored {b.saved[ch]}")
-        if not isinstance(got, Exception) and not lost:
-            self._told(s, n, got.on)
-        self._answer(s, DsoError("; ".join(got.errors)) if failed and not isinstance(got, Exception) else got)
 
     def override(self, s: str) -> None:
         """Take over from whoever is in control."""
@@ -776,12 +685,7 @@ class World:
         its = [ch for ch, who in self.told_on.items() if who == s]
         off = [ch for ch in its if not (clean or self.keeping[s])]
         for ch in [ch for ch in its if ch not in off]:
-            if self.block is not None and self.block.who == s and ch in self.block.switched_on:
-                off.append(ch)                  # in the middle of a block: what that switched on goes off
-            elif self.block is not None and self.block.who == s and ch in self.block.unsure | self.block.put_off:
-                self.either.add(ch)
-                del self.told_on[ch]
-            elif any(not d.unclear for d in self.doubts[ch]):
+            if any(not d.unclear for d in self.doubts[ch]):
                 off.append(ch)                  # an ON before may still land: it goes off at any end
             elif self.doubts[ch]:
                 self.either.add(ch)
@@ -789,8 +693,6 @@ class World:
         got = self._request(_Request("end", s), lambda: self.engine.end_session(s, clean=clean), off=tuple(off))
         if self.life.dead:
             return
-        if self.block is not None and self.block.who == s:
-            self.block = None
         self.told_on = {ch: None if who == s else who for ch, who in self.told_on.items()}
         if isinstance(got, Exception):
             self.problems.append(f"an end raised {got!r}")
@@ -798,7 +700,7 @@ class World:
             self._results(got)
 
     def program(self, name: str, body) -> None:
-        """A script: its block, and the end it comes to."""
+        """A script, and the end it comes to."""
         s = self.open(name)
         try:
             body(s)

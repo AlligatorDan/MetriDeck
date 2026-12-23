@@ -166,20 +166,6 @@ def test_a_setting_in_doubt_is_still_in_doubt_after_a_restart(bench):
         restarted.close()
 
 
-def test_preserved_waits_out_a_setting_in_doubt_before_it_switches_back_on(bench):
-    s = bench.session()
-    bench.engine.apply(s, bench.auth(s), "CH1", volts=5, on=True)
-    handle = bench.engine.begin_preserve(s, bench.auth(s))
-    bench.engine.apply(s, bench.auth(s), "CH2", volts=6)
-    _late_setting(bench, s)
-    # the 30 V write takes effect late, inside its window: once the block's end has looked at the settings
-    _hooks(bench, **{"OUTPut CH1,OFF": bench.sim.run_delayed})
-    report = bench.engine.finish_preserve(s, handle, normal=True)
-    assert not report.errors, report.errors
-    assert bench.sim.is_on("CH1")
-    assert bench.sim.setting("CH1")[0] == 5.0, "the late 30 V was seen and undone before CH1 went on again"
-
-
 def test_a_setting_that_already_has_the_value_is_not_written_again(bench):
     s = bench.session()
     bench.engine.apply(s, bench.auth(s), "CH1", volts=30)

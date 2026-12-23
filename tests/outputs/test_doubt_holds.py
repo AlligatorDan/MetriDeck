@@ -92,85 +92,7 @@ def test_a_mode_change_waits_for_no_on_in_doubt(load):
     assert load.writes(p.mode_write("CR")) == 0
 
 
-def test_restoring_a_mode_it_already_has_writes_nothing(load):
-    a = load.session("A")
-    p = load.engine.profile
-    load.engine.apply_load(a, load.auth(a), level=0.5, on=True)
-    h = load.engine.begin_preserve(a, load.auth(a))
-    load.engine.apply_load(a, load.auth(a), level=0.75)
-    load.sim.delay(p.mode_write("CC"))
-    assert load.engine.finish_preserve(a, h, normal=True).errors == ()
-    assert load.writes(p.mode_write("CC")) == 0
-    load.engine.apply_load(a, load.auth(a), mode="CR", level=80)
-    load.sim.run_delayed()
-    assert load.sim.load_mode == "CR"
-
-
 # ---- preserved(): what the block switched off stays off, and an ON in doubt is a change ------------------
-def test_a_restore_failing_early_switches_off_what_was_switched_off_then_on_in_the_block(bench):
-    a = bench.session("A")
-    bench.on(a)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", on=False)
-    bench.on(a)
-    bench.sim.fail("SYSTem:STATus?", when="before", exc=OSError("cut"))
-    report = bench.engine.finish_preserve(a, h, normal=True)
-    assert report.errors
-    assert not bench.sim.is_on("CH1")
-
-
-def test_a_disrupted_restore_switches_off_what_was_switched_off_then_on_in_the_block(bench):
-    a, x = bench.session("A"), bench.session("X")
-    bench.on(a)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
-    bench.engine.apply(a, bench.auth(a), "CH1", on=False)
-    bench.on(a)
-    with Hold(bench):
-        t, out = _in_thread(lambda: bench.engine.finish_preserve(a, h, normal=True))
-        while bench.engine._queue.empty():
-            threading.Event().wait(0.001)
-        bench.engine.submit_apply(x, None, "CH2", on=False)
-    t.join(5)
-    assert out and out[0].errors
-    assert not bench.sim.is_on("CH1")
-
-
-def test_an_on_in_doubt_in_the_block_is_not_unchanged(bench):
-    a = bench.session("A")
-    bench.engine.status(a)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.sim.delay("OUTPut CH1,ON")
-    _catch(lambda: bench.on(a))
-    bench.engine.finish_preserve(a, h, normal=True)
-    bench.sim.run_delayed()       # the late ON lands after the block
-    assert bench.writes("OUTPut CH1,OFF") >= 1
-    o = bench.engine.view().output("CH1")
-    assert o.needs_off or o.contradicted
-
-
-def test_a_finish_given_up_on_does_not_switch_on_after_its_record_is_written(bench):
-    a = bench.session("A")
-    bench.on(a)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
-    gate, inside = threading.Event(), threading.Event()
-
-    def hold(records, latch):
-        if any(r["uncertain"] for r in records):
-            inside.set()
-            gate.wait(5)
-    bench.engine._on_state = hold
-    t, out = _in_thread(lambda: bench.engine.finish_preserve(a, h, normal=True, timeout=0.1))
-    assert inside.wait(5)
-    t.join(5)
-    assert isinstance(out[0], UncertainExecution)
-    gate.set()
-    bench.engine.status(a)
-    assert bench.sim.on_history("CH1")[-1] is False
-    assert not bench.sim.is_on("CH1")
-
-
 def test_an_on_does_not_go_out_once_a_safe_state_was_admitted_while_its_record_was_written(bench):
     a, x = bench.session("A"), bench.session("X")
     bench.engine.status(a)
@@ -326,17 +248,6 @@ def test_a_restart_with_a_pending_safe_state_knows_the_inherited_on_before_it_sw
 def test_a_stop_result_with_an_impossible_time_is_no_result():
     stop = checked_stop_from({"revision": 1, "by": "X", "at": 10 ** 400, "results": []}, ["CH1"])
     assert stop.revision == -1 and stop.failed
-
-
-def test_a_restore_interrupted_during_its_last_on_does_not_report_it_restored(bench):
-    a, x = bench.session("A"), bench.session("X")
-    bench.on(a)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6)
-    bench.at("OUTPut CH1,ON", lambda: bench.engine.submit_apply(x, None, "CH2", on=False))
-    report = bench.engine.finish_preserve(a, h, normal=True)
-    assert report.errors and "cut short" in report.errors[0]
-    assert not bench.sim.is_on("CH1")
 
 
 def test_another_programs_off_is_a_new_demand_an_older_word_does_not_answer(bench):

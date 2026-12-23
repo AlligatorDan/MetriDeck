@@ -1,4 +1,4 @@
-"""What the output engine has to survive, all of it: the fault model (docs/design/output-safety-plan.md), run.
+"""What the output engine has to survive, all of it: the fault model (docs/design/output-safety.md), run.
 
 Each scenario is what programs do with a supply or a load. It is run once without a fault, and then once for every
 fault of the model at every single exchange with the instrument:
@@ -18,14 +18,12 @@ after it or soon before it. A program either goes on after an error, or stops at
    its OFF is owed, visibly and on record. After a restart: it had been left on by a program that ended, or its OFF is
    owed. And what a program was told is on stays on, until somebody asks for it to be off or that program ends
    abnormally. Exceptions: a late OFF that arrives after all; a request of that program that had to switch it off for a
-   while, and fails; a restoration that says so. What a block switched on goes off with it, whatever becomes of the
-   block. An ON told after an earlier one that may still land goes off at any end.
+   while, and fails. An ON told after an earlier one that may still land goes off at any end.
 2. What is said to be off (an answer, a result `confirmed`) is off at that moment, what is said to be on is on, and a
-   setting that is said to be made is made, and stays so until somebody asks for another. A block that is said to be
-   restored has the settings from before it. Every state in every answer and every view is what the instrument said last,
+   setting that is said to be made is made, and stays so until somebody asks for another. Every state in every answer and every view is what the instrument said last,
    not a single reply that contradicts what was known, and nothing went out to that output since.
 3. ON goes out once for each time it is asked for, only for that, and only at the settings that it was asked for with,
-   decided on, or saved with. No setting reaches an output that was to be off while it is on (a program that was told
+   or decided on. No setting reaches an output that was to be off while it is on (a program that was told
    that its own OFF failed may go on), and a load's mode is never changed while it is on. OFF goes to no output that a
    program was told is on, unless somebody asked for that.
 4. An output that comes on again within 3 s of its confirmed OFF goes off, once a single true reply has said so, also if
@@ -34,7 +32,7 @@ after it or soon before it. A program either goes on after an error, or stops at
    be off is off in the end.
 5. The engine goes on working, and every call has an outcome that is the engine's own.
 6. All of this goes for an output that cannot report itself as well (CH3). It is never said to be on or off; a program is
-   told that its ON went out, and a person who looks says that it is off, if it is. A block switches it off at its end.
+   told that its ON went out, and a person who looks says that it is off, if it is.
 
 That is some 130,000 runs. `METRIDECK_FAULTS=all` does them all, and has to be used for a change of the output engine (CI
 does so as well). Without it the first two tests do every tenth of theirs, always the same ones.
@@ -125,86 +123,11 @@ def crashes(w: World) -> None:
     w.program("A", body)
 
 
-def restored(w: World) -> None:
-    def body(s):
-        w.on(s, volts=30)
-        h = w.begin(s)
-        w.set(s, volts=5)
-        w.on(s, "CH2", volts=9)
-        w.finish(s, h)
-    w.program("A", body)
-
-
-def restored_after_a_failure(w: World) -> None:
-    def body(s):
-        w.on(s, volts=30)
-        h = w.begin(s)
-        w.set(s, volts=5)
-        w.on(s, "CH2", volts=9)
-        w.finish(s, h, normal=False)
-    w.program("A", body)
-
-
-def switched_off_in_a_block(w: World) -> None:
-    def body(s):
-        w.on(s, volts=30)
-        h = w.begin(s)
-        w.set(s, volts=5)
-        w.off(s)
-        w.finish(s, h)
-    w.program("A", body)
-
-
-def off_and_on_in_a_block(w: World) -> None:
-    def body(s):
-        w.on(s)
-        h = w.begin(s)
-        w.off(s)
-        w.on(s, volts=9)
-        w.finish(s, h)
-    w.program("A", body)
-
-
-def never_finished(w: World) -> None:
-    w.program("A", lambda s: (w.on(s), w.begin(s), w.off(s), w.on(s), w.on(s, "CH2")))
-
-
 def cut_off_and_on_again(w: World) -> None:
-    """Another program switches something off in the middle of a block, and the block's own goes on."""
+    """Another program switches something off, and this one goes on."""
     b = w.open("B")
-
-    def body(s):
-        w.on(s)
-        h = w.begin(s)
-        w.off(b)
-        w.on(s, renew=True)
-        w.on(s, "CH2")
-        w.finish(s, h)
-    w.program("A", body)
+    w.program("A", lambda s: (w.on(s), w.off(b), w.on(s, renew=True), w.on(s, "CH2")))
     w.end(b, clean=True)
-
-
-def stale_block(w: World) -> None:
-    b = w.open("B")
-
-    def body(s):
-        w.on(s)
-        h = w.begin(s)
-        w.off(s)
-        w.off(b, "CH2")
-        w.finish(s, h)
-    w.program("A", body)
-    w.end(b, clean=True)
-
-
-def a_block_after_its_off(w: World) -> None:
-    def body(s):
-        w.on(s)
-        w.off(s)
-        h = w.begin(s)
-        w.set(s, volts=9)
-        w.finish(s, h)
-    w.program("A", body)
 
 
 def overridden(w: World) -> None:
@@ -263,14 +186,8 @@ def ch3_looked_at_too_early(w: World) -> None:
     w.program("A", body)
 
 
-def ch3_in_a_block(w: World) -> None:
-    def body(s):
-        w.on(s)
-        h = w.begin(s)
-        w.on(s, "CH3")
-        w.set(s, volts=9)
-        w.finish(s, h)
-    w.program("A", body)
+def ch3_and_another(w: World) -> None:
+    w.program("A", lambda s: (w.on(s), w.on(s, "CH3"), w.set(s, volts=9)))
 
 
 def ch3_and_a_safe_state(w: World) -> None:
@@ -304,30 +221,9 @@ def a_load_set_again_and_changed(w: World) -> None:
     w.program("A", body)
 
 
-def a_load_restored(w: World) -> None:
+def a_load_that_another_left_on(w: World) -> None:
     def body(s):
         w.on(s, mode="CC", level=0.5)
-        h = w.begin(s)
-        w.set(s, mode="CR", level=10)
-        w.finish(s, h)
-        w.off(s)
-    w.program("A", body)
-
-
-def a_load_in_a_block(w: World) -> None:
-    def body(s):
-        w.set(s, mode="CC", level=0.5)
-        h = w.begin(s)
-        w.on(s, mode="CR", level=10)
-        w.set(s, mode="CV", level=5)
-        w.finish(s, h)
-    w.program("A", body)
-
-
-def a_load_that_another_left_on_in_a_block(w: World) -> None:
-    def body(s):
-        w.on(s, mode="CC", level=0.5)
-        w.begin(s)
         w.program("B", lambda b: (w.off(b), w.on(b, mode="CC", level=0.5, renew=True)))
         w.set(s, mode="CR", level=10, renew=True)
         w.on(s, mode="CR", level=10, renew=True)
@@ -342,11 +238,9 @@ SCENARIOS = {f.__name__: (LOAD if f.__name__.startswith("a_load") else SUPPLY, f
     on_and_off, left_on, set_again_and_changed, left_on_and_switched_off_by_another, left_on_and_taken_over,
     looked_at_after_its_off, decided_on_old_settings, off_with_settings, off_with_one_setting,
     goes_on_after_a_restart, on_again_after_its_off, switched_on_again, asked_twice_and_switched_off, crashes,
-    restored, restored_after_a_failure, switched_off_in_a_block, off_and_on_in_a_block, never_finished,
-    cut_off_and_on_again, stale_block, a_block_after_its_off, overridden, safe_state, ch3_on_and_off, ch3_left_on,
-    ch3_on_again, ch3_crashes, ch3_looked_at_too_early, ch3_in_a_block, ch3_and_a_safe_state, a_load,
-    a_load_set_again_and_changed, a_load_restored, a_load_in_a_block, a_load_changed_after_its_off,
-    a_load_that_another_left_on_in_a_block)}
+    cut_off_and_on_again, overridden, safe_state, ch3_on_and_off, ch3_left_on, ch3_on_again, ch3_crashes,
+    ch3_looked_at_too_early, ch3_and_another, ch3_and_a_safe_state, a_load, a_load_set_again_and_changed,
+    a_load_changed_after_its_off, a_load_that_another_left_on)}
 BASES = ("obeys", "first-off-ignored", "every-off-ignored", "first-off-does-not-hold")
 
 

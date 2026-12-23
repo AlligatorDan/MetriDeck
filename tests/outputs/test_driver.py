@@ -88,27 +88,6 @@ def test_a_clean_close_leaves_outputs_as_they_are():
     assert psu.sim.is_on("CH1")
 
 
-def test_preserved_restores_settings_and_keeps_an_explicit_off():
-    with _open() as psu:
-        psu.apply_output("CH1", volts=5.0, amps=1.0, on=True)
-        psu.apply_output("CH2", volts=3.0, on=True)
-        with psu.preserved():
-            psu.set_voltage("CH1", 2.0)
-            psu.set_output("CH2", False)
-        assert psu.sim.setting("CH1")[0] == pytest.approx(5.0) and psu.sim.is_on("CH1")
-        assert not psu.sim.is_on("CH2")
-
-
-def test_preserved_never_masks_the_block_exception():
-    with _open() as psu:
-        psu.set_output("CH1", True)
-        with pytest.raises(KeyError), psu.preserved():
-            psu.set_voltage("CH1", 2.0)
-            raise KeyError("x")
-        assert not psu.sim.is_on("CH1")         # an abnormal end: restored, but not switched on again
-        assert psu.sim.setting("CH1")[0] == pytest.approx(5.0)
-
-
 def test_unreportable_output_needs_acknowledgement():
     with _open() as psu:
         psu.set_output("CH3", True)

@@ -2,8 +2,7 @@
 round 11, where every ON is acknowledged and every injection has to prove that it happened; round 12 added the
 overlapping OFFs, and the writer that goes on after one).
 
-Program A brings CH1 on: with an ON, with an ON that finds it on already (left on by a program that closed), or with
-the restoration of a `preserved()` block. At one of six points one event happens:
+Program A brings CH1 on: with an ON, or with an ON that finds it on already (left on by a program that closed). At one of six points one event happens:
 
 * reserved: the ON is on record as about to go out, and has not gone out;
 * on-read: it went out, and is being read back;
@@ -49,7 +48,7 @@ from metrideck.outputs.sim import SimInstrument
 
 from .test_engine import Bench, Clock
 
-HOWS = ("on", "found-on", "restoration")
+HOWS = ("on", "found-on")
 POINTS = ("reserved", "on-read", "recorded", "decided", "answered", "acknowledged")
 ENDS = {"clean-end": True, "abnormal-end": False, "keep-end": False, "timeout+clean-end": True, "b-takes-over": True,
         "lost+clean-end": True, "lost+abnormal-end": False, "lost+keep-end": False}     # event -> clean
@@ -95,30 +94,24 @@ class _Case:
     def _set_up(self) -> None:
         """CH1 as it is before what the case is about."""
         e = self.engine
-        self.handle = None
         if self.how == "found-on":
             x = e.open_session("X", pid=4)
             e.acknowledge_on(x, e.apply(x, e.auth(x), "CH1", on=True).on)
             e.end_session(x, clean=True)
-        elif self.how == "restoration":
-            e.acknowledge_on(self.a, e.apply(self.a, e.auth(self.a), "CH1", on=True).on)
-            self.handle = e.begin_preserve(self.a, e.auth(self.a))
-            e.apply(self.a, e.auth(self.a), "CH1", volts=6)
 
     def _hook(self) -> None:
         """The points, where the instrument, the record and the caller are reached; and a caller that stops waiting
         does so at the point, not after a time."""
         e = self.engine
         self.sim.hook = self._heard
-        name = "_run_finish_preserve" if self.how == "restoration" else "_commit"
-        decide, submit = getattr(e, name), e._submit
+        decide, submit = e._commit, e._submit
 
         def decided(job, *a):
             out = decide(job, *a)
             if self.point == "decided" and job.session == self.a:
                 self._fire()
             return out
-        setattr(e, name, decided)
+        e._commit = decided
 
         def submitted(job):
             if job.priority != NORMAL and job.session == self.b:
@@ -126,7 +119,7 @@ class _Case:
             future = submit(job)
             if job.priority != NORMAL:
                 self.asked.set()
-            if "timeout" in self.event and job.session == self.a and job.kind in ("apply", "finish_preserve"):
+            if "timeout" in self.event and job.session == self.a and job.kind == "apply":
                 result = future.result
                 future.result = lambda _timeout=None: (self.reached.wait(_LONG), result(0.01))[1]
             return future
@@ -264,10 +257,7 @@ class _Case:
         """A's own side, as `LocalBackend` and `OutputClient` are."""
         e = self.engine
         self.armed = True
-        if self.how == "restoration":
-            got = e.finish_preserve(self.a, self.handle, normal=True, timeout=_LONG)
-        else:
-            got = e.apply(self.a, e.auth(self.a), "CH1", on=True, timeout=_LONG)
+        got = e.apply(self.a, e.auth(self.a), "CH1", on=True, timeout=_LONG)
         if self.point == "answered":
             self._fire()
         if self.event.startswith("lost"):
@@ -379,9 +369,7 @@ class _Case:
             if not self.offs_when_ended.get(end):
                 bad.append("the end was done before CH1's OFF went out")
             said = [r.outcome for r in ended if r.channel == "CH1"]
-            # (a restoration cut short switches off itself what it had switched on: nothing is left for the end)
-            by_itself = self.how == "restoration" and self.point in ("on-read", "recorded") and not self.ignore_off
-            if said != ([] if by_itself else ["failed"] if self.ignore_off else ["confirmed"]):
+            if said != (["failed"] if self.ignore_off else ["confirmed"]):
                 bad.append(f"the end says {ended!r}")
         # forgotten, whether it went off or was left on
         if not view.needs_off and self.a in e._sessions:
@@ -410,70 +398,6 @@ def test_an_on_against_what_can_happen_while_it_is_under_way(how, point, event, 
 
 
 # ---- the same rules, for what a session answers for besides one ON ---------------------------------------------
-def test_a_stale_blocks_cleanup_does_not_switch_off_a_later_on_of_the_same_program():
-    """U10: A switches CH1 on in a block; B's OFF of CH2 makes it stale. Before its cleanup goes out, A switches
-    CH1 off (confirmed) and on again: that later ON is not the block's, and stays on."""
-    b = Bench()
-    e = b.engine
-    a, other = b.session("A"), b.session("B")
-    try:
-        h = e.begin_preserve(a, b.auth(a))
-        b.on(a)
-        e.apply(other, None, "CH2", on=False)
-        real = e._submit_preserve_cleanup
-
-        def meanwhile(*args, **kw):
-            e.apply(a, None, "CH1", on=False)
-            b.on(a, renew=True)
-            return real(*args, **kw)
-        e._submit_preserve_cleanup = meanwhile
-        report = e.finish_preserve(a, h, normal=True)
-        assert report.errors                # stale: nothing restored
-        e.status(other)
-        assert b.sim.on_history("CH1") == [True, False, True], b.sim.on_history("CH1")
-        assert b.sim.is_on("CH1")
-    finally:
-        e.close()
-
-
-def test_a_stale_blocks_cleanup_still_switches_off_its_own_on_sent_again():
-    """The other side of U10: an ON sent again to an output the block switched on, which already reads ON, is
-    still the block's ON: its cleanup switches it off."""
-    b = Bench()
-    e = b.engine
-    a, other = b.session("A"), b.session("B")
-    try:
-        h = e.begin_preserve(a, b.auth(a))
-        b.on(a)
-        b.on(a)                             # already on: nothing is sent
-        assert b.writes("OUTPut CH1,ON") == 1
-        e.apply(other, None, "CH2", on=False)
-        assert e.finish_preserve(a, h, normal=True).errors
-        assert b.sim.on_history("CH1") == [True, False]
-    finally:
-        e.close()
-
-
-def test_a_stale_blocks_cleanup_sends_again_an_off_its_program_sent_in_it_that_did_not_take():
-    """CH1 was on before the block; A switches it off in the block and the OFF does not take. The block's cleanup
-    is about that ON (the one A answered for when it switched it off), so it sends the OFF again."""
-    b = Bench()
-    e = b.engine
-    a, other = b.session("A"), b.session("B")
-    try:
-        b.on(a)
-        h = e.begin_preserve(a, b.auth(a))
-        b.sim.ignore("OUTPut CH1,OFF", 2)
-        with pytest.raises(Exception, match="OFF was sent"):
-            e.apply(a, None, "CH1", on=False)
-        assert b.sim.is_on("CH1")
-        e.apply(other, None, "CH2", on=False)
-        assert e.finish_preserve(a, h, normal=True).errors
-        assert not b.sim.is_on("CH1")
-    finally:
-        e.close()
-
-
 def test_programs_that_ended_are_forgotten_once_a_person_confirmed_their_output_off():
     """U6: five programs each switch CH3 (which cannot report itself) on and end abnormally; B confirms it off
     each time. None of them is kept."""

@@ -155,18 +155,6 @@ def test_a_refused_setting_with_an_off_that_did_not_take_does_not_say_it_was_swi
     assert bench.sim.is_on("CH1")
 
 
-def test_a_restore_says_an_output_that_cannot_report_itself_may_still_be_on(bench):
-    a = bench.session("A")
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a, "CH3")
-    bench.sim.ignore("OUTPut CH3,OFF", 10)
-    report = bench.engine.finish_preserve(a, h, normal=True)
-    said = " ".join((*report.errors, *report.notes))
-    assert "CH3" in said and "may still be ON" in said
-    assert not any("CH3 was switched off" in n for n in report.notes)
-    assert bench.engine.view().output("CH3").needs_off
-
-
 # ---- N14: a verified setting is what the next view shows ------------------------------------------------
 def test_a_verified_setting_is_in_the_result_and_its_view(bench):
     a = bench.session("A")

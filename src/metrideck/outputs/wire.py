@@ -8,14 +8,14 @@ import time
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from .engine import ApplyResult, Auth, EngineStatus, OutputView, OverrideResult, PreserveReport, StopResult
+from .engine import ApplyResult, Auth, EngineStatus, OutputView, OverrideResult, StopResult
 
-PROTECTED_VERSION = 5       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20);
+PROTECTED_VERSION = 6       # 2: decisions carry their age, incarnation and OFF generation (review of 2026-12-20);
                             # 3: every change says when it was decided and until when it is waited for, and its
                             # result comes with the view it was taken in (review of 2026-12-21); 4: an ON can carry
                             # the settings it was decided on (`expect_volts`, `expect_amps`, `expect_level`);
                             # 5: a program says that it has received that something is ON (`out_told`), and only
-                            # such an ON is left on when it ends
+                            # such an ON is left on when it ends; 6: without `preserved()` blocks
 CAPABILITY = f"protected_outputs/{PROTECTED_VERSION}"
 
 
@@ -65,10 +65,6 @@ def apply_from(d: dict) -> ApplyResult:
     return ApplyResult(str(d["channel"]), auth_from(d["auth"]), output_from(d["output"]),
                        bool(d.get("duplicate", False)), None if not moved else (int(moved[0]), int(moved[1])),
                        status_from(d["view"]), _on_from(d))
-
-
-def preserve_from(d: dict) -> PreserveReport:
-    return PreserveReport(tuple(d.get("errors", ())), tuple(d.get("notes", ())), _on_from(d))
 
 
 def override_from(d: dict) -> OverrideResult:

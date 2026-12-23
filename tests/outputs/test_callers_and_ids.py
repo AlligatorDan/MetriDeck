@@ -76,7 +76,6 @@ OTHERS = {"on": lambda e, a: e.apply(a, e.auth(a), "CH1", on=True, timeout=5),
           "status": lambda e, a: e.status(a, timeout=5),
           "query": lambda e, a: e.query(a, "*IDN?", timeout=5),
           "confirm": lambda e, a: e.acknowledge_off(a, "CH3", timeout=5),
-          "block": lambda e, a: e.begin_preserve(a, e.auth(a), timeout=5),
           "override": lambda e, a: e.override(a, expected_controller="x", expected_epoch=0, timeout=5)}
 
 
@@ -85,7 +84,7 @@ def test_anything_else_asked_for_in_a_callback_is_refused_and_not_done(bench, wh
     e, a = bench.engine, bench.session("A")
     out = _in_callback(bench, lambda: OTHERS[what](e, a))
     assert isinstance(out, WaitsForItself), out
-    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1") == (5, 1) and e._snapshot is None
+    assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1") == (5, 1)
     assert e.view().controller is None
 
 
@@ -102,14 +101,6 @@ def test_anything_else_a_callback_asks_of_a_load_is_refused_and_not_done(load, o
     out = _in_callback(load, lambda: e.apply_load(a, e.auth(a), on=on, mode="CC", level=0.7, timeout=5))
     assert isinstance(out, WaitsForItself), out
     assert not [ev for ev in load.sim.trace if ev.kind == "recv" and "?" not in ev.detail]
-
-
-def test_a_restoration_asked_for_in_a_callback_is_refused_and_its_block_stays_open(bench):
-    e, a = bench.engine, bench.session("A")
-    h = e.begin_preserve(a, bench.auth(a))
-    out = _in_callback(bench, lambda: e.finish_preserve(a, h, normal=True, timeout=5))
-    assert isinstance(out, WaitsForItself), out
-    assert not e.finish_preserve(a, h, normal=True).errors
 
 
 def test_a_service_that_stops_from_a_callback_says_what_may_still_be_on(bench):
@@ -487,15 +478,5 @@ def test_an_acknowledgement_may_come_late_and_more_than_once(raw):
     second = raw.apply(a, on=True)
     for got in (second, first, second, first):
         raw.told(a, got)
-    raw.engine.end_session(a, clean=True)
-    assert raw.sim.is_on("CH1")
-
-
-def test_a_restorations_ons_can_be_acknowledged(raw):
-    a = raw.session("A")
-    raw.told(a, raw.apply(a, on=True))
-    h = raw.engine.begin_preserve(a, raw.engine.auth(a))
-    raw.apply(a, volts=6)
-    raw.told(a, raw.engine.finish_preserve(a, h, normal=True))
     raw.engine.end_session(a, clean=True)
     assert raw.sim.is_on("CH1")

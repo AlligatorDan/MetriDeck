@@ -247,21 +247,6 @@ def test_the_change_that_finds_it_on_again_is_not_made(bench):
     assert not writes and bench.sim.on_history("CH1") == [True, False, True, False]
 
 
-def test_a_block_still_knows_it_as_the_on_it_switched_off(bench):
-    """The OFF that is sent again does not take either: the cleanup of the block it was switched off in is about it."""
-    e, a, other = bench.engine, bench.session("A"), bench.session("B")
-    bench.on(a)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, None, "CH1", on=False)
-    bench.sim.press("CH1", True)
-    bench.sim.ignore(OFF1, 4)                           # both attempts of the engine's own, each sent twice
-    e.apply(other, None, "CH2", on=False)
-    _settled(bench)
-    assert bench.sim.is_on("CH1")
-    e.finish_preserve(a, h, normal=True)
-    assert not bench.sim.is_on("CH1")
-
-
 def test_that_owed_off_is_on_record(bench):
     r = Raw()
     try:
@@ -421,27 +406,6 @@ def _back_and_ignored(b, back: list) -> None:
             b.sim.press("CH1", True)
             b.sim.ignore(OFF1, 50)
     b.sim.hook = hook
-
-
-def test_a_stale_blocks_cleanup_says_what_the_last_read_says(bench):
-    e, a, back = bench.engine, bench.session("A"), []
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-    bench.on(a, "CH2")
-    e.apply(bench.session("B"), None, "CH3", on=False)
-    _back_and_ignored(bench, back)
-    errors = e.finish_preserve(a, h, normal=True).errors
-    assert back and any(line.startswith("CH1") and "may still be ON" in line for line in errors), errors
-
-
-def test_a_block_that_failed_says_what_the_last_read_says(bench):
-    e, a, back = bench.engine, bench.session("A"), []
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-    bench.on(a, "CH2")
-    _back_and_ignored(bench, back)
-    errors = e.finish_preserve(a, h, normal=False).errors
-    assert back and any(line.startswith("CH1") for line in errors), errors
 
 
 def test_a_recovery_says_what_the_last_read_says(caplog):
@@ -630,97 +594,6 @@ def test_an_end_does_not_confirm_an_output_its_last_read_shows_on(clean):
         r.engine.close()
 
 
-# ---- X1: a restoration --------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("off_in_block", [False, True])
-@pytest.mark.parametrize("fault", ["one-false-reply", "comes-back"])
-def test_a_restoration_changes_no_setting_of_an_output_that_is_on(bench, off_in_block, fault):
-    e, a = bench.engine, bench.session("A")
-    bench.on(a, volts=30)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=5)
-    if off_in_block:
-        bench.sim.ignore(OFF1, 2)
-        assert isinstance(_catch(lambda: e.apply(a, bench.auth(a), "CH1", on=False)), VerificationFailed)
-    done = []
-
-    def hook(cmd, _conn):
-        if fault == "one-false-reply" and cmd == OFF1 and not done:
-            done.append(cmd)
-            _lies_once(bench)
-        elif fault == "comes-back" and cmd == OFF2 and not done:
-            done.append(cmd)
-            bench.sim.press("CH1", True)
-    bench.sim.hook = hook
-    writes = _live_writes(bench)
-    report = e.finish_preserve(a, h, normal=True)
-    assert done and writes and not [w for w in writes if w[1]], writes
-    assert not report.errors and bench.sim.setting("CH1")[0] == 30
-    assert bench.sim.is_on("CH1") is not off_in_block
-    e.end_session(a, clean=True)
-    assert bench.sim.is_on("CH1") is not off_in_block
-
-
-def test_an_output_that_comes_on_while_another_is_restored_gets_no_settings_either(bench):
-    e, a = bench.engine, bench.session("A")
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=6)
-    e.apply(a, bench.auth(a), "CH2", volts=6)
-    writes: list[tuple[str, bool]] = []
-
-    def hook(cmd, _conn):
-        if cmd == "CH1:VOLTage 5.0000":
-            bench.sim.press("CH2", True)
-        elif cmd.startswith("CH2:VOLTage "):
-            writes.append((cmd, bench.sim.outputs["CH2"].on))
-    bench.sim.hook = hook
-    assert not e.finish_preserve(a, h, normal=True).errors
-    assert writes and not [w for w in writes if w[1]], writes
-    assert bench.sim.on_history("CH2") == [True, False] and bench.sim.setting("CH2")[0] == 5
-
-
-@pytest.mark.parametrize("off_in_block", [False, True])
-def test_a_restoration_says_so_if_an_output_comes_back_on_and_stays_on(bench, off_in_block):
-    e, a = bench.engine, bench.session("A")
-    bench.on(a, volts=30)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=5)
-    if off_in_block:
-        e.apply(a, bench.auth(a), "CH1", on=False)
-
-    def hook(cmd, _conn):
-        if cmd == OFF2:
-            bench.sim.hook = None
-            bench.sim.press("CH1", True)
-            bench.sim.ignore(OFF1, 50)
-    bench.sim.hook = hook
-    report = e.finish_preserve(a, h, normal=True)
-    assert any(line.startswith("CH1") for line in report.errors), report
-    assert not [n for n in report.notes if "stays off" in n]
-    assert bench.sim.setting("CH1")[0] == 5 and e.view().output("CH1").needs_off
-
-
-@pytest.mark.parametrize("ignored", [0, 50])
-def test_a_restoration_does_not_report_done_with_an_output_back_on(bench, ignored):
-    """CH1 was off before the block and is off again; while CH2 is switched back on, CH1 comes on."""
-    e, a = bench.engine, bench.session("A")
-    bench.on(a, "CH2")
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-
-    def hook(cmd, _conn):
-        if cmd == "OUTPut CH2,ON":
-            bench.sim.hook = None
-            bench.sim.press("CH1", True)
-            bench.sim.ignore(OFF1, ignored)
-    bench.sim.hook = hook
-    report = e.finish_preserve(a, h, normal=True)
-    if ignored:
-        assert any(line.startswith("CH1") for line in report.errors), report
-        assert e.view().output("CH1").needs_off
-    else:
-        assert not report.errors and bench.sim.is_on("CH2") and not bench.sim.is_on("CH1")
-
-
 # ---- X2: an OFF and an Override at the same time ------------------------------------------------------------------
 @pytest.mark.parametrize("first", ["its own OFF", "the override"])
 def test_an_overrides_off_binds_the_program_it_was_taken_from_whatever_else_asked_for_it(bench, first):
@@ -770,27 +643,6 @@ def test_an_imposed_off_binds_everybody_also_where_a_personal_one_is_already_owe
 
 
 # ---- X8: a bare OFF in a block that ends up stale -----------------------------------------------------------------
-@pytest.mark.parametrize("before", [True, False])
-@pytest.mark.parametrize("fault", ["one-false-reply", "comes-back"])
-def test_a_bare_off_in_a_block_that_did_not_take_is_sent_again(bench, before, fault):
-    e, a, other = bench.engine, bench.session("A"), bench.session("B")
-    if before:
-        bench.on(a)
-    h = e.begin_preserve(a, bench.auth(a))
-    if not before:
-        bench.on(a)
-    if fault == "one-false-reply":
-        _lies_once(bench)
-    e.apply(a, None, "CH1", on=False)
-    if fault == "comes-back":
-        bench.sim.press("CH1", True)
-    e.apply(other, None, "CH2", on=False)
-    e.finish_preserve(a, h, normal=True)
-    e.end_session(a, clean=True)
-    _settled(bench)
-    assert not bench.sim.is_on("CH1")
-
-
 @pytest.mark.parametrize("later", [0.0, HOLDS + 1])
 def test_settings_that_follow_an_off_are_not_written_if_the_output_is_on_again(bench, later):
     """An OFF with settings: the output comes back on after its OFF was confirmed. Nothing is written, it says so, and

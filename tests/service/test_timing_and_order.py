@@ -159,45 +159,6 @@ def test_a_rearm_whose_time_ran_out_while_it_waited_enables_nothing(rig, monkeyp
         a.abort()
 
 
-# ---- N11: a restoration finished after its time ------------------------------------------------------------------
-def test_a_restoration_that_finishes_after_its_time_switches_back_off(rig, monkeypatch):
-    a = rig.client("A", deadline_s=0.4, keep_outputs_on=True)
-    e = rig.slot.engine
-    a.apply("CH1", on=True)
-    handle = a.begin_preserve()
-    a.apply("CH1", volts=6)
-    inside, gate, held = threading.Event(), threading.Event(), threading.Event()
-    real_finish, real_record = e.finish_preserve, e._on_state
-
-    def entered(*args, **kw):
-        inside.set()
-        return real_finish(*args, **kw)
-
-    def record(records, latch):
-        if (not held.is_set() and rig.sim.is_on("CH1")
-                and any(r["channel"] == "CH1" and not r["uncertain"] for r in records)):
-            held.set()
-            gate.wait(5)            # the last record before it says done, until its caller has left
-        return real_record(records, latch)
-    monkeypatch.setattr(e, "finish_preserve", entered)
-    monkeypatch.setattr(e, "_on_state", record)
-    try:
-        with e._lock:               # it waits for the engine first: that counts against its time too
-            t, out = _in_thread(lambda: a.finish_preserve(handle, normal=True))
-            assert inside.wait(2)
-            time.sleep(0.2)
-        t.join(2)
-        assert out and isinstance(out[0], DsoError)
-        a.abort()                   # its program has left (whichever side said the time was up first)
-        time.sleep(0.05)
-        gate.set()
-        wait_until(lambda: a.session not in e._sessions, timeout=5)
-        wait_until(lambda: not rig.sim.is_on("CH1"), timeout=5)
-    finally:
-        gate.set()
-        a.abort()
-
-
 # ---- N5: two threads, one view ------------------------------------------------------------------------------------
 def _assign_line(cls) -> int:
     lines, first = inspect.getsourcelines(cls._seen)

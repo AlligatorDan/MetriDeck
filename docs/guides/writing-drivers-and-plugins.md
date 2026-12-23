@@ -182,8 +182,8 @@ Implement one or more `@runtime_checkable` protocols from `metrideck.drivers.pro
 | Protocol | Required interface |
 | --- | --- |
 | `ScalarMeter` | `reading_fields: tuple[str, ...]`, `read_measurements() -> dict[str, Measurement]`, `close()` |
-| `PowerStimulus` | `channels`, `set_voltage()`, `set_current()`, `set_output()`, `read_output() -> PowerReading`, `safe_state()`, `preserved()`, `close()` |
-| `ElectronicLoad` | `set_mode()`, `set_level()`, `set_input()`, `read_input() -> LoadReading`, `safe_state()`, `preserved()`, `close()` |
+| `PowerStimulus` | `channels`, `set_voltage()`, `set_current()`, `set_output()`, `read_output() -> PowerReading`, `safe_state()`, `close()` |
+| `ElectronicLoad` | `set_mode()`, `set_level()`, `set_input()`, `read_input() -> LoadReading`, `safe_state()`, `close()` |
 | `WaveformSource` | `channels`, `capture(channels=None, **kwargs) -> Capture`, `settings()`, `set_settings()` |
 | `LcrSweeper` | `measure()`, `close()` |
 | `SignalGenerator` | `set_output(on: bool)`, `safe_state()` |
@@ -271,5 +271,5 @@ metrideck --json meter read acme-dmm100 --fake
 Before opening a pull request against `AlligatorDan/MetriDeck`:
 1. **Zero Qt leakage:** Verify importing your driver does not import `PySide6` (see `tests/drivers/` and `tests/storage_importers/`).
 2. **Honest hardware status:** Keep `tested_firmware: null` (or `None`) unless verified on physical hardware; if tested on hardware, record the exact firmware string and any observed quirks in [`docs/hardware-notes.md`](../hardware-notes.md).
-3. **Safe-state & rollback:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` and `preserved()` so outputs turn off on errors or test exit. `safe_state()` returns a `SafeStateResult` for each output: without one, `metrideck psu safe` reports that the output may still be on. **Only YAML profiles are switched through the service's output engine** (one program in control, decisions refused once something changed, Safe State latched until rearmed, outputs of a crashed program switched off). A Python plugin for a supply or load gets none of this: it does its own switching, and has to switch off what it left on itself.
+3. **Safe state:** Any stimulus driver (`PowerStimulus`, `ElectronicLoad`, `SignalGenerator`) must implement `safe_state()` so outputs turn off on errors or test exit. Supplies and loads deliberately have no `preserved()` ([why](../design/output-safety.md#deliberately-out-of-scope-preserved)). `safe_state()` returns a `SafeStateResult` for each output: without one, `metrideck psu safe` reports that the output may still be on. **Only YAML profiles are switched through the service's output engine** (one program in control, decisions refused once something changed, Safe State latched until rearmed, outputs of a crashed program switched off). A Python plugin for a supply or load gets none of this: it does its own switching, and has to switch off what it left on itself.
 4. **Offline tests:** Include deterministic `--fake` / loopback tests covering normal reads, overload/error replies, and any firmware quirks.

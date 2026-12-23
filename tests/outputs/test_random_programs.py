@@ -1,6 +1,6 @@
 """Random programs on a supply or a load, with any number of faults of the fault model at once (but at most one wrong
 reply, one lost answer, and two deaths of the service), judged by its rules (`test_fault_model.py`). Up to two programs
-at a time switch, set, open and finish blocks, override each other, ask for a Safe State, and end, cleanly or not. After
+at a time switch, set, override each other, ask for a Safe State, and end, cleanly or not. After
 a restart others go on.
 
 A run is its seed, so a failure can be repeated: `run_seed(1234)`. For more of them than the suite takes time for:
@@ -53,14 +53,13 @@ class _Faults:
 
 class _Programs:
     WHAT = {"on": 6, "on with settings": 3, "on as seen before": 1, "set": 6, "set again": 1, "off": 4,
-            "off with settings": 2, "begin": 3, "finish": 4, "override": 1, "safe state": 0.5, "end": 2, "look": 2,
+            "off with settings": 2, "override": 1, "safe state": 0.5, "end": 2, "look": 2,
             "a person looks": 1, "wait": 1}
 
     def __init__(self, rng: random.Random, world: World) -> None:
         self.rng, self.w = rng, world
         self.uses_ch3 = rng.random() < 0.25     # (once that is on, a person has to say that it is off: that ends much)
         self.open: list[str] = []
-        self.blocks: dict[str, str] = {}
         self.count = 0
         self.did: list[tuple] = []
 
@@ -102,12 +101,6 @@ class _Programs:
             w.off(s, ch, **kw)
         elif what.startswith("set"):
             w.set(s, ch, renew=what == "set again", **kw)
-        elif what == "begin":
-            handle = w.begin(s)
-            if handle:
-                self.blocks[s] = handle
-        elif what == "finish" and s in self.blocks:
-            w.finish(s, self.blocks.pop(s), normal=rng.random() < 0.7)
         elif what == "override":
             w.override(s)
         elif what == "safe state":

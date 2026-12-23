@@ -10,7 +10,7 @@ import threading
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import Interrupted, ScopeTimeout, StaleDecision, UncertainExecution, VerificationFailed
+from metrideck.errors import Interrupted, StaleDecision, UncertainExecution, VerificationFailed
 
 from .test_control_and_ends import _catch
 from .test_engine import Bench
@@ -25,55 +25,6 @@ def bench():
 
 def _drain(bench):
     bench.engine.status(bench.session("C"))
-
-
-def _end_at_cleanup(bench, a, *, clean: bool = True):
-    """End `a` at the very moment its block's cleanup is about to be submitted."""
-    e = bench.engine
-    real, ends = e._submit_preserve_cleanup, []
-
-    def first_end(snap):
-        ends.append(e._submit_end(a, clean=clean))
-        return real(snap)
-    e._submit_preserve_cleanup = first_end
-    return ends
-
-
-# ---- T1: the OFF a block owes is owed in the step that ends the block -----------------------------------------
-def test_a_restoration_that_times_out_owes_its_off_before_anything_else_can_end_the_session(bench):
-    e, a = bench.engine, bench.session()
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-    inside, gate = threading.Event(), threading.Event()
-
-    def hold(_cmd, _conn):
-        if not inside.is_set():
-            inside.set()
-            gate.wait(5)
-    bench.sim.hook = hold
-    e.submit_status(a)
-    assert inside.wait(5)
-    ends = _end_at_cleanup(bench, a)
-    try:
-        out = _catch(lambda: e.finish_preserve(a, h, normal=True, timeout=0.05))
-    finally:
-        gate.set()
-    assert isinstance(out, ScopeTimeout), out
-    assert ends
-    _drain(bench)
-    assert bench.sim.on_history("CH1") == [True, False], bench.sim.on_history("CH1")
-
-
-def test_a_stale_restoration_owes_its_off_before_anything_else_can_end_the_session(bench):
-    e, a = bench.engine, bench.session()
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-    e.apply(bench.session("B"), None, "CH2", on=False)          # the snapshot is stale from now on
-    ends = _end_at_cleanup(bench, a)
-    report = e.finish_preserve(a, h, normal=True, timeout=2)
-    assert report.errors and ends
-    _drain(bench)
-    assert bench.sim.on_history("CH1") == [True, False], bench.sim.on_history("CH1")
 
 
 # ---- T2: an OFF with settings changes nothing while the output may be live --------------------------------------

@@ -51,16 +51,11 @@ def _bring_on(c, how: str):
     """Each of the operations that can answer that something is on, right up to that one: (op, the call)."""
     if how == "apply":
         return "out_apply", lambda: c.apply("CH1", on=True)
-    if how == "apply_load":
-        return "out_apply_load", lambda: c.apply_load(on=True)
-    c.apply("CH1", on=True)
-    h = c.begin_preserve()
-    c.apply("CH2", volts=6)
-    return "out_finish_preserve", lambda: c.finish_preserve(h, normal=True)
+    return "out_apply_load", lambda: c.apply_load(on=True)
 
 
 @pytest.mark.parametrize("keep", [False, True])
-@pytest.mark.parametrize("how", ["apply", "apply_load", "finish_preserve"])
+@pytest.mark.parametrize("how", ["apply", "apply_load"])
 def test_an_on_whose_answer_was_lost_goes_off(rig, load, how, keep):
     r = load if how == "apply_load" else rig
     ch = LOAD_INPUT if how == "apply_load" else "CH1"
@@ -74,7 +69,7 @@ def test_an_on_whose_answer_was_lost_goes_off(rig, load, how, keep):
     assert r.records() == {}
 
 
-@pytest.mark.parametrize("how", ["apply", "apply_load", "finish_preserve"])
+@pytest.mark.parametrize("how", ["apply", "apply_load"])
 def test_an_on_whose_answer_arrived_is_kept_when_its_program_dies(rig, load, how):
     r = load if how == "apply_load" else rig
     c = r.client("A", keep_outputs_on=True)
@@ -195,11 +190,11 @@ def test_a_change_that_switches_nothing_on_is_not_acknowledged(rig):
 def test_the_one_before_this_contract_is_refused_both_ways(rig, monkeypatch):
     s = connect(rig.endpoint)
     try:
-        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=4))
-        assert not reply["ok"] and "protected_outputs/5" in reply["message"]
+        reply, _ = call(s, hello_header(rig.endpoint, protocol=2, instrument="psu1", protected_outputs=5))
+        assert not reply["ok"] and "protected_outputs/6" in reply["message"]
     finally:
         s.close()
-    assert wire.PROTECTED_VERSION == 5
+    assert wire.PROTECTED_VERSION == 6
 
 
 @pytest.mark.parametrize("on", [None, "CH1", [["CH1"]], [["CH1", "1"]], [["CH1", True]], [["CH1", 1, 2]], [[1, 1]],

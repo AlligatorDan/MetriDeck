@@ -239,74 +239,6 @@ def test_an_acknowledgement_waits_for_nothing(raw):
     f.result(5)
 
 
-# ---- V3: a restoration ----------------------------------------------------------------------------------------
-def test_a_restoration_acknowledged_is_left_on_whatever_was_not_told_before_it(raw):
-    a, e = raw.session(), raw.engine
-    raw.times_out(a, on=True)                           # gen 1, never told
-    h = e.begin_preserve(a, e.auth(a))
-    raw.apply(a, "CH2", volts=6)
-    report = e.finish_preserve(a, h, normal=True)
-    assert not report.errors and report.on == (("CH1", 2),)
-    raw.told(a, report)
-    e.end_session(a, clean=True)
-    assert raw.sim.on_history("CH1") == [True, False, True]
-
-
-@pytest.mark.parametrize("keep, clean", ENDS)
-def test_a_restoration_not_acknowledged_goes_off(raw, keep, clean):
-    """The ON before the block was acknowledged; the one of the restoration was not."""
-    a, e = raw.session(keep_outputs_on=keep), raw.engine
-    raw.told(a, raw.apply(a, on=True))
-    h = e.begin_preserve(a, e.auth(a))
-    raw.apply(a, "CH2", volts=6)
-    assert e.finish_preserve(a, h, normal=True).on
-    e.end_session(a, clean=clean)
-    assert not raw.sim.is_on("CH1")
-
-
-def test_a_block_that_changed_nothing_leaves_the_on_before_it_as_told_as_it_was(raw):
-    a, e = raw.session(), raw.engine
-    raw.told(a, raw.apply(a, on=True))
-    h = e.begin_preserve(a, e.auth(a))
-    assert e.finish_preserve(a, h, normal=True).on == ()
-    e.end_session(a, clean=True)
-    assert raw.sim.on_history("CH1") == [True]
-
-
-@pytest.mark.parametrize("keep, clean", ENDS)
-def test_an_end_before_its_restoration_did_anything_switches_off_what_that_was_about(raw, keep, clean):
-    """On since before the block, and acknowledged, but the block changed its settings and nothing put them back."""
-    a, e, ends = raw.session(keep_outputs_on=keep), raw.engine, []
-    raw.told(a, raw.apply(a, on=True))
-    h = e.begin_preserve(a, e.auth(a))
-    raw.apply(a, volts=6)
-
-    def end(_cmd, _conn):
-        raw.sim.hook = None
-        ends.append(e._submit_end(a, clean=clean))
-    raw.sim.hook = end                                  # at the first thing the restoration reads
-    assert e.finish_preserve(a, h, normal=True).errors
-    assert [(r.channel, r.outcome) for r in ends[0].result(5)] == [("CH1", "confirmed")]
-    assert raw.sim.on_history("CH1") == [True, False] and raw.sim.setting("CH1")[0] == 6
-
-
-def test_a_restoration_with_errors_tells_of_no_on(raw):
-    a, e, s = raw.session(), raw.engine, raw.sim
-    for ch in ("CH1", "CH2"):
-        raw.told(a, raw.apply(a, ch, on=True))
-    h = e.begin_preserve(a, e.auth(a))
-    raw.apply(a, volts=6)
-
-    def arm(cmd, _conn):
-        if cmd == "OUTPut CH1,ON":
-            s.hook = None
-            s.ignore("OUTPut CH1,OFF", 10)
-            s.ignore("OUTPut CH2,ON", 1)
-    s.hook = arm
-    report = e.finish_preserve(a, h, normal=True)
-    assert report.errors and report.on == ()
-
-
 # ---- a load switched back on after a mode change ----------------------------------------------------------------
 @pytest.mark.parametrize("acknowledged", [True, False])
 def test_a_load_switched_back_on_after_a_mode_change_is_a_new_on(load, acknowledged):
@@ -366,15 +298,6 @@ def test_an_on_that_read_off_says_nothing_is_on(raw):
 
 
 # ---- the program in this process ----------------------------------------------------------------------------------
-def test_a_local_program_acknowledges_what_it_receives(raw):
-    p = LocalBackend(raw.engine, name="A", owns_engine=False)
-    p.apply("CH1", on=True)
-    h = p.begin_preserve()
-    p.apply("CH2", volts=6)
-    assert not p.finish_preserve(h, normal=True).errors
-    assert p.close() == [] and raw.sim.is_on("CH1")
-
-
 def test_a_local_load_program_acknowledges_what_it_receives(load):
     p = LocalBackend(load.engine, name="A", owns_engine=False)
     p.apply_load(on=True)

@@ -220,8 +220,7 @@ class ScopeService:
             "out_safe_state": self._op_out_safe_state, "out_rearm": self._op_out_rearm,
             "out_acknowledge_off": self._op_out_acknowledge_off, "out_release": self._op_out_release,
             "out_keep": self._op_out_keep,
-            "out_override": self._op_out_override, "out_begin_preserve": self._op_out_begin_preserve,
-            "out_finish_preserve": self._op_out_finish_preserve, "out_end": self._op_out_end,
+            "out_override": self._op_out_override, "out_end": self._op_out_end,
             "out_told": self._op_out_told,
         }
 
@@ -1641,21 +1640,6 @@ class ScopeService:
                                  expected_epoch=int(h.get("expected_epoch", -1)),
                                  expected_incarnation=engine.incarnation, timeout=timeout, deadline=deadline)
         return {"ok": True, "result": to_wire(result)}, b""
-
-    def _op_out_begin_preserve(self, conn: _Conn, h: dict, payload: bytes):
-        engine = self._engine_of(conn)
-        auth = self._auth(conn, h)
-        timeout = self._left(self._deadline(conn, h), f"{engine.instrument_id}: preserved()")
-        return {"ok": True, "handle": engine.begin_preserve(conn.out_session, auth, timeout=timeout)}, b""
-
-    def _op_out_finish_preserve(self, conn: _Conn, h: dict, payload: bytes):
-        from ..outputs.wire import to_wire
-
-        engine = self._engine_of(conn)
-        deadline = self._deadline(conn, h)      # (once it has passed, nothing is restored; the block still ends)
-        report = engine.finish_preserve(conn.out_session, str(h.get("handle")), normal=h.get("normal") is True,
-                                        timeout=max(0.0, deadline - time.perf_counter()), deadline=deadline)
-        return {"ok": True, "result": to_wire(report)}, b""
 
     def _op_out_told(self, conn: _Conn, h: dict, payload: bytes):
         """The program has received the answer that these outputs are ON (its `on`): only then are they left on

@@ -20,7 +20,7 @@ from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerRead
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
 from .client import NOW, OneEnd, OutputClient, SeenViews, left_open
-from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, PreserveReport, StopResult
+from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, StopResult
 from .profile import compiled
 from .sim import SimInstrument
 
@@ -140,12 +140,6 @@ class LocalBackend(SeenViews):
         self._adopt(result.auth, self.engine.incarnation)
         return result
 
-    def begin_preserve(self, auth: Auth | str | None = None) -> str:
-        return self.engine.begin_preserve(self.session, self._auth(auth))
-
-    def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
-        return self._received(self.engine.finish_preserve(self.session, handle, normal=normal))
-
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
         """As `OutputClient.close`: closed again, it says what the first close did."""
         def end() -> list[SafeStateResult]:
@@ -181,7 +175,6 @@ class OutputDriver:
         self._changing: dict[str, int] = {}         # outputs with a change on its way: the last look is old
         self._changing_lock = threading.Lock()
         self.last_stop: StopResult | None = None
-        self.last_preserved: PreserveReport | None = None       # what the last `preserved()` block's end did
         self.identity: str = self._backend.last_view.identity or ""
         self.reading_fields: tuple[str, ...] = profile.to_model_description().readings
 
@@ -417,36 +410,6 @@ class OutputDriver:
         (`OutputView.off_generation`) on the engine `incarnation` (`EngineStatus.incarnation`), by default the
         one in the last view; refused if another OFF was asked for since, or on another engine."""
         self._backend.acknowledge_off(self._channel(channel), generation=generation, incarnation=incarnation)
-
-    # ---- preserved() ----------------------------------------------------------------------------------
-    @contextlib.contextmanager
-    def preserved(self) -> Iterator["OutputDriver"]:
-        """Settings and outputs as they were, after the block: every output in scope OFF, every setting back and
-        verified, and (after a normal end) ON again for what was on. An output switched off in the block stays
-        off. After a Safe State or a change of control in the block, nothing is restored. Blocks do not nest. What
-        was deliberately left, such as an output only a person can confirm off, is logged as a warning, and is in
-        `last_preserved` (`notes`)."""
-        handle = self._backend.begin_preserve(NOW)
-        try:
-            yield self
-        except BaseException:
-            try:
-                with self._change(self.protected.outputs):
-                    report = self._backend.finish_preserve(handle, normal=False)
-                self._say_preserved(report, *report.errors)
-            except Exception:  # noqa: BLE001 - the block's own exception is what the caller gets
-                log.exception("%s: restoring after the block failed", self.profile.display_name)
-            raise
-        with self._change(self.protected.outputs):
-            report = self._backend.finish_preserve(handle, normal=True)
-        self._say_preserved(report)
-        if report.errors:
-            raise DsoError(f"{self.profile.display_name}: " + "; ".join(report.errors))
-
-    def _say_preserved(self, report: PreserveReport, *errors: str) -> None:
-        self.last_preserved = report
-        for line in (*errors, *report.notes):
-            log.warning("%s: %s", self.profile.display_name, line)
 
     # ---- the end --------------------------------------------------------------------------------------
     def reconnect(self) -> None:

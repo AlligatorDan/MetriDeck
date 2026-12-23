@@ -1001,23 +1001,6 @@ def live_change(b: Bench) -> None:
         b.off(c)
 
 
-@step("A preserved() block: settings come back; an OFF in it stays")
-def preserved(b: Bench) -> None:
-    with b.client() as c:
-        b.on(c, b.hi)
-        h = c.begin_preserve()
-        b.it.set(c, b.lo)
-        b.must_not_be_coupled(c)                # (it is switched on again in this, at what it was set to)
-        report = c.finish_preserve(h, normal=True)
-        o = c.status().output(b.ch)
-        b.check(f"{b.hi:g} {b.it.unit} is back, and it is on", o.state == "on" and b.it.near(b.it.is_set(o), b.hi)
-                and not report.errors, [o.state, b.it.is_set(o), list(report.errors)])
-        h = c.begin_preserve()
-        b.off(c)
-        report = c.finish_preserve(h, normal=True)
-        b.check("an OFF in it stays", c.status().output(b.ch).state == "off", list(report.notes))
-
-
 @step("A script that ends as it should: what it left on stays on, and anybody may switch it off")
 def left_on(b: Bench) -> None:
     c = b.client("first")

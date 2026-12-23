@@ -44,17 +44,9 @@ def test_a_folder_with_what_an_earlier_run_left_is_not_used_again(tool, monkeypa
 
 
 # ---- nothing goes on before all of it is off (Z2) -----------------------------------------------------------------------
-def test_what_was_on_before_is_not_switched_on_by_a_step(tool, bench):
-    """A block puts back what was on before it, at its own settings: 5 V / 1 A here."""
-    b = bench()
-    b.sim.press("CH2", True)
-    code, _results = run(tool, b, "preserved")
-    assert code == 0 and switched_on(b) == {"CH1"} and not b.sim.is_on("CH2")
-
-
 @pytest.mark.parametrize("does", [True, False])
-def test_nor_does_it_after_a_step_that_switches(tool, bench, does):
-    """And what that step sent is not held against it (S8)."""
+def test_a_step_that_only_looks_says_so_if_something_was_switched_in_it(tool, bench, does):
+    """But not of what the step before it sent (S8)."""
     b = bench()
     found = b.found
 

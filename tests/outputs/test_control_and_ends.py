@@ -156,36 +156,6 @@ def test_off_goes_out_even_when_its_settings_are_not_this_programs_to_change(ben
     assert not bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] != 1.0
 
 
-# ---- preserved() ---------------------------------------------------------------------------------------
-def test_what_the_block_switched_on_goes_off_when_restoring_cannot_even_look(bench):
-    s = bench.session()
-    handle = bench.engine.begin_preserve(s, bench.auth(s))
-    bench.on(s, "CH2")
-    bench.sim.fail("SYSTem:STATus?", when="before", exc=OSError("cable"), count=1)
-    report = bench.engine.finish_preserve(s, handle, normal=False)
-    assert report.errors and not bench.sim.is_on("CH2")
-    bench.engine.end_session(s, clean=True)
-    assert not bench.sim.is_on("CH2")
-
-
-def test_outputs_switched_back_on_go_off_again_when_a_record_cannot_be_written(bench):
-    s = bench.session()
-    for ch in ("CH1", "CH2"):
-        bench.engine.apply(s, bench.auth(s), ch, volts=3.0, on=True)
-    handle = bench.engine.begin_preserve(s, bench.auth(s))
-    for ch in ("CH1", "CH2"):
-        bench.engine.apply(s, bench.auth(s), ch, volts=9.0)
-    failing = []
-
-    def record(_records):
-        if failing:
-            raise OSError("disk full")
-    bench.engine._on_obligations = record
-    bench.at("OUTPut CH1,ON", lambda: failing.append(True))
-    report = bench.engine.finish_preserve(s, handle, normal=True)
-    assert report.errors and not bench.sim.is_on("CH1") and not bench.sim.is_on("CH2")
-
-
 # ---- ends and timeouts --------------------------------------------------------------------------------
 def test_a_clean_end_is_on_record_before_it_counts(bench):
     seen: list = []

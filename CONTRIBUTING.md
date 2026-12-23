@@ -32,7 +32,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 python -m pytest -n auto --dist loadscope
 ```
 
-After a change of the output engine (`src/metrideck/outputs`), run its whole [fault model](docs/design/output-safety-plan.md#fault-model-what-the-rules-hold-against) as well; the suite above does a tenth of it. It takes from a minute (24 cores) to ten:
+After a change of the output engine (`src/metrideck/outputs`), run its whole [fault model](docs/design/output-safety.md#fault-model-what-the-rules-hold-against) as well; the suite above does a tenth of it. It takes from a minute (24 cores) to ten:
 
 ```powershell
 $env:METRIDECK_FAULTS = "all"

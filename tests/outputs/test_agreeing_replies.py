@@ -127,53 +127,6 @@ def test_nor_does_a_setting_reach_it_then(bench):
     assert not live
 
 
-@pytest.mark.parametrize("after", range(2))
-def test_an_output_that_was_off_before_a_block_stays_off_after_it(bench, after):
-    e, a = bench.engine, bench.session()
-    e.status(a)
-    _wrong(bench, STATE, "0x10", after)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=9)
-    assert not e.finish_preserve(a, h, normal=True).errors
-    assert bench.sim.on_history("CH1") == []
-
-
-def test_and_one_that_was_on_goes_on_again(bench):
-    e, a = bench.engine, bench.session()
-    bench.on(a)
-    _wrong(bench, STATE, "0x00")
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=9)
-    assert not e.finish_preserve(a, h, normal=True).errors
-    assert bench.sim.is_on("CH1") and bench.sim.setting("CH1")[0] == 5
-
-
-def test_a_block_whose_end_is_told_that_nothing_changed_looks_again(bench):
-    """CH1 has come on (at the front panel), and one reply says that it is off, as it was before the block."""
-    e, a = bench.engine, bench.session()
-    e.status(a)
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.sim.press("CH1", True)
-    _wrong(bench, STATE, "0x00")
-    e.finish_preserve(a, h, normal=True)
-    assert not bench.sim.is_on("CH1")
-
-
-@pytest.mark.parametrize("known, really, wrong", [(True, False, "0x10"), (False, True, "0x00")])
-def test_what_was_known_before_a_block_does_not_help_a_wrong_reply(bench, known, really, wrong):
-    """Somebody has switched CH1 at the front panel since the last look, and one reply says that it is as it was."""
-    e, a = bench.engine, bench.session()
-    if known:
-        bench.on(a)
-    e.status(a)
-    bench.sim.press("CH1", really)
-    _wrong(bench, STATE, wrong)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=9)
-    assert not e.finish_preserve(a, h, normal=True).errors
-    assert bench.sim.is_on("CH1") is really
-
-
 def test_nor_before_settings_whose_order_matters_on_a_live_output(bench):
     a = bench.session()
     bench.engine.status(a)
@@ -249,34 +202,6 @@ def test_nor_does_a_load(load, after):
     assert load.writes(LOAD_ON) == 0
 
 
-@pytest.mark.parametrize("wrong", ["5.0000", "7.0000"])
-@pytest.mark.parametrize("after", range(6))
-def test_a_block_ends_with_the_settings_it_began_with_or_says_so(bench, after, wrong):
-    """Y3: its write is ignored, and one reply says that it was not."""
-    e, a = bench.engine, bench.session()
-    bench.on(a)
-    h = e.begin_preserve(a, bench.auth(a))
-    e.apply(a, bench.auth(a), "CH1", volts=30)
-    bench.sim.ignore("CH1:VOLTage 5.0000", 9)
-    _wrong(bench, VOLTS, wrong, after)
-    report = e.finish_preserve(a, h, normal=True)
-    assert bench.sim.setting("CH1")[0] == 30
-    assert report.errors and not bench.sim.is_on("CH1")
-
-
-@pytest.mark.parametrize("query, wrong", [(VOLTS, "30.0000"), (AMPS, "3.0000")])
-@pytest.mark.parametrize("after", range(2))
-def test_what_a_block_restores_is_what_was_there(bench, query, wrong, after):
-    e, a = bench.engine, bench.session()
-    bench.on(a)
-    _wrong(bench, query, wrong, after)
-    h = e.begin_preserve(a, bench.auth(a))
-    bench.sim.hook = None
-    e.apply(a, bench.auth(a), "CH1", volts=9, amps=0.5)
-    assert not e.finish_preserve(a, h, normal=True).errors
-    assert bench.sim.is_on("CH1") and bench.sim.setting("CH1") == (5, 1)
-
-
 @pytest.mark.parametrize("after", range(2))
 def test_a_setting_that_one_reply_says_it_has_already_is_written(bench, after):
     a = bench.session()
@@ -316,16 +241,6 @@ def test_a_live_change_is_made_in_the_order_its_real_settings_ask_for(bench, que
     _wrong(bench, query, wrong)
     bench.engine.apply(a, bench.auth(a), "CH1", volts=20, amps=0.5)
     assert _settings_sent(bench) == ["CH1:CURRent", "CH1:VOLTage"]
-
-
-@pytest.mark.parametrize("after", range(2))
-def test_what_a_block_restores_on_a_load_is_what_was_there(load, after):
-    e, a = load.engine, load.session()
-    e.apply_load(a, load.auth(a), mode="CC", level=0.5)
-    _wrong(load, ":SOURce:CURRent:LEVel:IMMediate?", "5.0000", after)
-    h = e.begin_preserve(a, load.auth(a))
-    e.apply_load(a, load.auth(a), level=2)
-    assert not e.finish_preserve(a, h, normal=True).errors and load.sim.level("CC") == 0.5
 
 
 # ---- a mode -------------------------------------------------------------------------------------------------------

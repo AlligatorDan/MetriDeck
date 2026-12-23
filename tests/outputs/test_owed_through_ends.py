@@ -5,13 +5,12 @@ and an ON to an output that is already ON is not counted as switched on in its b
 from __future__ import annotations
 
 import threading
-import time
 from dataclasses import replace
 
 import pytest
 
 from metrideck.drivers.scpi_profile import LOAD_INPUT
-from metrideck.errors import ScopeTimeout, UncertainExecution
+from metrideck.errors import UncertainExecution
 from metrideck.outputs.engine import OutputEngine
 from metrideck.outputs.profile import compiled
 from metrideck.outputs.sim import SimInstrument
@@ -45,27 +44,6 @@ def _held_status(bench, a):
     f = bench.engine.submit_status(a)
     assert inside.wait(5)
     return f, gate
-
-
-# ---- S4: a cancelled restoration's cleanup survives the end of its session ----------------------------------
-@pytest.mark.parametrize("clean", [True, False])
-def test_a_restoration_cancelled_before_it_ran_still_switches_off_what_the_block_switched_on(bench, clean):
-    a = bench.session(keep_outputs_on=not clean)
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a)
-    f, gate = _held_status(bench, a)
-    out = _catch(lambda: bench.engine.finish_preserve(a, h, normal=True, timeout=0.05))
-    assert isinstance(out, ScopeTimeout), out
-    assert bench.engine.view().output("CH1").needs_off      # owed from the moment it was decided
-    t, _ = _in_thread(lambda: bench.engine.end_session(a, clean=clean))
-    time.sleep(0.05)
-    bench.sim.hook = None
-    gate.set()
-    t.join(5)
-    f.result(5)
-    bench.engine.status(bench.session("B"))
-    assert not bench.sim.is_on("CH1")
-    assert bench.sim.on_history("CH1") == [True, False]
 
 
 # ---- S5: an explicit OFF that reads ON again changes nothing, and is answered for --------------------------------
@@ -235,27 +213,3 @@ def test_stopping_the_service_waits_for_a_write_being_handed_over(bench):
     gate.set()
     t.join(5)
     u.join(5)
-
-
-# ---- S10: an ON to an output already ON is not switched on in the block -----------------------------------
-def test_an_on_to_an_output_already_on_does_not_power_cycle_the_block(bench):
-    a = bench.session()
-    bench.on(a)
-    bench.on(a, "CH2")
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a, "CH2")
-    assert "CH2" not in bench.engine._snapshot.energised
-    report = bench.engine.finish_preserve(a, h, normal=True)
-    assert not report.errors
-    assert bench.sim.on_history("CH1") == [True] and bench.sim.on_history("CH2") == [True]
-
-
-def test_an_output_switched_on_in_the_block_still_counts(bench):
-    """(R7/S10 must not hide a real ON in the block.)"""
-    a = bench.session()
-    h = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a, "CH2")
-    assert "CH2" in bench.engine._snapshot.energised
-    bench.engine.finish_preserve(a, h, normal=True)
-    assert not bench.sim.is_on("CH2")
-

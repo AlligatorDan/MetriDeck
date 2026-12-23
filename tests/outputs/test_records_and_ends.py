@@ -258,43 +258,6 @@ def test_a_clean_end_that_could_not_be_recorded_says_so(bench):
         bench.engine.end_session(a, clean=True)
 
 
-# ---- H12: a block that cannot restore still switches off what it switched on ------------------------------
-def test_an_output_switched_on_in_a_block_that_went_stale_goes_off(bench):
-    a, b = bench.session("A"), bench.session("B")
-    handle = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a, "CH2")
-    bench.engine.apply(b, None, "CH1", on=False)            # somebody else's OFF: the snapshot is stale
-    report = bench.engine.finish_preserve(a, handle, normal=False)
-    assert report.errors
-    assert not bench.sim.is_on("CH2")
-    bench.engine.end_session(a, clean=True)
-    assert not bench.sim.is_on("CH2")
-
-
-def test_an_output_switched_off_and_on_again_in_a_block_that_went_stale_goes_off(bench):
-    a, b = bench.session("A"), bench.session("B")
-    bench.on(a, "CH1")
-    handle = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", on=False)   # explicitly: it stays off
-    bench.on(a, "CH1")
-    bench.engine.apply(b, None, "CH2", on=False)
-    report = bench.engine.finish_preserve(a, handle, normal=True)
-    assert report.errors
-    assert not bench.sim.is_on("CH1")
-
-
-def test_a_restoration_cut_short_while_switching_back_on_switches_off_what_it_switched_on(bench):
-    a, b = bench.session("A"), bench.session("B")
-    bench.on(a, "CH1")
-    bench.on(a, "CH2")
-    handle = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6.0)
-    bench.at("OUTPut CH1,ON", lambda: bench.engine.submit_apply(b, None, "CH2", on=False))
-    report = bench.engine.finish_preserve(a, handle, normal=True)
-    assert report.errors
-    assert not bench.sim.is_on("CH1") and not bench.sim.is_on("CH2")
-
-
 # ---- H16: giving up waiting -------------------------------------------------------------------------------
 def test_an_off_whose_caller_gave_up_waiting_still_goes_out(bench):
     a = bench.session("A")
@@ -316,35 +279,3 @@ def test_an_override_whose_caller_gave_up_waiting_hands_nothing_over(bench):
     bench.engine.status(b)
     assert bench.engine.view().controller != b
     assert not bench.sim.is_on("CH1")                       # what it asked to switch off went off all the same
-
-
-def test_a_preserved_block_whose_caller_gave_up_waiting_is_not_left_open(bench):
-    a = bench.session("A")
-    with Hold(bench):
-        with pytest.raises(DsoError):
-            bench.engine.begin_preserve(a, bench.auth(a), timeout=0.1)
-    bench.engine.status(a)
-    handle = bench.engine.begin_preserve(a, bench.auth(a))
-    assert handle
-
-
-def test_a_restoration_whose_caller_gave_up_waiting_does_not_cycle_the_outputs(bench):
-    a = bench.session("A")
-    bench.on(a, "CH1")
-    handle = bench.engine.begin_preserve(a, bench.auth(a))
-    bench.engine.apply(a, bench.auth(a), "CH1", volts=6.0)
-    offs = bench.writes("OUTPut CH1,OFF")
-    with Hold(bench):
-        with pytest.raises(DsoError):
-            bench.engine.finish_preserve(a, handle, normal=True, timeout=0.1)
-    bench.engine.status(a)
-    assert bench.writes("OUTPut CH1,OFF") == offs and bench.sim.is_on("CH1")
-
-
-def test_a_program_that_ends_inside_a_block_leaves_nothing_on_that_the_block_switched_on(bench):
-    a = bench.session("A")
-    bench.on(a, "CH1")
-    bench.engine.begin_preserve(a, bench.auth(a))
-    bench.on(a, "CH2")
-    bench.engine.end_session(a, clean=True)
-    assert not bench.sim.is_on("CH2") and bench.sim.is_on("CH1")

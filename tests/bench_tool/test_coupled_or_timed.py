@@ -49,16 +49,6 @@ def test_also_if_it_does_in_the_middle_of_a_step(tool, bench, monkeypatch):
     assert b.sim.on_history("CH1") == [True, False, True, False]
 
 
-def test_a_block_does_not_put_it_back_on_then(tool, bench, monkeypatch):
-    """S3: what `preserved()` restores is an ON too."""
-    b = bench()
-    real = b.it.set
-    monkeypatch.setattr(b.it, "set", lambda c, v: (real(c, v), v == b.lo and b.person.sim.couple(SERIES))[0])
-    code, results = run(tool, b, "preserved")
-    assert code == 1 and "independent" in results["preserved"]["stopped"]
-    assert b.sim.on_history("CH1") == [True, False, True, False]
-
-
 @pytest.mark.parametrize("words,why", [([4, 12, 12], "independent"), ([12, 4, 4], ""), ([4, 0x44, 0x44], "timer"),
                                        ([0x44, 4, 0x44, 0x44], "timer"),
                                        ([5, 4], ""), ([4, 12] * 9, "each time")])

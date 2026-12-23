@@ -53,9 +53,6 @@ class Receiving(OutputEngine):
     def apply_load(self, session, *a, **kw):
         return self._received(session, super().apply_load(session, *a, **kw))
 
-    def finish_preserve(self, session, *a, **kw):
-        return self._received(session, super().finish_preserve(session, *a, **kw))
-
 
 class Bench:
     def __init__(self, model: str = "siglent-spd3303x") -> None:

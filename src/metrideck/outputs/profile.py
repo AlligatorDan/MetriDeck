@@ -70,18 +70,6 @@ class ProtectedProfile:
     def reportable(self, channel: str) -> bool:
         return self.profile.state_spec(channel) is not None
 
-    def restorable(self, channel: str) -> bool:
-        """Its state and every setting can be read back, so `preserved()` can put it back and check it."""
-        if not self.reportable(channel) or channel not in self.settable:
-            return False
-        if self.kind == "supply":
-            return all(self._has_query(name) for name in ("set_voltage", "set_current"))
-        return self._has_query("set_mode") and all(self._has_query(self.level_command(m)) for m in self.modes)
-
-    def _has_query(self, name: str) -> bool:
-        spec = self.profile.commands.get(name)
-        return spec is not None and bool(spec.query)
-
     def switch_command(self, channel: str, on: bool) -> str:
         return self.profile.switch_command(channel, on)
 

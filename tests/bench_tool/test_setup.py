@@ -59,7 +59,7 @@ def test_the_person_is_not_asked_the_same_thing_all_the_time(tool, bench):
     that such an OFF is reported as it is."""
     b = bench()
     told = _told(b)
-    code, _results = run(tool, b, "on_off", "live_change", "preserved", "left_on")
+    code, _results = run(tool, b, "on_off", "live_change", "left_on")
     texts = [t for t, _ in told]
     first = max(k for k, t in enumerate(texts) if "in V?" in t)
     assert code == 0 and [t.split("is ")[-1] for t in texts[first + 1:]] == ["CH1 OFF?", *(f"CH{n} OFF now?" for n in (1, 2, 3))]

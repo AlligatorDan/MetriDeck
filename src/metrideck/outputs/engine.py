@@ -3,7 +3,7 @@
 Every desktop, Python and CLI operation on the instrument comes here as an intention (change a setting, switch
 an output, Safe State) and the engine decides the exchanges. One executor thread does all instrument I/O, with
 Safe State ahead of everything else; a second one writes the record of what a restarted service must know, so that a
-slow disk does not hold up an OFF (`_on_record`). The rules are in docs/design/output-safety-plan.md; in short:
+slow disk does not hold up an OFF (`_on_record`). The rules are in docs/design/output-safety.md; in short:
 
 * **Authorization** is `Auth(session, epoch)`, captured when something is decided. An operation that may
   energise or change a setting is admitted only while its epoch is current, no Safe State is under way or
@@ -25,12 +25,12 @@ slow disk does not hold up an OFF (`_on_record`). The rules are in docs/design/o
   the session ends cleanly. An abnormal end switches off what it answered for (unless it opted out); an OFF
   that fails stays an obligation, and nobody else is given control while one is open. One that never reached the
   instrument goes out by itself as soon as it can (`_after_job`, `_run_undelivered`). What a session answers
-  for is one ON of the output (an activation, `_Activation.gen`): what is bound to that ON, such as a block's
-  cleanup, is not about a later one. The same rule (`_gate_locked`) admits a change and lets each of its writes
+  for is one ON of the output (an activation, `_Activation.gen`): what is bound to that ON is not about a later
+  one. The same rule (`_gate_locked`) admits a change and lets each of its writes
   go out: what was admitted before an OFF was owed is refused at its write. Programs that ended are forgotten in
   one place (`_reap_sessions_locked`), once they answer for nothing.
 * **Told or off**: an ON is left on by the end of its program only if that program acknowledged that very ON
-  (`acknowledge_on`), having received the answer that said so (`ApplyResult.on`, `PreserveReport.on`). The engine
+  (`acknowledge_on`), having received the answer that said so (`ApplyResult.on`). The engine
   presumes nothing: whatever was cut short, timed out, lost on its way or forgotten goes off at any end. What a
   change answers is decided in one step under the lock (`_commit`): an ON that may not be told any more (its caller
   or its time gone, its program ended, something changed) is not in any answer. An end is fenced on the caller's
@@ -185,17 +185,6 @@ class ApplyResult:
 
 
 @dataclass(frozen=True)
-class PreserveReport:
-    """What `finish_preserve` did. `errors`: what was not restored (the block's caller raises them);
-    `notes`: what was deliberately left (an output switched off in the block, one that cannot report); `on`: what
-    it switched back on, to be acknowledged (as `ApplyResult.on`)."""
-
-    errors: tuple[str, ...] = ()
-    notes: tuple[str, ...] = ()
-    on: tuple[tuple[str, int], ...] = ()
-
-
-@dataclass(frozen=True)
 class OverrideResult:
     """`granted`: control was handed over, once everything the other program answered for was confirmed off.
     Otherwise `open` names what is still answered for (a failed OFF, or one that needs a person's word)."""
@@ -220,7 +209,6 @@ class _Session:
     state: Literal["open", "ending", "ended"] = "open"
     ended_why: str | None = None        # why it lost control: refused until it deliberately goes on
     results: OrderedDict = field(default_factory=OrderedDict)    # op id -> (request, Future)
-    restoring: Any = None               # (job, snapshot) of the restoration it last asked for
     used: dict[str, float] = field(default_factory=dict)    # its op ids, oldest first, also those whose result is
                                                 # no longer kept (`_IDS_KEPT`), and when each was decided
     forgotten: float = -math.inf                # the latest decision whose id is no longer kept: a request that was
@@ -240,7 +228,7 @@ class _Session:
 @dataclass(frozen=True)
 class _Activation:
     """Who answers for an output that may be on, and for which ON: `gen` tells one ON of an output from any later
-    one, also of the same program (what a block switched on is that ON, not whatever its program did since)."""
+    one, also of the same program."""
 
     gen: int
     owner: str                          # a session id (or "previous-service")
@@ -322,7 +310,6 @@ class _Output:
 
 
 _UNSENT = object()
-_ANY = object()             # (`_still_answers`) any activation of a session
 
 
 class _Outcome(Future):
@@ -383,30 +370,11 @@ class _Job:
     sent: bool = False                  # (under the lock) something other than an OFF went out for it
     switched_on: dict = field(default_factory=dict)    # (under the lock) output -> the activation of an ON it was to
                                                        # bring about: sent (or maybe), or found on already
-    block: "_Snapshot | None" = None    # (an explicit OFF) the `preserved()` block it was asked for in
     recorded: threading.Event | None = None     # (an OFF, a Safe State) that it was asked for is on record
 
     def __post_init__(self) -> None:
         if self.future is None:
             self.future = _JobFuture(self)
-
-
-@dataclass
-class _Snapshot:
-    handle: str
-    session: str
-    disruptions: int
-    stop_rev: int
-    saved: dict[str, dict[str, Any]]
-    # explicitly switched off by its own program in the block, and switched on by it in the block: output -> the
-    # activation (`gen`) it was about (of the OFF: the one answered for then; of the ON: the last such ON). An output
-    # that was on before it and is switched on in it was switched off in between, by whomever: it is the block's now.
-    # Not one that was found on as it was before it, nor one a change of mode only switched back on.
-    switched_off: dict[str, int] = field(default_factory=dict)
-    energised: dict[str, int] = field(default_factory=dict)
-    # what was on before it, each with the last OFF demanded of it by then (`_Output.off_gen`): one of which none has
-    # been demanded since is on as it was before it (but for the OFF of a change of mode, which switched it on again)
-    on_before: dict[str, int] = field(default_factory=dict)
 
 
 class _Reserved(NamedTuple):
@@ -417,8 +385,6 @@ class _Reserved(NamedTuple):
     state: bool | None
     last_command: bool | None
     last_off: _LastOff | None
-    snap: _Snapshot | None              # the block that counts it as switched on in it
-    energised: int | None               # that block's record of the output before it
 
 
 class _GiveWay(Exception):
@@ -516,9 +482,6 @@ class OutputEngine:
         self._stopping: str | None = None   # the service is stopping: nothing more is admitted
         self._invalidated_real = 0.0        # time.perf_counter() of the last change of epoch, for decision ages
         self._error: str | None = None
-        self._disruptions = 0               # foreign OFFs, Safe States and changes of control: stale snapshots
-        self._disruption_why = ""
-        self._snapshot: _Snapshot | None = None
         # (executor) what the last look (`_read_state`) says is on, and when it was asked as it first said so; until two
         # replies agree, and if they never do: what one of its replies said is on
         self._reads_on: dict[str, float] = {}
@@ -578,7 +541,6 @@ class OutputEngine:
             self._controller = None
             before = self._epoch
             self._invalidate(f"{s.name} let go of it")
-            self._disrupt(f"{s.name} let go of it")
             moved = (before, self._epoch)
         self._publish()
         return True, moved
@@ -693,12 +655,7 @@ class OutputEngine:
         self._last_change = why
         self._invalidated_real = time.perf_counter()
 
-    def _disrupt(self, why: str) -> None:
-        self._disruptions += 1
-        self._disruption_why = why
-
     def _revoke(self, why: str) -> None:
-        self._disrupt(why)
         if self._controller is not None:
             self._sessions[self._controller].ended_why = why
             log.info("%s: %s; %s no longer controls it", self.instrument_id, why, self._who(self._controller))
@@ -808,7 +765,7 @@ class OutputEngine:
         job = self._job
         if job is not None and job.kind == "undelivered":
             return None if o.off is None else o.off.exempt
-        own = job is not None and job.kind in ("apply", "finish_preserve", "preserve_cleanup")
+        own = job is not None and job.kind == "apply"
         return job.session if own else None
 
     def _barrier(self, session: str) -> _Output | None:
@@ -1083,7 +1040,6 @@ class OutputEngine:
             if not_again is not None and settings:
                 refused = refused or not_again      # (an OFF goes out whatever its id; its settings do not)
             s = self._session(session)
-            block = None
             if on is False:
                 if settings and refused is None:
                     try:
@@ -1099,16 +1055,13 @@ class OutputEngine:
                 self._owe_off(self._outputs[ch], session)   # from now on: an OFF that never gets out is still owed
                 if self._controller != session:
                     self._revoke(why)
-                elif self._snapshot is not None and self._snapshot.session == session:
-                    block = self._snapshot
-                    block.switched_off[ch] = self._outputs[ch].activation.gen
                 job_auth = Auth(session, self._epoch) if go else None
                 priority = OFF
             else:
                 self._admit(session, auth, renew=renew)
                 go, job_auth, priority, moved = True, Auth(session, self._epoch), NORMAL, None
             job = _Job(priority, "apply", lambda j: run(j, go), None, session, job_auth, moved=moved,
-                       deadline=deadline, block=block, recorded=threading.Event() if on is False else None)
+                       deadline=deadline, recorded=threading.Event() if on is False else None)
             future = self._submit(job)
             if refused is not None:
                 future = self._then_raise(future, refused)
@@ -1205,7 +1158,7 @@ class OutputEngine:
         """Under the lock: a Safe State goes ahead of everything, and nothing decided before it may follow it."""
         self._pending_stops += 1
         self._invalidate(why)
-        self._revoke(why)               # (counts as a disruption even with nobody in control)
+        self._revoke(why)
         job = _Job(URGENT, "safe_state", lambda j: self._run_safe_state(j, why, request_id), None, session,
                    recorded=recorded)
         if session is not None:
@@ -1332,29 +1285,18 @@ class OutputEngine:
 
     def _submit_end(self, session: str, *, clean: bool) -> Future | None:
         """The end's fence, on the caller's thread: from now on nothing of this session is admitted, sent or told
-        (a job of it still running settles as not told: `_commit`), its control and its open block end, and a
-        restoration it no longer waits for is abandoned. What it leaves on and what goes off is decided on the
-        executor, once the job running now has settled (`_run_end`); the end's future completes once that is done
+        (a job of it still running settles as not told: `_commit`), and its control ends. What it leaves on and what
+        goes off is decided on the executor, once the job running now has settled (`_run_end`); the end's future completes once that is done
         and on record. A session that is ending, or has ended: the future of that end (None: there was none)."""
         with self._after_handoff(), self._lock:
             s = self._sessions.get(session)
             if s is None or not s.alive:
                 return self._ends.get(session)
             s.state = "ending"
-            snap = self._snapshot if self._snapshot is not None and self._snapshot.session == session else None
-            if snap is not None:
-                self._snapshot = None
-            restoring, s.restoring = s.restoring, None
-            rsnap = None
-            if restoring is not None and restoring[0].outcome is _UNSENT:
-                rjob, rsnap = restoring
-                rjob.abandoned = True       # not settled yet: it never will be (`_restore`)
             if self._controller == session:
                 self._controller = None
                 self._invalidate(f"{s.name} ended")
-                self._disrupt(f"{s.name} ended")
-            future = self._submit(_Job(OFF, "end", lambda j: self._run_end(j, session, clean, snap, rsnap), None,
-                                       None))
+            future = self._submit(_Job(OFF, "end", lambda j: self._run_end(session, clean), None, None))
             self._ends[session] = future
             settled = [sid for sid, f in self._ends.items() if f.done() and sid not in self._sessions]
             for old in settled[:max(0, len(self._ends) - _ENDS_KEPT)]:
@@ -1362,8 +1304,8 @@ class OutputEngine:
             return future
 
     def acknowledge_on(self, session: str, on: Iterable[tuple[str, int]]) -> None:
-        """The program of `session` has received the answer that these outputs are ON (`ApplyResult.on`,
-        `PreserveReport.on`): from now on those ONs are ones it leaves on, at a clean end or with
+        """The program of `session` has received the answer that these outputs are ON (`ApplyResult.on`):
+        from now on those ONs are ones it leaves on, at a clean end or with
         `keep_outputs_on`. Whoever receives an answer on a program's behalf says so right then; nothing else
         does. Waits for nothing. `Interrupted`: its session ended first, so they are not left on for it. `ValueError`:
         no answer to this program said so (all of them are refused then)."""
@@ -1447,121 +1389,11 @@ class OutputEngine:
             raise UncertainExecution(f"{self.instrument_id}: the override was not done within {timeout:g} s, so "
                                      "control is not handed over; what it switches off still goes off") from None
 
-    def begin_preserve(self, session: str, auth: Auth | None, *, timeout: float | None = 120.0) -> str:
-        """Take the snapshot `preserved()` restores. Needs control; blocks do not nest on one instrument."""
-        self._may_wait()
-        with self._lock:
-            if self._snapshot is not None:
-                raise DsoError(f"{self.instrument_id}: a preserved() block is already open (by "
-                               f"{self._who(self._snapshot.session)}); blocks do not nest")
-            self._admit(session, auth)
-            job = _Job(NORMAL, "begin_preserve", self._run_begin_preserve, None, session,
-                       Auth(session, self._epoch))
-            future = self._submit(job)
-        try:
-            return future.result(timeout)
-        except FutureTimeout:
-            decided = self._give_up(job)
-            if decided is not _UNSENT:
-                return decided
-            future.cancel()
-            raise ScopeTimeout(f"{self.instrument_id}: the settings were not saved within {timeout:g} s; no "
-                               "preserved() block was opened") from None
-
-    def finish_preserve(self, session: str, handle: str, *, normal: bool, timeout: float | None = 120.0,
-                        deadline: float | None = None) -> PreserveReport:
-        """Restore the snapshot: OFF everywhere it matters, every setting back and verified, and only then (after
-        a `normal` end) ON again for what was on. A stale snapshot writes nothing."""
-        self._may_wait()
-        with self._lock:
-            snap = self._snapshot
-            if snap is None or snap.handle != handle or snap.session != session:
-                raise DsoError(f"{self.instrument_id}: no such preserved() block (it ended with its session)")
-            self._snapshot = None
-            stale = self._stale_why(snap)
-            if stale is not None:
-                self._owe_block_off(snap)       # in the step that ends the block: nothing can end it in between
-            else:
-                job = _Job(NORMAL, "finish_preserve", lambda j: self._finish_and_retire(j, snap, normal), None,
-                           session, Auth(session, self._epoch), deadline=deadline)
-                self._session(session).restoring = (job, snap)
-                future = self._submit(job)
-        if stale is not None:
-            off = self._wait(self._submit_preserve_cleanup(snap), timeout, off=True)
-            return PreserveReport(errors=(f"the settings were not restored: {stale}", *off))
-        if deadline is not None:        # counted from now: the wait for the engine above took some of it
-            left = max(0.0, deadline - time.perf_counter())
-            timeout = left if timeout is None else min(timeout, left)
-        try:
-            return future.result(timeout)
-        except FutureTimeout:
-            decided = self._give_up(job)
-            if decided is not _UNSENT:
-                return decided                  # it had finished: what it did is what it says
-            if future.cancel():
-                self._retire_restoration(job, owing=snap)   # it never ran: nothing of it can be switched back on
-                self._submit_preserve_cleanup(snap)
-                raise ScopeTimeout(f"{self.instrument_id}: nothing was restored within {timeout:g} s, and nothing "
-                                   "will be; what the block switched on is switched off") from None
-            raise UncertainExecution(f"{self.instrument_id}: restoring was not done within {timeout:g} s; it stops at "
-                                     "its next step, nothing is switched back on, and what the block switched on is "
-                                     "switched off") from None
-
-    def _retire_restoration(self, job: _Job, *, owing: _Snapshot | None = None) -> None:
-        """A restoration ended (whichever way: done, with nothing to do, refused, cut short, never run): its
-        session's end no longer switches off what it might have switched back on. `owing`: its block restores
-        nothing, so what it switched on is owed off, in the same step (nothing can end the session in between)."""
-        with self._lock:
-            s = self._sessions.get(job.session) if job.session is not None else None
-            if s is not None and s.restoring is not None and s.restoring[0] is job:
-                s.restoring = None
-            if owing is not None:
-                self._owe_block_off(owing)
-
     def _give_up(self, job: _Job) -> Any:
         """Its caller stops waiting: from now on the job decides nothing. What it had decided, if it had."""
         with self._after_handoff(), self._lock:
             job.abandoned = True
             return job.outcome
-
-    def _block_switched_on(self, snap: _Snapshot) -> dict[str, int]:
-        """Under the lock: what the block switched on, and what it switched off (and maybe on again): each with the
-        activation it is about. Not whatever its program switched on since."""
-        return {**snap.switched_off, **snap.energised}
-
-    @staticmethod
-    def _still_answers(o: _Output, session: str, gen: Any) -> bool:
-        """Under the lock: does `session` still answer for `o`, for the activation `gen` (`_ANY`: for any)?"""
-        a = o.activation
-        return a is not None and a.owner == session and (gen is _ANY or a.gen == gen)
-
-    def _owe_block_off(self, snap: _Snapshot) -> None:
-        """Under the lock: what a block that restores nothing switched on is owed off from now on, whatever ends
-        meanwhile (its session, cleanly or not): that very ON, not a later one of its program."""
-        for ch, gen in self._block_switched_on(snap).items():
-            o = self._outputs[ch]
-            if self._still_answers(o, snap.session, gen) and not o.needs_off:
-                self._owe_off(o, snap.session)
-
-    def _submit_preserve_cleanup(self, snap: _Snapshot) -> Future:
-        """A block that restores nothing (stale, or given up on) still switches off what it switched on. Owed
-        (`_owe_block_off`) in the step that ended the block, and again here for the paths that end it here."""
-        with self._lock:
-            self._owe_block_off(snap)
-        self._record_quietly()
-        return self._submit(_Job(OFF, "preserve_cleanup", lambda j: self._run_preserve_cleanup(snap), None,
-                                 snap.session))
-
-    def _stale_why(self, snap: _Snapshot) -> str | None:
-        """Under the lock: why this snapshot may not restore anything any more."""
-        if self._pending_stops or self._latched or self._stop_rev != snap.stop_rev:
-            return "a Safe State was done meanwhile"
-        if self._controller != snap.session:
-            ended = self._sessions[snap.session].ended_why if snap.session in self._sessions else None
-            return ended or "this program no longer controls the instrument"
-        if self._disruptions != snap.disruptions:
-            return self._disruption_why
-        return None
 
     def close(self, timeout: float = 10.0) -> bool:
         """Stop the executor (after what it is doing) and close the link. Outputs stay as they are. True once
@@ -1902,27 +1734,15 @@ class OutputEngine:
             if o.last_command is None:
                 o.last_command = r.last_command
             o.last_off = r.last_off
-            self._not_in_block(o.channel, r)    # not switched on in the block after all
             self._back_on_locked()              # (the look before it may have found it on, though it was to be off)
         self._record_quietly()
 
-    @staticmethod
-    def _not_in_block(ch: str, r: _Reserved) -> None:
-        """Under the lock: the block's record of `ch` as it was before this ON (if it is still this ON's)."""
-        if r.snap is not None and r.snap.energised.get(ch) == r.mine.gen:
-            if r.energised is None:
-                del r.snap.energised[ch]
-            else:
-                r.snap.energised[ch] = r.energised
-
-    def _reserve_on(self, job: _Job, ch: str, back: int | None, asked: bool) -> tuple[float | None, bool, _Reserved]:
+    def _reserve_on(self, job: _Job, ch: str) -> tuple[float | None, bool, _Reserved]:
         """Just before ON goes out: still authorized, with no setting in doubt? Then the session answers for it,
         for this ON (a new activation), and it counts as possibly on (pending, and on record as such) until a read
         after it went out shows that it landed. Then a last look: an output that already reads ON is not sent ON,
         and stays the ON it was, unless an OFF of it is owed. Then this takes that OFF back (`_commit`), which is an
-        ON of its own: that its program acknowledged the one before does not cover it. `back`: it was on, and the job
-        itself switched it off (the last OFF demanded before that, `off_gen`); `asked`: its program asked for ON, and not
-        only for another mode. What was on since before a block, or was only put back, is not switched on in it.
+        ON of its own: that its program acknowledged the one before does not cover it.
         Returns the doubt that was there before, if any, whether it already reads ON, and what to put back if it is
         not sent after all (the last check is the link's, right before the write)."""
         self._settings_settled(ch)
@@ -1930,17 +1750,10 @@ class OutputEngine:
             self._allowed_now(job, f"{self.instrument_id} {ch}: not switched on")
             o = self._outputs[ch]
             prior = o.uncertain_since
-            snap = self._snapshot
-            counted = snap is not None and snap.session == job.session and job.kind == "apply"
             was = o.activation
             mine = self._activate(o, job.session)
-            r = _Reserved(mine, was, o.state, o.last_command, o.last_off, snap if counted else None,
-                          snap.energised.get(ch) if counted else None)
+            r = _Reserved(mine, was, o.state, o.last_command, o.last_off)
             o.last_off = None                   # from now on it may be on because somebody wants it on
-            if counted and back is not None and ch not in snap.energised and snap.on_before.get(ch) == back:
-                snap.on_before[ch] = o.off_gen
-            elif counted and (asked or ch in snap.energised):
-                snap.energised[ch] = mine.gen
             o.state, o.last_command = None, None
             o.unmeasured()
             o.on_pending = True
@@ -1958,11 +1771,6 @@ class OutputEngine:
                     o.on_pending, o.last_command = False, True
                     if o.off is None and was is not None and was.owner == job.session:
                         o.activation = was      # the ON it answered for already: still that one
-                    if o.off is None and (r.snap is None or r.snap.on_before.get(ch) == o.off_gen):
-                        self._not_in_block(ch, r)   # it was on already: not switched on in the block by this
-                    elif r.snap is not None and (asked or ch in r.snap.energised):
-                        # it was to be off, before the block or in it, and is wanted on now
-                        r.snap.energised[ch] = o.activation.gen
                     job.switched_on[ch] = o.activation
         except BaseException:
             self._unreserve(job, o, r)          # nothing was sent
@@ -1980,9 +1788,8 @@ class OutputEngine:
                             "contradicted": o.contradicted, "settings_uncertain": o.settings_doubt()})
         return out
 
-    def _switch(self, job: _Job | None, ch: str, on: bool, *, back: int | None = None,
-                asked: bool = True) -> bool | None:
-        """Switch and read it back (`back`, `asked`: see `_reserve_on`). None: nothing it reports can confirm it (it cannot
+    def _switch(self, job: _Job | None, ch: str, on: bool) -> bool | None:
+        """Switch and read it back. None: nothing it reports can confirm it (it cannot
         report itself, or its report contradicted an ON). ON is sent once (not at all to an output that already reads
         ON, so that the read after it is evidence of this ON); OFF once more if the output still reads ON. An ON that
         is not seen to land may still take effect: for the window after it went out, and until an OFF sent after
@@ -1993,7 +1800,7 @@ class OutputEngine:
         window = self.profile.late_command_window_s
         if on:
             assert job is not None
-            prior, already, reserved = self._reserve_on(job, ch, back, asked)
+            prior, already, reserved = self._reserve_on(job, ch)
             if already:
                 return True
         else:
@@ -2256,18 +2063,14 @@ class OutputEngine:
     def _answered_again(self, job: _Job, ch: str) -> str:
         """An output that seemed off after an explicit OFF reads ON again (or may yet go on): its OFF is owed again, by
         everybody (its program was told, or is about to be, that nothing else was changed), and goes out again after
-        this job; the program that switched it off answers for it until it is seen off. The block that OFF was asked
-        for in, also one that has ended since, is about this ON now. Returns what to say of that OFF."""
+        this job; the program that switched it off answers for it until it is seen off. Returns what to say of that
+        OFF."""
         with self._lock:
             o = self._outputs[ch]
             if o.activation is None:
                 self._activate(o, job.session)
             self._owe_off(o, None, arrived=True)
             said = self._send_again_locked(o)
-            if job.block is not None and o.activation.owner == job.block.session:
-                job.block.switched_off[ch] = o.activation.gen
-                if ch in job.block.energised:
-                    job.block.energised[ch] = o.activation.gen
         self._record_quietly()
         return said
 
@@ -2719,7 +2522,6 @@ class OutputEngine:
         with self._lock:
             doubt = self._outputs[LOAD_INPUT].on_doubt()
             to_be_off = self._outputs[LOAD_INPUT].needs_off     # (an OFF that had not worked, or not held)
-            last_off = self._outputs[LOAD_INPUT].off_gen        # (before this operation's own)
         live = state is not False or doubt
         was_on = state is True
         changing = mode is not None and canon != now
@@ -2751,313 +2553,8 @@ class OutputEngine:
             self._checkpoint(job)
             if on and expect_level is not None:
                 self._as_decided(LOAD_INPUT, {p.level_command(canon): expect_level})
-            self._switch(job, LOAD_INPUT, True, back=last_off if back else None, asked=bool(on))
+            self._switch(job, LOAD_INPUT, True)
         return self._commit(job, LOAD_INPUT)
-
-    def _read_saved(self, ch: str) -> dict[str, Any]:
-        """The settings of one output as they are now, each read until two replies agree. Empty if it has none to
-        restore."""
-        p = self.profile
-        if not p.restorable(ch):
-            return {}
-        if p.kind == "supply":
-            return {name: self._setpoint(name, ch) for name in ("set_voltage", "set_current")}
-        mode = self._read_mode()
-        name = p.level_command(mode)
-        return {"mode": mode, name: self._setpoint(name, None)}
-
-    def _differs(self, ch: str, saved: dict[str, Any], now: dict[str, Any]) -> bool:
-        for key, value in saved.items():
-            if key == "mode":
-                if now.get("mode") != value:
-                    return True
-            elif key not in now or abs(now[key] - value) > self.profile.tolerance(key) / 2 + 1e-9:
-                return True
-        return False
-
-    def _run_begin_preserve(self, job: _Job) -> str:
-        self._ensure_link()
-        saved: dict[str, dict[str, Any]] = {}
-        try:
-            for ch, o in self._outputs.items():
-                self._checkpoint(job)
-                on = self._read_state(ch, sure=True) if o.reportable else o.last_command
-                with self._lock:
-                    on = on and not o.needs_off     # (its program's OFF of it has not worked yet: it is to be off)
-                saved[ch] = {"on": on, "settings": self._read_saved(ch)}
-                self._within_limits(ch, saved[ch]["settings"], "it could not be restored safely, so preserved() "
-                                    "is refused")
-        except ProtocolError as exc:
-            self.link.drop(f"a reply was not what was asked for: {exc}")
-            raise DsoError(f"{self.instrument_id}: the present settings could not be read, so they could not be "
-                           f"saved: {exc}") from exc
-        with self._lock:
-            self._checkpoint(job)
-            if self._snapshot is not None:
-                raise DsoError(f"{self.instrument_id}: a preserved() block is already open")
-            if job.abandoned:
-                raise DsoError(f"{self.instrument_id}: whoever asked for the preserved() block stopped waiting")
-            handle = secrets.token_hex(6)
-            self._snapshot = _Snapshot(handle, job.session, self._disruptions, self._stop_rev, saved,
-                                       on_before={ch: self._outputs[ch].off_gen for ch in saved if saved[ch]["on"]})
-            job.outcome = handle
-            return handle
-
-    def _finish_and_retire(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
-        try:
-            report = self._run_finish_preserve(job, snap, normal)
-            with self._lock:
-                if job.outcome is _UNSENT and not job.abandoned:
-                    job.outcome = report        # (one with errors: a complete one decided it, `_restored`)
-            return report
-        finally:
-            self._retire_restoration(job)
-
-    def _restored(self, job: _Job, notes: Iterable[str] = ()) -> PreserveReport:
-        """(executor) A restoration is complete, or had nothing to do: on record first, and then, in one step, that
-        is its outcome, unless its program ended or stopped waiting before it, or may not be told what was switched
-        back on (`_commit`'s rule)."""
-        self._record_quietly()
-        with self._lock:
-            why = self._untold_why_locked(job) if job.switched_on or job.abandoned else None
-            if why is None:
-                job.outcome = PreserveReport((), tuple(notes), self._tells_on(job))
-                return job.outcome
-        raise Interrupted(why + (", so what was switched back on goes off" if job.switched_on else ""))
-
-    def _run_finish_preserve(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
-        """The restoration, and whatever became of it: each output it did not switch on again is named. Also one that
-        came on again by itself after its OFF: that is owed again, so it is about to go off."""
-        report = self._restore(job, snap, normal)
-        if job.outcome is report:
-            return report                       # complete
-        with self._lock:
-            left = [ch for ch, o in self._outputs.items() if o.reportable and snap.saved[ch]["on"] is True
-                    and ch not in snap.switched_off and (o.state is not True or o.needs_off and not any(
-                        line.startswith(ch) for line in report.errors))]
-        return replace(report, notes=(*report.notes, *(f"{ch} was on before the block, and was not switched on again"
-                                                       for ch in left)))
-
-    def _restore(self, job: _Job, snap: _Snapshot, normal: bool) -> PreserveReport:
-        errors: list[str] = []
-        notes: list[str] = []
-        p = self.profile
-        reenabled: list[str] = []
-        trying: str | None = None
-        off_done = False
-        try:
-            self._ensure_link()
-            # what is different now
-            now: dict[str, dict[str, Any]] = {}
-            energised_unreportable = []
-            for ch, o in self._outputs.items():
-                self._checkpoint(job)
-                if not o.reportable:
-                    if o.last_command is True or o.responsible == snap.session:
-                        energised_unreportable.append(ch)
-                    continue
-                try:
-                    now[ch] = {"on": self._read_state(ch, sure=True), "settings": self._read_saved(ch)}
-                except ProtocolError as exc:
-                    self.link.drop(str(exc))
-                    now[ch] = {"on": None, "settings": {}}
-            with self._lock:
-                owed = any(o.needs_off or o.settings_doubt() or o.on_doubt() for o in self._outputs.values())
-            changed = (not normal or bool(energised_unreportable) or bool(snap.switched_off) or bool(snap.energised)
-                       or owed or any(
-                now[ch]["on"] != snap.saved[ch]["on"] or self._differs(ch, snap.saved[ch]["settings"],
-                                                                     now[ch]["settings"])
-                for ch in now))
-            if not changed:
-                return self._restored(job)
-            # 1: everything that takes part goes off, confirmed, before any setting changes. One that is not proven
-            # off may still be ON: nothing about it is changed, and it is not switched back on.
-            failed: set[str] = set()
-            for result in self._as_last_read([self._switch_off_verified(ch) for ch in [*now, *energised_unreportable]]):
-                ch = result.channel
-                if result.outcome == "failed":
-                    failed.add(ch)
-                    errors.append(f"{ch}: {result.detail}" + ("; its settings were left as they are"
-                                                             if p.restorable(ch) else ""))
-                elif result.outcome == "unconfirmed" and (self._outputs[ch].reportable
-                                                          or snap.saved[ch]["settings"]):
-                    failed.add(ch)
-                    errors.append(f"{ch} may still be ON: OFF was sent, but it is not proven off ({result.detail}); "
-                                  "its settings were left as they are, and it is not switched back on")
-                elif result.outcome == "unconfirmed":
-                    notes.append(f"OFF was sent to {ch}, which cannot report itself, so it may still be ON: look at it, "
-                                 "then confirm it is off. It is not switched back on")
-            off_done = True
-            self._checkpoint(job)
-            # 2: every setting back, and verified. A setting write that may still land is waited out first (all of
-            # it is off by now), then looked at again: what is restored is what is there once nothing can land.
-            for ch in now:
-                o = self._outputs[ch]
-                with self._lock:
-                    since = o.settings_uncertain_since
-                if since is None or ch in failed:
-                    continue
-                left = since + p.late_command_window_s - self._clock()
-                if left > 0:
-                    self.link.settle(left)
-                with self._lock:
-                    o.settings_uncertain_since = None
-                    o.readings = {k: None for k in o.readings}
-                now[ch]["settings"] = self._read_saved(ch)
-            for ch in now:
-                saved = snap.saved[ch]["settings"]
-                if ch in failed or not saved:
-                    continue
-                if not self._differs(ch, saved, now[ch]["settings"]):
-                    continue
-                try:
-                    back = self._off_again_first(ch)
-                    if back is not None:
-                        failed.add(ch)
-                        errors.append(f"{back}; its settings were left as they are")
-                        continue
-                    self._restore_settings(job, ch, saved)
-                except Interrupted:
-                    raise
-                except (DsoError, ProtocolError) as exc:
-                    errors.append(f"{ch}: {exc}")
-            # 3: ON again, only after a normal end and once everything is back (all of it known before the first ON)
-            again = [ch for ch in now if normal and snap.saved[ch]["on"] is True]
-            for ch in [ch for ch in again if ch in snap.switched_off]:
-                if ch not in failed:
-                    notes.append(f"{ch} was switched off in the block, so it stays off")
-                again.remove(ch)
-            for ch in again:
-                if ch in p.settable and not snap.saved[ch]["settings"] and ch not in failed:
-                    errors.append(f"{ch} was not switched back on: its settings cannot be read back, so they "
-                                  "could not be restored")
-            if not normal or errors:
-                if normal:
-                    errors.append("nothing was switched back on, as not all settings were restored")
-                return PreserveReport(tuple(errors), tuple(notes))
-            for ch in [*again, None]:           # (None: once more, after the last one)
-                # what is to be off, or is not on again yet, and reads ON by now: off first
-                back = [line for line in map(self._off_again_first_if_seen, [c for c in now if c not in reenabled])
-                        if line is not None]
-                if back:
-                    errors += [*back, "so nothing more was switched back on"]
-                    errors += self._off_where_still_mine(snap.session, reenabled, "switched back on")
-                    return PreserveReport(tuple(errors), tuple(notes))
-                with self._lock:                # (an OFF from before that came late; the last read shows it)
-                    gone = [c for c in reenabled if self._outputs[c].state is False]
-                if gone:
-                    errors += [f"{c} was switched back on, and went off again" for c in gone]
-                    errors += self._off_where_still_mine(snap.session, reenabled, "switched back on")
-                    return PreserveReport(tuple(errors), tuple(notes))
-                if ch is None:
-                    break
-                self._checkpoint(job)
-                with self._lock:
-                    if job.abandoned:
-                        raise Interrupted("whoever asked for it stopped waiting, so nothing is switched back on")
-                trying = ch
-                try:
-                    self._switch(job, ch, True)
-                    reenabled.append(ch)
-                    trying = None
-                    self._checkpoint(job)   # switched on, and then cut short: the restoration is not complete
-                except Interrupted:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - whatever it was, what went on again goes off
-                    errors.append(f"{ch}: {exc}")
-                    errors += self._off_where_still_mine(snap.session, [*reenabled, ch], "switched back on")
-                    return PreserveReport(tuple(errors), tuple(notes))
-            return self._restored(job, notes)
-        except Exception as exc:  # noqa: BLE001 - reported to the block's caller
-            errors.append(f"restoring was cut short: {exc}" if isinstance(exc, Interrupted) else str(exc))
-            if not off_done:
-                errors += self._off_after_failed_restore(snap)
-            else:       # what went on again goes off: the restoration is not complete
-                errors += self._off_where_still_mine(snap.session, [*reenabled, *([trying] if trying else [])],
-                                                     "switched back on")
-        return PreserveReport(tuple(errors), tuple(notes))
-
-    def _off_again_first(self, ch: str) -> str | None:
-        """In a restoration, right before something is changed because `ch` is off: asked once more. If it is on, OFF
-        goes out again. A line for the report if it does not go off, None once it is off."""
-        if not self._live(ch):
-            return None
-        r = self._as_last_read([self._switch_off_verified(ch)])[0]
-        return None if r.outcome == "confirmed" else f"{ch} may still be ON: it came on again after its OFF ({r.detail})"
-
-    def _off_again_first_if_seen(self, ch: str) -> str | None:
-        """The same, only if the last read showed it on (nothing is asked otherwise)."""
-        with self._lock:
-            seen = self._outputs[ch].state is True
-        return self._off_again_first(ch) if seen else None
-
-    def _run_preserve_cleanup(self, snap: _Snapshot) -> list[str]:
-        """What the block switched on, and what it switched off and then on again, goes off if its program still
-        answers for that very ON. No setting is touched, nobody else's decision, and no later ON of its program."""
-        with self._lock:
-            mine = self._block_switched_on(snap)
-        return self._off_where_still_mine(snap.session, mine, "switched on in the block")
-
-    def _off_where_still_mine(self, session: str, channels: list[str] | dict[str, int],
-                              what: str) -> list[str]:
-        """OFF to each of `channels` that `session` still answers for: for the activation given (a dict), or for
-        any (a list). Returns a line for each that is not confirmed off by this."""
-        gens = channels if isinstance(channels, dict) else dict.fromkeys(channels, _ANY)
-        out, results = [], []
-        for ch, gen in gens.items():
-            with self._lock:
-                if not self._still_answers(self._outputs[ch], session, gen):
-                    continue                # off since, somebody else's now, or another ON of its program
-            if self._urgent_waiting():
-                out.append(f"{ch}, {what}, may still be ON: it is left to the Safe State under way, which switches "
-                           "everything off")
-                continue
-            results.append(self._switch_off_verified(ch))
-        for r in self._as_last_read(results):
-            if r.outcome == "failed":
-                out.append(f"{r.channel}, {what}, may still be ON ({r.detail})")
-            elif r.outcome == "unconfirmed":
-                out.append(f"{r.channel}, {what}, may still be ON: only a person can confirm that it is off "
-                           f"({r.detail})")
-        return out
-
-    def _off_after_failed_restore(self, snap: _Snapshot) -> list[str]:
-        """Restoring failed before every output was off: what the block switched on goes off now (a Safe State
-        under way does that itself). Nothing that has been on since before the block is touched."""
-        with self._lock:
-            mine = [ch for ch, o in self._outputs.items()
-                    if o.responsible == snap.session and snap.saved[ch]["on"] is not True
-                    or ch in snap.switched_off or ch in snap.energised]
-        return self._off_where_still_mine(snap.session, mine, "switched on in the block")
-
-    def _within_limits(self, ch: str, settings: dict[str, Any], consequence: str) -> None:
-        """Saved settings are written back only within the profile's limits, as any other change is."""
-        p = self.profile
-        try:
-            if p.kind == "supply":
-                if "set_voltage" in settings:
-                    _finite(f"{ch} voltage", settings["set_voltage"], p.limit(ch, "v_max"), "V")
-                if "set_current" in settings:
-                    _finite(f"{ch} current", settings["set_current"], p.limit(ch, "i_max"), "A")
-            elif "mode" in settings:
-                name = p.level_command(settings["mode"])
-                if name in settings:
-                    _finite(f"{settings['mode']} level", settings[name], p.limit(settings["mode"], "max"), "")
-        except ValueError as exc:
-            raise DsoError(f"{self.instrument_id}: the instrument reports {exc}; {consequence}") from exc
-
-    def _restore_settings(self, job: _Job, ch: str, saved: dict[str, Any]) -> None:
-        self._within_limits(ch, saved, "it was not written back")
-        self._settings_settled(ch)
-        p = self.profile
-        if p.kind == "supply":
-            for name in ("set_voltage", "set_current"):
-                self._set(job, name, ch, saved[name])
-            return
-        mode = saved["mode"]
-        self._write_mode(job, mode)
-        name = p.level_command(mode)
-        self._set(job, name, None, saved[name], below_ok=False)
 
     def _inherit(self, records: list[dict]) -> None:
         """Outputs a program had switched on before the service restarted. Until they are confirmed off,
@@ -3191,35 +2688,23 @@ class OutputEngine:
                 stop.revision, why, ", ".join(f"{r.channel} {r.outcome}" for r in stop.results))
         return stop
 
-    def _run_end(self, job: _Job, session: str, clean: bool, snap: _Snapshot | None,
-                 rsnap: _Snapshot | None) -> list[SafeStateResult]:
+    def _run_end(self, session: str, clean: bool) -> list[SafeStateResult]:
         """(executor) A session's end, decided here, after every job of it that could switch something on has
         settled (`_submit_end` fenced it): an ON it acknowledged stays on at a clean end (or with
         `keep_outputs_on`); everything else it answers for goes off, and is switched off here, before the end is
-        done: an OFF that is owed, an ON that may still land, one it did not acknowledge, what a block it never
-        finished switched on, and what a restoration it no longer waited for switched back on."""
+        done: an OFF that is owed, an ON that may still land, and one it did not acknowledge."""
         with self._lock:
             s = self._sessions.get(session)
             keep = s is not None and s.keep_outputs_on
             told = {} if s is None else s.told
-            # a block it never finished: what that switched on goes off, whatever kind of end this is; and so does
-            # what a restoration it no longer waited for switches back on: not complete
-            in_block = set() if snap is None else {*snap.switched_off, *snap.energised}
-            if rsnap is not None:
-                in_block |= {ch for ch in self._outputs if rsnap.saved[ch]["on"] is True or ch in rsnap.switched_off
-                             or ch in rsnap.energised}
             mine = []
             for ch, o in self._outputs.items():
                 if o.responsible != session:
                     continue
-                if (o.needs_off or o.on_doubt() or told.get(ch) != o.activation.gen or not (clean or keep)
-                        or ch in in_block):
+                if (o.needs_off or o.on_doubt() or told.get(ch) != o.activation.gen or not (clean or keep)):
                     mine.append(ch)
                 else:
-                    o.activation = None         # left on on purpose, by a program that knew: nobody answers for it,
-                    if self._snapshot is not None and self._snapshot.session != session:    # and another one's block
-                        self._snapshot.switched_off.pop(ch, None)                           # has no part in it
-                        self._snapshot.energised.pop(ch, None)
+                    o.activation = None         # left on on purpose, by a program that knew: nobody answers for it
             if s is not None:
                 s.state = "ended"               # forgotten once it answers for nothing (`_reap_sessions_locked`)
         if not mine:
@@ -3228,7 +2713,7 @@ class OutputEngine:
         results = []
         for ch in mine:
             with self._lock:
-                still = self._still_answers(self._outputs[ch], session, _ANY)
+                still = self._outputs[ch].responsible == session
             if still:
                 results.append(self._switch_off_verified(ch))
         return self._as_last_read(results)
@@ -3265,5 +2750,4 @@ class OutputEngine:
             return job.outcome
 
 
-__all__ = ["ApplyResult", "Auth", "EngineStatus", "OutputEngine", "OutputView", "OverrideResult", "PreserveReport",
-           "StopResult"]
+__all__ = ["ApplyResult", "Auth", "EngineStatus", "OutputEngine", "OutputView", "OverrideResult", "StopResult"]

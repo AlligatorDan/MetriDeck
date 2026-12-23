@@ -17,9 +17,9 @@ from ..drivers.protocols import SafeStateResult
 from ..errors import DsoError, ScopeTimeout, ServiceGone, UncertainExecution, WaitsForItself
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
-from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, PreserveReport, StopResult
+from .engine import ApplyResult, Auth, EngineStatus, OverrideResult, StopResult
 from .wire import (CAPABILITY, PROTECTED_VERSION, apply_from, auth_from, checked_stop_from, override_from,
-                   preserve_from, results_from, status_from)
+                   results_from, status_from)
 
 log = logging.getLogger(__name__)
 
@@ -375,12 +375,6 @@ class OutputClient(SeenViews):
                                           expected_incarnation=incarnation or self.engine_incarnation)["result"])
         self._adopt(result.auth, self.engine_incarnation)
         return result
-
-    def begin_preserve(self, auth: Auth | str | None = None) -> str:
-        return self._call("out_begin_preserve", epoch=self._epoch(auth))["handle"]
-
-    def finish_preserve(self, handle: str, *, normal: bool) -> PreserveReport:
-        return self._call("out_finish_preserve", answer=preserve_from, handle=handle, normal=bool(normal))
 
     # ---- the end --------------------------------------------------------------------------------------
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
