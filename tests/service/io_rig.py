@@ -22,9 +22,11 @@ from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import DsoError, ExchangeFailed
 from metrideck.fake import FakeTransport
 from metrideck.instruments.registry import HANTEK, InstrumentConfig, _save, instruments_path, load_instruments
+from metrideck.outputs.sim import SimInstrument
 from metrideck.service.slots import InstrumentSlot
 
 from auxio.rig import TEXT, RealClock, described
+from outputs.rig import Clock
 
 from .conftest import call, connect, hello_header, wait_until
 
@@ -33,15 +35,21 @@ ID = "fixture"
 
 class IoRig:
     """`board`: the one called "fixture". `served`: `TcpBoard` or `PtyBoard`, which the service reaches by itself;
-    otherwise the test hands it the connection. `changes`: keys of the description file."""
+    otherwise the test hands it the connection. `power`: supplies and loads that the service has, too. `changes`: keys of
+    the description file."""
 
     def __init__(self, make_service, tmp_path: Path, text: str = TEXT, *, idle_s: float = 60.0,
-                 timer: bool | None = None, served: Callable[..., SimBoard] | None = None, **changes) -> None:
+                 timer: bool | None = None, served: Callable[..., SimBoard] | None = None,
+                 power: dict[str, SimInstrument] | None = None, **changes) -> None:
         self.make_service, self.tmp_path, self.idle_s, self.timer = make_service, tmp_path, idle_s, timer
         self.folder = tmp_path / "profiles"
         self.folder.mkdir(exist_ok=True)
         self.boards: dict[str, SimBoard] = {}
-        self.configs = [HANTEK]
+        self.power = power or {}
+        self.configs = [HANTEK, *(InstrumentConfig(ident, sim.profile.id, f"COM{20 + n}")
+                                  if sim.profile.connection == "serial" else
+                                  InstrumentConfig(ident, sim.profile.id, address=f"tcp://127.0.0.1:{5025 + n}")
+                                  for n, (ident, sim) in enumerate(self.power.items()))]
         self.clients: list[IoClient] = []
         self._served = served
         self.add_file(ID, yaml.safe_dump(described(text, **changes), sort_keys=False) if changes else text)
@@ -69,6 +77,9 @@ class IoRig:
         config = InstrumentConfig(ident, model, getattr(self.boards[ident], "port", port) if address is None else None,
                                   address)
         self.configs.append(config)
+        self.save()
+
+    def save(self) -> None:
         _save(instruments_path(), self.configs[1:])
 
     def register(self, ident: str, model: str, port: str) -> None:
@@ -77,22 +88,29 @@ class IoRig:
 
     def remove(self, ident: str = ID) -> None:
         self.configs = [c for c in self.configs if c.id != ident]
-        _save(instruments_path(), self.configs[1:])
+        self.save()
         self.service.reload_instruments()
 
     # ---- the service -----------------------------------------------------------------------------------------
     def start(self) -> None:
         # (the instrument list takes no pseudo-terminal for a serial port)
         load = partial(load_instruments, strict=True) if self._served is None else lambda: list(self.configs)
+        clock = Clock()                     # for supplies and loads: their settle times pass at once
         self.service, self.endpoint = self.make_service(
-            lambda _res, _ms: FakeTransport(), idle_s=self.idle_s, instruments=load(), load_registry=load,
-            open_fluke_link=None if self._served else lambda config: self.boards[config.id].connect())
+            lambda _res, _ms: FakeTransport(), idle_s=self.idle_s,
+            instruments=load_instruments() if self._served is None else load(), load_registry=load,
+            open_fluke_link=None if self._served else lambda config: {**self.boards, **self.power}[config.id].connect(),
+            engine_options={"clock": clock, "sleep": clock.sleep})
 
     def dies(self) -> None:
         """The service dies without cleaning up, its programs with it; what it wrote stays for the next one."""
         for slot in self.service._slots.values():
-            slot.board._note._write = None
-            slot.board.close()
+            if slot.board is not None:
+                slot.board._note._write = None
+                slot.board.close()
+            if slot.engine is not None:
+                slot.engine._on_state = None
+                slot.engine.close()
         for c in self.clients:
             c.abort()
         self.service.stop()

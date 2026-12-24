@@ -1,4 +1,4 @@
-"""An I/O board on the command line: `metrideck io ...`.
+"""An I/O board on the command line: `metrideck io ...`, and `metrideck safe`, the Safe State of the whole bench.
 
 A real board is reached through the MetriDeck service. `io try` alone opens the port itself, for somebody who is still
 writing the description file: it asks and shows, and switches nothing.
@@ -28,6 +28,7 @@ from .instruments.models import all_models
 from .instruments.registry import find_instrument, load_instruments, normal_endpoint
 from .outputs.wire import to_wire
 from .service import launch
+from .service.bench import BenchResult, ask_the_service
 
 _fake = click.option("--fake", is_flag=True, help="A simulated board, made from the description file.")
 
@@ -272,6 +273,50 @@ def rearm(ctx: click.Context, target: str, fake: bool) -> None:
     with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         drv.rearm()
         _emit(ctx, {"instrument": target, "rearmed": True}, f"{target}: enabled again")
+
+
+@click.command(name="safe")
+@click.pass_context
+def bench_safe(ctx: click.Context) -> None:
+    """Safe State for the whole bench: every supply and load off, every I/O board at its safe values, whoever controls
+    them.
+
+    Fans and the like go at once, relays when the supplies and loads are off, 2 s later at most. Nothing is changed again
+    until you enable each instrument. Exit code 2 if something may still be on, also because it cannot report itself."""
+    with _exit_codes(ctx):
+        if name := ctx.obj["instrument_name"]:
+            raise ValueError("this is for the whole bench. For one instrument: " + " or ".join(
+                f"metrideck {group} safe {name}" for group in ("psu", "load", "io")))
+        if _is_fake(ctx, False):
+            raise ValueError("a simulated instrument exists only in the program that opened it: there is none to switch off")
+        stop = ask_the_service("metrideck safe")
+        go_on = {ident: f"metrideck {group} rearm {ident}" for ident, group in stop.locked.items()}
+        doubtful = {how: [f"{r.instrument} {r.channel}" for r in stop.results if r.outcome == how]
+                    for how in ("failed", "unconfirmed")}
+        _emit(ctx, {"safe": not any(doubtful.values()), "results": to_wire(stop.results), "locked": go_on,
+                    "record_errors": stop.record_errors},
+              "\n".join(_bench_line(r, stop.locked.get(r.instrument, "")) for r in stop.results)
+              or "There is no supply, load or I/O board: nothing was switched.")
+        for ident, error in stop.record_errors.items():
+            click.echo(f"{ident}: the Safe State could not be put on record ({error}): a restarted service would not know "
+                       "of it.", err=True)
+        for r in stop.results:
+            if r.outcome == "unconfirmed" and stop.locked.get(r.instrument) == "psu":
+                click.echo(f"Once you have looked at it: metrideck psu confirm-off {r.instrument} --ch {r.channel}", err=True)
+        if go_on:
+            click.echo("Locked until you enable it again: " + ", ".join(go_on.values()), err=True)
+        if doubtful["failed"]:
+            raise DsoError(f"{', '.join(doubtful['failed'])} may still be on, or not at the safe value")
+        if doubtful["unconfirmed"]:
+            raise DsoError(f"{', '.join(doubtful['unconfirmed'])} cannot report itself, so it may still be on: look at it")
+
+
+def _bench_line(r: BenchResult, group: str) -> str:
+    power = group in ("psu", "load")
+    return f"{r.instrument} {r.channel}: " + {
+        "confirmed": "OFF (confirmed)" if power else f"safe ({r.detail})",
+        "unconfirmed": ("OFF" if power else "the safe value") + " was sent; it cannot report itself: look at it",
+    }.get(r.outcome, f"{'may still be ON' if power else 'NOT SAFE'}: {r.detail}")
 
 
 # ---- writing the file, testing the board ------------------------------------------------------------------------

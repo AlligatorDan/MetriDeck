@@ -129,7 +129,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
 | `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
 | `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look |
-| `when: now` | For the coming Safe State of the whole bench: at once, not only after supplies and loads are off. For a fan |
+| `when: now` | On a [Safe State of the whole bench](#one-safe-state-for-the-whole-bench): at once. Every other output waits until supplies and loads are off, 2 s at most. For a fan |
 
 `{value:.0f}` works for numbers, and for `values` whose words on the right are all numbers.
 
@@ -488,6 +488,39 @@ def test_an_open_probe_is_a_fault(instrument):
     io.sim.set_input("t_board", "open")
     assert io.read("t_board").fault == "open"
 ```
+
+---
+
+## One Safe State for the whole bench
+
+```bash
+metrideck safe
+```
+
+switches everything off that MetriDeck can switch off, whoever controls it, in this order:
+
+1. **At once, side by side:** every supply and load off, and every output marked `when: now`, such as fans.
+2. **Then all other outputs of the boards,** as soon as every supply and load has given its result, but after 2 s at the latest. So a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer.
+
+You get one line for each output, with what may still be on at the top, and then the commands that enable each instrument again (`psu rearm`, `load rearm`, `io rearm`). Until then nothing can be changed on it. Exit code 2 means that something may still be on, also because it cannot report itself.
+
+| | |
+| --- | --- |
+| **It covers** | Every supply, load and I/O board in the instrument list. If no service runs, one is started, and what an earlier service left on is switched off |
+| **It names, and cannot switch** | A supply or load whose driver is a plugin (use `metrideck psu safe NAME`), one that the running service does not have, and one that was left on and is no longer in the instrument list |
+| **It leaves alone** | The generator of the oscilloscope, and everything that MetriDeck only measures with |
+
+When the service stops, it makes everything safe in the same order.
+
+In Python:
+
+```python
+import metrideck
+
+results = metrideck.bench_safe_state()          # SafeStateError if something may still be on: it has the results, too
+```
+
+`psu safe`, `load safe` and `io safe` act on their own instrument only.
 
 ---
 

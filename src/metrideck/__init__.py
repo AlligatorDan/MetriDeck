@@ -30,6 +30,7 @@ from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
 from .scope import Identity, Scope
+from .service.bench import BenchResult, ask_the_service, failure
 from .service.client import RemoteScpiTransport
 from .outputs.driver import LoadDriver, SupplyDriver
 from .storage import CaptureStore, load_capture_data, save_capture_data
@@ -77,8 +78,18 @@ def open_instrument(
     )
 
 
+def bench_safe_state(*, name: str = "python") -> list[BenchResult]:
+    """One Safe State for the whole bench: every supply and load off and every I/O board at its safe values, whoever
+    controls them. One result for each output, what may still be on first; then it raises `SafeStateError`, which has them
+    all in `results`. Everything stays locked until each instrument is enabled again (`rearm`). `name`: who asked for it."""
+    results = list(ask_the_service(name).results)
+    if (error := failure(results)) is not None:
+        raise error
+    return results
+
+
 __all__ = [
-    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
+    "BatchResult", "BatchSession", "BatchSpec", "BenchResult", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
     "DRIVER_REGISTRY",
     "DriverRegistration", "DsoError", "ElectronicLoad", "ExchangeFailed", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
     "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement", "IoDriver",
@@ -88,5 +99,5 @@ __all__ = [
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
     "StaleDecision", "SupplyDriver", "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "UncertainExecution", "VerificationFailed", "VisaTransport",
     "WaitsForItself", "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
-    "save_capture_data",
+    "bench_safe_state", "save_capture_data",
 ]

@@ -150,6 +150,7 @@ with open_instrument("siglent-spd3303x", fake=True) as psu:
 - One program at a time is in control. Others can read the instrument and switch it off.
 - If a script crashes or is interrupted, what it switched on is switched off. If it closes properly, its outputs stay as they are.
 - After a Safe State nothing is switched on again until somebody re-enables it, for example with `metrideck psu rearm`.
+- `metrideck safe` does that for every supply, load and I/O board at once.
 
 The full rules, and what software cannot promise, are in [Outputs and safe state](docs/guides/cli-and-python-api.md#outputs-and-safe-state).
 

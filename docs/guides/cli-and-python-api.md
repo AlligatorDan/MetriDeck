@@ -55,6 +55,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck psu confirm-off <target> --ch CH3` | Say, having looked at the supply, that an output which cannot report itself is off |
 | `metrideck load status\|on\|off\|safe\|rearm <target> [--fake]` | Read or switch an electronic load's input; `safe` and `rearm` as for `psu` |
 | `metrideck load set <target> [--mode CC\|CV\|CR\|CP] [--level 1.5] [--on/--off] [--fake]` | Set mode and level; a live load changes mode with its input off |
+| `metrideck safe` | One Safe State for every supply, load and I/O board: supplies, loads and fans at once, relays after them ([details](bench-io.md#one-safe-state-for-the-whole-bench)). In Python: `metrideck.bench_safe_state()` |
 | `metrideck io status\|set\|read\|run\|safe\|rearm\|errors <target> ...` | Relays, fans and sensors on a microcontroller or a Raspberry Pi, by a description file (see [I/O boards](bench-io.md)) |
 | `metrideck io try <file> <port>` / `io check <target> [output=value ...]` | Try a description file while writing it; test a finished board, its timer included |
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |

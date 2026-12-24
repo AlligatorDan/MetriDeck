@@ -11,6 +11,7 @@ import yaml
 
 from metrideck.auxio.profile import load_io_profile, parse_io_profile
 from metrideck.cli import main
+from metrideck.service.bench import BenchStop
 
 ROOT = Path(__file__).parents[2]
 GUIDE = ROOT / "docs/guides/bench-io.md"
@@ -46,15 +47,17 @@ def test_each_part_of_a_file_in_the_guide_can_be_read():
     assert pieces and whole["connection"] == "modbus-rtu"
 
 
-def test_the_python_of_the_guide_runs(board_files, capsys):
+def test_the_python_of_the_guide_runs(board_files, capsys, monkeypatch):
     (board_files / "bench-fixture.yaml").write_text(whole_files()[0], "utf-8")
+    asked = []                                                  # (never the real service of this PC)
+    monkeypatch.setattr("metrideck.ask_the_service", lambda name: asked.append(name) or BenchStop())
     scripts = [s for s in blocks("python") if "def test_" not in s]
     assert scripts
     for script in scripts:
-        assert 'open_instrument("fixture")' in script
+        assert ('open_instrument("fixture")' in script) != ("metrideck.bench_safe_state()" in script)
         exec(compile(script.replace('open_instrument("fixture")', 'open_instrument("bench-fixture", fake=True)'),  # noqa: S102
                      str(GUIDE), "exec"), {})
-    assert "degC" in capsys.readouterr().out
+    assert "degC" in capsys.readouterr().out and asked == ["python"]
 
 
 def test_the_pytest_example_of_the_guide_passes(pytester, board_files):

@@ -12,6 +12,7 @@ Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe
 """
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 import logging
@@ -22,8 +23,9 @@ import select
 import socket
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..errors import DsoError, ScopeNotFound, ScopeTimeout, StaleDecision
 from ..instruments.fluke.codec import parse_setup
@@ -31,7 +33,9 @@ from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
 from ..instruments.fluke.profiles import PROFILE_123, PROFILES
 from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, RegistryLocked, normalize_port,
                                     registry_lock)
+from ..outputs.records import ObligationStore, record_key
 from ..transport import Transport
+from . import bench
 from .boards import Boards
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
@@ -40,6 +44,9 @@ from .guard import TransferGuard
 from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
                        recv_payload, send_msg)
 from .slots import InstrumentSlot
+
+if TYPE_CHECKING:
+    from ..outputs.engine import OutputEngine
 
 log = logging.getLogger("metrideck.service")
 
@@ -70,8 +77,9 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 # run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
 _SINGLE_RESEND_COMMANDS = ("QW",)
 # What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
-# command sent when its lock ends. A supply or load's hello adds `protected_outputs`.
-FEATURES = ["single_resend", "scpi_on_release"]
+# command sent when its lock ends, one Safe State for all supplies, loads and I/O boards. A supply or load's hello adds
+# `protected_outputs`.
+FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE]
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
@@ -227,7 +235,7 @@ class ScopeService:
             "out_acknowledge_off": self._op_out_acknowledge_off, "out_release": self._op_out_release,
             "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_end": self._op_out_end,
-            "out_told": self._op_out_told,
+            "out_told": self._op_out_told, "bench_safe": self._op_bench_safe,
             **self._boards.ops,
         }
 
@@ -247,7 +255,6 @@ class ScopeService:
         from ..drivers.loader import REGISTRY
         from ..outputs.engine import OutputEngine
         from ..outputs.profile import compiled
-        from ..outputs.records import ObligationStore, record_key
 
         registration = REGISTRY.get(config.model)
         profile = None if registration is None else registration.profile
@@ -327,14 +334,15 @@ class ScopeService:
             for engine in engines:
                 engine.stop_admitting("the MetriDeck service is stopping")
             # what connected programs answer for goes off now, while the engines still run, whatever their
-            # connection threads are waiting for
-            for engine in engines:
-                left = engine.end_all_sessions(timeout=30.0)
-                if left:
-                    log.error("%s: the service stops with %s possibly still on (on record for its next start)",
-                              engine.instrument_id, ", ".join(left))
+            # connection threads are waiting for; and the boards, in the order of a Safe State (see bench.py)
+            ends = [threading.Thread(target=self._end_sessions_of, args=(engine,), daemon=True) for engine in engines]
+            for thread in ends:
+                thread.start()
             self._boards.make_all_safe_and_close([slot.board for slot in slots if slot.board is not None],
-                                                 "the MetriDeck service is stopping")
+                                                 "the MetriDeck service is stopping",
+                                                 power_off=lambda: not any(thread.is_alive() for thread in ends))
+            for thread in ends:
+                thread.join()                   # (30 s at most)
             if self._listener is not None:
                 try:
                     self._listener.close()
@@ -378,6 +386,17 @@ class ScopeService:
             log.exception("error while stopping the scope service")
         finally:
             self._stopped.set()
+
+    @staticmethod
+    def _end_sessions_of(engine: OutputEngine) -> None:
+        try:
+            left = engine.end_all_sessions(timeout=30.0)
+        except DsoError as exc:                 # it is closed already
+            log.error("%s: %s", engine.instrument_id, exc)
+            return
+        if left:
+            log.error("%s: the service stops with %s possibly still on (on record for its next start)",
+                      engine.instrument_id, ", ".join(left))
 
     def _arm_idle_locked(self) -> None:
         if self._idle_s is None:
@@ -1666,6 +1685,31 @@ class ScopeService:
         engine = self._engine_of(conn)
         stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id", off=True))
         return {"ok": True, "result": to_wire(stop), "view": to_wire(engine.view())}, b""
+
+    def _op_bench_safe(self, conn: _Conn, h: dict, payload: bytes):
+        """On any connection: every supply, load and I/O board, also one that is being removed."""
+        with self._state:
+            slots = dict(self._slots)
+        stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
+                                {ident: slot.board for ident, slot in slots.items() if slot.board is not None},
+                                by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
+        stop = stop.and_failed(self._nobody_looks_after(slots.values()))
+        return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")
+
+    def _nobody_looks_after(self, slots: Iterable[InstrumentSlot]) -> list[bench.BenchResult]:
+        """What is on record as switched on, by instruments that no slot has: nobody can switch it off."""
+        here = {record_key(slot.config.model, slot.config.endpoint) for slot in slots}
+        try:
+            supplies = ObligationStore(self._endpoint_dir or service_dir()).entries()
+        except OSError as exc:
+            log.error("the notes about supplies and loads cannot be read: %s", exc)
+            return [bench.BenchResult("the service", "notes", "failed", f"what earlier instruments left on is not known: {exc}")]
+        left = [(entry, sorted({r["channel"] for r in entry["records"]})) for key, entry in supplies.items()
+                if key not in here and entry.get("records")]
+        left += [(entry, entry["outputs"]) for entry in self._boards.left]
+        return [bench.BenchResult(f"{entry['model']} on {entry['endpoint']}", channel, "failed",
+                                  "nobody looks after it: it is not in the instrument list any more, or its description "
+                                  "file cannot be read") for entry, channels in left for channel in channels]
 
     def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
         released, moved = self._engine_of(conn).release_control(conn.out_session)

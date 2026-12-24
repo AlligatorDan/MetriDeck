@@ -1,0 +1,156 @@
+"""One Safe State for the whole bench: every supply, load and I/O board that the service has, in this order:
+
+1. At once and side by side: supplies and loads off, and the outputs of boards marked `when: now`, such as fans.
+2. All other outputs, once every supply and load has given its result, 2 s later at most (see `IoController.safe_state`):
+   a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer."""
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import TYPE_CHECKING
+
+from ..errors import DsoError, SafeStateError, ServiceGone
+from ..instruments.registry import load_instruments
+
+if TYPE_CHECKING:
+    from ..auxio.controller import IoController
+    from ..auxio.types import IoStop
+    from ..outputs.engine import OutputEngine, StopResult
+
+FEATURE = "bench_safe"
+WITHIN_S = 30.0                         # for all of them together
+_ORDER = ("failed", "unconfirmed", "confirmed")
+_GROUPS = {"power_stimulus": "psu", "electronic_load": "load", "aux_io": "io"}     # what it is: its commands
+
+
+@dataclass(frozen=True)
+class BenchResult:
+    """What became of one output. `outcome`: `confirmed` (it says itself that it is off, or at its safe value),
+    `unconfirmed` (that was sent, and it cannot report itself: look at it), or `failed` (it may still be on)."""
+
+    instrument: str
+    channel: str
+    outcome: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class BenchStop:
+    """`results`: what may still be on comes first. `locked`: every instrument that this locked, and the commands it has
+    (`psu`, `load` or `io`). `record_errors`: of which a restarted service would not know that."""
+
+    results: tuple[BenchResult, ...] = ()
+    locked: dict[str, str] = field(default_factory=dict)
+    record_errors: dict[str, str] = field(default_factory=dict)
+
+    def and_failed(self, more: Iterable[BenchResult]) -> BenchStop:
+        return replace(self, results=_sorted([*more, *self.results]))
+
+
+def _sorted(results: Iterable[BenchResult]) -> tuple[BenchResult, ...]:
+    return tuple(sorted(results, key=lambda r: _ORDER.index(r.outcome) if r.outcome in _ORDER else 0))
+
+
+# ---- in the service ---------------------------------------------------------------------------------------------
+def safe_bench(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoController], *, by: str, pid: int,
+               timeout: float = WITHIN_S) -> BenchStop:
+    """Safe State for all of these, whoever controls them. None waits for another one, except as said above."""
+    answers: dict[str, StopResult | IoStop | Exception] = {}
+
+    def ask(ident: str, safe_state: Callable[[], StopResult | IoStop]) -> None:
+        try:
+            answers[ident] = safe_state()
+        except Exception as exc:  # noqa: BLE001 - that is its result
+            answers[ident] = exc
+
+    asked = {ident: partial(_switch_off, engine, by, pid) for ident, engine in engines.items()}
+    asked |= {ident: partial(io.safe_state, by, power_off=lambda: engines.keys() <= answers.keys())
+              for ident, io in boards.items()}
+    threads = [threading.Thread(target=ask, args=each, name=f"safe-{each[0]}", daemon=True) for each in asked.items()]
+    for thread in threads:
+        thread.start()
+    until = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, until - time.monotonic()))
+    given, results = dict(answers), []
+    for ident, instrument in {**engines, **boards}.items():
+        answer = given.get(ident)
+        if answer is None or isinstance(answer, Exception):
+            why = (f"no answer within {timeout:g} s; it is still being tried" if answer is None else
+                   str(answer) or type(answer).__name__)
+            results += [BenchResult(ident, channel, "failed", why) for channel in instrument.profile.outputs]
+        else:
+            results += [BenchResult(ident, r.channel, r.outcome, r.detail) for r in answer.results]
+    kinds = {ident: "psu" if engine.profile.kind == "supply" else "load" for ident, engine in engines.items()}
+    return BenchStop(_sorted(results), {**kinds, **dict.fromkeys(boards, "io")},
+                     {ident: error for ident, answer in given.items() if (error := getattr(answer, "record_error", ""))})
+
+
+def _switch_off(engine: OutputEngine, by: str, pid: int) -> StopResult:
+    session = engine.open_session(by, pid=pid)
+    try:
+        return engine.safe_state(session)
+    finally:
+        with contextlib.suppress(DsoError):         # (it was closed meanwhile)
+            engine.end_session(session, clean=True)
+
+
+# ---- for programs -----------------------------------------------------------------------------------------------
+def ask_the_service(name: str) -> BenchStop:
+    """A Safe State for everything the running service has. If none runs, one is started: it knows what the last one left
+    on. What is in the instrument list and not in the service counts as `failed`, because nobody has switched it off."""
+    from . import launch
+
+    for again in (True, False):
+        try:
+            stop = _ask(launch.ensure_service(), name)
+            break
+        except ServiceGone:                 # it stopped just now
+            if not again:
+                raise
+    return stop.and_failed(_not_reached(stop.locked))
+
+
+def _ask(endpoint, name: str) -> BenchStop:
+    from .client import RemoteTransport
+
+    remote = RemoteTransport.connect(endpoint, name=name, share=True, protocol=2, hello_deadline_s=WITHIN_S)
+    try:
+        if FEATURE not in remote.features:
+            raise DsoError("the running MetriDeck service is older than this program, and has no Safe State for the whole "
+                           "bench. Use metrideck psu safe NAME and metrideck load safe NAME now, then restart it (metrideck "
+                           "service --stop)")
+        payload = remote._request({"op": "bench_safe"}, waits=True, total_s=WITHIN_S + 10.0)[1]
+    finally:
+        remote.close(total_s=1.0)
+    stop = json.loads(payload)
+    return BenchStop(tuple(BenchResult(**r) for r in stop["results"]), stop["locked"], stop["record_errors"])
+
+
+def _not_reached(locked: Mapping[str, str]) -> list[BenchResult]:
+    """The supplies, loads and boards in the instrument list that are not among these."""
+    from ..drivers.loader import REGISTRY
+
+    results = []
+    for config in load_instruments():
+        found = REGISTRY.get(config.model)
+        groups = [group for what, group in _GROUPS.items() if found is not None and what in found.model.capabilities]
+        if not groups or config.id in locked:
+            continue
+        why = ("the running service does not have it: restart the service (metrideck service --stop), then try again"
+               if found.io or found.profile else
+               f"its driver is a plugin, which the service does not switch: metrideck {groups[0]} safe {config.id}")
+        results.append(BenchResult(config.id, "all outputs", "failed", why))
+    return results
+
+
+def failure(results: Iterable[BenchResult]) -> SafeStateError | None:
+    """The error that says what may still be on."""
+    results = list(results)
+    failed = [f"{r.instrument} {r.channel} ({r.detail})" for r in results if r.outcome == "failed"]
+    return SafeStateError(f"may still be on, or not at the safe value: {'; '.join(failed)}", results) if failed else None

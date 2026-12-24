@@ -133,10 +133,11 @@ class Boards:
         return self._controller(slot.config, profile, latch)
 
     @staticmethod
-    def make_all_safe_and_close(ios: Iterable[IoController], why: str) -> None:
-        """Side by side, and not longer than `_STOP_WITHIN_S`: what is not safe by then is on record."""
+    def make_all_safe_and_close(ios: Iterable[IoController], why: str, *, power_off: Callable[[], bool]) -> None:
+        """Side by side, and not longer than `_STOP_WITHIN_S`: what is not safe by then is on record. `power_off`: see
+        `IoController.safe_state`."""
         until = time.monotonic() + _STOP_WITHIN_S
-        threads = [(io, threading.Thread(target=make_safe_and_close, args=(io, why), daemon=True)) for io in ios]
+        threads = [(io, threading.Thread(target=make_safe_and_close, args=(io, why, power_off), daemon=True)) for io in ios]
         for _io, thread in threads:
             thread.start()
         for io, thread in threads:
@@ -253,9 +254,9 @@ class Boards:
         return {"ok": True, "results": to_wire(io.end_session(session, clean=h.get("clean") is not False))}, b""
 
 
-def make_safe_and_close(io: IoController, why: str) -> None:
+def make_safe_and_close(io: IoController, why: str, power_off: Callable[[], bool] | None = None) -> None:
     try:
-        failed = [r for r in io.make_safe_and_close(why) if r.outcome == "failed"]
+        failed = [r for r in io.make_safe_and_close(why, power_off=power_off) if r.outcome == "failed"]
     except DsoError as exc:                                     # it was closed already
         log.info("%s: %s", io.instrument_id, exc)
         return

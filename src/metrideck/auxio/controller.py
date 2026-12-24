@@ -446,8 +446,9 @@ class IoController(Talk):
         with self._note.saved_afterwards():
             self._worker.due_now()
 
-    def make_safe_and_close(self, why: str) -> list[SafeStateResult]:
-        """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe."""
+    def make_safe_and_close(self, why: str, *, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
+        """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe.
+        `power_off`: as for `safe_state`."""
         def work() -> list[SafeStateResult]:
             with self._lock:
                 self._access.end_control(why)
@@ -455,7 +456,7 @@ class IoController(Talk):
                     return []
             with contextlib.suppress(DsoError):
                 self._connected()
-            return self._make_safe(self._outs.values())
+            return self._make_safe(self._outs.values(), power_off=power_off)
         try:
             with self._note.saved_afterwards():
                 return self._worker.call(work, urgent=True)
