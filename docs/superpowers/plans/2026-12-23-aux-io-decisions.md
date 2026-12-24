@@ -154,6 +154,13 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - while a module has its pause, the others on the cable are asked, and a value counts as old only after twice the time that reading everything takes — nothing.
 - when the service stops, each board gets 5 s and three times what its file adds (pauses, `settle_ms`) — else a slow one would be left half safe — a stop can take that much longer if such a board does not answer properly.
 
+## Neon's review (2026-12-24)
+
+- The owner: all 17 findings are fixed, then Neon looks again.
+- **Corrected: `readback: none` after a restart.** Review 1 let it stand that such an output just stays "told" after a short interruption, and said that the guide says so. It did not; the design and the guide say the opposite, and they are right: everything is made safe — nobody knows whether it is still on — a script with such an output on loses control at each short interruption of the connection.
+- once contact is lost with `keepalive: any`, nothing is sent for 1.1 times `timeout_s` and 0.3 s, a Safe State included — a board that hears but cannot be heard would never go safe while it is asked; pressing Safe State again and again would keep it on, too — a board that comes back sooner is made safe that much later.
+- the timer of such a board has run out after twice `timeout_s` at the latest, not after once — until contact counts as lost, MetriDeck has to ask whether the board is there — written in the guide.
+
 ## Small findings of the reviews that were left as they are
 
 - `io status` of a board that does not answer takes up to 20 s (its attempt to connect waits 10 s).

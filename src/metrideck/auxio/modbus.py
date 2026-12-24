@@ -225,6 +225,7 @@ class ModbusLink:
         self._blocks = _blocks(profile)
         self._modules = _modules(profile)
         self.modules = tuple(self._modules.values())
+        self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -240,7 +241,7 @@ class ModbusLink:
         self._given_up = False
 
     # ---- connecting ------------------------------------------------------------------------------------------
-    def open(self) -> None:
+    def open(self, within: float = _OPEN_WITHIN_S) -> None:
         """Connect, and wait until the module has said who it is, or, if its file has no `identify`, anything at all."""
         self.close()
         self._stream = self._connect()
@@ -248,20 +249,20 @@ class ModbusLink:
         try:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
-            self._wait_for_it()
+            self._wait_for_it(min(within, _OPEN_WITHIN_S))
             for module in self.modules:
                 module.reached = self._clock() if module.reached is None else module.reached
         except BaseException:
             self.close()
             raise
 
-    def _wait_for_it(self) -> None:
+    def _wait_for_it(self, within: float) -> None:
         first_of_each = list({block.device: block for block in reversed(self._blocks)}.values())[::-1]
-        started, tries, other, why = self._clock(), 0, "", ""
-        while self._clock() - started < _OPEN_WITHIN_S:
+        end, tries, other, why, sent = self._clock() + within, 0, "", "", ""
+        while self._clock() < end:
             if self._given_up:
                 raise ExchangeFailed("closed while it was being connected", kind="lost")
-            again_at = self._clock() + _ASK_EVERY_S
+            again_at = min(self._clock() + _ASK_EVERY_S, end)
             try:
                 if self.profile.identify is None:
                     self._read_block(first_of_each[tries % len(first_of_each)], "connect")
@@ -280,12 +281,12 @@ class ModbusLink:
             tries += 1
             self._sleep(max(0.0, again_at - self._clock()))
         if other:
-            raise InstrumentMismatch(f"another module answers here, or this one has not started within {_OPEN_WITHIN_S:.0f} "
-                                     f"s: {other} ({self.profile.display_name})")
+            raise InstrumentMismatch(f"another module answers here, or this one has not started within {within:.2g} s: "
+                                     f"{other} ({self.profile.display_name})")
         s, identify = self.profile.settings, self.profile.identify
         asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [b.device for b in first_of_each]
         line = "" if self._numbered else f", {s.baudrate} baud, parity {s.parity}, stopbits {s.stopbits}"
-        raise ExchangeFailed(f"the module does not answer within {_OPEN_WITHIN_S:.0f} s (device id "
+        raise ExchangeFailed(f"the module does not answer within {within:.2g} s (device id "
                              f"{', '.join(map(str, asked))}{line}): {why}",
                              kind="lost", wanted="connect", sent=sent)
 
@@ -450,7 +451,7 @@ class ModbusLink:
             try:
                 self._stream.write(raw)
             finally:                            # (if that failed, it may have been sent all the same)
-                sent_at = self._clock()
+                self.sent_at = sent_at = self._clock()
                 module.next_at = sent_at + self.profile.settings.min_poll_ms / 1000
             self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
             if pdu[0] not in _MOST_AT_ONCE:

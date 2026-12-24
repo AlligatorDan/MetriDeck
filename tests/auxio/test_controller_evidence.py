@@ -7,10 +7,8 @@ import time
 
 import pytest
 
-from metrideck.auxio.controller import IoController
-from metrideck.auxio.link import open_link
 from metrideck.auxio.sim import SimStream
-from metrideck.errors import ControlEnded, DsoError, ExchangeFailed, SafeStateLatched, StaleDecision
+from metrideck.errors import ControlEnded, DsoError, SafeStateLatched, StaleDecision
 
 from .rig import KEEPALIVE, MODULE, TEXT, described
 
@@ -485,61 +483,3 @@ def test_a_read_that_is_refused_does_not_stop_making_safe(make_rig):
     rig.board.refuses["FAN?"] = "busy"
     results = {r.channel: r.outcome for r in rig.io.safe_state("bench").results}
     assert results == {"dut_power": "confirmed", "fan": "failed"}
-
-
-# ---- a connection that breaks again and again -------------------------------------------------------------------
-def breaks_at(rig, *lines):
-    """From now on it takes a new connection each time, says who it is, and breaks the connection at these lines."""
-    def before(_n, line):
-        if line in lines:
-            for stream in rig.board._streams:
-                stream.broken = True
-            raise ExchangeFailed("the connection is gone", kind="lost")
-    rig.io.close()
-    rig.io = IoController(rig.profile, lambda: open_link(rig.profile, lambda: rig.board.connect(), clock=rig.clock,
-                                                         sleep=rig.clock.sleep),
-                          instrument_id="fixture", clock=rig.clock, sleep=rig.clock.sleep, start=False)
-    return lambda: setattr(rig.board, "before", before)
-
-
-@pytest.mark.parametrize("keepalive", [None, KEEPALIVE])
-def test_a_connection_that_breaks_at_every_look_at_the_outputs_is_no_contact(make_rig, keepalive):
-    rig = make_rig(keepalive=keepalive)
-    begin = breaks_at(rig, "STATUS?")
-    s = rig.session()
-    rig.io.set(s, "dut_power", "on")
-    begin()
-    rig.pass_time(1.0)
-    assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s     # (it may come back in time)
-    rig.pass_time(2.5)
-    view = rig.io.view()
-    assert rig.board.outputs["dut_power"] == "off" and view.controller is None
-    assert view.output("dut_power").state != "safe"             # it has not said so
-    with pytest.raises(ControlEnded, match="dut_power"):
-        rig.io.set(s, "dut_power", "on")
-    rig.board.before = None
-    rig.pass_time(3.0)
-    assert {o.state for o in rig.io.view().outputs} == {"safe"}
-
-
-def test_nor_does_such_a_connection_keep_its_timer_going(make_rig):
-    """The safe value does not get through either: what is left is the timer of its firmware."""
-    rig = make_rig(keepalive=KEEPALIVE)
-    begin = breaks_at(rig, "STATUS?", "K1 0")
-    rig.io.set(rig.session(), "dut_power", "on")
-    begin()
-    rig.pass_time(10.0)
-    assert rig.board.outputs["dut_power"] == "off"
-
-
-def test_a_connection_that_breaks_now_and_then_is_nothing(make_rig):
-    rig = make_rig()
-    begin = breaks_at(rig, "STATUS?")
-    s = rig.session()
-    rig.io.set(s, "dut_power", "on")
-    for _ in range(10):                                         # each time it has said how it is before the next break
-        begin()
-        rig.pass_time(1.2)
-        rig.board.before = None
-        rig.pass_time(1.2)
-    assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s

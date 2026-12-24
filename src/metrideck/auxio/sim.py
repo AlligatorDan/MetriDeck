@@ -57,7 +57,8 @@ class SimBoard:
         self.prints_every = _PRINTS_EVERY_S     # what it says by itself, whether somebody reads it or not
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
         self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
-        self.silent_modules: set[int] = set()   # Modbus: so do these, by their device id
+        self.mute = False                       # it hears everything and does it, but its answers do not arrive
+        self.silent_modules: set[int] = set()   # Modbus: these are silent, by their device id
         self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says (Modbus: its number)
         self.stuck: dict[str, Value] = {}       # what an output does from now on, whatever it is told
         self.highest_register: int | None = None        # Modbus: beyond this it has nothing, whatever its file says
@@ -192,7 +193,7 @@ class SimBoard:
                 answer = self.language.do(self, line, really=fault != "ignored", wrong=fault == "wrong_reply")
             if self.profile.keepalive == "any":
                 self.sign_of_life(module=module)
-            if answer is None or fault == "lost_reply":
+            if answer is None or fault == "lost_reply" or self.mute:
                 return
             late = self.profile.settings.reply_timeout_ms / 1000 + 0.1 if fault == "late_reply" else 0.0
             stream.answer(self.language.spoken(answer, number, garbled=fault == "garbled_reply"), self.delay + late)

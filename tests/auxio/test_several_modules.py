@@ -231,9 +231,8 @@ def test_a_short_interruption_with_a_dead_module():
 
 def test_a_module_that_was_out_of_reach_too_long_because_of_an_interruption():
     """First it does not answer, then the cable is out: together that is too long for this one, and not for the others.
-    Its timer has run out, and it cannot say so."""
-    ended = []
-    for phase, dead, out in itertools.product(range(10), (0.1, 0.4, 0.7), (0.8, 1.0, 1.2, 1.4)):
+    Its timer has run out, and it cannot say so. (Nor could it after a shorter time: it may have restarted.)"""
+    for phase, dead, out in itertools.product(range(10), (0.1, 0.4, 0.7), (0.2, 0.8, 1.0, 1.2, 1.4)):
         rig = cable(outputs={**outputs(), **HORN}, keepalive="any")
         s = rig.session()
         rig.io.set(s, "heater", "on")
@@ -244,11 +243,8 @@ def test_a_module_that_was_out_of_reach_too_long_because_of_an_interruption():
         rig.board.silent_modules.clear()
         rig.board.unplug(out)
         rig.pass_time(4)
-        horn_went_off = ("horn", "off") in [(name, value) for _at, name, value in rig.board.history]
-        ended.append(rig.io.view().controller is None)
-        assert ended[-1] or not horn_went_off, (phase, dead, out)
-        assert not ended[-1] or rig.board.outputs["heater"] == "off"
-    assert any(ended) and not all(ended)
+        assert rig.io.view().controller is None, (phase, dead, out)
+        assert rig.board.outputs["heater"] == rig.board.outputs["horn"] == "off", (phase, dead, out)
 
 
 def test_the_service_stops_with_a_dead_module():

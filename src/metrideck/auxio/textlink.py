@@ -40,6 +40,7 @@ class TextLink:
         self.polls: tuple[tuple[str, ...], ...] = tuple(x.reply.names if x.reply else () for x in self._asked)
         self.printed: tuple[str, ...] = tuple(name for reply in self._printing for name in reply.names)
         self.modules = (Module(),)
+        self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False                          # (nothing is asked a second time here)
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -52,7 +53,7 @@ class TextLink:
         self._given_up = False
 
     # ---- connecting ------------------------------------------------------------------------------------------
-    def open(self) -> None:
+    def open(self, within: float = _OPEN_WITHIN_S) -> None:
         """Connect, and wait until the board has said who it is."""
         self.close()
         self._stream = self._connect()
@@ -62,20 +63,20 @@ class TextLink:
             if self.profile.identify is None:
                 self._wait_for_quiet()
             else:
-                self._ask_who_it_is()
+                self._ask_who_it_is(min(within, _OPEN_WITHIN_S))
             self._in_step = True
         except BaseException:
             self.close()
             raise
 
-    def _ask_who_it_is(self) -> None:
+    def _ask_who_it_is(self, within: float) -> None:
         identify = self.profile.identify
         assert identify is not None
-        started, other = self._clock(), ""
-        while self._clock() - started < _OPEN_WITHIN_S:         # (what it says while it starts may look like an answer)
+        end, other = self._clock() + within, ""
+        while self._clock() < end:                              # (what it says while it starts may look like an answer)
             self._check_given_up()
             self._write(identify.render())
-            until = self._clock() + _ASK_EVERY_S
+            until = min(self._clock() + _ASK_EVERY_S, end)
             while (line := self._line(until)) is not None:
                 if identify.reply.match(line) is not None:
                     self._note("<", line)
@@ -86,10 +87,10 @@ class TextLink:
         if other:
             expected = identify.reply
             raise InstrumentMismatch(
-                f"another board answers here, or this one has not started within {_OPEN_WITHIN_S:.0f} s: it says "
+                f"another board answers here, or this one has not started within {within:.2g} s: it says "
                 f"{excerpt(other)!r}, not {getattr(expected, 'template', None) or getattr(expected, 'example', '')!r} "
                 f"({self.profile.display_name})")
-        raise ExchangeFailed(f"the board did not say who it is within {_OPEN_WITHIN_S:.0f} s (asked: {identify.render()})",
+        raise ExchangeFailed(f"the board did not say who it is within {within:.2g} s (asked: {identify.render()})",
                              kind="lost", wanted="connect", sent=identify.render())
 
     def give_up(self) -> None:
@@ -238,8 +239,11 @@ class TextLink:
             last_moment()
         self._note(">", line)
         self._unanswered = False
-        self._stream.write((line + self.profile.settings.eol).encode("utf-8"))
-        self._next_at = self._clock() + self.profile.settings.pacing_ms / 1000
+        try:
+            self._stream.write((line + self.profile.settings.eol).encode("utf-8"))
+        finally:                                # (if that failed, it may have been sent all the same)
+            self.sent_at = self._clock()
+            self._next_at = self.sent_at + self.profile.settings.pacing_ms / 1000
 
     def _line(self, until: float) -> str | None:
         """The next line that is not empty, or None if none is complete by then."""

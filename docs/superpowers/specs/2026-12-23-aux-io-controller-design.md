@@ -292,7 +292,11 @@ Outputs and inputs are read once a second by default.
 
 - Contact comes back within `timeout_s`, and every output still reads as it was set: the program carries on.
 - Contact was lost for longer, or an output reads differently (the board restarted) or cannot be read: everything is made
-  safe, the program loses control and is told why.
+  safe, the program loses control and is told why. The same if an output with `readback: none` was away from its safe value.
+- A connection counts only once the board has answered something besides `identify` and every output is as it should be. If
+  it breaks before that each time, contact is lost `timeout_s` after the last one that counted.
+- Once contact is lost with `keepalive: any` and an output that may be on, nothing is sent until the timer of the firmware
+  has run out for certain: the board may hear MetriDeck although it cannot be heard.
 - The note on disk says "may be away from safe" when the service starts: the board is made safe before anything else.
 - A program takes control of a board that the service has not looked after so far: everything is made safe first. Only
   looking at a board never switches anything.

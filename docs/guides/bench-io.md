@@ -130,7 +130,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `safe` | **Required.** The value it is to have when something fails |
 | `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
 | `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
-| `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look |
+| `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look. While it is on, even a short interruption of the connection makes everything safe |
 | `when: now` | On a [Safe State of the whole bench](#one-safe-state-for-the-whole-bench): at once. Every other output waits until supplies and loads are off, 2 s at most. For a fan |
 
 `{value:.0f}` works for numbers, and for `values` whose words on the right are all numbers.
@@ -442,9 +442,9 @@ A board without the timer may have outputs; existing firmware rarely has one. `i
 
 One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
 
-While an output may still be on, MetriDeck tries to reach a lost board every 2 seconds; otherwise less and less often, every 30 seconds in the end.
+While an output may still be on, MetriDeck tries to reach a lost board at least every 2 seconds; otherwise less and less often, every 30 seconds in the end. With `keepalive: any` it first sends nothing at all for a little longer than `timeout_s`, whoever asks, a Safe State included. The board may hear MetriDeck although no answer arrives, and each question would start its timer again. So such a board goes safe after twice `timeout_s` at the latest.
 
-When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception. A connection that comes back but breaks again each time before the outputs could be read counts as none.
+When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception. **That includes an output with `readback: none` that is not at its safe value:** nobody can say whether it still is as it was set, so even a short interruption ends the script's control. A connection that comes back but breaks again each time before the outputs could be read, or before a safe value got through, counts as none.
 
 ---
 

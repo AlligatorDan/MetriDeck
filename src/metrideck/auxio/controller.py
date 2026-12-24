@@ -704,9 +704,12 @@ class IoController(Talk):
         return False
 
     def _look_whether_all_is_as_it_was(self) -> None:
-        """After an interruption, however short: the board may have restarted. Unless every output that can says that it
-        still is as it was set, everything is made safe. If the connection breaks again each time, that is as good as none:
-        it may go on so for `timeout_s` in all."""
+        """After an interruption, however short: the board may have restarted. Unless every output says that it still is as
+        it was set, everything is made safe."""
+        if blind := [f"{o.name} is still {o.with_unit(o.expected)}" for o in self._outs.values()
+                     if o.held and not o.owed and not o.spec.readback]:
+            self._upset(f"after an interruption nobody knows whether {' and '.join(blind)}")
+            return
         unclear = {o.name for o in self._outs.values() if o.spec.readback}
         until, tries = self._clock() + self.profile.settings.stale_s, 0
         while unclear and tries < 4 and self._clock() < until:
@@ -715,10 +718,7 @@ class IoController(Talk):
                 self._ask_for(unclear)
             except ExchangeFailed as exc:
                 if exc.kind == "lost":
-                    if self._clock() - (self._unclear_since or 0.0) < self._contact.timeout:
-                        raise
-                    self._looked_after = False          # no signs of life either, so that its own timer runs out
-                    break
+                    raise
             if self._compare():
                 return
             unclear = {name for name in unclear if self._outs[name].differs or self._outs[name].silent}
@@ -734,15 +734,19 @@ class IoController(Talk):
         with self._lock:
             self._check_contact_locked()
         self._connected()
-        if self._unclear_since is not None:
-            if self._looked_after:
-                self._look_whether_all_is_as_it_was()
-            self._unclear_since = None
+        if not self._contact.in_order and self._looked_after:
+            self._look_whether_all_is_as_it_was()
         if any(o.owed for o in self._outs.values()):
             self._make_owed_safe()
+        with self._lock:
+            if not self._worker.urgent:             # (else that comes first, and then this once more)
+                self._contact.is_in_order()
 
     def _needed_locked(self) -> bool:
         return bool(self._access.sessions) or self.away()
+
+    def _next_try_locked(self) -> float:
+        return max(self._contact.next_try, self._contact.quiet_until(self.away()))
 
     def _check_contact_locked(self) -> None:
         """No answer for `timeout_s`: contact is lost, whoever notices it first."""
@@ -796,7 +800,7 @@ class IoController(Talk):
                 return 0.0
             if not self._contact.up:
                 needed = self._needed_locked() or self._contact.last_good is not None
-                return max(0.0, self._contact.next_try - self._clock()) if needed else 3600.0
+                return max(0.0, self._next_try_locked() - self._clock()) if needed else 3600.0
             due = [self._next_poll, self._due_for_a_sign()]
             if self._board.printed:
                 due.append(self._listen_at)
@@ -818,7 +822,7 @@ class IoController(Talk):
             wanted = self._needed_locked() or self._contact.last_good is not None
         if self._contact.up and not self._contact.open:
             self._disconnect()
-        if not wanted or not self._contact.up and self._clock() < self._contact.next_try:
+        if not wanted or not self._contact.up and self._clock() < self._next_try_locked():
             return
         self._get_ready()
         self._between()

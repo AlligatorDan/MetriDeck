@@ -167,6 +167,8 @@ class BoardLink(Protocol):
     `last_moment` is called right before the command itself goes out, after any wait and whatever has to be asked first.
     What it raises is raised, and nothing is sent then.
 
+    `open` waits so long at most until the board has said who it is. `sent_at`: when the last message went out.
+
     Set by whoever uses the link: `hurry` says that something more urgent waits (then nothing is asked a second time, and
     waiting ends with `Interrupted`), and `missed` gets a failure that is not raised: the second attempt has made it
     good, or other channels of the same poll could be read."""
@@ -174,11 +176,12 @@ class BoardLink(Protocol):
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may split one of them into several
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
     printed: tuple[str, ...]                    # what the board says by itself
+    sent_at: float
     trace: Callable[[str, str], None] | None
     hurry: Callable[[], bool]
     missed: Callable[[ExchangeFailed], None]
 
-    def open(self) -> None: ...
+    def open(self, within: float = ...) -> None: ...
     def give_up(self) -> None: ...
     def close(self) -> None: ...
     def module(self, name: str) -> Module: ...          # of a channel or an action

@@ -16,7 +16,7 @@ from typing import Any
 
 from ..errors import DsoError, ExchangeFailed, Interrupted
 from .contact import Contact
-from .journal import ErrorLog
+from .journal import ErrorLog, hms
 from .output import OutputState
 from .profile import Exchange, IoProfile
 from .types import BoardLink, Module, Reading
@@ -33,13 +33,11 @@ class Talk:
         self.profile, self.instrument_id = profile, instrument_id
         self._connect, self._clock = connect, clock
         self._lock = threading.RLock()
-        self._contact = Contact(profile.settings.timeout_s, clock)
+        self._contact = Contact(profile.settings.timeout_s, clock, every_message=profile.keepalive == "any")
         self._signals = isinstance(profile.keepalive, Exchange)
         self._outs = {name: OutputState(spec) for name, spec in profile.outputs.items()}
         self._inputs: dict[str, Reading] = {}
         self._looked_after = False              # everything has been made safe since contact began, or set since
-        self._unclear_since: float | None = None        # the connection broke then, and not every output has said since that
-        #                                                 it still is so
         self._link: BoardLink | None = None
         self._next_poll = self._safe_again_at = self._listen_at = _NEVER
         self._silence = False                   # on purpose: `check_timer`
@@ -192,6 +190,13 @@ class Talk:
             return
         self._disconnect()
         started = self._clock()
+        with self._lock:
+            self._check_contact_locked()
+            if started < (quiet := self._contact.quiet_until(self.away())):
+                raise ExchangeFailed(f"no contact with the board. Nothing is sent to it until "
+                                     f"{hms(self._contact.time_of_day(quiet))}, so that it goes safe by itself",
+                                     kind="lost", wanted="connect")
+            patience = self._contact.patience(self.away())
         try:
             with self._lock:
                 self._check_open()
@@ -200,7 +205,10 @@ class Talk:
                     if module.device in before:
                         module.goes_on(before[module.device])
             self._board.hurry, self._board.missed = lambda: self._worker.urgent, self._log
-            self._board.open()
+            try:
+                self._board.open(patience)
+            finally:
+                self._contact.sent(self._board.sent_at)
         except Interrupted:
             raise
         except Exception as exc:
@@ -213,8 +221,6 @@ class Talk:
             raise ExchangeFailed(why, kind="lost", wanted="connect") from exc
         with self._lock:
             self._check_contact_locked()                # it may have taken too long
-            if self._unclear_since is None:
-                self._unclear_since = self._clock() if self._contact.last_good is None else self._contact.last_good
             self._contact.opened()
             for out in self._outs.values():
                 out.resent.clear()
@@ -273,9 +279,11 @@ class Talk:
                 self._answered()
             elif exc.kind == "lost":
                 with self._lock:
-                    self._contact.broke()
+                    self._contact.broke(self._needed_locked(), self.away())
+                    self._check_contact_locked()
             raise
         finally:
+            self._contact.sent(self._board.sent_at)
             for module, was_silent in were_silent.items():
                 if module.silent is not was_silent:
                     self._silent_or_back(module)
@@ -301,10 +309,12 @@ class Talk:
     # ---- the timer of its firmware -----------------------------------------------------------------------------
     def _due_for_a_sign(self, *, besides: Module | None = None, only_healthy: bool = False) -> float:
         """Four times in `timeout_s` what the timer of its firmware waits for, but not before the board is looked after: it
-        would start that timer on a board somebody only looks at. Without one, often enough to notice lost contact.
-        `besides`: a module that is sent something now anyway."""
+        would start that timer on a board somebody only looks at; nor before it has answered something on this connection,
+        if there is anything to ask. Without one, often enough to notice lost contact. `besides`: a module that is sent
+        something now anyway."""
         if self._signals and self._looked_after:
-            return self._contact.alive_at + self._contact.timeout / 4 - 1e-6
+            may = self._contact.heard or self._contact.in_order or self._board.printed
+            return self._contact.alive_at + self._contact.timeout / 4 - 1e-6 if may else float("inf")
         if not self._can_be_asked or self._contact.last_good is None:
             return float("inf")
         return min((self._ask_again_at(m) for m in self._board.modules
@@ -324,7 +334,10 @@ class Talk:
         try:
             if self._signals and self._looked_after:
                 self._contact.alive_at = self._clock()
-                self._exchange(self._board.keepalive, round(self._contact.timeout * 1000))
+                try:
+                    self._exchange(self._board.keepalive, round(self._contact.timeout * 1000))
+                finally:
+                    self._contact.sent(self._board.sent_at, sign_of_life=True)
                 self._contact.timer_started()
             elif self._board.polls:
                 others = [m for m in self._board.modules if m is not besides]

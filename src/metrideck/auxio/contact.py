@@ -21,14 +21,26 @@ def steady() -> float:
 
 class Contact:
     """`up`: the connection is open. `last_good`: when the board answered last; None: closed, or lost. `alive_at`: when
-    the last sign of life was sent."""
+    the last sign of life was sent.
 
-    def __init__(self, timeout_s: float, clock: Callable[[], float]) -> None:
-        self.timeout, self._clock = timeout_s, clock
+    A new connection is only an attempt until every output is as it should be (`in_order`) and the board has answered
+    something (`heard`). If it breaks before that, it never was one: a board that can say who it is, and nothing else, is
+    out of reach.
+
+    `every_message`: the timer of its firmware starts again with each message. Then a board that hears, but cannot be
+    heard, would never go safe while it is asked whether it is there. So once contact is lost with an output away from
+    its safe value (`away`), nothing is sent to it until its timer has run out (`quiet_until`)."""
+
+    def __init__(self, timeout_s: float, clock: Callable[[], float], *, every_message: bool = False) -> None:
+        self.timeout, self._clock, self._every_message = timeout_s, clock, every_message
         self.up = False
         self.last_good: float | None = None
         self.lost_since: float | None = None
         self.next_try = self.alive_at = _NEVER
+        self.in_order = self.heard = False              # (on this connection)
+        self._before: tuple[float | None, float | None] | None = None   # `last_good` and `lost_since`, while it is an attempt
+        self._sent_at: float | None = None  # the last message that may have started its timer
+        self._ran_out: float | None = None  # its timer has, then: it was left alone for long enough
         self._tries = 0
         self._timer_from = _NEVER
 
@@ -41,8 +53,43 @@ class Contact:
         return "lost" if self.lost_since is not None else "closed" if self.last_good is None else "open"
 
     def opened(self) -> None:
-        self.up, self.last_good, self.lost_since, self._tries = True, self._clock(), None, 0
+        self._before = self.last_good, self.lost_since
+        self.up, self.last_good, self.lost_since = True, self._clock(), None
+        self.in_order = self.heard = False
         self.alive_at = self._timer_from = _NEVER       # (it may have restarted)
+
+    def is_in_order(self) -> None:
+        self.in_order = self.up
+        self._look_whether_it_counts()
+
+    def _look_whether_it_counts(self) -> None:
+        if self.in_order and self.heard:
+            self._before, self._ran_out, self._tries = None, None, 0
+
+    def sent(self, at: float, *, sign_of_life: bool = False) -> None:
+        """It may have heard a message then."""
+        if at > _NEVER and (sign_of_life or self._every_message):
+            self._sent_at = at
+
+    def quiet_until(self, away: bool) -> float:
+        """Until then nothing is sent to it. (Its clock may be a little slow.)"""
+        if not away or not self._every_message or self.last_good is not None or self._ran_out is not None \
+                or self._sent_at is None:
+            return _NEVER
+        return self._sent_at + 1.1 * self.timeout + 0.3
+
+    def patience(self, away: bool) -> float:
+        """It is connected again now: for so long it may be asked who it is. Before its timer has run out once, that is
+        `timeout_s` in all."""
+        if not away or not self._every_message:
+            return float("inf")
+        if self.last_good is not None:
+            return self.timeout - (self._clock() - self.last_good)
+        if self._sent_at is None:                       # (what an earlier service has left on)
+            return self.timeout
+        if self._ran_out is None:
+            self._ran_out = self._sent_at + self.timeout
+        return float("inf")
 
     def timer_started(self) -> None:
         """The board has confirmed the last sign of life."""
@@ -55,23 +102,32 @@ class Contact:
 
     def answered(self) -> None:
         if self.last_good is not None:              # (not if somebody has just seen that it took too long)
-            self.last_good = self._clock()
+            self.last_good, self.heard = self._clock(), True
+            self._look_whether_it_counts()
 
     def overdue(self) -> bool:
         return self.last_good is not None and self._clock() - self.last_good >= self.timeout
 
-    def broke(self) -> None:
-        """The connection is gone. That is nothing yet, if it comes back in time."""
-        self.up, self.next_try = False, self._clock() + _AGAIN_S
+    def broke(self, needed: bool, away: bool) -> None:
+        """The connection is gone. That is nothing yet, if it comes back in time. `away`: as for `failed`; then it is tried
+        again soon in any case, as the next one may last long enough for a safe value."""
+        self.up = self.in_order = self.heard = False
+        if self._before is not None:
+            (self.last_good, self.lost_since), self._before = self._before, None
+        self.failed(self._clock(), needed, away)
+        if away:
+            self.next_try = self._clock() + _AGAIN_S
 
     def lose(self, needed: bool) -> None:
         """No answer for too long. If nobody needs the board, it is just closed."""
-        since, self.last_good = self.last_good, None
+        good, lost_since = self._before or (self.last_good, None)
+        since = lost_since if lost_since is not None else good if good is not None else self.last_good
+        self.last_good = self._before = None
         self.lost_since = since if needed else None
         self._tries, self.next_try = 0, self._clock() + (0.0 if self.up else _RETRY_S[0])
 
     def failed(self, started: float, needed: bool, away: bool) -> None:
-        """It could not be opened. `away`: an output may be away from its safe value."""
+        """There is no connection. `away`: an output may be away from its safe value."""
         if self.last_good is not None:
             self.next_try = self._clock() + _AGAIN_S
             return
@@ -86,7 +142,7 @@ class Contact:
 
     def closed(self) -> None:
         """On purpose: nobody needs it."""
-        self.last_good = self.lost_since = None
+        self.last_good = self.lost_since = self._before = self._ran_out = None
 
     def time_of_day(self, at: float) -> float:
         return time.time() - (self._clock() - at)
@@ -97,8 +153,14 @@ class Contact:
             return ""
         words = f"No contact since {hms(self.time_of_day(self.lost_since))}."
         if held and goes_safe_by_itself:
-            at = hms(self.time_of_day(self.lost_since + self.timeout))
-            words += f" The board should have gone safe by itself at {at}, not confirmed."
+            sent_at = self.lost_since if self._sent_at is None else self._sent_at
+            at, quiet = sent_at + self.timeout if self._ran_out is None else self._ran_out, self.quiet_until(True)
+            if self._clock() < quiet:
+                words += f" Nothing is sent to it until {hms(self.time_of_day(quiet))}, so that it goes safe by itself."
+            elif self._clock() < at:
+                words += f" The board should go safe by itself by {hms(self.time_of_day(at))}."
+            else:
+                words += f" The board should have gone safe by itself at {hms(self.time_of_day(at))}, not confirmed."
         elif held:
             words += f" These may still be on: {', '.join(held)}."
         return words
