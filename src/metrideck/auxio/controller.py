@@ -63,6 +63,7 @@ class IoController(Talk):
         self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock, threads=start)
         self._access = Access(instrument_id, profile.display_name, self._incarnation, latch or self._note.latch, clock)
         self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
+        self._only_looks = False                        # `check_timer`: nothing is changed until everything has been read
         self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
@@ -214,7 +215,11 @@ class IoController(Talk):
         """What a person should know."""
         lost = self._contact.words([o.name for o in self._outs.values() if o.held], self.profile.goes_safe_by_itself)
         trouble = [f"{o.name} {o.trouble}." for o in self._outs.values() if o.owed and o.trouble and not lost]
-        silent = [f"{self._since(module)}." for module in (self._board.modules if self._contact.open else ()) if module.silent]
+        silent = []
+        for module in (m for m in self._board.modules if m.silent) if self._contact.open else ():
+            silent.append(f"{self._since(module)}.")
+            if module.left_alone(self._clock()):
+                silent.append(f"{self._nothing_until(module.quiet_until or 0.0)}.")
         return " ".join(filter(None, (lost, *silent, *trouble, self._access.words(), self.remark)))
 
     def _since(self, module: Module) -> str:
@@ -287,7 +292,7 @@ class IoController(Talk):
         def last_moment() -> None:
             with self._lock:
                 self._check_last_moment_locked(s, decided, out.name)
-                out.held, out.owed, out.expected, out.by, out.told = True, False, value, s, False
+                out.held, out.owed, out.expected, out.by, out.told, out.accepted = True, False, value, s, False, False
                 out.resent.clear()
             sent.append(True)
         failure = self._send([out], self._board.set, out.name, value, last_moment)
@@ -339,6 +344,7 @@ class IoController(Talk):
         a question after it (the board may have restarted)."""
         last: Reading | None = None
         for attempt in range(4):
+            before = out.reading
             try:
                 self._ask_for({out.name})
             except ExchangeFailed as exc:
@@ -346,7 +352,8 @@ class IoController(Talk):
                     raise
                 continue
             reading = out.reading
-            assert reading is not None
+            if reading is None or reading is before:
+                raise ExchangeFailed(f"the board has printed nothing about {out.name} since", wanted=f"read {out.name}")
             if last is not None and last.value == reading.value or \
                     self._failures == failures and out.spec.same(reading.value, value):
                 return reading
@@ -417,6 +424,7 @@ class IoController(Talk):
                     pass                        # what it has printed meanwhile
                 self._inputs.clear()
                 self._forget_the_outputs()
+                self._only_looks = True         # (else what is made safe would seem to have done it by itself)
                 self._look_at_everything()
                 self._read_until_clear(self._outs.values())
                 with self._lock:
@@ -425,6 +433,7 @@ class IoController(Talk):
                                    else self._reading(name)).asked_for()
                             for name in (*self._outs, *self.profile.inputs)}
             finally:
+                self._only_looks = False
                 self._make_safe(self._outs.values())
         with self._note.saved_afterwards():
             return self._call(s, work)
@@ -583,7 +592,7 @@ class IoController(Talk):
                 self._pause(_POWER_OFF_WITHIN_S, until=lambda: self._worker.urgent or self._wait_for_nothing
                             or is_true(power_off))
                 todo = [o for o in outs if o.spec.when != "now"]
-            if everything and self.profile.safe is not None:
+            if everything and self.profile.safe is not None and not any(o.breaks for o in outs):
                 self._make_go_safe(todo, self._board.make_safe)
                 self._confirm(outs)
                 todo = [o for o in outs if o.owed]
@@ -601,21 +610,23 @@ class IoController(Talk):
             return [out.result(why) for out in outs]
 
     def _send_safe(self, outs: Iterable[OutputState], automatic: bool) -> bool:
-        """Send each its safe value; False if there was nothing to send. Modules that answer come first, then those that need
-        no pause just now, then what is away from safe. One that does not answer gets only one of them each time, in turn:
-        it may hear, all the same."""
+        """Send each its safe value; False if there was nothing to send. One at which the connection broke last time comes
+        after the others. Else modules that answer come first, then those that need no pause just now, then what is away from
+        safe, and what does not read safe already. A module that does not answer gets only one of them each time, in turn: it
+        may hear, all the same."""
         left = [o for o in outs if not (automatic and o.wait_to_send(self._clock()))]
         sent, tried = bool(left), []
 
         def order(out: OutputState) -> tuple:
             module = self._board.module(out.name)
-            return module.misses, self._pause_of(module), out.sent_at if module.silent else 0.0, not out.held
+            return (out.breaks, module.misses, self._pause_of(module), out.sent_at if module.silent else 0.0, not out.held,
+                    out.reading is not None and out.spec.same(out.reading.value, out.spec.safe))
         while left:
             out = min(left, key=order)
             left.remove(out)
             module = self._board.module(out.name)
             if module.silent and module in tried:
-                out.trouble = f"was not set to {out.safe}: the module with device id {module.device} does not answer"
+                out.trouble = f"was not set to {out.safe}: {self._why_not(module)}"
                 continue
             tried.append(module)
             self._make_go_safe([out], self._board.set, out.name, out.spec.safe)
@@ -626,8 +637,13 @@ class IoController(Talk):
 
     def _make_go_safe(self, outs: list[OutputState], what: Callable[..., Any], *args: Any) -> None:
         """One command that sets these to their safe values."""
-        self._between(self._board.module(outs[0].name) if outs else None, safe_value=True)
-        failure = self._send(outs, what, *args)
+        try:
+            self._between(self._board.module(outs[0].name) if outs else None, safe_value=True)
+            failure = self._send(outs, what, *args)
+            for out in outs:
+                out.breaks = out.breaks + 1 if failure is not None and failure.kind == "lost" else 0
+        except ExchangeFailed as exc:
+            failure = exc
         if failure is not None and failure.kind == "lost":
             raise failure
         with self._lock:
@@ -683,6 +699,7 @@ class IoController(Talk):
         """Something is not as it was set, and nobody knows what else is not: start again from safe."""
         self._errors.add("", "", why)
         with self._lock:
+            self._contact.looked = True
             self._access.end_control(f"{why}, so everything is made safe ({hms(time.time())})")
         self._make_safe_by_itself(self._outs.values())
         return True
@@ -694,8 +711,10 @@ class IoController(Talk):
         for out in self._outs.values() if self._looked_after else ():
             if not out.spec.readback or out.owed:
                 continue
+            printed = out.name in self._board.printed
+            unread = out.reading.at if printed and out.reading is not None else out.unread_since    # (a line may come late)
             if out.differs == 1:
-                if out.name not in self._board.printed:         # (else the next line will say it)
+                if not printed:                                 # (else the next line will say it)
                     self._next_poll = self._clock()
             elif out.differs and not out.held:                  # it was safe, and is not any more
                 with self._lock:
@@ -703,8 +722,8 @@ class IoController(Talk):
                     self._does_not_stay(out)
             elif out.differs:
                 return self._upset(f"the output {out.name} reads {out.says()} although it was set to {out.with_unit(out.expected)}")
-            elif out.held and out.unread_since is not None and self._clock() - out.unread_since >= (
-                    self.profile.settings.stale_s if out.name in self._board.printed else self._contact.timeout):
+            elif out.held and unread is not None and self._clock() - unread >= (
+                    self.profile.settings.stale_s if printed else self._contact.timeout):
                 return self._upset(f"the output {out.name} cannot be read any more")
         return False
 
@@ -735,12 +754,14 @@ class IoController(Talk):
 
     # ---- contact -----------------------------------------------------------------------------------------------
     def _get_ready(self) -> None:
-        """Connected, and in order: after an interruption everything is still as it was set, or has been made safe."""
+        """Connected, and in order: after an interruption everything is still as it was set, or has been made safe. (If that
+        is to be done anyway, nothing is read first.)"""
         with self._lock:
             self._check_contact_locked()
         self._connected()
-        if not self._contact.in_order and self._looked_after:
+        if not self._contact.in_order and self._looked_after and not all(o.owed for o in self._outs.values()):
             self._look_whether_all_is_as_it_was()
+        self._contact.looked = True
         if any(o.owed for o in self._outs.values()):
             self._make_owed_safe()
         with self._lock:
@@ -751,7 +772,7 @@ class IoController(Talk):
         return bool(self._access.sessions) or self.away()
 
     def _next_try_locked(self) -> float:
-        return max(self._contact.next_try, self._contact.quiet_until(self.away()))
+        return max(self._contact.next_try, self._contact.quiet_until(self._held_locked()))
 
     def _check_contact_locked(self) -> None:
         """No answer for `timeout_s`: contact is lost, whoever notices it first."""
@@ -761,10 +782,10 @@ class IoController(Talk):
         if self._contact.up and not self._can_be_asked:
             self._contact.answered()                    # nobody can tell
             return
-        if any(o.held for o in self._outs.values()):
+        if self._held_locked():
             for out in self._outs.values():
                 out.owed = True
-        at = hms(self._contact.time_of_day(self._contact.last_good or 0.0))
+        at = hms(self._contact.time_of_day(self._contact.good_at or 0.0))
         self._access.end_control(f"contact with the board was lost at {at}")
         self._looked_after = False
         self._forget_the_outputs()
@@ -773,8 +794,11 @@ class IoController(Talk):
     def _check_modules_locked(self) -> None:
         """The same for one of several modules on a cable: if nobody knows what an output on it does, everything is made
         safe, on the others too. (With nothing on there, it is only a fault.)"""
-        if self._silence or not self._contact.open:
+        if self._silence or self._contact.last_good is None or self._link is None:
             return
+        for module in self._board.modules if self.profile.keepalive == "any" else ():
+            if module.cut_off(self._clock(), self._contact.timeout) and self._held_locked(module):
+                module.leave_alone(self._contact.long_enough)
         for out in self._outs.values():
             module = self._board.module(out.name)
             if out.held and not out.owed and module.cut_off(self._clock(), self._contact.timeout):
@@ -831,17 +855,21 @@ class IoController(Talk):
             return
         self._get_ready()
         self._between()
-        look = self._clock() >= self._next_poll - 1e-6
-        if look:
+        if self._clock() >= self._next_poll - 1e-6:
             self._next_poll = self._clock() + self.profile.settings.poll_s
             if not self._look_at_everything():
                 self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
-        elif look := bool(self._board.printed) and self._clock() >= self._listen_at - 1e-6:
+        elif self._board.printed and self._clock() >= self._listen_at - 1e-6:
             self._listen(0.0)
-        if look:
-            self._compare()
-            if any(o.owed for o in self._outs.values()):
-                self._make_owed_safe()
+        self._first_things_first()
+
+    def _first_things_first(self) -> None:
+        """Is every output still as it was set? And what is to be safe is made so, before anything else is read."""
+        if self._only_looks:
+            return
+        self._compare()
+        if any(o.owed for o in self._outs.values()):
+            self._make_owed_safe()
 
     # ---- the note on disk --------------------------------------------------------------------------------------
     def _to_note(self) -> tuple[set[str], dict | None]:

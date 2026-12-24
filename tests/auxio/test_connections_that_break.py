@@ -97,9 +97,9 @@ def test_a_connection_that_breaks_now_and_then_is_nothing(board):
     rig.io.set(s, "dut_power", "on")
     for _ in range(10):                                         # each time it has said how it is before the next break
         breaks_at(rig, lambda line: line not in WHO)
-        rig.pass_time(1.2)
+        rig.pass_time(1.0)
         rig.board.before = None
-        rig.pass_time(1.2)
+        rig.pass_time(1.4)
     assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
 
 
@@ -233,7 +233,114 @@ def test_once_its_timer_has_run_out_a_slow_start_is_waited_for(board):
     assert {o.state for o in rig.io.view().outputs} == {"safe"} and rig.io.view().contact == "open"
 
 
+# ---- it is connected again, but that is no contact yet --------------------------------------------------------------
+@pytest.mark.parametrize("prints", [False, True])
+def test_no_sign_of_life_either_if_the_board_also_prints(prints):
+    """That it prints its sensors says nothing about its outputs."""
+    asked = [{"send": "OUT?", "reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}]
+    rig = make("text", reads=asked)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    if not prints:
+        rig.board.prints = []
+    breaks_at(rig, lambda line: line in {"OUT?", "K1 0"})
+    begun, before = rig.clock.now, len(rig.board.received)
+    rig.pass_time(5.0)
+    assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 2.6      # (it ends its own time)
+    assert rig.board.received[before:].count("ALIVE 2000") <= 1
+
+
+@pytest.mark.parametrize("stale_s", [3, 10])
+def test_the_next_line_of_a_board_is_not_awaited_for_ever(stale_s):
+    """It prints how it is, and has stopped. Meanwhile its timer goes on: `timeout_s` at most, whatever `stale_s` says."""
+    rig = make("text", reads=[{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}], stale_s=stale_s)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.3)
+    rig.board.prints = []
+    breaks_at(rig, lambda line: line == "K1 0")
+    begun = rig.clock.now
+    rig.board.unplug(0.1)
+    rig.pass_time(5.0)
+    assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
+
+
+@pytest.mark.parametrize("at", [0.3, 1.0, 1.6, 1.8])
+@pytest.mark.parametrize("board", BOARDS)
+def test_a_new_connection_does_not_start_the_time_anew(board, at):
+    """Shortly before `timeout_s` has passed it is connected again, says who it is, and can then not be heard any more."""
+    rig = make(board)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    begun, broken = rig.io._contact.last_good, []
+
+    def before(n: int, line: str) -> None:
+        if line in WHO:
+            return
+        if rig.clock.now - begun > at and not broken:
+            broken.append(True)
+            for stream in rig.board._streams:
+                stream.broken = True
+            raise ExchangeFailed("the connection is gone", kind="lost")
+        rig.board.faults[n] = "lost_reply"
+    rig.board.before = before
+    rig.pass_time(6)
+    assert broken and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
+
+
+@pytest.mark.parametrize("boot", [500, 1500, 5000])
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_the_pause_after_connecting_counts_too(board, boot):
+    """Then it is asked who it is, and that would start its timer again. Later there is time for the longest pause."""
+    rig = make(board, boot_delay_ms=boot)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    begun = rig.io._contact.last_good
+    breaks_at(rig, lambda line: True)
+    rig.pass_time(4.3)
+    assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.1
+    rig.board.before = None
+    rig.pass_time(boot / 1000 + 12)
+    assert rig.io.view().contact == "open" and {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_a_long_pause_after_connecting_and_a_restart_of_the_service(board):
+    """It is not known when the earlier service has sent something last."""
+    rig = make(board, boot_delay_ms=5000)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig = rig.restart_of_the_service()
+    rig.pass_time(8)
+    assert rig.io.view().contact == "open" and {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+@pytest.mark.parametrize("board", BOARDS)
+def test_a_board_with_nothing_on_is_not_left_alone(board):
+    """There is nothing its timer would have to switch off, so a Safe State does not wait for it."""
+    rig = make(board, timeout_s=5)
+    rig.io.refresh(rig.session())
+    rig.io.safe_state("somebody")
+    rig.board.mute = True
+    rig.pass_time(5.6)
+    assert rig.io.view().contact == "lost" and rig.io.away() is False
+    rig.board.mute = False
+    assert {r.outcome for r in rig.io.safe_state("somebody").results} == {"failed"}         # (there is no contact yet)
+    rig.pass_time(2.1)
+    assert rig.io.view().contact == "open" and {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
 # ---- an output that cannot report itself -----------------------------------------------------------------------------
+@pytest.mark.parametrize("board", BOARDS)
+def test_without_contact_nobody_knows_what_it_does(board):
+    rig = blind(board)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "off")
+    rig.io.set(s, "dut_power", "on")
+    assert rig.io.view().output("dut_power").state == "sent"
+    rig.board.unplug(100)
+    rig.pass_time(3)
+    assert rig.io.view().output("dut_power").state == "unknown"
+
+
 def blind(board: str, **changes) -> Rig:
     data = described(BOARDS[board][0])
     data["outputs"]["dut_power"]["readback"] = "none"
@@ -276,3 +383,69 @@ def test_the_line_of_life_comes_back_with_the_connection():
         rig.board.unplug(1.2)
         rig.pass_time(3)
     assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
+
+
+@pytest.mark.parametrize("connection", ["modbus-rtu", "modbus-tcp"])
+def test_the_shortest_time_between_two_messages_counts_too(connection):
+    """It is connected again in time, but may only be asked later: then that would start its timer anew."""
+    rig = Rig(MODULE, connection=connection, timeout_s=5, min_poll_ms=1150)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(3)
+    asked: list[tuple[float, bool]] = []
+
+    def before(_n: int, line: str) -> None:
+        asked.append((rig.clock.now, line == "01 03 00 04 00 01"))              # (dut_power says how it is, fan never)
+        if asked[-1][1]:
+            for stream in rig.board._streams:
+                stream.broken = True
+            raise ExchangeFailed("the connection is gone", kind="lost")
+    rig.board.before = before
+    rig.pass_time(20)
+    first = [breaks for _at, breaks in asked].index(True)
+    good = asked[first - 1][0]
+    assert not [round(at - good, 2) for at, _breaks in asked if 5.1 <= at - good < 9]
+    assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - good < 9
+
+
+# ---- one command that it cannot take -------------------------------------------------------------------------------
+@pytest.mark.parametrize("board", ["text", "rtu", "tcp"])
+def test_a_safe_value_that_breaks_the_connection_does_not_hold_up_the_others(board):
+    """As when a relay that switches off resets the USB of the board."""
+    rig = make(board, keepalive=None, timer=False)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.set(s, "fan", 40)
+    breaks_at(rig, lambda line: line in OFF)
+    results = {r.channel: r.outcome for r in rig.io.safe_state("somebody").results}
+    assert results["dut_power"] == "failed"
+    rig.pass_time(1.0)
+    assert (rig.board.outputs["dut_power"], rig.board.outputs["fan"]) == ("on", 100)
+    rig.board.before = None
+    rig.pass_time(3.0)
+    assert {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+def test_nor_does_the_command_that_makes_all_safe():
+    rig = make("text", keepalive=None, timer=False, safe={"send": "SAFE", "reply": "OK"})
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.set(s, "fan", 40)
+    breaks_at(rig, lambda line: line == "SAFE")
+    rig.io.safe_state("somebody")
+    rig.pass_time(1.0)
+    assert (rig.board.outputs["dut_power"], rig.board.outputs["fan"]) == ("off", 100)
+
+
+@pytest.mark.parametrize("board", ["text", "rtu", "tcp"])
+def test_what_is_to_be_safe_is_not_read_first(board):
+    """After an interruption that came in the middle of a Safe State."""
+    rig = make(board)
+    rig.io.set(rig.session(), "dut_power", "on")
+    breaks_at(rig, lambda line: line in OFF)
+    rig.io.safe_state("somebody")
+    rig.board.before = None
+    begun = len(rig.board.received)
+    rig.pass_time(1.0)
+    lines = [line for line in rig.board.received[begun:] if line not in WHO]
+    assert rig.board.outputs["dut_power"] == "off"
+    assert not any(re.match(r"STATUS|01 0[1-4] ", line) for line in lines[:2]), lines[:4]

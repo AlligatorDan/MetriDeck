@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from ..drivers.protocols import SafeStateResult
 from ..errors import ExchangeFailed, UncertainExecution
@@ -131,34 +131,55 @@ class Module:
     """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
 
     `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). For Modbus,
-    `misses`: messages without an answer since; `tried`: when the last of them was given up; `next_at`: until then it is to
-    be sent nothing at all (`min_poll_ms`)."""
+    `misses`: messages without an answer since; `tried`: when the last of them was given up; `sent_at`: when it was sent
+    something last; `next_at`: until then it is to be sent nothing at all (`min_poll_ms`).
+
+    `quiet_until`: the same, so that its own timer runs out (`leave_alone`); None: it has answered since."""
 
     device: int = 0
     one_of_several: bool = False
     reached: float | None = None
     tried: float = float("-inf")
     misses: int = 0
+    sent_at: float = float("-inf")
     next_at: float = float("-inf")
+    quiet_until: float | None = None
 
     @property
     def silent(self) -> bool:
         """It does not answer, while others may. (If it is the only one, that is what `Contact` is for.)"""
         return self.one_of_several and self.misses >= 2
 
+    @property
+    def free_at(self) -> float:
+        """It may be sent something again."""
+        return self.next_at if self.quiet_until is None else max(self.next_at, self.quiet_until)
+
     def answered(self, sent_at: float) -> None:
-        self.reached, self.misses = sent_at, 0
+        self.reached, self.misses, self.quiet_until = sent_at, 0, None
 
     def missed(self, now: float) -> None:
         self.tried, self.misses = now, self.misses + 1
 
-    def goes_on(self, before: Module) -> None:
-        """The same module on a new connection: what was before still counts."""
-        self.reached, self.tried, self.misses, self.next_at = before.reached, before.tried, before.misses, before.next_at
+    def goes_on(self, before: Module, *, after_a_rest: bool) -> None:
+        """The same module on a new connection: what was before still counts. `after_a_rest`: somebody may have repaired it,
+        but it is not to be asked too soon."""
+        self.sent_at, self.next_at = before.sent_at, before.next_at
+        if not after_a_rest:
+            self.reached, self.tried, self.misses = before.reached, before.tried, before.misses
+            self.quiet_until = before.quiet_until
 
     def cut_off(self, now: float, timeout: float) -> bool:
         """For it, contact is lost."""
         return self.one_of_several and self.reached is not None and now - self.reached >= timeout
+
+    def leave_alone(self, for_s: float) -> None:
+        """Send it nothing until so long after the last message, once, as it may hear, and only not be heard."""
+        if self.quiet_until is None:
+            self.quiet_until, self.misses = self.sent_at + for_s, max(self.misses, 2)
+
+    def left_alone(self, now: float) -> bool:
+        return self.quiet_until is not None and now < self.quiet_until
 
 
 class BoardLink(Protocol):
@@ -168,21 +189,24 @@ class BoardLink(Protocol):
     `last_moment` is called right before the command itself goes out, after any wait and whatever has to be asked first.
     What it raises is raised, and nothing is sent then.
 
-    `open` waits so long at most until the board has said who it is. `sent_at`: when the last message went out.
+    `open` asks the board who it is, until it has said so, or `patience` is over: so long at most, from the first question
+    on. `goes_on`: this link follows another one to the same board. `sent_at`: when the last message went out.
 
-    Set by whoever uses the link: `hurry` says that something more urgent waits (then nothing is asked a second time, and
-    waiting ends with `Interrupted`), and `missed` gets a failure that is not raised: the second attempt has made it
-    good, or other channels of the same poll could be read."""
+    Set by whoever uses the link: `hurry` says that something more urgent waits (waiting ends with `Interrupted` then),
+    `may_repeat` whether a question may be asked a second time, and `missed` gets a failure that is not raised: it is asked
+    a second time, or these channels are read apart from now on."""
 
-    polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may split one of them into several
+    polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may put two in the place of one instead
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
     printed: tuple[str, ...]                    # what the board says by itself
     sent_at: float
     trace: Callable[[str, str], None] | None
     hurry: Callable[[], bool]
+    may_repeat: Callable[[], bool]
     missed: Callable[[ExchangeFailed], None]
 
-    def open(self, within: float = ...) -> None: ...
+    def goes_on(self, before: Any, *, after_a_rest: bool) -> None: ...
+    def open(self, patience: Callable[[], float] = ...) -> None: ...
     def give_up(self) -> None: ...
     def close(self) -> None: ...
     def module(self, name: str) -> Module: ...          # of a channel or an action

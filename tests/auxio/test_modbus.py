@@ -232,9 +232,9 @@ def test_a_read_that_worked_the_second_time_is_not_hidden(link):
     assert ["checksum" in str(exc) for exc in link.missed_ones] == [True]
 
 
-def test_no_second_question_if_somebody_is_in_a_hurry(link):
+def test_no_second_question_if_there_is_no_time_for_it(link):
     link.says(READ_K1)
-    link.hurry = lambda: True
+    link.may_repeat = lambda: False
     with pytest.raises(ExchangeFailed, match="no reply"):
         link.poll(0)
     assert link.sent == [hexed(READ_K1)]
@@ -642,16 +642,30 @@ def test_one_refused_address_does_not_take_its_neighbours_with_it(make_link):
         link.says(rtu(1, read_registers(start, count)), (0.01, refusal(3, 4)))
     link.says(rtu(1, read_registers(0, 2)), (0.01, registers(1, 2)))
     link.says(rtu(1, read_registers(3, 1)), (0.01, registers(4)))
-    assert {name: r.value for name, r in link.poll(0).items()} == {"a": 1.0, "b": 2.0, "d": 4.0}
-    assert [exc.wanted for exc in link.missed_ones] == ["read a, b, c, d", "read c, d", "read c"]
-    link.sent.clear()                                       # from now on it knows
-    assert link.polls == (("a", "b"), ("c",), ("d",))
-    assert link.poll(0).keys() == {"a", "b"} and link.poll(2)["d"].value == 4.0
+    assert link.poll(0) == {} and link.polls == (("a", "b"), ("c", "d"))    # one message each time, no more
+    assert len(link.sent) == 1
+    assert {name: r.value for name, r in link.poll(0).items()} == {"a": 1.0, "b": 2.0}
+    assert link.poll(1) == {} and link.polls == (("a", "b"), ("c",), ("d",))
+    assert [exc.wanted for exc in link.missed_ones] == ["read a, b, c, d", "read c, d"]
     with pytest.raises(ExchangeFailed, match="read c: "):
         link.poll(1)
+    assert link.poll(2)["d"].value == 4.0
     link.close()
-    link.open()                                             # it may be another module by now
-    assert link.polls == (("a", "b", "c", "d"),)
+    link.open()                                             # it still knows
+    assert link.polls == (("a", "b"), ("c",), ("d",))
+
+
+@pytest.mark.parametrize("after_a_rest", [False, True])
+def test_what_the_next_connection_knows_of_the_one_before(make_link, after_a_rest):
+    """After a rest it may be another module, so only the shortest time between two messages counts."""
+    changes = dict(outputs=None, inputs=probes("a", "b"), identify={"coil": 0, "value": 0}, min_poll_ms=400)
+    before, link = make_link(**changes), make_link(**changes)
+    before.says(rtu(1, read_registers(0, 2)), (0.01, refusal(3, 2)))
+    before.poll(0)
+    link.goes_on(before, after_a_rest=after_a_rest)
+    assert link.polls == ((("a", "b"),) if after_a_rest else (("a",), ("b",)))
+    assert link.modules[0].next_at == before.modules[0].next_at > 0
+    assert (link.modules[0].reached == before.modules[0].reached) is not after_a_rest
 
 
 def test_a_module_that_takes_fewer_registers_at_once(make_link):
@@ -661,7 +675,12 @@ def test_a_module_that_takes_fewer_registers_at_once(make_link):
         for count in range(1, 21 - start):
             link.says(rtu(1, read_registers(start, count)),
                       (0.01, registers(*range(start, start + count)) if count <= 8 else refusal(3, 3)))
-    assert {name: r.value for name, r in link.poll(0).items()} == {name: float(n) for n, name in enumerate(names)}
+    readings, index = {}, 0
+    while index < len(link.polls):
+        before = len(link.polls)
+        readings.update(link.poll(index))
+        index += len(link.polls) == before
+    assert {name: r.value for name, r in readings.items()} == {name: float(n) for n, name in enumerate(names)}
     assert [len(polled) for polled in link.polls] == [5, 5, 5, 5]
 
 
@@ -672,15 +691,6 @@ def test_what_has_nothing_to_do_with_the_address_does_not_split_a_block(make_lin
     with pytest.raises(ExchangeFailed):
         link.poll(0)
     assert link.polls == (("a", "b"),) and len(link.sent) == 1
-
-
-def test_a_split_block_is_not_read_to_the_end_when_somebody_is_in_a_hurry(make_link):
-    link = make_link(outputs=None, inputs=probes("a", "b", "c", "d"), identify={"coil": 0, "value": 0})
-    link.says(rtu(1, read_registers(0, 4)), (0.01, refusal(3, 2)))
-    link.hurry = lambda: True
-    with pytest.raises(ExchangeFailed, match="read a, b, c, d"):
-        link.poll(0)
-    assert len(link.sent) == 1
 
 
 def test_a_late_refusal_is_not_taken_for_that_of_the_next_command(make_link):
@@ -742,6 +752,34 @@ def test_the_late_answer_to_another_value_confirms_nothing(make_link):
     assert link.time.now - before < 0.3
 
 
+@pytest.mark.parametrize("late", [refusal(16, 3), refusal(16, 6)])
+def test_a_late_refusal_is_an_answer_too(make_link, late):
+    """It belongs to the first command. Then only the answer to the second one is still to come."""
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(HOT, (0.75, late))
+    link.says(COLD)
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 100.0)
+    with pytest.raises(ExchangeFailed, match="may be the late answer to an earlier command"):
+        link.set("heater", 0.0)
+    link.says(COLD, (0.01, DONE))
+    link.set("heater", 0.0)
+
+
+def test_after_a_late_refusal_the_second_answer_is_still_to_come(make_link):
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(COLD, (0.75, refusal(16, 6)))
+    link.says(HOT, (0.3, DONE))
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 0.0)
+    with pytest.raises(ExchangeFailed, match="earlier command"):
+        link.set("heater", 100.0)
+    link.says(COLD)
+    with pytest.raises(ExchangeFailed, match="earlier command") as e:       # (that was the answer to 100)
+        link.set("heater", 0.0)
+    assert e.value.kind == "garbled"
+
+
 def test_both_answers_are_enough(make_link):
     link = make_link(outputs=WIDE, inputs=None)
     link.says(HOT, (0.75, DONE))
@@ -799,3 +837,11 @@ def test_half_a_message_over_tcp_ends_the_connection():
     assert e.value.kind == "lost" and e.value.received == "00 02 00 00"
     link.board["*"] = [(0.01, bytes.fromhex("00 03 00 00 00 04 01 01 01 00"))]
     link.open()
+
+
+def test_a_module_that_can_be_asked_nothing_but_who_it_is():
+    link = Linked(profile(MODBUS, outputs={"valve": {"coil": 8, "safe": "off", "readback": "none"}}, inputs=None,
+                          identify={"register": 40, "value": 7}))
+    link.says(rtu(1, read_registers(40, 1)), (0.01, registers(7)))
+    link.open()
+    assert link.polls == () and link.modules[0].reached is not None

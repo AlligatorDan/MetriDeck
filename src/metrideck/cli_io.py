@@ -388,25 +388,18 @@ def _ask_for_everything(link: BoardLink, profile: IoProfile,
     """Each question of the file once, and what the board prints by itself, for as long as that may take."""
     found: dict[str, Reading] = {}
     failures: list[str] = []
-    refused: dict[str, str] = {}                # what became of a channel that was read together with others
-
-    def missed(exc: ExchangeFailed) -> None:
-        refused[exc.wanted] = f"{exc.sent}: {exc.why}"
-    link.missed = missed
     try:
         link.open()
         index = 0                               # (two modules that can only be written to have the same, empty, names)
         while index < len(link.polls):
-            names, before, module = link.polls[index], len(link.polls), link.module_of(index)
+            before, module = len(link.polls), link.module_of(index)
             try:
                 found.update(link.poll(index))
             except ExchangeFailed as exc:
                 failures.append(f"{f'device id {module.device}: ' * module.one_of_several}{exc.sent}: {exc.why}")
                 if exc.kind == "lost":
                     return found, failures
-            else:
-                failures += [refused[f"read {name}"] for name in names if name not in found and f"read {name}" in refused]
-            index += 1 + len(link.polls) - before       # (it may have been split, and all its parts were read)
+            index += len(link.polls) == before          # (else there are two in its place now, still to be read)
         until = clock() + profile.settings.stale_s
         while (missing := [n for n in link.printed if n not in found]) and (left := until - clock()) > 0:
             found.update(link.listen(left))

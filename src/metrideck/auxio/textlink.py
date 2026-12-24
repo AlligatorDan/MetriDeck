@@ -14,12 +14,11 @@ from dataclasses import replace
 from typing import Any
 
 from ..errors import ExchangeFailed, InstrumentMismatch
-from .contact import steady
+from .contact import steady, time_to_ask
 from .profile import Exchange, IoProfile, Reply
 from .stream import Stream
 from .types import Module, Reading, Value, shown
 
-_OPEN_WITHIN_S = 10.0           # a board that restarts when it is connected needs a few seconds
 _ASK_EVERY_S = 1.0
 _LONGEST_LINE = 4096
 _QUIET_S = 0.2
@@ -42,7 +41,8 @@ class TextLink:
         self.modules = (Module(),)
         self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
-        self.hurry: Callable[[], bool] = lambda: False                          # (nothing is asked a second time here)
+        self.hurry: Callable[[], bool] = lambda: False
+        self.may_repeat: Callable[[], bool] = lambda: True                      # (nothing is asked a second time here)
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
         self._stream: Stream | None = None
         self._buffer = bytearray()
@@ -53,17 +53,21 @@ class TextLink:
         self._given_up = False
 
     # ---- connecting ------------------------------------------------------------------------------------------
-    def open(self, within: float = _OPEN_WITHIN_S) -> None:
+    def goes_on(self, before: Any, *, after_a_rest: bool) -> None:
+        self.modules[0].goes_on(before.modules[0], after_a_rest=after_a_rest)
+
+    def open(self, patience: Callable[[], float] = lambda: float("inf")) -> None:
         """Connect, and wait until the board has said who it is."""
         self.close()
         self._stream = self._connect()
         try:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
+            within = time_to_ask(patience)
             if self.profile.identify is None:
                 self._wait_for_quiet()
             else:
-                self._ask_who_it_is(min(within, _OPEN_WITHIN_S))
+                self._ask_who_it_is(within)
             self._in_step = True
         except BaseException:
             self.close()
@@ -80,6 +84,7 @@ class TextLink:
             while (line := self._line(until)) is not None:
                 if identify.reply.match(line) is not None:
                     self._note("<", line)
+                    self.modules[0].answered(self.sent_at)
                     return
                 if not self._is_printed(line):
                     self._note("?", line)

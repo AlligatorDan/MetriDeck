@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 from metrideck.auxio.sim import FAULTS
-from metrideck.errors import ControlEnded, DsoError, SafeStateError
+from metrideck.errors import ControlEnded, DsoError, ExchangeFailed, SafeStateError
 
 from .rig import MODULE, Rig
 
@@ -600,3 +600,221 @@ def test_a_module_that_dies_at_any_moment(module, at):
                 assert set(there.values()) <= {"off", 0.0}, (n, keepalive, fault, there)
                 still_on = {name for name, value in rig.board.outputs.items() if value not in ("off", 0.0)}
                 assert still_on <= {o.channel for o in rig.io.view().outputs if o.state != "safe"}, (n, keepalive, fault)
+
+
+# ---- a module that hears, but cannot be heard ------------------------------------------------------------------------
+RELAYS = {f"r{n}": {"coil": n, "device_id": 4, "safe": "off"} for n in range(16)}
+
+
+@pytest.mark.parametrize("blocks", [1, 16])
+@pytest.mark.parametrize("timeout_s", [2, 5])
+def test_its_own_timer_gets_its_chance(timeout_s, blocks):
+    """While others on the cable answer, there is contact. But whatever is sent to this one starts its timer again."""
+    relays = {name: {**out, "coil": out["coil"] * (1 if blocks == 1 else 3)} for name, out in RELAYS.items()}
+    rig = cable(outputs={**outputs(), **relays}, keepalive="any", timeout_s=timeout_s)
+    s = rig.session()
+    for name in ("heater", *relays):
+        rig.io.set(s, name, "on")
+    rig.pass_time(1)
+    rig.board.mute_modules.add(4)
+    begun = rig.clock.now
+    rig.pass_time(2 * timeout_s + 0.6)
+    assert {rig.board.outputs[name] for name in ("heater", *relays)} == {"off"}
+    assert went_off(rig, "heater") - begun < timeout_s + 0.6                # the others do not wait for it
+    rig.board.mute_modules.clear()
+    rig.pass_time(9)                                                        # (each of them twice, 0.1 s apart)
+    assert {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+def test_a_safe_state_meanwhile_does_not_wait_either():
+    rig = cable(outputs={**outputs(), **RELAYS}, keepalive="any", min_poll_ms=0)
+    s = rig.session()
+    rig.io.set(s, "r3", "on")
+    rig.board.mute_modules.add(4)
+    rig.pass_time(2.3)
+    heard, before = [line for line in rig.board.received if line.startswith("04")], rig.clock.now
+    note = rig.io.view().note
+    assert "device id 4 does not answer" in note and "Nothing is sent to it until" in note
+    results = {r.channel: r for r in rig.io.safe_state("somebody").results}
+    assert rig.clock.now - before < 1 and results["k1"].outcome == results["heater"].outcome == "confirmed"
+    assert results["r3"].outcome == "failed" and "goes safe by itself" in results["r3"].detail
+    with pytest.raises(DsoError, match="goes safe by itself"):
+        rig.io.read(rig.session("other"), "r3")
+    rig.io.refresh(s)
+    assert rig.clock.now - before < 2 and [line for line in rig.board.received if line.startswith("04")] == heard
+    rig.pass_time(2)
+    assert rig.board.outputs["r3"] == "off"
+    assert len([line for line in rig.board.received if line.startswith("04")]) > len(heard)     # then it is asked again
+
+
+def test_a_connection_that_breaks_does_not_wake_it():
+    """The next one knows that it is to be left alone."""
+    rig = cable(outputs={**outputs(), **RELAYS}, keepalive="any", timeout_s=5)
+    rig.io.set(rig.session(), "r3", "on")
+    rig.board.mute_modules.add(4)
+    while "Nothing is sent to it" not in rig.io.view().note:
+        rig.pass_time(0.1)
+    heard = len([line for line in rig.board.received if line.startswith("04")])
+    rig.board.unplug(0.1)
+    rig.pass_time(1.0)
+    assert rig.io.view().contact == "open" and "Nothing is sent to it" in rig.io.view().note
+    assert len([line for line in rig.board.received if line.startswith("04")]) == heard
+
+
+def test_one_without_anything_on_is_asked_on():
+    rig = cable(outputs={**outputs(), **RELAYS}, keepalive="any")
+    rig.io.set(rig.session(), "heater", "on")
+    rig.board.mute_modules.add(4)
+    rig.pass_time(3)
+    heard = len(rig.board.received)
+    rig.pass_time(3)
+    assert sum(line.startswith("04") for line in rig.board.received[heard:]) >= 2
+    assert rig.board.outputs["heater"] == "on" and "Nothing is sent" not in rig.io.view().note
+
+
+# ---- channels that cannot be read together ---------------------------------------------------------------------------
+SENSORS = {"inputs": {f"t{n}": {"register": n, "device_id": 3} for n in range(16)},
+           "outputs": {"k1": {"coil": 0, "safe": "off"}, "heater": {"coil": 0, "device_id": 2, "safe": "off"}}}
+
+
+@pytest.mark.parametrize("min_poll_ms", [100, 400, 500])
+@pytest.mark.parametrize("keepalive", [None, "any"])
+def test_a_long_block_with_one_address_too_many(keepalive, min_poll_ms):
+    """Smaller and smaller parts, with the pause between two messages. That is no reason to lose contact with it, nor to
+    forget the others."""
+    rig = cable(**SENSORS, keepalive=keepalive, min_poll_ms=min_poll_ms)
+    rig.board.highest_register = 14                             # (t15 is not there)
+    s, quiet = rig.session(), Quiet(rig)
+    rig.io.set(s, "k1", "on")
+    rig.io.set(s, "heater", "on")
+    rig.pass_time(60)
+    view = rig.io.view()
+    assert view.controller == s and view.contact == "open" and not view.note
+    assert rig.board.outputs["k1"] == rig.board.outputs["heater"] == "on"
+    assert {r.channel for r in view.inputs if r.value is None} == {"t15"}
+    assert max(quiet.longest.values()) < 1.1
+
+
+def test_after_a_break_it_still_knows_what_can_be_read_together():
+    rig = cable(**SENSORS, min_poll_ms=400)
+    rig.board.highest_register = 14
+    s = rig.session()
+    rig.io.set(s, "heater", "on")
+    rig.pass_time(20)
+    polls = rig.io._board.polls
+    rig.board.unplug(0.2)
+    rig.pass_time(5)
+    assert rig.io._board.polls == polls and rig.io.view().controller == s
+
+
+def test_after_a_rest_nothing_is_known_any_more():
+    """Nobody has needed the board for a while: somebody may have changed it."""
+    rig = cable(**SENSORS)
+    rig.board.highest_register, rig.board.silent_modules = 14, {2}
+    s = rig.session()
+    whole = rig.io._connect().polls
+    rig.pass_time(10)
+    assert rig.io._board.polls != whole and rig.io._board.module("heater").silent
+    rig.io.end_session(s, clean=True)
+    rig.pass_time(40)
+    assert rig.io.view().contact == "closed"
+    rig.board.highest_register, rig.board.silent_modules = None, set()
+    assert rig.io.read(rig.session("other"), "k1").value == "off"
+    assert not rig.io._board.module("heater").silent and not rig.io.view().note
+    rig.pass_time(3)
+    assert rig.io._board.polls == whole
+
+
+# ---- a round that takes long -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("keepalive", [None, "any"])
+def test_what_has_to_go_off_does_not_wait_for_the_end_of_a_round(keepalive):
+    """Forty values, 0.4 s apart: reading them all takes 16 s. Meanwhile the module of an output dies."""
+    many = {f"t{n}": {"register": 10 * n, "device_id": 3} for n in range(40)}
+    rig = cable(inputs=many, min_poll_ms=400, keepalive=keepalive)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.io.set(s, "heater", "on")
+    rig.pass_time(25)
+    rig.board.silent_modules.add(1)
+    died = rig.clock.now
+    rig.pass_time(4)
+    assert rig.board.outputs["heater"] == "off" and went_off(rig, "heater") - died < rig.profile.settings.timeout_s + 0.9
+
+
+@pytest.mark.parametrize("keepalive", [None, "any"])
+def test_nor_does_what_has_changed_by_itself(keepalive):
+    many = {f"t{n}": {"register": 10 * n, "device_id": 3} for n in range(40)}
+    rig = cable(inputs=many, min_poll_ms=400, keepalive=keepalive)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.io.set(s, "heater", "on")
+    rig.pass_time(25)
+    rig.board.stuck["k1"] = "off"
+    rig.board.change("k1", "off")
+    begun = rig.clock.now
+    rig.pass_time(45)
+    assert rig.board.outputs["heater"] == "off" and "k1 reads off although it was set to on" in rig.io.view().note
+    assert went_off(rig, "heater") - begun < 34                     # (it is read twice, once in each round)
+
+
+def test_the_check_of_the_timer_only_looks():
+    """One module has switched off by itself, the other has no timer. That is what it says, however often the first one is
+    read until everything else has been."""
+    many = {f"t{n}": {"register": 10 * n, "device_id": 1} for n in range(12)}
+    coils = {f"k{n}": {"coil": 100 + 8 * n, "safe": "off"} for n in range(1, 4)}
+    rig = cable(outputs={**coils, "heater": {"coil": 0, "device_id": 2, "safe": "off"}}, inputs=many, min_poll_ms=400,
+                keepalive="any")
+    starts = rig.board.sign_of_life
+    rig.board.sign_of_life = lambda seconds=None, module=0: starts(seconds, module=module) if module == 2 else None
+    s = rig.session()
+    for name in (*coils, "heater"):
+        rig.io.set(s, name, "on")
+    readings = rig.io.check_timer(s, 3)
+    assert {name: readings[name].value for name in (*coils, "heater")} == {**dict.fromkeys(coils, "on"), "heater": "off"}
+    assert set(rig.board.outputs.values()) == {"off"}           # in the end
+
+
+def test_a_module_that_comes_back_is_read_before_the_round_is_over():
+    """It has missed a few questions while others are read for a long time. Its outputs were on all along."""
+    many = {f"t{n}": {"register": 10 * n, "device_id": 3} for n in range(40)}
+    rig = cable(inputs=many, min_poll_ms=400, timeout_s=5)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.io.set(s, "k3", "on")
+    rig.pass_time(25)
+    begun = rig.clock.now
+
+    def before(_n: int, _line: str) -> None:
+        rig.board.silent_modules = {1} if rig.clock.now < begun + 1.5 else set()
+    rig.board.before = before
+    rig.pass_time(20)
+    assert not rig.board.silent_modules and rig.io._board.module("k1").misses == 0
+    assert rig.board.outputs["k1"] == rig.board.outputs["k3"] == "on" and rig.io.view().controller == s
+
+
+# ---- a module that cannot be heard, and a connection that breaks -----------------------------------------------------
+@pytest.mark.parametrize("after", [0.0, 2.8])
+def test_who_are_you_is_a_message_too(after):
+    """The module that says who the board is cannot be heard, or could not until a moment ago, and the connection breaks
+    again and again. Each new one begins with that question, and would start its timer anew."""
+    rig = cable(identify=IDENTITY, keepalive="any", timeout_s=5)
+    rig.io.set(rig.session(), "k1", "on")
+    rig.pass_time(3)
+    rig.board.mute_modules.add(1)
+    begun = rig.clock.now
+    rig.pass_time(after or 5.5)
+    if after:
+        rig.board.mute_modules.clear()
+
+    def before(_n: int, line: str) -> None:
+        if not line.startswith("01 03 00 64"):
+            for stream in rig.board._streams:
+                stream.broken = True
+            raise ExchangeFailed("the connection is gone", kind="lost")
+    rig.board.before = before
+    rig.pass_time(15)
+    assert rig.board.outputs["k1"] == "off" and went_off(rig, "k1") - begun < 10.6
+    rig.board.before = None
+    rig.board.mute_modules.clear()
+    rig.pass_time(8)
+    assert {o.state for o in rig.io.view().outputs} == {"safe"}

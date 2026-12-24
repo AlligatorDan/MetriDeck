@@ -16,17 +16,16 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import Any, Literal
 
 from ..errors import ExchangeFailed, InstrumentMismatch, Interrupted
 from .address import BITS, TABLES, Address, Identity, as_in_a_manual
-from .contact import steady
+from .contact import steady, time_to_ask
 from .fields import digits
 from .profile import IoProfile
 from .stream import Stream
 from .types import Module, Reading, Value, shown
 
-_OPEN_WITHIN_S = 10.0           # it may still be starting
 _ASK_EVERY_S = 1.0
 _QUIET_S = 0.05                 # nothing for so long is the end of a message, whatever it was
 _LONGEST = 512                  # bytes; no message has more than 260
@@ -229,6 +228,7 @@ class ModbusLink:
         self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False
+        self.may_repeat: Callable[[], bool] = lambda: True
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
         self._timeout = profile.settings.reply_timeout_ms / 1000
         self._gap = 0.0 if self._numbered else frame_gap_s(profile.settings.baudrate)
@@ -242,31 +242,42 @@ class ModbusLink:
         self._given_up = False
 
     # ---- connecting ------------------------------------------------------------------------------------------
-    def open(self, within: float = _OPEN_WITHIN_S) -> None:
+    def goes_on(self, before: Any, *, after_a_rest: bool) -> None:
+        """Also with what is known of the channels that cannot be read together."""
+        for device, module in self._modules.items():
+            module.goes_on(before._modules[device], after_a_rest=after_a_rest)
+        if not after_a_rest:
+            self._blocks = before._blocks
+
+    def open(self, patience: Callable[[], float] = lambda: float("inf")) -> None:
         """Connect, and wait until the module has said who it is, or, if its file has no `identify`, anything at all."""
         self.close()
         self._stream = self._connect()
-        self._unclear, self._blocks = True, _blocks(self.profile)
+        self._unclear, before = True, {module: module.reached for module in self.modules}
         try:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
-            self._wait_for_it(min(within, _OPEN_WITHIN_S))
-            for module in self.modules:
-                module.reached = self._clock() if module.reached is None else module.reached
+            self._wait_for_it(time_to_ask(patience))
+            for module, reached in before.items():      # (that it says who it is does not count: see `Contact`)
+                module.reached = self._clock() if reached is None else reached
         except BaseException:
             self.close()
             raise
 
     def _wait_for_it(self, within: float) -> None:
-        first_of_each = list({block.device: block for block in reversed(self._blocks)}.values())[::-1]
+        identify, first_of_each = self.profile.identify, {block.device: block for block in reversed(self._blocks)}
+        asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [*first_of_each][::-1]
         end, tries, other, why, sent = self._clock() + within, 0, "", "", ""
         while self._clock() < end:
             if self._given_up:
                 raise ExchangeFailed("closed while it was being connected", kind="lost")
-            again_at = min(self._clock() + _ASK_EVERY_S, end)
+            again_at, whom = min(self._clock() + _ASK_EVERY_S, end), asked[tries % len(asked)]
+            if self._modules[whom].free_at >= end:
+                why = why or "it is not to be asked anything yet"
+                break
             try:
-                if self.profile.identify is None:
-                    self._read_block(first_of_each[tries % len(first_of_each)], "connect")
+                if identify is None:
+                    self._read_block(first_of_each[whom], "connect")
                     return
                 other = self._who("connect")
                 if not other:
@@ -275,7 +286,7 @@ class ModbusLink:
                 if exc.kind == "lost":
                     raise
                 if exc.kind == "refused":
-                    if self.profile.identify is None:
+                    if identify is None:
                         return                          # it is there, and says so
                     other = exc.why
                 why, sent = exc.why, exc.sent
@@ -284,8 +295,7 @@ class ModbusLink:
         if other:
             raise InstrumentMismatch(f"another module answers here, or this one has not started within {within:.2g} s: "
                                      f"{other} ({self.profile.display_name})")
-        s, identify = self.profile.settings, self.profile.identify
-        asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [b.device for b in first_of_each]
+        s = self.profile.settings
         line = "" if self._numbered else f", {s.baudrate} baud, parity {s.parity}, stopbits {s.stopbits}"
         raise ExchangeFailed(f"the module does not answer within {within:.2g} s (device id "
                              f"{', '.join(map(str, asked))}{line}): {why}",
@@ -324,41 +334,19 @@ class ModbusLink:
         return self._modules[self._blocks[index].device]
 
     def poll(self, index: int) -> dict[str, Reading]:
-        """One of `polls`: what each of its channels says. (There may be more `polls` afterwards.)"""
+        """One of `polls`: what each of its channels says. If they are refused together, there are two `polls` in its place
+        from now on, and nothing has been read yet: before the next question it may be somebody else's turn."""
         block = self._blocks[index]
         try:
             return self._read_block(block, "" if block.names else "are you there")
         except ExchangeFailed as exc:
             if exc.kind == "refused" and not block.names:
                 return {}                       # it is there, and that was the question
-            if not self._may_be_apart(block, exc):
+            if exc.kind != "refused" or self._refusal not in _ABOUT_THE_ADDRESS or len(block.names) == 1:
                 raise
-            return self._read_in_parts(index, exc)
-
-    def _may_be_apart(self, block: _Block, exc: ExchangeFailed) -> bool:
-        return exc.kind == "refused" and self._refusal in _ABOUT_THE_ADDRESS and len(block.names) > 1 and not self.hurry()
-
-    def _read_in_parts(self, index: int, why: ExchangeFailed) -> dict[str, Reading]:
-        """Halves, and halves of those, until each part is either read or a single channel. It stays so until the next
-        connection. Fails only if nothing at all could be read."""
-        self.missed(why)
-        todo, done, readings = self._halves(self._blocks[index]), [], {}
-        try:
-            while todo:
-                try:
-                    readings.update(self._read_block(todo[0]))
-                except ExchangeFailed as exc:
-                    if self._may_be_apart(todo[0], exc):
-                        todo[:1] = self._halves(todo[0])
-                        self.missed(exc)
-                        continue
-                    if exc.kind != "refused" or not (readings or todo[1:]):
-                        raise
-                    self.missed(exc)
-                done.append(todo.pop(0))
-        finally:
-            self._blocks[index:index + 1] = [*done, *todo]
-        return readings
+            self.missed(exc)
+            self._blocks[index:index + 1] = self._halves(block)
+            return {}
 
     def _halves(self, block: _Block) -> list[_Block]:
         half, parts = len(block.names) // 2, []
@@ -416,7 +404,7 @@ class ModbusLink:
                 data = self._ask(block.device, question, bytes([size]), 2 + size, place, "", wanted)[2:]
                 break
             except ExchangeFailed as exc:
-                if not once_more or exc.kind not in ("no reply", "garbled") or self.hurry() or len(self.modules) > 1:
+                if not once_more or exc.kind not in ("no reply", "garbled") or len(self.modules) > 1 or not self.may_repeat():
                     raise
                 self.missed(exc)
         if bits:
@@ -443,7 +431,7 @@ class ModbusLink:
                 raise ExchangeFailed("not connected", kind="lost")
             module = self._modules[device]
             self._get_clear(device, pdu)
-            while (pause := max(self._next_at, module.next_at) - self._clock()) > 0:
+            while (pause := max(self._next_at, module.free_at) - self._clock()) > 0:
                 self._check_hurry()
                 self._sleep(min(pause, _QUIET_S))
             if last_moment is not None:
@@ -453,7 +441,7 @@ class ModbusLink:
                 self._stream.write(raw)
             finally:                            # (if that failed, it may have been sent all the same)
                 self.sent_at = sent_at = self._clock()
-                module.next_at = sent_at + self.profile.settings.min_poll_ms / 1000
+                module.sent_at, module.next_at = sent_at, sent_at + self.profile.settings.min_poll_ms / 1000
             self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
             if pdu[0] not in _MOST_AT_ONCE:
                 for (of, function), owed in self._owed.items():
@@ -490,7 +478,10 @@ class ModbusLink:
                 if refused or not self._may_be_an_earlier_one(device, pdu):
                     self._note("<", message.raw)
                     self._last = message.raw
-                    self._answered(device, pdu)
+                    if refused and pdu[0] not in _MOST_AT_ONCE and (owed := self._owed.get((device, pdu[0]))) is not None:
+                        self._one_of_them(owed, pdu)
+                    else:
+                        self._answered(device, pdu)
                     return said
                 doubtful = True                 # (if there is one more, that is the one)
             self._nobodys(message)
@@ -512,9 +503,7 @@ class ModbusLink:
             if not damaged:
                 self._is_missing(device, pdu, sent_at)
             elif (owed := self._owed.get((device, pdu[0]))) is not None:
-                self._one_has_come(owed)        # one of the answers: another one is still to come
-                owed.question, owed.sent[:1] = pdu[:5] if owed.question == pdu[:5] else None, []
-                owed.sent.append(pdu)
+                self._one_of_them(owed, pdu)
         received = _hex(b"".join(m.raw for m in others)[:80])
         hint = " (noise on the line, or a wrong baudrate or parity?)" if unreadable else ""
         if damaged:
@@ -551,6 +540,13 @@ class ModbusLink:
         else:
             for key in [key for key in self._owed if key[0] == device]:
                 del self._owed[key]             # it works through its questions in order
+
+    def _one_of_them(self, owed: _Owed, pdu: bytes) -> None:
+        """An answer that does not say to what (it is damaged, or a refusal): the one that is owed the longest has come, and
+        the one to this question is still to come."""
+        self._one_has_come(owed)
+        owed.question, owed.sent[:1] = pdu[:5] if owed.question == pdu[:5] else None, []
+        owed.sent.append(pdu)
 
     def _one_has_come(self, owed: _Owed) -> None:
         now = self._clock()

@@ -177,7 +177,10 @@ class Rig:
     """A controller on a simulated board, in virtual time and on the test's own thread."""
 
     def __init__(self, text: str = TEXT, *, timer: bool | None = None, **changes: Any) -> None:
-        self.profile = profile(text, **changes)
+        self.start(profile(text, **changes), timer=timer)
+
+    def start(self, of: IoProfile, *, timer: bool | None = None) -> None:
+        self.profile = of
         self.clock = VirtualClock()
         self.board = SimBoard(self.profile, clock=self.clock, timer=timer)
         self.saved: list[tuple[list[dict], dict | None]] = []       # what was written to disk, the newest last

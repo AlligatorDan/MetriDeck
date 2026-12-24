@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import pytest
 
-from .rig import Rig
+from metrideck.errors import DsoError, UncertainExecution
+
+from .rig import Rig, described
 
 PRINTED = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
 SENSORS = """\
@@ -131,3 +133,68 @@ def test_the_thread_does_not_run_wild_while_a_line_is_awaited():
     rig.io.run_due = lambda: turns.append(due()) or turns[-1]
     rig.pass_time(3)
     assert rig.io.view().controller is None and sum(wait < 0.005 for wait in turns) < 10
+
+
+@pytest.mark.parametrize("hz", [1, 10])
+@pytest.mark.parametrize("outputs_say", ["printed", "nothing"])
+@pytest.mark.parametrize("poll_s", [1, 60])
+def test_a_board_that_is_never_asked_for_a_value(poll_s, outputs_say, hz):
+    """Nothing but lines it prints, and commands without an answer. Its timer waits for a message all the same."""
+    described_outputs = described()["outputs"]
+    for out in described_outputs.values():
+        del out["reply"]
+        if outputs_say == "nothing":
+            out["readback"] = "none"
+    reads = PRINTED if outputs_say == "printed" else [{"reply": "T={t_board} LID={lid}"}]
+    rig = Rig(reads=reads, outputs=described_outputs, keepalive="any", poll_s=poll_s, actions=None)
+    rig.board.prints_every = 1 / hz
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(150)
+    assert [value for _at, name, value in rig.board.history if name == "dut_power"] == ["on"]
+    assert rig.io.view().controller == s
+
+
+@pytest.mark.parametrize("asks", [False, True])
+@pytest.mark.parametrize("poll_s", [1, 60])
+def test_an_output_that_is_no_longer_printed(poll_s, asks):
+    """The board goes on, and answers its sign of life. After `stale_s` that counts as `cannot be read any more`, however
+    seldom everything is looked at, and whatever a program reads meanwhile."""
+    rig = Rig(reads=[{"reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}], poll_s=poll_s, stale_s=4)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(3)
+    rig.board.prints, begun = rig.board.prints[1:], rig.clock.now
+    while rig.clock.now < begun + 5.5:
+        rig.pass_time(0.3)
+        if asks:
+            rig.io.read(rig.session("other"), "t_board")
+    assert rig.board.outputs["dut_power"] == "off", rig.io.view().note
+    assert "dut_power cannot be read any more" in rig.io.view().note
+
+
+def test_a_board_that_has_stopped_printing_is_not_waited_for_again_and_again():
+    """Somebody switches one output off, and nothing says whether it is. The others are looked after in time all the same."""
+    rig = Rig(reads=PRINTED, stale_s=5)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.set(s, "fan", 40)
+    rig.pass_time(3)
+    rig.board.prints, begun = [], rig.clock.now
+    rig.pass_time(1)
+    with pytest.raises(DsoError, match="fan"):
+        rig.io.set(s, "fan", 100)
+    assert rig.clock.now - begun < 5.3
+    rig.pass_time(1)
+    assert rig.board.outputs["dut_power"] == "off", rig.io.view().note
+
+
+def test_an_old_line_does_not_confirm_a_new_command():
+    """It was on, and is told so once more. Whether it still is then, nothing has said since."""
+    rig = Rig(reads=PRINTED, stale_s=5)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(3)
+    rig.board.prints = []
+    with pytest.raises(UncertainExecution, match="printed nothing about dut_power"):
+        rig.io.set(s, "dut_power", "on")
