@@ -39,6 +39,8 @@ class TextLink:
         self.polls: tuple[tuple[str, ...], ...] = tuple(x.reply.names if x.reply else () for x in self._asked)
         self.printed: tuple[str, ...] = tuple(name for reply in self._printing for name in reply.names)
         self.trace: Callable[[str, str], None] | None = None
+        self.hurry: Callable[[], bool] = lambda: False                          # (nothing is asked a second time here)
+        self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
         self._stream: Stream | None = None
         self._buffer = bytearray()
         self._in_step = False

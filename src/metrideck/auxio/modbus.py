@@ -1,0 +1,479 @@
+"""A Modbus module, over a serial line (RTU) or the network (TCP). The whole transaction is done here: which function,
+number or checksum, the pause between messages, waiting, matching the reply to its question, and what a refusal means.
+
+A read that failed is asked once more. A write never is.
+
+Messages over TCP have a number. On a serial line they have none, and "coil 0 is on" looks just like "coil 8 is on". A
+module works through its questions in order, so after a missing reply no other question of that kind is asked before the
+late reply has come, or something later has been answered, or twice `reply_timeout_ms` has passed. Used from one thread;
+only `give_up()` may come from another."""
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from ..errors import ExchangeFailed, InstrumentMismatch, Interrupted
+from .address import BITS, TABLES, Address, Identity, as_in_a_manual
+from .contact import steady
+from .fields import digits
+from .profile import IoProfile
+from .stream import Stream
+from .types import Reading, Value, shown
+
+_OPEN_WITHIN_S = 10.0           # it may still be starting
+_ASK_EVERY_S = 1.0
+_QUIET_S = 0.05                 # nothing for so long is the end of a message, whatever it was
+_LONGEST = 512                  # bytes; no message has more than 260
+_READ = {"coil": 1, "discrete_input": 2, "register": 3, "input_register": 4}
+_WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS = 5, 6, 16
+_MOST_AT_ONCE = {1: 2000, 2: 2000, 3: 125, 4: 125}
+# What the module says when it refuses, and what that means for us: `refused` was not done; after `garbled` nobody knows;
+# with `no reply` it was a gateway that spoke, and not the module.
+_REFUSALS = {
+    1: ("the module does not know this function (illegal function)", "refused"),
+    2: ("the module has no {place} (illegal data address)", "refused"),
+    3: ("the module does not take this value (illegal data value)", "refused"),
+    4: ("the module failed while it was doing it (server device failure)", "garbled"),
+    5: ("the module has begun and needs more time (acknowledge)", "garbled"),
+    6: ("the module is busy (server device busy)", "refused"),
+    8: ("the module has an error in its memory (memory parity error)", "refused"),
+    10: ("the gateway has no way to the module (gateway path unavailable)", "no reply"),
+    11: ("the module behind the gateway does not answer (gateway target device failed to respond)", "no reply"),
+}
+
+
+# ---- messages ------------------------------------------------------------------------------------------------
+def crc16(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0xA001 if crc & 1 else 0)
+    return crc
+
+
+def _two(number: int) -> bytes:
+    return number.to_bytes(2, "big")
+
+
+def rtu(device: int, pdu: bytes) -> bytes:
+    message = bytes([device]) + pdu
+    return message + crc16(message).to_bytes(2, "little")
+
+
+def read_coils(address: int, count: int) -> bytes:
+    return _read("coil", address, count)
+
+
+def read_registers(address: int, count: int) -> bytes:
+    return _read("register", address, count)
+
+
+def _read(table: str, address: int, count: int) -> bytes:
+    return bytes([_READ[table]]) + _two(address) + _two(count)
+
+
+def write_coil(address: int, on: bool) -> bytes:
+    return bytes([_WRITE_COIL]) + _two(address) + (b"\xff\0" if on else b"\0\0")
+
+
+def write_register(address: int, word: int) -> bytes:
+    return bytes([_WRITE_REGISTER]) + _two(address) + _two(word)
+
+
+def write_registers(address: int, words: list[int]) -> bytes:
+    return bytes([_WRITE_REGISTERS]) + _two(address) + _two(len(words)) + bytes([2 * len(words)]) + b"".join(map(_two, words))
+
+
+def frame_gap_s(baudrate: int) -> float:
+    """The silence between two messages on a serial line: three and a half characters."""
+    return 3.5 * 11 / baudrate if baudrate <= 19200 else 0.00175
+
+
+def encode(value: float, address: Address) -> list[int]:
+    return address.pack(address.raw(value))
+
+
+def decode(words: list[int], address: Address) -> float:
+    return address.value(address.unpack(words))
+
+
+def _hex(data: bytes) -> str:
+    return data.hex(" ").upper()
+
+
+@dataclass(frozen=True)
+class _Message:
+    raw: bytes
+    device: int = 0
+    pdu: bytes = b""            # empty: something that is no message
+    number: int = 0             # TCP
+
+
+def _rtu_message(buffer: bytearray) -> _Message | None:
+    """The first complete message with a right checksum, and what stood before it (a stray byte) taken out too."""
+    for start in range(len(buffer) - 4):
+        function = buffer[start + 1]
+        if function & 0x80:
+            length = 5
+        elif function in (1, 2, 3, 4):
+            length = 5 + buffer[start + 2]
+        elif function in (_WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS):
+            length = 8
+        else:
+            continue
+        raw = bytes(buffer[start:start + length])
+        if len(raw) == length and crc16(raw[:-2]) == int.from_bytes(raw[-2:], "little"):
+            del buffer[:start + length]
+            return _Message(raw, raw[0], raw[1:-2])
+    return None
+
+
+def _tcp_message(buffer: bytearray) -> _Message | None:
+    if len(buffer) < 6:
+        return None
+    length = int.from_bytes(buffer[4:6], "big")
+    if buffer[2:4] != b"\0\0" or not 3 <= length <= 254:
+        raise ExchangeFailed("what answers there speaks no Modbus TCP", kind="lost", received=_hex(bytes(buffer[:40])))
+    if len(buffer) < 6 + length:
+        return None
+    raw = bytes(buffer[:6 + length])
+    del buffer[:6 + length]
+    return _Message(raw, raw[6], raw[7:], int.from_bytes(raw[:2], "big"))
+
+
+# ---- what is read together -----------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _Block:
+    table: str
+    device: int
+    start: int
+    end: int
+    names: tuple[str, ...]
+
+
+def _blocks(profile: IoProfile) -> tuple[_Block, ...]:
+    """Channels without a gap between them are read in one message."""
+    channels = [out for out in profile.outputs.values() if out.readback] + list(profile.inputs.values())
+    placed = [(at, at.device_id or profile.settings.device_id, c.name) for c in channels if (at := c.modbus) is not None]
+    blocks: list[_Block] = []
+    for at, device, name in sorted(placed, key=lambda p: (TABLES.index(p[0].table), p[1], p[0].address)):
+        last = blocks[-1] if blocks else None
+        if last is not None and (last.table, last.device) == (at.table, device) and at.address <= last.end \
+                and max(at.end, last.end) - last.start <= _MOST_AT_ONCE[_READ[at.table]]:
+            blocks[-1] = replace(last, end=max(at.end, last.end), names=(*last.names, name))
+        else:
+            blocks.append(_Block(at.table, device, at.address, at.end, (name,)))
+    return tuple(blocks)
+
+
+@dataclass
+class _Owed:
+    """Questions of one kind to one module whose answers may still come. `since`: it has been busy with the first one
+    since then. `question` None: something has been written since, so not even the same question may be asked again."""
+
+    question: bytes | None
+    since: float
+    until: float
+    count: int = 1
+
+
+# ---- the link ------------------------------------------------------------------------------------------------
+class ModbusLink:
+    printed: tuple[str, ...] = ()
+
+    def __init__(self, profile: IoProfile, connect: Callable[[], Stream], *, clock: Callable[[], float] = steady,
+                 sleep: Callable[[float], None] = time.sleep, framing: Literal["rtu", "tcp"] | None = None) -> None:
+        self.profile = profile
+        self._connect, self._clock, self._sleep = connect, clock, sleep
+        self._numbered = (framing or profile.connection.removeprefix("modbus-")) == "tcp"
+        self._blocks = _blocks(profile)
+        self.polls: tuple[tuple[str, ...], ...] = tuple(block.names for block in self._blocks)
+        self.trace: Callable[[str, str], None] | None = None
+        self.hurry: Callable[[], bool] = lambda: False
+        self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
+        self._timeout = profile.settings.reply_timeout_ms / 1000
+        self._gap = 0.0 if self._numbered else frame_gap_s(profile.settings.baudrate)
+        self._stream: Stream | None = None
+        self._buffer = bytearray()
+        self._number = 0
+        self._free_at = self._next_at = 0.0     # the line is, after the last byte; `pacing_ms` is over
+        self._unclear = False                   # a reply is missing: wait until the line is quiet
+        self._owed: dict[tuple[int, int], _Owed] = {}       # by device and function
+        self._given_up = False
+
+    # ---- connecting ------------------------------------------------------------------------------------------
+    def open(self) -> None:
+        """Connect, and wait until the module has said who it is, or, if its file has no `identify`, anything at all."""
+        self.close()
+        self._stream = self._connect()
+        self._unclear = True
+        try:
+            if self.profile.settings.boot_delay_ms:
+                self._sleep(self.profile.settings.boot_delay_ms / 1000)
+            self._wait_for_it()
+        except BaseException:
+            self.close()
+            raise
+
+    def _wait_for_it(self) -> None:
+        first_of_each = list({block.device: block for block in reversed(self._blocks)}.values())[::-1]
+        started, tries, other, why = self._clock(), 0, "", ""
+        while self._clock() - started < _OPEN_WITHIN_S:
+            if self._given_up:
+                raise ExchangeFailed("closed while it was being connected", kind="lost")
+            again_at = self._clock() + _ASK_EVERY_S
+            try:
+                if self.profile.identify is None:
+                    self._read_block(first_of_each[tries % len(first_of_each)], "connect")
+                    return
+                other = self._who("connect")
+                if not other:
+                    return
+            except ExchangeFailed as exc:
+                if exc.kind == "lost":
+                    raise
+                if exc.kind == "refused":
+                    if self.profile.identify is None:
+                        return                          # it is there, and says so
+                    other = exc.why
+                why, sent = exc.why, exc.sent
+            tries += 1
+            self._sleep(max(0.0, again_at - self._clock()))
+        if other:
+            raise InstrumentMismatch(f"another module answers here, or this one has not started within {_OPEN_WITHIN_S:.0f} "
+                                     f"s: {other} ({self.profile.display_name})")
+        s = self.profile.settings
+        line = "" if self._numbered else f", {s.baudrate} baud, parity {s.parity}, stopbits {s.stopbits}"
+        raise ExchangeFailed(f"the module does not answer within {_OPEN_WITHIN_S:.0f} s (device id "
+                             f"{', '.join(str(block.device) for block in first_of_each) or s.device_id}{line}): {why}",
+                             kind="lost", wanted="connect", sent=sent)
+
+    def _who(self, wanted: str) -> str:
+        """Empty if it is the module of the file, else what it says instead."""
+        identify = self.profile.identify
+        assert isinstance(identify, Identity)
+        at, device = identify.at, identify.at.device_id or self.profile.settings.device_id
+        stands = at.unpack(self._read(_Block(at.table, device, at.address, at.end, ()), wanted))
+        return "" if stands == identify.value else f"{at} reads {stands:.10g}, not {identify.value:.10g}"
+
+    def give_up(self) -> None:
+        """Stop waiting for a module that is just being opened (from another thread)."""
+        self._given_up = True
+
+    def close(self) -> None:
+        stream, self._stream = self._stream, None
+        self._buffer.clear()
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.close()
+
+    # ---- exchanges -------------------------------------------------------------------------------------------
+    def poll(self, index: int) -> dict[str, Reading]:
+        """One of `polls`: what each of its channels says."""
+        return self._read_block(self._blocks[index], f"read {', '.join(self.polls[index])}")
+
+    def _read_block(self, block: _Block, wanted: str) -> dict[str, Reading]:
+        words, now, readings = self._read(block, wanted), self._clock(), {}
+        for name in block.names:
+            channel = self.profile.channel(name)
+            at = channel.modbus
+            assert at is not None
+            raw = at.unpack(words[at.address - block.start:at.end - block.start])
+            readings[name] = replace(channel.heard(digits(raw) if math.isfinite(raw) else str(raw)), at=now)
+        return readings
+
+    def set(self, output: str, value: Value, last_moment: Callable[[], None] | None = None) -> None:
+        out = self.profile.outputs[output]
+        assert out.modbus is not None
+        self._write(out.modbus, out.wire(value), output, f"{output} = {shown(value)}", last_moment)
+
+    def make_safe(self) -> bool:
+        return False                            # there is no one message for that
+
+    def run(self, action: str, params: dict[str, Value],
+            last_moment: Callable[[], None] | None = None) -> dict[str, str]:
+        a = self.profile.actions[action]
+        assert a.modbus is not None
+        self._write(a.modbus, next(iter(a.wire(params).values()), a.value), action, action, last_moment)
+        return {}
+
+    def keepalive(self, timeout_ms: int) -> None:
+        pass                                    # any message is one
+
+    def ask_who(self) -> None:
+        if other := self._who("who are you"):
+            raise ExchangeFailed(other, kind="garbled", wanted="who are you")
+
+    def listen(self, timeout: float) -> dict[str, Reading]:
+        self._sleep(timeout)                    # a module says nothing by itself
+        return {}
+
+    def _read(self, block: _Block, wanted: str) -> list[int]:
+        """The bits or registers of a block."""
+        count = block.end - block.start
+        bits = block.table in BITS
+        size = (count + 7) // 8 if bits else 2 * count
+        place = block.table.replace("_", " ") + (f" {block.start}" if count == 1 else f"s {block.start} to {block.end - 1}") \
+            + as_in_a_manual(block.table, block.start)
+        question = bytes([_READ[block.table]]) + _two(block.start) + _two(count)
+        for once_more in (True, False):
+            try:
+                data = self._ask(block.device, question, bytes([size]), 2 + size, place, "", wanted)[2:]
+                break
+            except ExchangeFailed as exc:
+                if not once_more or exc.kind not in ("no reply", "garbled") or self.hurry():
+                    raise
+                self.missed(exc)
+        if bits:
+            return [data[n // 8] >> n % 8 & 1 for n in range(count)]
+        return [int.from_bytes(data[n:n + 2], "big") for n in range(0, size, 2)]
+
+    def _write(self, at: Address, word: str, channel: str, wanted: str, last_moment: Callable[[], None] | None) -> None:
+        words = at.pack(float(word))
+        if at.table == "coil":
+            command = write_coil(at.address, bool(words[0]))
+        else:
+            command = write_register(at.address, words[0]) if len(words) == 1 else write_registers(at.address, words)
+        place = f"{at}{as_in_a_manual(at.table, at.address)}"
+        self._ask(at.device_id or self.profile.settings.device_id, command, command[1:5], 5, place, channel, wanted,
+                  last_moment)
+
+    # ---- one question and its answer -------------------------------------------------------------------------
+    def _ask(self, device: int, pdu: bytes, begins: bytes, length: int, place: str, channel: str, wanted: str,
+             last_moment: Callable[[], None] | None = None) -> bytes:
+        """`begins` and `length`: what the reply looks like after its function code, and how long it is with it."""
+        self._number = self._number % 0xFFFF + 1
+        raw = _two(self._number) + b"\0\0" + _two(len(pdu) + 1) + bytes([device]) + pdu if self._numbered else rtu(device, pdu)
+        try:
+            if self._stream is None:
+                raise ExchangeFailed("not connected", kind="lost")
+            self._get_clear(device, pdu)
+            if (pause := self._next_at - self._clock()) > 0:
+                self._sleep(pause)
+            if last_moment is not None:
+                last_moment()
+            self._note(">", raw)
+            self._stream.write(raw)
+            sent_at = self._clock()
+            self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
+            if pdu[0] not in _MOST_AT_ONCE:
+                for (of, function), owed in self._owed.items():
+                    if of == device and function in _MOST_AT_ONCE:
+                        owed.question = None
+            reply = self._reply(device, pdu, begins, length, sent_at)
+            if reply[0] & 0x80:
+                why, kind = _REFUSALS.get(reply[1], (f"the module refused with the number {reply[1]}", "refused"))
+                raise ExchangeFailed(why.format(place=place), kind=kind, received=_hex(self._last))
+            return reply
+        except ExchangeFailed as exc:
+            if exc.kind == "lost":
+                self.close()
+            raise ExchangeFailed(exc.why, kind=exc.kind, received=exc.received, channel=channel, wanted=wanted,
+                                 sent=_hex(raw)) from exc
+
+    def _reply(self, device: int, pdu: bytes, begins: bytes, length: int, sent_at: float) -> bytes:
+        until, others = sent_at + self._timeout, []
+        while (message := self._message(until)) is not None:
+            said, mine = message.pdu, message.number == self._number if self._numbered else message.device == device
+            if mine and (len(said) == 2 and said[0] == pdu[0] | 0x80
+                         or len(said) == length and said[0] == pdu[0] and said[1:].startswith(begins)):
+                self._note("<", message.raw)
+                self._last = message.raw
+                self._answered(device, pdu)
+                return said
+            self._nobodys(message)
+            if mine or not self._numbered:
+                others.append(message)
+            if self._clock() >= until:
+                break
+        unreadable = [m for m in others if not m.pdu]
+        damaged = any(m.raw[0] == device and m.raw[1:2] in (pdu[:1], bytes([pdu[0] | 0x80])) for m in unreadable)
+        if not self._numbered:
+            self._unclear = True
+            if not damaged:                     # (that was the answer)
+                self._is_missing(device, pdu, sent_at)
+        received = _hex(b"".join(m.raw for m in others)[:80])
+        hint = " (noise on the line, or a wrong baudrate or parity?)" if unreadable else ""
+        if damaged:
+            raise ExchangeFailed(f"no reply with a right checksum within {self._timeout:g} s{hint}", kind="no reply",
+                                 received=received)
+        if others:
+            raise ExchangeFailed(f"no reply that fits within {self._timeout:g} s, only {received}{hint}", kind="garbled",
+                                 received=received)
+        raise ExchangeFailed(f"no reply within {self._timeout:g} s", kind="no reply")
+
+    # ---- which answer belongs to which question (RTU) -----------------------------------------------------------
+    def _is_missing(self, device: int, pdu: bytes, sent_at: float) -> None:
+        owed = self._owed.setdefault((device, pdu[0]), _Owed(None, sent_at, 0.0, 0))
+        owed.question, owed.until, owed.count = pdu[:5], sent_at + 2 * self._timeout, owed.count + 1
+
+    def _answered(self, device: int, pdu: bytes) -> None:
+        owed = self._owed.get((device, pdu[0]))
+        if owed is not None and owed.question == pdu[:5]:
+            self._one_has_come(owed)            # this answer, or a late one: then this one is still to come
+        else:
+            for key in [key for key in self._owed if key[0] == device]:
+                del self._owed[key]             # it works through its questions in order
+
+    def _one_has_come(self, owed: _Owed) -> None:
+        now = self._clock()
+        owed.until, owed.since = now + (now - owed.since) + self._timeout, now      # the next one may take as long
+
+    def _nobodys(self, message: _Message) -> None:
+        self._note("?", message.raw)
+        key = message.device, message.pdu[0] & 0x7F if message.pdu else 0
+        if not self._numbered and (owed := self._owed.get(key)) is not None:
+            owed.count -= 1
+            self._one_has_come(owed)
+            if owed.count <= 0:
+                del self._owed[key]
+
+    def _get_clear(self, device: int, pdu: bytes) -> None:
+        """What comes from now on belongs to the next question."""
+        begun = self._clock()
+        quiet = _QUIET_S if self._unclear and not self._numbered else self._free_at - begun
+        while (message := self._message(self._clock() + max(0.0, quiet))) is not None:
+            self._nobodys(message)
+            if self._clock() - begun >= 5 * _QUIET_S:
+                break
+        self._unclear, key = False, (device, pdu[0])
+        while (owed := self._owed.get(key)) is not None:
+            if self._clock() >= owed.until:
+                del self._owed[key]
+            elif owed.question == pdu[:5] or pdu[0] not in _MOST_AT_ONCE:       # a command never waits
+                break
+            elif self.hurry():
+                raise Interrupted(f"{self.profile.display_name}: cut short, something more urgent came first")
+            elif (message := self._message(min(owed.until, self._clock() + _QUIET_S))) is not None:
+                self._nobodys(message)
+        if (left := self._free_at - self._clock()) > 0:
+            self._sleep(left)
+
+    # ---- bytes -----------------------------------------------------------------------------------------------
+    def _message(self, until: float) -> _Message | None:
+        """The next message, or None if none has begun by then. On a serial line, silence ends what is none."""
+        assert self._stream is not None
+        while True:
+            message = (_tcp_message if self._numbered else _rtu_message)(self._buffer)
+            if message is not None:
+                return message
+            begun = bool(self._buffer) and not self._numbered
+            data = self._stream.read(_QUIET_S if begun else max(0.0, until - self._clock()))
+            if data:
+                self._buffer += data
+                self._free_at = self._clock() + self._gap
+            if begun and (not data or len(self._buffer) > _LONGEST):
+                rubbish = bytes(self._buffer)
+                self._buffer.clear()
+                return _Message(rubbish)
+            if not data and self._clock() >= until:
+                return None
+
+    def _note(self, way: str, raw: bytes) -> None:
+        if self.trace is not None:
+            self.trace(way, _hex(raw))

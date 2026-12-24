@@ -13,13 +13,14 @@ import re
 import string
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
 from ..instruments.models import ModelDescription
+from .address import AT, Address, Identity, address_of, holds, identity_of, device_id_of, no_modbus, no_text, stands_there
+from .fields import REPLY, a_choice, a_number, a_table, a_word, alike, digits, on_the_wire, only, parsed, rounded
 from .types import Reading, Value, shown
 
 CONNECTIONS = ("serial", "tcp", "modbus-rtu", "modbus-tcp")
@@ -28,90 +29,14 @@ MIN_TIMEOUT_S = 0.5
 _RESERVED = ("value", "timeout_ms", "message")
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _DECIMALS = re.compile(r"\.(\d)f")
 
 _SETTINGS = ("baudrate", "parity", "stopbits", "dtr", "default_port", "eol", "timeout_s", "reply_timeout_ms", "pacing_ms",
-             "boot_delay_ms", "poll_s", "stale_s")
+             "boot_delay_ms", "poll_s", "stale_s", "device_id")
 _TOP = ("format", "id", "display_name", "archetype", "connection", "identify", "keepalive", "error", "safe", "outputs",
         "inputs", "reads", "actions", "notes")
-_REPLY = ("reply", "regex", "example", "json", "channels")
 _CHANNEL = ("unit", "min", "max", "values", "faults")
 _OUTPUT = (*_CHANNEL, "safe", "when", "tolerance", "settle_ms", "readback")
-
-
-# ---- small helpers -------------------------------------------------------------------------------------------
-def _table(value: object, where: str) -> dict:
-    if not isinstance(value, dict):
-        raise ValueError(f"{where}: expected a list of `key: value`, not {value!r}")
-    return value
-
-
-def _only(data: Mapping, allowed: Iterable[str], where: str) -> None:
-    """Refuse a key that is not known: a misspelt `safe` must not go unnoticed."""
-    allowed = list(allowed)
-    for key in data:
-        if key not in allowed:
-            near = difflib.get_close_matches(str(key), allowed, 1, 0.5)
-            raise ValueError(f"{where}: unknown key {key!r}" + (f"; did you mean {near[0]!r}?" if near else
-                                                                f" (known: {', '.join(allowed)})"))
-
-
-def _number(data: Mapping, key: str, where: str, default: float | None = None, *, least: float | None = None,
-            most: float | None = None) -> float | None:
-    value = data.get(key, default)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{where}: {key} must be a number, not {value!r}")
-    if least is not None and value < least:
-        raise ValueError(f"{where}: {key} must be at least {least:g}, not {value:g}")
-    if most is not None and value > most:
-        raise ValueError(f"{where}: {key} must be at most {most:g}, not {value:g}")
-    return float(value)
-
-
-def _choice(data: Mapping, key: str, where: str, default: Any, choices: Iterable[Any]) -> Any:
-    value = data.get(key, default)
-    if value not in choices or isinstance(value, bool) is not isinstance(default, bool):
-        raise ValueError(f"{where}: {key} must be one of {', '.join(map(str, choices))}, not {value!r}")
-    return value
-
-
-def _word(key: object) -> str:
-    """A name of a value. YAML reads a bare on, yes, off or no as true or false."""
-    return {True: "on", False: "off"}[key] if isinstance(key, bool) else str(key)
-
-
-def _on_the_wire(value: object, where: str) -> str:
-    """A word or number as the board writes it."""
-    if isinstance(value, bool):
-        raise ValueError(f"{where}: put the board's word in quotes (YAML reads a bare on, off, yes, no, true or false "
-                         "as something else)")
-    if value is None or isinstance(value, (dict, list)) or not str(value).strip():
-        raise ValueError(f"{where}: expected the board's word for it, not {value!r}")
-    return _digits(value) if isinstance(value, float) else str(value).strip()
-
-
-def _digits(value: float) -> str:
-    """A number without an exponent, and without decimals if it is whole."""
-    return str(int(value)) if value == int(value) else format(Decimal(repr(float(value))), "f")
-
-
-def _parsed(text: str) -> float | None:
-    return float(text) if _NUMBER.fullmatch(text) and math.isfinite(float(text)) else None
-
-
-def _alike(a: str, b: str) -> bool:
-    """Two words of a board that mean the same: 1 and 1.0, too."""
-    number = _parsed(a)
-    return a == b or number is not None and number == _parsed(b)
-
-
-def _rounded(word: str, decimals: int) -> str:
-    """As it is sent if the command says how many decimals."""
-    number = _parsed(word)
-    return word if number is None else f"{number:.{decimals}f}"
 
 
 # ---- replies and commands ------------------------------------------------------------------------------------
@@ -189,8 +114,8 @@ class JsonReply(Reply):
         return {str(k): v if isinstance(v, str) else "" if v is None else json.dumps(v) for k, v in data.items()}
 
     def render(self, values: Mapping[str, str]) -> str:
-        return json.dumps({name: values.get(name, "0") if _parsed(values.get(name, "0")) is None
-                           else _parsed(values.get(name, "0")) for name in self.names})
+        return json.dumps({name: values.get(name, "0") if parsed(values.get(name, "0")) is None
+                           else parsed(values.get(name, "0")) for name in self.names})
 
 
 def _one_line(text: object, where: str) -> str:
@@ -230,8 +155,8 @@ def _exchange(data: object, where: str, *, fields: Mapping[str, str] | None = No
               extra: Iterable[str] = (), sends: bool = True, answers: bool = False) -> Exchange:
     """`fields`: what `send` may name (and must). `names`: what the reply may name (None: anything).
     `sends`: it needs a `send`. `answers`: it needs a reply."""
-    data = _table(data, where)
-    _only(data, ("send", *_REPLY, *extra), where)
+    data = a_table(data, where)
+    only(data, ("send", *REPLY, *extra), where)
     send = None
     if data.get("send") is not None:
         send = _one_line(data["send"], f"{where}: send")
@@ -291,6 +216,7 @@ class Channel:
     values: dict[str, str] | None = None        # its names, and what the board calls them
     faults: dict[str, str] = field(default_factory=dict)
     decimals: int | None = None                 # how many of them its command carries
+    modbus: Address | None = None               # then its words (`wire`, `heard`) are what stands in the register
 
     def takes(self) -> str:
         if self.values is not None:
@@ -301,18 +227,20 @@ class Channel:
         """What a program asked for, as this channel can have it. `ValueError` for anything else."""
         refused = ValueError(f"{self.name} takes {self.takes()}, not {value!r}")
         if self.values is not None:
-            word = _word(value) if isinstance(value, (str, bool)) else ""
+            word = a_word(value) if isinstance(value, (str, bool)) else ""
             for name in self.values:
                 if name.casefold() == word.strip().casefold():
                     return name
             raise refused
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
             raise refused
-        number = _parsed(value.strip()) if isinstance(value, str) else float(value)
+        number = parsed(value.strip()) if isinstance(value, str) else float(value)
         if number is None or not math.isfinite(number):
             raise refused
         if self.decimals is not None and self._within(number):
             number = float(f"{number:.{self.decimals}f}")       # what the board will really be told
+        if self.modbus is not None and self._within(number):
+            number = self.modbus.value(self.modbus.raw(number))
         if not self._within(number):
             raise refused
         return number + 0.0                                     # (no -0)
@@ -324,22 +252,24 @@ class Channel:
         """The board's word for it."""
         if self.values is not None:
             return self.values[str(value)]
-        return _digits(float(value))
+        return digits(float(value) if self.modbus is None else self.modbus.raw(float(value)))
 
     def heard(self, text: str) -> Reading:
         """What the board's word for it means: a value, or a fault."""
         text = text.strip()
         for kind, word in self.faults.items():
-            if _alike(text, word):
+            if alike(text, word):
                 return Reading(self.name, None, self.unit, kind)
-        number = _parsed(text)
+        number = parsed(text)
         if self.values is not None:
             for name, word in self.values.items():
-                if _alike(text, word):
+                if alike(text, word):
                     return Reading(self.name, name, self.unit)
             return Reading(self.name, None, self.unit, "invalid")
         if number is None:
             return Reading(self.name, None, self.unit, "invalid")
+        if self.modbus is not None:
+            number = self.modbus.value(number)
         if not self._within(number):
             return Reading(self.name, None, self.unit, "range")
         return Reading(self.name, number, self.unit)
@@ -364,8 +294,10 @@ class Output(Channel):
 @dataclass(frozen=True)
 class Action:
     name: str
-    exchange: Exchange
+    exchange: Exchange | None
     params: dict[str, Channel]
+    modbus: Address | None = None
+    value: str = ""                             # Modbus, without a parameter: what is written there
 
     def wanted(self, params: Mapping[str, object]) -> dict[str, Value]:
         for name in params:
@@ -394,6 +326,7 @@ class Settings:
     boot_delay_ms: int = 0
     poll_s: float = 1.0
     stale_s: float = 5.0
+    device_id: int = 1                          # Modbus
 
 
 @dataclass(frozen=True)
@@ -406,7 +339,7 @@ class IoProfile:
     inputs: dict[str, Channel]
     reads: tuple[Exchange, ...]
     actions: dict[str, Action]
-    identify: Exchange | None
+    identify: Exchange | Identity | None
     keepalive: Exchange | Literal["any"] | None
     error: Reply | None
     safe: Exchange | None
@@ -436,7 +369,7 @@ class IoProfile:
     def with_options(self, options: Mapping[str, Any]) -> IoProfile:
         """The same board with other settings, as they are given when one is added (`--option KEY=VAL`)."""
         given = {k: v for k, v in options.items() if k != "keep_outputs_on"}
-        _only(given, _SETTINGS, f"{self.id}: options")
+        only(given, _SETTINGS, f"{self.id}: options")
         if not given:
             return self
         return replace(parse_io_profile({**self.data, **given}, source=self.source), fingerprint=self.fingerprint,
@@ -449,14 +382,29 @@ class IoProfile:
             has_generator=False, decodable_setup=False, addable=True, capabilities=frozenset({CAPABILITY}))
 
 
+def _check_addresses(outputs: Mapping[str, Output], actions: Mapping[str, Action], settings: Settings) -> None:
+    """No two outputs in one place, and no action that changes an output behind its back."""
+    places = [(name, x.modbus) for name, x in (*outputs.items(), *actions.items()) if x.modbus is not None]
+    for (a, first), (b, second) in itertools.combinations(places, 2):
+        if a in outputs and first.table == second.table and first.address < second.end and second.address < first.end \
+                and (first.device_id or settings.device_id) == (second.device_id or settings.device_id):
+            raise ValueError(f"{b}: writes where {a} is ({first if first.address >= second.address else second}): "
+                             + ("each output needs a place of its own" if b in outputs else f"set {a} instead"))
+
+
 # ---- the file ------------------------------------------------------------------------------------------------
-def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: int | None = None) -> dict[str, Any]:
-    """What every kind of channel has. `limits`: a number needs its smallest and largest value."""
-    lo, hi = _number(data, "min", where), _number(data, "max", where)
+def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: int | None = None,
+             at: Address | None = None) -> dict[str, Any]:
+    """What every kind of channel has. `limits`: a number needs its smallest and largest value. `at`: its place, Modbus."""
+    lo, hi = a_number(data, "min", where), a_number(data, "max", where)
     values = data.get("values")
+    if at is not None and at.type == "bit":
+        if lo is not None or hi is not None:
+            raise ValueError(f"{where}: a {at.table} is on or off: it has no min and max")
+        values = {"off": 0, "on": 1} if values is None else values
     if values is not None:
-        values = {_word(k): _on_the_wire(v, f"{where}: values: {_word(k)}")
-                  for k, v in _table(values, f"{where}: values").items()}
+        values = {a_word(k): on_the_wire(v, f"{where}: values: {a_word(k)}")
+                  for k, v in a_table(values, f"{where}: values").items()}
         if len(values) < 2 or len({name.casefold() for name in values}) < len(values):
             raise ValueError(f"{where}: values needs at least two names that differ in more than upper and lower case")
         if lo is not None or hi is not None:
@@ -465,14 +413,23 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
         raise ValueError(f"{where}: needs min and max (or values), as only what is between them is ever sent")
     if lo is not None and hi is not None and lo >= hi:
         raise ValueError(f"{where}: min must be less than max")
-    faults = {str(k): _on_the_wire(v, f"{where}: faults: {k}")
-              for k, v in _table(data.get("faults", {}), f"{where}: faults").items()}
+    faults = {str(k): on_the_wire(v, f"{where}: faults: {k}")
+              for k, v in a_table(data.get("faults", {}), f"{where}: faults").items()}
     for (a, first), (b, second) in itertools.combinations([*(values or {}).items(), *faults.items()], 2):
-        if _alike(first, second) or decimals is not None and _rounded(first, decimals) == _rounded(second, decimals):
+        if alike(first, second) or decimals is not None and rounded(first, decimals) == rounded(second, decimals):
             raise ValueError(f"{where}: {a} and {b} are the same to the board ({first!r} and {second!r}): each needs a word "
                              "of its own")
+    if at is not None:
+        if values is not None and (at.scale, at.offset) != (1.0, 0.0):
+            raise ValueError(f"{where}: values are what stands in the register, without scale and offset")
+        for kind, words in (("values", values or {}), ("faults", faults)):
+            for key, word in words.items():
+                stands_there(word, f"{where}: {kind}: {key}", at)
+        for key, limit in (("min", lo), ("max", hi)) if limits and values is None else ():
+            if not at.fits(raw := at.raw(limit)):
+                raise ValueError(f"{where}: {key} {limit:g} would be {digits(raw)} in the {holds(at)}")
     return {"name": name, "unit": str(data.get("unit") or ""), "min": lo, "max": hi, "values": values, "faults": faults,
-            "decimals": decimals}
+            "decimals": decimals, "modbus": at}
 
 
 def _decimals(send: str | None, name: str) -> int | None:
@@ -482,13 +439,19 @@ def _decimals(send: str | None, name: str) -> int | None:
     return None
 
 
-def _output(name: str, data: object, channels: list[str]) -> Output:
-    data = _table(data, name)
-    _only(data, ("send", *_REPLY, *_OUTPUT), name)
-    exchange = _exchange({k: v for k, v in data.items() if k in ("send", *_REPLY)}, name, fields={"value": ""},
-                         names=channels)
-    common = _channel(name, data, name, limits=True, decimals=_decimals(exchange.send, "value"))
-    if common["decimals"] is not None and any(_parsed(word) is None for word in (common["values"] or {}).values()):
+def _output(name: str, data: object, channels: list[str], connection: str) -> Output:
+    data, exchange, at = a_table(data, name), None, None
+    if connection.startswith("modbus"):
+        only(no_text(data, name), (*AT, *_OUTPUT), name)
+        at = address_of(data, name, connection, writes=True)
+    else:
+        no_modbus(data, name)
+        only(data, ("send", *REPLY, *_OUTPUT), name)
+        exchange = _exchange({k: v for k, v in data.items() if k in ("send", *REPLY)}, name, fields={"value": ""},
+                             names=channels)
+    common = _channel(name, data, name, limits=True, at=at,
+                      decimals=None if exchange is None else _decimals(exchange.send, "value"))
+    if common["decimals"] is not None and any(parsed(word) is None for word in (common["values"] or {}).values()):
         raise ValueError(f"{name}: send can only say how many decimals {{value}} has if every one of its values is a number")
     if data.get("safe") is None:
         raise ValueError(f"{name}: `safe` is missing: the value it is to have when something fails")
@@ -496,9 +459,9 @@ def _output(name: str, data: object, channels: list[str]) -> Output:
     readback = data.get("readback", True)
     if readback not in (True, False, "none"):
         raise ValueError(f"{name}: readback can only be none")
-    out = Output(**common, when=_choice(data, "when", name, "after_power", ("now", "after_power")),
-                 tolerance=_number(data, "tolerance", name, 0.005 * span, least=0) or 0.0,
-                 settle_ms=int(_number(data, "settle_ms", name, 0, least=0, most=60_000) or 0),
+    out = Output(**common, when=a_choice(data, "when", name, "after_power", ("now", "after_power")),
+                 tolerance=a_number(data, "tolerance", name, 0.005 * span, least=0) or 0.0,
+                 settle_ms=int(a_number(data, "settle_ms", name, 0, least=0, most=60_000) or 0),
                  readback=readback is True, exchange=exchange)
     try:
         return replace(out, safe=out.wanted(data["safe"]))
@@ -506,19 +469,33 @@ def _output(name: str, data: object, channels: list[str]) -> Output:
         raise ValueError(f"{name}: safe: {exc}") from None
 
 
-def _action(name: str, data: object) -> Action:
-    data = _table(data, name)
-    _only(data, ("send", *_REPLY, "params"), name)
-    given = _table(data.get("params", {}), f"{name}: params")
-    exchange = _exchange({k: v for k, v in data.items() if k != "params"}, name, fields=dict.fromkeys(given, ""))
+def _action(name: str, data: object, connection: str) -> Action:
+    data, exchange, at, value = a_table(data, name), None, None, ""
+    given = a_table(data.get("params", {}), f"{name}: params")
+    if connection.startswith("modbus"):
+        only(no_text(data, name), (*AT, "value", "params"), name)
+        at = address_of(data, name, connection, writes=True)
+        if len(given) > 1 or given and "value" in data:
+            raise ValueError(f"{name}: one coil or register is written: either `value`, or one parameter")
+        if not given:
+            if data.get("value") is None and at.type != "bit":
+                raise ValueError(f"{name}: what is written there? `value` is missing, or `params` with one parameter")
+            if (at.scale, at.offset) != (1.0, 0.0):
+                raise ValueError(f"{name}: value is what is written into the register, without scale and offset")
+            value = stands_there(data.get("value", 1), f"{name}: value", at)
+    else:
+        no_modbus(data, name)
+        only(data, ("send", *REPLY, "params"), name)
+        exchange = _exchange({k: v for k, v in data.items() if k != "params"}, name, fields=dict.fromkeys(given, ""))
     params = {}
     for key, spec in given.items():
         where = f"{name}: {key}"
-        spec = _table(spec, where)
-        _only(spec, _CHANNEL, where)
+        spec = a_table(spec, where)
+        only(spec, _CHANNEL, where)
         _check_name(key, where, reserved=())
-        params[key] = Channel(**_channel(key, spec, where, limits=True, decimals=_decimals(exchange.send, key)))
-    return Action(name, exchange, params)
+        params[key] = Channel(**_channel(key, spec, where, limits=True, at=at,
+                                         decimals=None if exchange is None else _decimals(exchange.send, key)))
+    return Action(name, exchange, params, at, value)
 
 
 def _check_name(name: object, where: str, reserved: Iterable[str] = _RESERVED) -> None:
@@ -527,63 +504,77 @@ def _check_name(name: object, where: str, reserved: Iterable[str] = _RESERVED) -
                          f"{'' if not reserved else ' (and not ' + ', '.join(reserved) + ')'}")
 
 
-def _settings(data: Mapping, where: str) -> Settings:
-    timeout = _number(data, "timeout_s", where, 2.0, least=MIN_TIMEOUT_S)
+def _settings(data: Mapping, where: str, connection: str) -> Settings:
+    timeout = a_number(data, "timeout_s", where, 2.0, least=MIN_TIMEOUT_S)
     longest = timeout * 1000 / 4            # one lost message must not use up the time
     dtr = data.get("dtr")
     if dtr not in (None, True, False):
         raise ValueError(f"{where}: dtr must be true or false")
-    port = _number(data, "default_port", where, least=1, most=65535)
+    port = a_number(data, "default_port", where, 502 if connection == "modbus-tcp" else None, least=1, most=65535)
     eol = data.get("eol", "\n")
     if eol not in ("\n", "\r\n", "\r"):
         raise ValueError(f'{where}: eol must be "\\n", "\\r\\n" or "\\r"')
     return Settings(
-        baudrate=int(_number(data, "baudrate", where, 9600, least=50)),
-        parity=_choice(data, "parity", where, "none", ("none", "even", "odd")),
-        stopbits=_choice(data, "stopbits", where, 1, (1, 2)), dtr=dtr, default_port=None if port is None else int(port),
+        baudrate=int(a_number(data, "baudrate", where, 9600, least=50)),
+        parity=a_choice(data, "parity", where, "none", ("none", "even", "odd")),
+        stopbits=a_choice(data, "stopbits", where, 1, (1, 2)), dtr=dtr, default_port=None if port is None else int(port),
         eol=eol, timeout_s=timeout,
-        reply_timeout_ms=int(_number(data, "reply_timeout_ms", where, min(500.0, longest), least=1, most=longest)),
-        pacing_ms=int(_number(data, "pacing_ms", where, 0, least=0, most=longest)),
-        boot_delay_ms=int(_number(data, "boot_delay_ms", where, 0, least=0, most=30_000)),
-        poll_s=_number(data, "poll_s", where, 1.0, least=0.05), stale_s=_number(data, "stale_s", where, 5.0, least=0.1))
+        reply_timeout_ms=int(a_number(data, "reply_timeout_ms", where, min(500.0, longest), least=1, most=longest)),
+        pacing_ms=int(a_number(data, "pacing_ms", where, 0, least=0, most=longest)),
+        boot_delay_ms=int(a_number(data, "boot_delay_ms", where, 0, least=0, most=30_000)),
+        poll_s=a_number(data, "poll_s", where, 1.0, least=0.05), stale_s=a_number(data, "stale_s", where, 5.0, least=0.1),
+        device_id=device_id_of(data, where, connection) or 1)
 
 
 def parse_io_profile(data: object, *, source: str) -> IoProfile:
     """The board that `data` (the file as YAML gives it) describes. `ValueError` says what is wrong, and where."""
-    data = dict(_table(data, "the file"))
+    data = dict(a_table(data, "the file"))
     ident = data.get("id")
     if not isinstance(ident, str) or not _ID.fullmatch(ident):
         raise ValueError(f"id: {ident!r}: up to 32 of a-z, 0-9 and '-', not starting with '-'")
-    _only(data, (*_TOP, *_SETTINGS), ident)
+    only(data, (*_TOP, *_SETTINGS), ident)
     if data.get("format", 1) != 1:
         raise ValueError(f"{ident}: format {data['format']!r} is not known; this version reads format: 1")
     if data.get("archetype") != "io":
         raise ValueError(f"{ident}: archetype must be io")
-    connection = _choice(data, "connection", ident, "", CONNECTIONS)
-    if connection.startswith("modbus"):
-        raise ValueError(f"{ident}: Modbus comes with Task 11")
-    settings = _settings(data, ident)
+    connection = a_choice(data, "connection", ident, "", CONNECTIONS)
+    modbus = connection.startswith("modbus")
+    if modbus:
+        for key in ("reads", "safe", "error", "eol"):
+            if key in data:
+                raise ValueError(f"{key}: only for boards that speak text"
+                                 + (". With Modbus, every channel is read at its address" if key == "reads" else ""))
+    else:
+        no_modbus(data, ident)
+    settings = _settings(data, ident, connection)
 
-    given = {kind: _table(data.get(kind) or {}, kind) for kind in ("outputs", "inputs", "actions")}
+    given = {kind: a_table(data.get(kind) or {}, kind) for kind in ("outputs", "inputs", "actions")}
     channels = [*given["outputs"], *given["inputs"]]
     for name in (*channels, *given["actions"]):
         _check_name(name, "name")
         if (*channels, *given["actions"]).count(name) > 1:
             raise ValueError(f"{name}: there twice (as an output, an input or an action)")
-    outputs = {name: _output(name, spec, channels) for name, spec in given["outputs"].items()}
+    outputs = {name: _output(name, spec, channels, connection) for name, spec in given["outputs"].items()}
     inputs = {}
     for name, spec in given["inputs"].items():
-        spec = _table(spec or {}, name)
-        _only(spec, _CHANNEL, name)
-        inputs[name] = Channel(**_channel(name, spec, name, limits=False))
-    actions = {name: _action(name, spec) for name, spec in given["actions"].items()}
+        spec, at = a_table(spec or {}, name), None
+        if modbus:
+            only(no_text(spec, name), (*AT, *_CHANNEL), name)
+            at = address_of(spec, name, connection, writes=False)
+        else:
+            no_modbus(spec, name)
+            only(spec, _CHANNEL, name)
+        inputs[name] = Channel(**_channel(name, spec, name, limits=False, at=at))
+    actions = {name: _action(name, spec, connection) for name, spec in given["actions"].items()}
+    _check_addresses(outputs, actions, settings)
 
     listed = data.get("reads") or []
     if not isinstance(listed, list):
         raise ValueError("reads: expected a list, each entry starting with `- `")
     reads = tuple(_exchange(spec, f"reads, entry {n}", names=channels, sends=False, answers=True)
                   for n, spec in enumerate(listed, 1))
-    read = {name for exchange in reads for name in (exchange.reply.names if exchange.reply else ())}
+    read = {*outputs, *inputs} if modbus else {
+        name for exchange in reads for name in (exchange.reply.names if exchange.reply else ())}
     for name, out in outputs.items():
         if out.readback and name not in read:
             raise ValueError(f"{name}: in none of the reads, so nobody could confirm it: add it to one, or say "
@@ -592,12 +583,21 @@ def parse_io_profile(data: object, *, source: str) -> IoProfile:
         if name not in read:
             raise ValueError(f"{name}: in none of the reads, so it would never have a value")
 
-    identify = None if data.get("identify") is None else _exchange(data["identify"], "identify", answers=True)
-    if outputs and identify is None:
+    identify: Exchange | Identity | None = None
+    if data.get("identify") is not None:
+        identify = identity_of(data["identify"], connection) if modbus else \
+            _exchange(data["identify"], "identify", answers=True)
+    elif modbus and not inputs and not any(out.readback for out in outputs.values()):
+        raise ValueError(f"{ident}: `identify` is missing: this file has nothing that can be read, so nobody could tell "
+                         "whether the module is there")
+    elif outputs and not modbus:
         raise ValueError(f"{ident}: `identify` is missing: with outputs, MetriDeck has to be able to ask whether this is "
                          "the right board, as COM numbers change places")
     keepalive: Exchange | Literal["any"] | None = data.get("keepalive")     # type: ignore[assignment]
     if keepalive not in (None, "any"):
+        if modbus:
+            raise ValueError("keepalive: with Modbus it can only be `any`: the module has a timer of its own, which any "
+                             "message starts again")
         keepalive = _exchange(keepalive, "keepalive", fields={"timeout_ms": ""})
     error = data.get("error")
     return IoProfile(

@@ -130,11 +130,16 @@ class BoardLink(Protocol):
     raise `ExchangeFailed`; after the kind `lost` it has to be opened anew.
 
     `last_moment` is called right before the command itself goes out, after any wait and whatever has to be asked first.
-    What it raises is raised, and nothing is sent then."""
+    What it raises is raised, and nothing is sent then.
+
+    Set by whoever uses the link: `hurry` says that something more urgent waits (then nothing is asked a second time, and
+    waiting ends with `Interrupted`), and `missed` gets a failure that the second attempt has made good."""
 
     polls: tuple[tuple[str, ...], ...]          # what is read together
     printed: tuple[str, ...]                    # what the board says by itself
     trace: Callable[[str, str], None] | None
+    hurry: Callable[[], bool]
+    missed: Callable[[ExchangeFailed], None]
 
     def open(self) -> None: ...
     def give_up(self) -> None: ...

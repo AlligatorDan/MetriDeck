@@ -154,6 +154,7 @@ class Talk:
             with self._lock:
                 self._check_open()
                 self._link = self._connect()
+            self._board.hurry, self._board.missed = lambda: self._worker.urgent, self._log
             self._board.open()
         except Exception as exc:
             with self._lock:
@@ -207,7 +208,7 @@ class Talk:
         try:
             result = what(*args)
         except ExchangeFailed as exc:
-            self._errors.add(exc.channel, exc.wanted, exc.why, sent=exc.sent, received=exc.received)
+            self._log(exc)
             if exc.kind == "refused":
                 self._answered()
             elif exc.kind == "lost":
@@ -217,6 +218,9 @@ class Talk:
         if contact:
             self._answered()
         return result
+
+    def _log(self, exc: ExchangeFailed) -> None:
+        self._errors.add(exc.channel, exc.wanted, exc.why, sent=exc.sent, received=exc.received)
 
     def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False) -> None:
         """Wait, with the signs of life going on. A Safe State cuts it short."""

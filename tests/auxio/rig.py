@@ -136,6 +136,18 @@ class Scripted:
         self._coming.clear()
 
 
+class ScriptedModule(Scripted):
+    """The same for Modbus: each message is one command, written as hex."""
+
+    def write(self, data: bytes) -> None:
+        text = data.hex(" ").upper()
+        self.sent.append(text)
+        if self.clock.now >= self._silent_until:
+            for delay, answer in self.board.get(text, self.board.get("*", [])):
+                self._busy_until = max(self._busy_until, self.clock.now) + delay
+                self._coming.append((self._busy_until, answer))
+
+
 class Rig:
     """A controller on a simulated board, in virtual time and on the test's own thread."""
 

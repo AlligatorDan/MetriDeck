@@ -175,3 +175,119 @@ def _changed(*path, to):
 def test_a_file_that_cannot_work_is_refused(data, words):
     with pytest.raises(ValueError, match=words):
         parse_io_profile(data, source="test")
+
+
+# ---- Modbus --------------------------------------------------------------------------------------------------
+def test_the_modbus_example_of_the_design():
+    p = profile(rig.MODBUS)
+    k1, heater, t = p.outputs["dut_power"], p.outputs["heater"], p.inputs["t_sink"]
+    assert (k1.values, k1.safe, k1.modbus.table, k1.modbus.address) == ({"off": "0", "on": "1"}, "off", "coil", 0)
+    assert (heater.modbus.type, heater.modbus.scale, heater.safe, heater.exchange) == ("uint16", 0.1, 0.0, None)
+    assert (t.modbus.table, t.modbus.type, p.inputs["door"].values) == ("input_register", "int16", {"off": "0", "on": "1"})
+    assert (p.settings.device_id, p.settings.baudrate, p.identify, p.reads) == (1, 9600, None, ())
+    assert not p.goes_safe_by_itself and profile(rig.MODBUS, keepalive="any").goes_safe_by_itself
+    over_tcp = profile(rig.MODBUS, connection="modbus-tcp")
+    assert over_tcp.settings.default_port == 502 and over_tcp.to_model_description().connection == "tcp"
+
+
+def test_a_modbus_value_is_what_the_register_can_hold():
+    heater = profile(rig.MODBUS).outputs["heater"]
+    assert heater.wanted(40.04) == 40.0 and heater.wire(40.0) == "400"
+    assert (heater.heard("400").value, heater.heard("1001").fault) == (40.0, "range")
+    data = described(rig.MODBUS)
+    data["outputs"]["heater"] = {"register": 4, "type": "float32", "min": 0, "max": 1, "tolerance": 0, "safe": 0}
+    heater = parse_io_profile(data, source="test").outputs["heater"]
+    asked = heater.wanted(0.1)
+    assert asked == pytest.approx(0.1) and heater.same(heater.heard(heater.wire(asked)).value, asked)
+
+
+def test_two_modules_share_one_modbus_file():
+    p = profile(rig.MODBUS).with_options({"device_id": 2, "parity": "even"})
+    assert (p.settings.device_id, p.settings.parity) == (2, "even")
+
+
+def test_a_modbus_identity():
+    p = profile(rig.MODBUS, identify={"register": 40, "value": 1234})
+    assert (p.identify.at.address, p.identify.value) == (40, 1234.0)
+
+
+def _modbus(*path, to):
+    data = copy.deepcopy(described(rig.MODBUS))
+    where = data
+    for key in path[:-1]:
+        where = where.setdefault(key, {})
+    if to is None:
+        del where[path[-1]]
+    else:
+        where[path[-1]] = to
+    return data
+
+
+K1 = ("outputs", "dut_power")
+HEATER = ("outputs", "heater")
+REGISTER = {"register": 4, "min": 0, "max": 100, "safe": 0}
+
+
+@pytest.mark.parametrize("data, words", [
+    (_modbus(*K1, to={"input_register": 0, "min": 0, "max": 1, "safe": 0}), "dut_power.*input_register.*only be read"),
+    (_modbus(*K1, to={"discrete_input": 0, "safe": "off"}), "dut_power.*discrete_input.*only be read"),
+    (_modbus(*HEATER, "max", to=10000), "heater.*max.*100000.*uint16.*65535"),
+    (_modbus(*HEATER, "min", to=-1), "heater.*min.*-10.*uint16"),
+    (_modbus(*HEATER, "max", to=None), "heater.*min and max"),
+    (_modbus("outputs", "other", to={"coil": 0, "safe": "off"}), "other.*dut_power.*coil 0"),
+    (_modbus("outputs", "other", to={**REGISTER, "register": 3, "type": "uint32"}), "other.*heater.*register 4"),
+    (_modbus("actions", "reset", to={"coil": 0}), "reset.*dut_power.*coil 0"),
+    (_modbus("reads", to=[{"send": "S", "reply": "K1={dut_power}"}]), "reads.*text"),
+    (_modbus("safe", to={"send": "SAFE"}), "safe.*text"),
+    (_modbus("error", to="ERR {message}"), "error.*text"),
+    (_modbus("eol", to="\r\n"), "eol.*text"),
+    (_modbus(*K1, "send", to="K1 {value}"), "dut_power.*send.*text"),
+    (_modbus("keepalive", to={"send": "ALIVE", "reply": "OK"}), "keepalive.*any"),
+    (_modbus("device_id", to=0), "device_id.*1"),
+    (_modbus("device_id", to=248), "device_id.*247"),
+    (_modbus(*K1, "device_id", to=300), "dut_power.*device_id.*247"),
+    (_modbus(*K1, "coil", to=65536), "dut_power.*65535"),
+    (_modbus(*HEATER, "register", to=400005), "heater.*65535.*count from 0.*400005.*register: 4"),
+    (_modbus(*HEATER, "register", to=-1), "heater.*register.*0 to 65535"),
+    (_modbus(*HEATER, "register", to=4.5), "heater.*register.*0 to 65535"),
+    (_modbus(*HEATER, "register", to=None), "heater.*coil.*register"),
+    (_modbus(*HEATER, "coil", to=3), "heater.*coil and register.*only one"),
+    (_modbus(*HEATER, "type", to="uint8"), "heater.*type.*uint16"),
+    (_modbus(*HEATER, "scale", to=0), "heater.*scale"),
+    (_modbus(*HEATER, "sclae", to=0.1), "sclae.*scale"),
+    (_modbus(*K1, "scale", to=0.1), "dut_power.*scale.*register"),
+    (_modbus(*K1, "values", to={"off": 0, "on": 2}), "dut_power.*on.*0 to 1"),
+    (_modbus(*K1, "min", to=0), "dut_power.*min"),
+    (_modbus(*HEATER, to={"register": 4, "values": {"off": 0, "on": "ON"}, "safe": "off"}), "heater.*on.*ON.*uint16"),
+    (_modbus(*HEATER, to={"register": 4, "values": {"off": 0, "on": 1}, "scale": 0.1, "safe": "off"}), "heater.*scale"),
+    (_modbus("inputs", "t_sink", "faults", to={"open": 40000}), "t_sink.*open.*40000.*int16"),
+    (_modbus("actions", "move", to={"register": 9, "params": {"a": {"min": 0, "max": 1}, "b": {"min": 0, "max": 1}}}),
+     "move.*one"),
+    (_modbus("actions", "move", to={"register": 9}), "move.*value.*params"),
+    (_modbus("actions", "move", to={"register": 9, "value": 70000}), "move.*70000.*uint16"),
+    (_modbus("identify", to={"register": 40}), "identify.*value"),
+    (_modbus("identify", to={"send": "ID?", "reply": "x"}), "identify.*send.*text"),
+])
+def test_a_modbus_file_that_cannot_work_is_refused(data, words):
+    with pytest.raises(ValueError, match=words):
+        parse_io_profile(data, source="test")
+
+
+def test_a_module_that_can_be_asked_nothing_needs_an_identity():
+    blind = {"dut_power": {"coil": 0, "safe": "off", "readback": "none"}}
+    with pytest.raises(ValueError, match="identify.*nothing.*read"):
+        profile(rig.MODBUS, outputs=blind, inputs=None)
+    assert profile(rig.MODBUS, outputs=blind, inputs=None, identify={"register": 40, "value": 1234}).outputs
+
+
+def test_modbus_settings_in_a_text_file():
+    with pytest.raises(ValueError, match="device_id.*Modbus"):
+        profile(device_id=2)
+    with pytest.raises(ValueError, match="fan.*coil.*Modbus"):
+        parse_io_profile(_changed("outputs", "fan", "coil", to=3), source="test")
+
+
+def test_a_network_device_may_have_the_number_255():
+    assert profile(rig.MODBUS, connection="modbus-tcp", device_id=255).settings.device_id == 255
+    with pytest.raises(ValueError, match="device_id.*247"):
+        profile(rig.MODBUS, device_id=255)
