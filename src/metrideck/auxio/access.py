@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,7 +33,8 @@ class Access:
         self.sessions: dict[str, Session] = {}
         self.controller: Session | None = None
         self.latch = latch
-        self.revision = int(latch["revision"]) if latch else 0
+        # (starts anywhere, so that a number from before a restart of the service never fits a later Safe State)
+        self.revision = int(latch["revision"]) if latch else secrets.randbelow(2 ** 48)
         self.why = ""                           # what the last program to lose control was told
         self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control
 
@@ -99,8 +101,7 @@ class Access:
 
     def rearm(self, s: Session, revision: int) -> None:
         if revision != self.revision:
-            raise StaleDecision(f"{self._board}: there has been another Safe State since (number {self.revision}, not "
-                                f"{revision}): look again before you enable it")
+            raise StaleDecision(f"{self._board}: there has been another Safe State since: look again before you enable it")
         if self.latch is not None:              # (otherwise nothing changes for the program in control)
             self.latch, self._changed_at = None, self._clock()
         s.ended = self.why = ""

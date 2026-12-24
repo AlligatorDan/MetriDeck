@@ -58,7 +58,7 @@ class IoController(Talk):
         self._seq, self._serials = itertools.count(1), itertools.count(1)
         self._unused_since = clock()
         self.remark = ""                        # what the service adds to the view's note
-        self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock)
+        self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock, threads=start)
         self._access = Access(instrument_id, profile.display_name, self._incarnation, self._note.latch, clock)
         self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
         for out in self._outs.values() if self._note.records else ():
@@ -325,16 +325,22 @@ class IoController(Talk):
         return self._call(s, work)
 
     def all_safe(self, session: str) -> list[SafeStateResult]:
-        """Every output to its safe value, without a lock. Anybody may; another program then loses control."""
+        """Every output to its safe value, without a lock. If another program is in control, that is only to be had as a
+        Safe State: otherwise it would be a way to take the board over."""
         s = self._session(session)
 
         def work() -> list[SafeStateResult]:
-            with self._lock:
-                if self._access.controller not in (None, s):
-                    self._access.end_control(f"{s.name} made everything safe at {hms(time.time())}")
+            if self._controlled_by_another(s):
+                return list(self.safe_state(s.name).results)
             return self._make_safe(self._outs.values())
+        if self._controlled_by_another(s):                      # (at once, whatever that one is doing)
+            return work()
         with self._note.saved_afterwards():
             return self._call(s, work)
+
+    def _controlled_by_another(self, s: Session) -> bool:
+        with self._lock:
+            return self._access.controller not in (None, s)
 
     def check_timer(self, session: str, seconds: float) -> dict[str, Reading]:
         """Say nothing at all to the board for so long, and then what every channel reads: has its firmware gone safe by
@@ -439,6 +445,7 @@ class IoController(Talk):
             link.give_up()
         self._worker.close()
         self._disconnect()
+        self._note.close()
         self._errors.over()
         return True
 

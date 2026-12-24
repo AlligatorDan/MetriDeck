@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -99,6 +100,18 @@ def _digits(value: float) -> str:
 
 def _parsed(text: str) -> float | None:
     return float(text) if _NUMBER.fullmatch(text) and math.isfinite(float(text)) else None
+
+
+def _alike(a: str, b: str) -> bool:
+    """Two words of a board that mean the same: 1 and 1.0, too."""
+    number = _parsed(a)
+    return a == b or number is not None and number == _parsed(b)
+
+
+def _rounded(word: str, decimals: int) -> str:
+    """As it is sent if the command says how many decimals."""
+    number = _parsed(word)
+    return word if number is None else f"{number:.{decimals}f}"
 
 
 # ---- replies and commands ------------------------------------------------------------------------------------
@@ -317,12 +330,12 @@ class Channel:
         """What the board's word for it means: a value, or a fault."""
         text = text.strip()
         for kind, word in self.faults.items():
-            if text == word:
+            if _alike(text, word):
                 return Reading(self.name, None, self.unit, kind)
         number = _parsed(text)
         if self.values is not None:
             for name, word in self.values.items():
-                if text == word or (number is not None and number == _parsed(word)):
+                if _alike(text, word):
                     return Reading(self.name, name, self.unit)
             return Reading(self.name, None, self.unit, "invalid")
         if number is None:
@@ -444,8 +457,8 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
     if values is not None:
         values = {_word(k): _on_the_wire(v, f"{where}: values: {_word(k)}")
                   for k, v in _table(values, f"{where}: values").items()}
-        if len(values) < 2 or len(set(values.values())) < len(values):
-            raise ValueError(f"{where}: values needs at least two names, each with a word of its own")
+        if len(values) < 2 or len({name.casefold() for name in values}) < len(values):
+            raise ValueError(f"{where}: values needs at least two names that differ in more than upper and lower case")
         if lo is not None or hi is not None:
             raise ValueError(f"{where}: either values, or min and max")
     elif limits and (lo is None or hi is None):
@@ -454,6 +467,10 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
         raise ValueError(f"{where}: min must be less than max")
     faults = {str(k): _on_the_wire(v, f"{where}: faults: {k}")
               for k, v in _table(data.get("faults", {}), f"{where}: faults").items()}
+    for (a, first), (b, second) in itertools.combinations([*(values or {}).items(), *faults.items()], 2):
+        if _alike(first, second) or decimals is not None and _rounded(first, decimals) == _rounded(second, decimals):
+            raise ValueError(f"{where}: {a} and {b} are the same to the board ({first!r} and {second!r}): each needs a word "
+                             "of its own")
     return {"name": name, "unit": str(data.get("unit") or ""), "min": lo, "max": hi, "values": values, "faults": faults,
             "decimals": decimals}
 

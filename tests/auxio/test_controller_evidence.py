@@ -2,9 +2,12 @@
 from the board. Found by the second review."""
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
-from metrideck.errors import ControlEnded, DsoError, SafeStateLatched
+from metrideck.errors import ControlEnded, DsoError, SafeStateLatched, StaleDecision
 
 from .rig import KEEPALIVE, described
 
@@ -268,3 +271,84 @@ def test_whoever_asks_for_everything_sees_what_has_never_come(make_rig):
 def test_nor_without_contact(rig):
     rig.board.unplug()
     assert {(r.value, r.fault) for r in rig.io.refresh(rig.session()).inputs} == {(None, "stale")}
+
+
+# ---- who may ----------------------------------------------------------------------------------------------------
+def test_making_everything_safe_is_no_way_to_take_a_board_over(rig):
+    a, b = rig.session("A"), rig.session("B")
+    rig.io.set(a, "dut_power", "on")
+    assert [r.outcome for r in rig.io.all_safe(b)] == ["confirmed", "confirmed"]
+    with pytest.raises(SafeStateLatched, match="Safe State of B"):
+        rig.io.set(b, "dut_power", "on")
+    rig.io.rearm(b, rig.io.view().stop_revision)
+    rig.io.set(b, "dut_power", "on")
+
+
+def test_nor_does_it_wait_for_what_the_other_program_is_doing(threaded):
+    io, board = threaded(timer=False)
+    a, b = io.open_session("A"), io.open_session("B")
+    io.set(a, "dut_power", "on")
+    t = threading.Thread(target=lambda: pytest.raises(DsoError, io.check_timer, a, 20.0))
+    t.start()
+    time.sleep(0.2)
+    at = time.perf_counter()
+    io.all_safe(b)
+    assert time.perf_counter() - at < 1.0 and board.outputs["dut_power"] == "off" and io.view().latched
+    t.join(2)
+
+
+def test_the_program_in_control_and_a_free_board_are_not_locked(rig):
+    a, b = rig.session("A"), rig.session("B")
+    rig.io.all_safe(b)
+    rig.io.set(a, "dut_power", "on")
+    rig.io.all_safe(a)
+    assert not rig.io.view().latched and rig.io.view().controller == a
+
+
+def test_enabling_the_board_after_an_older_safe_state_does_not_lift_a_newer_one(rig):
+    """Also if the service was restarted in between, and had forgotten the first."""
+    s = rig.session()
+    first = rig.io.safe_state("one").revision
+    rig.io.rearm(s, first)
+    rig = rig.restart_of_the_service()
+    assert rig.io.safe_state("two").revision != first
+    with pytest.raises(StaleDecision, match="another Safe State since"):
+        rig.io.rearm(rig.session(), first)
+
+
+# ---- the disk ---------------------------------------------------------------------------------------------------
+def test_a_slow_disk_never_holds_up_a_safe_value(threaded_with_disk):
+    """What changes by itself is written on a thread of its own."""
+    io, board, disk = threaded_with_disk(keepalive=None)
+    s = io.open_session("script")
+    io.set(s, "dut_power", "on")
+    io.set(s, "fan", 40)
+    disk.go_on.clear()
+    board.outputs["fan"] = 0.0                          # everything is made safe by itself, and the note is to be cleared
+    assert disk.writing.wait(4)
+    board.outputs["dut_power"] = "on"
+    stop = threading.Thread(target=io.safe_state, args=("Pat",))
+    at = time.perf_counter()
+    stop.start()
+    while board.outputs["dut_power"] == "on" and time.perf_counter() - at < 2:
+        time.sleep(0.005)
+    took = time.perf_counter() - at
+    disk.go_on.set()
+    stop.join(5)
+    assert took < 0.5 and board.outputs["dut_power"] == "off"
+
+
+def test_nothing_is_written_once_it_is_closed(threaded_with_disk):
+    """The next controller of the same board writes there now."""
+    io, board, disk = threaded_with_disk(keepalive=None)
+    s = io.open_session("script")
+    io.set(s, "dut_power", "on")
+    disk.go_on.clear()
+    disk.writing.clear()
+    board.outputs["dut_power"] = "off"
+    assert disk.writing.wait(4)
+    threading.Timer(0.2, disk.go_on.set).start()
+    io.close()
+    written = len(disk.written)
+    time.sleep(0.3)
+    assert len(disk.written) == written

@@ -74,9 +74,10 @@ class BoardNote:
 
     def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None]],
                  write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None,
-                 clock: Callable[[], float]) -> None:
-        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already."""
-        self._name, self._state, self._write, self._clock = name, state, write, clock
+                 clock: Callable[[], float], *, threads: bool = True) -> None:
+        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already.
+        `threads`: False if nothing may go on beside the caller."""
+        self._name, self._state, self._write, self._clock, self._threads = name, state, write, clock, threads
         self.records: list[dict] = list((inherited or {}).get("records") or [])
         self.latch: dict | None = (inherited or {}).get("latch") or None
         self._disk = threading.Lock()
@@ -112,17 +113,27 @@ class BoardNote:
         try:
             yield
         finally:
-            try:
-                self.save()
-            except OSError as exc:
-                log.warning("%s: the note about its outputs cannot be written: %s", self._name, exc)
+            self._save_or_say()
+
+    def _save_or_say(self) -> None:
+        try:
+            self.save()
+        except OSError as exc:
+            log.warning("%s: the note about its outputs cannot be written: %s", self._name, exc)
 
     def catch_up(self) -> None:
-        """What has changed by itself, or could not be written before. Never while somebody else waits for the disk."""
+        """What has changed by itself, or could not be written before. Whoever calls this never waits for the disk."""
         if self._clock() < self._again_at or self._disk.locked():
             return
         away, latch = self._state()
         if (self._records(away), latch) != (self.records, self.latch):
             self._again_at = self._clock() + _WRITE_AGAIN_S
-            with self.saved_afterwards():
-                pass
+            if self._threads:
+                threading.Thread(target=self._save_or_say, name=f"io-{self._name}-note", daemon=True).start()
+            else:
+                self._save_or_say()
+
+    def close(self) -> None:
+        """Nothing is written any more: the board may have another controller by now."""
+        with self._disk:
+            self._write = None
