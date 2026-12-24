@@ -15,7 +15,7 @@ import contextlib
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from ..errors import ExchangeFailed, InstrumentMismatch, Interrupted
@@ -204,13 +204,14 @@ def _some_place(profile: IoProfile, device: int) -> Address:
 
 @dataclass
 class _Owed:
-    """Questions of one kind to one module whose answers may still come. `since`: it has been busy with the first one
-    since then. `question` None: something has been written since, so not even the same question may be asked again."""
+    """Questions (or commands) of one kind to one module whose answers may still come: what was `sent`, the oldest first.
+    `since`: it has been busy with the first one since then. `question` None: something has been written since, so not
+    even the same question may be asked again."""
 
     question: bytes | None
     since: float
     until: float
-    count: int = 1
+    sent: list[bytes] = field(default_factory=list)
 
 
 # ---- the link ------------------------------------------------------------------------------------------------
@@ -481,15 +482,17 @@ class ModbusLink:
                                  sent=_hex(raw)) from exc
 
     def _reply(self, device: int, pdu: bytes, begins: bytes, length: int, sent_at: float) -> bytes:
-        until, others, misnumbered = sent_at + self._timeout, [], b""
+        until, others, misnumbered, doubtful = sent_at + self._timeout, [], b"", False
         while (message := self._message(until)) is not None:
             said, mine = message.pdu, message.number == self._number if self._numbered else message.device == device
-            if mine and (len(said) == 2 and said[0] == pdu[0] | 0x80
-                         or len(said) == length and said[0] == pdu[0] and said[1:].startswith(begins)):
-                self._note("<", message.raw)
-                self._last = message.raw
-                self._answered(device, pdu)
-                return said
+            refused = len(said) == 2 and said[0] == pdu[0] | 0x80
+            if mine and (refused or len(said) == length and said[0] == pdu[0] and said[1:].startswith(begins)):
+                if refused or not self._may_be_an_earlier_one(device, pdu):
+                    self._note("<", message.raw)
+                    self._last = message.raw
+                    self._answered(device, pdu)
+                    return said
+                doubtful = True                 # (if there is one more, that is the one)
             self._nobodys(message)
             if mine or not self._numbered:
                 others.append(message)
@@ -497,7 +500,11 @@ class ModbusLink:
                 misnumbered = message.raw
             if self._clock() >= until:
                 break
-        self._modules[device].missed(self._clock())
+        if not doubtful:
+            self._modules[device].missed(self._clock())
+        if self._numbered and self._buffer:             # (what comes next could not be told from the rest of it)
+            raise ExchangeFailed(f"only a part of a reply within {self._timeout:g} s", kind="lost",
+                                 received=_hex(bytes(self._buffer[:40])))
         unreadable = [m for m in others if not m.pdu]
         damaged = any(m.raw[0] == device and m.raw[1:2] in (pdu[:1], bytes([pdu[0] | 0x80])) for m in unreadable)
         if not self._numbered:
@@ -506,12 +513,16 @@ class ModbusLink:
                 self._is_missing(device, pdu, sent_at)
             elif (owed := self._owed.get((device, pdu[0]))) is not None:
                 self._one_has_come(owed)        # one of the answers: another one is still to come
-                owed.question = pdu[:5] if owed.question == pdu[:5] else None
+                owed.question, owed.sent[:1] = pdu[:5] if owed.question == pdu[:5] else None, []
+                owed.sent.append(pdu)
         received = _hex(b"".join(m.raw for m in others)[:80])
         hint = " (noise on the line, or a wrong baudrate or parity?)" if unreadable else ""
         if damaged:
             raise ExchangeFailed(f"no reply with a right checksum within {self._timeout:g} s{hint}", kind="no reply",
                                  received=received)
+        if doubtful:
+            raise ExchangeFailed(f"only one reply within {self._timeout:g} s, and that may be the late answer to an earlier "
+                                 "command", kind="garbled", received=received)
         if others:
             raise ExchangeFailed(f"no reply that fits within {self._timeout:g} s, only {received}{hint}", kind="garbled",
                                  received=received)
@@ -522,8 +533,16 @@ class ModbusLink:
 
     # ---- which answer belongs to which question (RTU) -----------------------------------------------------------
     def _is_missing(self, device: int, pdu: bytes, sent_at: float) -> None:
-        owed = self._owed.setdefault((device, pdu[0]), _Owed(None, sent_at, 0.0, 0))
-        owed.question, owed.until, owed.count = pdu[:5], sent_at + 2 * self._timeout, owed.count + 1
+        owed = self._owed.setdefault((device, pdu[0]), _Owed(None, sent_at, 0.0))
+        owed.question, owed.until = pdu[:5], sent_at + 2 * self._timeout
+        owed.sent.append(pdu)
+
+    def _may_be_an_earlier_one(self, device: int, pdu: bytes) -> bool:
+        """The answer to this command, by its looks. But the one to an earlier command looks the same, and something else
+        was written there with it, or since. (With several registers, the answer does not say what is in them now.)"""
+        sent = owed.sent if (owed := self._owed.get((device, pdu[0]))) is not None and pdu[0] not in _MOST_AT_ONCE else []
+        same = next((n for n, command in enumerate(sent) if command[:5] == pdu[:5]), len(sent))
+        return any(command != pdu and command[:3] == pdu[:3] for command in sent[same:])
 
     def _answered(self, device: int, pdu: bytes) -> None:
         owed = self._owed.get((device, pdu[0]))
@@ -541,9 +560,11 @@ class ModbusLink:
         self._note("?", message.raw)
         key = message.device, message.pdu[0] & 0x7F if message.pdu else 0
         if not self._numbered and (owed := self._owed.get(key)) is not None:
-            owed.count -= 1
+            written = message.pdu[:5] if message.pdu[0] not in _MOST_AT_ONCE else b""
+            which = next((n for n, command in enumerate(owed.sent) if command[:5] == written), 0)
+            del owed.sent[:which + 1]           # it works through them in order
             self._one_has_come(owed)
-            if owed.count <= 0:
+            if not owed.sent:
                 del self._owed[key]
 
     def _get_clear(self, device: int, pdu: bytes) -> None:

@@ -718,3 +718,84 @@ def test_answers_with_another_number_are_named():
     link.board["*"] = [(0.01, bytes.fromhex("00 00 00 00 00 04 01 01 01 00"))]
     with pytest.raises(ExchangeFailed, match="another message number"):
         link.open()
+
+
+# ---- the answer to a command does not always say which one ----------------------------------------------------------
+WIDE = {"heater": {"register": 2, "type": "float32", "min": 0, "max": 100, "safe": 0, "readback": "none"},
+        "valve": {"coil": 8, "safe": "off", "readback": "none"}, "k1": {"coil": 0, "safe": "off"}}
+HOT, COLD = (rtu(1, write_registers(2, encode(v, Address("register", 2, "float32")))) for v in (100.0, 0.0))
+DONE = rtu(1, bytes.fromhex("10 00 02 00 02"))              # two registers from 2: it does not say what is in them now
+
+
+def test_the_late_answer_to_another_value_confirms_nothing(make_link):
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(HOT, (0.75, DONE))
+    link.says(COLD)
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 100.0)
+    with pytest.raises(ExchangeFailed, match="may be the late answer to an earlier command") as e:
+        link.set("heater", 0.0)
+    assert e.value.kind == "garbled" and e.value.received == hexed(DONE)
+    link.says(COLD, (0.01, DONE))
+    before = link.time.now
+    link.set("heater", 0.0)                                 # whichever it belongs to: that value has arrived
+    assert link.time.now - before < 0.3
+
+
+def test_both_answers_are_enough(make_link):
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(HOT, (0.75, DONE))
+    link.says(COLD, (0.05, DONE))
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 100.0)
+    link.set("heater", 0.0)
+
+
+def test_an_answer_that_was_owed_twice(make_link):
+    """Off, on, off again: the answer to the first one says nothing about the last one."""
+    link = make_link(outputs=WIDE, inputs=None)
+    off, on = rtu(1, write_coil(8, False)), rtu(1, write_coil(8, True))
+    link.says(on)
+    link.says(off, (1.3, off))
+    for value in ("off", "on"):
+        with pytest.raises(ExchangeFailed, match="no reply"):
+            link.set("valve", value)
+    link.says(off)
+    with pytest.raises(ExchangeFailed, match="earlier command"):
+        link.set("valve", "off")
+
+
+def test_the_same_value_once_more_is_confirmed_by_either_answer(make_link):
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(COLD, (0.75, DONE))
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 0.0)
+    link.says(COLD)
+    link.set("heater", 0.0)
+
+
+def test_a_late_answer_does_not_make_a_module_silent():
+    """It has answered, only nobody knows what. So the safe value is sent again at once."""
+    both = {**WIDE, "k2": {"coil": 0, "device_id": 2, "safe": "off"}}
+    link = Linked(profile(MODBUS, outputs=both, inputs=None, min_poll_ms=0))
+    link.board["*"] = [(0.01, coils(0))]
+    link.open()
+    link.says(HOT, (0.75, DONE))
+    link.says(COLD)
+    for value in (100.0, 0.0):
+        with pytest.raises(ExchangeFailed):
+            link.set("heater", value)
+    assert not link.module("heater").silent
+
+
+def test_half_a_message_over_tcp_ends_the_connection():
+    """Whatever came after it could not be told apart from its second half."""
+    link = Linked(profile(MODBUS.replace("modbus-rtu", "modbus-tcp")))
+    link.board["*"] = [(0.01, bytes.fromhex("00 01 00 00 00 04 01 01 01 00"))]
+    link.open()
+    link.board["*"] = [(0.01, bytes.fromhex("00 02 00 00"))]
+    with pytest.raises(ExchangeFailed, match="only a part of a reply") as e:
+        link.poll(0)
+    assert e.value.kind == "lost" and e.value.received == "00 02 00 00"
+    link.board["*"] = [(0.01, bytes.fromhex("00 03 00 00 00 04 01 01 01 00"))]
+    link.open()

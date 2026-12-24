@@ -483,3 +483,21 @@ def test_a_read_that_is_refused_does_not_stop_making_safe(make_rig):
     rig.board.refuses["FAN?"] = "busy"
     results = {r.channel: r.outcome for r in rig.io.safe_state("bench").results}
     assert results == {"dut_power": "confirmed", "fan": "failed"}
+
+
+@pytest.mark.parametrize("ends", ["safe state", "crash"])
+def test_a_late_answer_to_the_command_before_does_not_confirm_the_safe_value(make_rig, ends):
+    """Over RTU the answer to a value of two registers does not say which value has arrived."""
+    heater = {"heater": {"register": 4, "type": "float32", "min": 0, "max": 100, "safe": 0, "readback": "none"}}
+    rig = make_rig(MODULE, outputs=heater)
+    hot, cold = "01 10 00 04 00 02 04 42 C8 00 00", "01 10 00 04 00 02 04 00 00 00 00"
+    s = rig.session()
+    rig.board.faults[hot] = "late_reply"
+    with pytest.raises(DsoError, match="may have"):
+        rig.io.set(s, "heater", 100.0)
+    rig.board.faults[cold] = "lost_command"
+    if ends == "crash":
+        rig.io.end_session(s, clean=False)
+    else:
+        rig.io.safe_state("somebody")
+    assert rig.board.outputs["heater"] == 0 and not rig.io.away()
