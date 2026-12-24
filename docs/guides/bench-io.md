@@ -417,7 +417,7 @@ After `timeout_s` without contact, everything is to be safe. Who sees to it depe
 
 | What fails | With the timer | Without |
 | --- | --- | --- |
-| Your script crashes | MetriDeck makes the board safe | The same |
+| Your script crashes | MetriDeck makes the board safe, [its supplies and loads first](#one-safe-state-for-the-whole-bench) | The same |
 | The service is stopped | MetriDeck makes the board safe first | The same |
 | The service crashes | **The board does, after 2 s** | Its outputs stay as they are until the service runs again, which then makes it safe |
 | The PC dies or sleeps, or the cable is pulled | **The board does, after 2 s** | **Its outputs stay as they are** until there is contact again |
@@ -511,6 +511,8 @@ You get one line for each output, with what may still be on at the top, and then
 | **It leaves alone** | The generator of the oscilloscope, and everything that MetriDeck only measures with |
 
 When the service stops, it makes everything safe in the same order.
+
+**A script that fails** has the same order for what it uses itself: its supplies and loads go off, and its relays wait for them, 2 s at the most. Other programs' supplies are not waited for. If the board is closed first, as in `with supply, board:`, the script does not wait: `close()` answers `unconfirmed`, and the service makes the board safe a moment later. Should that not work, `io status` and the service's log say so. A supply that the script leaves on on purpose (`keep_outputs_on`) costs those 2 s.
 
 In Python:
 

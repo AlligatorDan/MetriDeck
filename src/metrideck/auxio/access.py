@@ -50,8 +50,9 @@ class Access:
             raise DsoError(f"{self._instrument}: this program's connection to the board has ended")
         return s
 
-    def check(self, s: Session, decided: float) -> None:
-        """May this program change something, by a decision made then?"""
+    def check(self, s: Session, decided: float, *, soon: bool = False) -> None:
+        """May this program change something, by a decision made then? `soon`: or once the program in control, which has
+        ended, has been cleaned up after?"""
         self.session(s.id)
         c = self.controller
         if s.only_safe:
@@ -63,7 +64,7 @@ class Access:
         if s.ended:
             raise ControlEnded(f"{self._board}: this program is no longer in control: {s.ended}. Open the board again to "
                                "go on.")
-        if c is not None and c is not s:
+        if c is not None and c is not s and not (soon and c.over):
             raise ControlDenied(f"{self._board} is controlled by {c.name}{f' (process {c.pid})' if c.pid else ''}. Others "
                                 "can read it and make it safe.")
         if decided < self._changed_at:
@@ -82,11 +83,17 @@ class Access:
             self.controller.ended, self.controller = why, None
             self.why = f"{why[0].upper()}{why[1:]}."
 
+    def end(self, s: Session) -> None:
+        """The program has ended by itself: nothing it still asks for is done. `close` follows, once its outputs are seen
+        to; until then nobody else gets control."""
+        s.over = True
+        if self.controller is s:
+            self._changed_at = self._clock()
+
     def close(self, s: Session) -> None:
-        """The program has ended by itself."""
         self.sessions.pop(s.id, None)
         if self.controller is s:
-            self.controller, self._changed_at = None, self._clock()
+            self.controller = None
 
     def words(self) -> str:
         """What a person should know about it."""

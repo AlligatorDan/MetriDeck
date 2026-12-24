@@ -144,7 +144,8 @@ class IoDriver:
     # ---- the end ----------------------------------------------------------------------------------------------
     def close(self, *, clean: bool = True) -> list[SafeStateResult]:
         """What was set stays, on purpose (`clean`); otherwise everything is made safe, unless `keep_outputs_on`. Returns
-        what was made safe, and how that went."""
+        what was made safe, and how that went: `unconfirmed` also if this program's supplies and loads go off first, and the
+        board after them (2 s later at most)."""
         return self._backend.close(clean=clean)
 
     def __enter__(self) -> IoDriver:

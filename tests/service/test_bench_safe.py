@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 
 import pytest
 
@@ -498,3 +499,202 @@ def test_a_supply_whose_engine_is_closed_does_not_keep_the_boards_from_being_mad
     bench.rig.service.stop()
     assert bench.board.outputs == {"dut_power": "off", "fan": 100.0} and not bench.load.is_on("input")
     assert "psu1: closed" in caplog.text
+
+
+# ---- a program that fails ---------------------------------------------------------------------------------------
+LATER = "goes safe once this program's supplies and loads are off, 2 s later at most"
+
+
+class Program:
+    """One program with a supply and a board, both switched on."""
+
+    def __init__(self, bench: Bench, **supply) -> None:
+        self.supply = OutputClient.connect(bench.rig.endpoint, "psu1", name="a script", **supply)
+        self.board = bench.rig.client("a script")
+        bench._programs.append(self.supply)
+        self.board.set("dut_power", "on")
+        self.board.set("fan", 40)
+        self.supply.apply("CH1", on=True)
+
+
+def relay_is(bench: Bench, state: str) -> None:
+    wait_until(lambda: bench.board.outputs["dut_power"] == state, timeout=5)
+
+
+def test_a_script_that_fails_takes_the_power_off_before_the_relay(bench):
+    with pytest.raises(ZeroDivisionError):
+        with metrideck.open_instrument("psu1") as psu, metrideck.open_instrument("fixture") as io:
+            io.set("dut_power", "on")
+            io.set("fan", 40)
+            psu.apply_output("CH1", volts=5, amps=1, on=True)
+            t = steady()
+            1 / 0                                           # the board is closed first, the supply after it
+    assert steady() - t < 1.5
+    relay_is(bench, "off")
+    assert bench.when("psu1 CH1 off") < bench.when("fixture dut_power off") < t + 1.5
+    assert bench.when("fixture fan 100") < t + 0.5
+
+
+@pytest.mark.parametrize("first", ["board", "supply"])
+def test_a_program_that_is_killed(bench, first):
+    program = Program(bench)
+    ends = [program.board.abort, program.supply.abort]
+    t = steady()
+    for end in ends if first == "board" else reversed(ends):
+        end()
+        time.sleep(0.1)
+    relay_is(bench, "off")
+    assert bench.when("psu1 CH1 off") < bench.when("fixture dut_power off") < t + 1.5
+
+
+def test_the_answer_says_that_the_relay_goes_later(bench):
+    program = Program(bench)
+    t = steady()
+    results = program.board.close(clean=False)
+    assert steady() - t < 0.5 and bench.board.outputs["dut_power"] == "on"
+    assert {(r.channel, r.outcome, r.detail) for r in results} == {
+        ("dut_power", "unconfirmed", LATER), ("fan", "unconfirmed", LATER)}
+    program.supply.close(clean=False)
+    relay_is(bench, "off")
+    assert bench.when("psu1 CH1 off") < bench.when("fixture dut_power off")
+
+
+def test_somebody_elses_supply_is_not_waited_for(bench):
+    bench.supply_on()
+    with bench.rig.raw(pid=4711) as send:
+        assert send("io_set", output="dut_power", value="on", decided_at=steady())["ok"]
+        t = steady()
+    relay_is(bench, "off")
+    assert bench.when("fixture dut_power off") - t < 0.5 and bench.supply.is_on("CH1")
+
+
+def test_a_supply_that_stays_on_costs_two_seconds_and_no_more(bench):
+    program = Program(bench)
+    t = steady()
+    program.board.close(clean=False)
+    relay_is(bench, "off")
+    assert 1.8 < bench.when("fixture dut_power off") - t < 2.6 and bench.supply.is_on("CH1")
+
+
+def test_a_supply_that_is_left_on_on_purpose_is_not_waited_for_once_its_program_has_gone(bench):
+    program = Program(bench, keep_outputs_on=True)
+    t = steady()
+    program.supply.abort()
+    program.board.abort()
+    relay_is(bench, "off")
+    assert bench.when("fixture dut_power off") - t < 2.6 and bench.supply.is_on("CH1")
+
+
+def test_a_supply_that_cannot_report_itself_costs_no_time(make_bench):
+    bench = make_bench(supply=WITH_A_BLIND_ONE)
+    program = Program(bench)
+    program.supply.apply("CH3", on=True)
+    t = steady()
+    program.board.abort()
+    program.supply.abort()
+    relay_is(bench, "off")
+    assert bench.when("psu1 CH3 off") < bench.when("fixture dut_power off") < t + 1.5
+
+
+def test_a_clean_end_waits_for_nothing_and_switches_nothing(bench):
+    program = Program(bench)
+    t = steady()
+    assert program.board.close() == [] and steady() - t < 0.5
+    time.sleep(0.3)
+    assert bench.board.outputs["dut_power"] == "on"
+
+
+def test_the_next_program_gets_the_board_only_once_it_is_safe(bench):
+    program = Program(bench)
+    program.board.close(clean=False)
+    threading.Timer(0.5, program.supply.close, kwargs={"clean": False}).start()
+    n = len(bench.log)
+    bench.rig.client("the next one").set("dut_power", "on")
+    after = [what for _at, what in bench.log[n:]]
+    assert after.index("psu1 CH1 off") < after.index("fixture dut_power off") < after.index("fixture dut_power on")
+
+
+def test_a_script_can_try_again_right_away(bench):
+    for attempt in range(3):
+        with pytest.raises(ZeroDivisionError):
+            with metrideck.open_instrument("psu1") as psu, metrideck.open_instrument("fixture") as io:
+                io.set("dut_power", "on")
+                psu.apply_output("CH1", volts=5, amps=1, on=True)
+                1 / 0
+    relay_is(bench, "off")
+    assert [what for _at, what in bench.log] == ["fixture dut_power on", "psu1 CH1 on", "psu1 CH1 off",
+                                                 "fixture dut_power off"] * 3
+
+
+def test_a_safe_state_of_the_board_meanwhile_does_not_wait(bench):
+    program = Program(bench)
+    program.board.close(clean=False)
+    t = steady()
+    stop = bench.rig.client("somebody").safe_state()
+    assert {r.outcome for r in stop.results} == {"confirmed"} and steady() - t < 0.7
+    assert bench.when("fixture dut_power off") - t < 0.5 and bench.supply.is_on("CH1")
+
+
+def test_a_safe_state_of_the_bench_meanwhile_still_takes_the_power_off_first(bench):
+    program = Program(bench)
+    program.board.close(clean=False)
+    bench.supply_hangs(0.5)
+    assert set(outcomes(bench.safe()).values()) == {"confirmed"}
+    assert bench.when("psu1 CH1 off") < bench.when("fixture dut_power off")
+
+
+def test_what_does_not_go_safe_afterwards_is_said(bench, caplog):
+    program = Program(bench)
+    program.board.close(clean=False)
+    bench.board.unplug()
+    wait_until(lambda: any(r.levelname == "ERROR" and "fixture" in r.message and "dut_power" in r.message
+                           for r in caplog.records), timeout=5)
+    assert "dut_power" in bench.rig.note()["bench-fixture@com7"]["records"][0]["outputs"]
+    assert any("no connection" in e.why or "connection is gone" in e.why for e in bench.rig.io.errors())
+
+
+def test_a_board_that_is_to_stay_as_it_is_says_so(bench):
+    program = Program(bench)
+    keeps = bench.rig.client("a long test", instrument="module", keep_outputs_on=True)
+    keeps.set("dut_power", "on")
+    assert keeps.close(clean=False) == [] and program.supply.view().output("CH1").state == "on"
+    time.sleep(0.2)
+    assert bench.rig.boards["module"].outputs["dut_power"] == "on"
+
+
+def test_a_board_with_nothing_on_waits_for_nothing(bench):
+    bench.supply_on()
+    c = bench.rig.client("a script")
+    c.set("dut_power", "off")
+    t = steady()
+    assert c.close(clean=False) == [] and steady() - t < 0.5
+
+
+def test_the_order_holds_after_an_earlier_safe_state_of_the_board(bench):
+    c = bench.rig.client("somebody")
+    c.rearm(c.safe_state().revision)
+    program = Program(bench)
+    program.board.close(clean=False)
+    time.sleep(0.3)
+    program.supply.close(clean=False)
+    relay_is(bench, "off")
+    assert bench.when("psu1 CH1 off") < bench.when("fixture dut_power off")
+
+
+@pytest.mark.parametrize("off, view", [
+    (True, {"state": "off"}), (False, {"state": "on"}), (False, {"state": "unknown"}),
+    (False, {"state": "off", "needs_off": True}),                               # it has said so only once
+    (True, {"state": "on", "responsible_pid": 2}),                              # somebody else's
+    (True, {"state": "unknown", "reportable": False, "last_command": False}),
+    (False, {"state": "unknown", "reportable": False, "last_command": True}),
+    (False, {"state": "unknown", "reportable": False, "last_command": False, "uncertain": True}),
+])
+def test_when_the_power_is_off(off, view):
+    from types import SimpleNamespace
+
+    from metrideck.outputs.engine import OutputView
+
+    known = {"channel": "CH1", "reportable": True, "settable": True, "last_command": None, "responsible": "x",
+             "needs_off": False, "uncertain": False, "evidence_at": None, "responsible_pid": 1}
+    engine = SimpleNamespace(view=lambda: SimpleNamespace(outputs=[OutputView(**{**known, **view})]))
+    assert bench_module.power_off_of(1, [engine])() is off

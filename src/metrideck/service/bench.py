@@ -2,7 +2,9 @@
 
 1. At once and side by side: supplies and loads off, and the outputs of boards marked `when: now`, such as fans.
 2. All other outputs, once every supply and load has given its result, 2 s later at most (see `IoController.safe_state`):
-   a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer."""
+   a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer.
+
+The same order when the service stops, and when a program fails (`power_off_of`)."""
 from __future__ import annotations
 
 import contextlib
@@ -20,7 +22,7 @@ from ..instruments.registry import load_instruments
 if TYPE_CHECKING:
     from ..auxio.controller import IoController
     from ..auxio.types import IoStop
-    from ..outputs.engine import OutputEngine, StopResult
+    from ..outputs.engine import OutputEngine, OutputView, StopResult
 
 FEATURE = "bench_safe"
 WITHIN_S = 30.0                         # for all of them together
@@ -98,6 +100,16 @@ def _switch_off(engine: OutputEngine, by: str, pid: int) -> StopResult:
     finally:
         with contextlib.suppress(DsoError):         # (it was closed meanwhile)
             engine.end_session(session, clean=True)
+
+
+def power_off_of(pid: int, engines: Iterable[OutputEngine]) -> Callable[[], bool]:
+    """For a program that fails, with a supply or load and a board: is everything off that it has switched on? What cannot
+    report itself is, once it was told so."""
+    engines = list(engines)
+
+    def is_off(o: OutputView) -> bool:
+        return o.state == "off" and not o.needs_off if o.reportable else o.last_command is not True and not o.uncertain
+    return lambda: all(is_off(o) for engine in engines for o in engine.view().outputs if o.responsible_pid == pid)
 
 
 # ---- for programs -----------------------------------------------------------------------------------------------

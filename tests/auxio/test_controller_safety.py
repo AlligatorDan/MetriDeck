@@ -9,7 +9,7 @@ import pytest
 
 from metrideck.auxio.contact import steady
 from metrideck.auxio.sim import SimBoard
-from metrideck.errors import (ControlEnded, DsoError, Interrupted, SafeStateLatched, StaleDecision,
+from metrideck.errors import (ControlDenied, ControlEnded, DsoError, Interrupted, SafeStateLatched, StaleDecision,
                               VerificationFailed)
 
 from .rig import KEEPALIVE, profile
@@ -33,6 +33,27 @@ def test_what_was_decided_before_a_safe_state_is_refused_after_it(rig):
     rig.io.rearm(s, rig.io.safe_state("x").revision)
     with pytest.raises(StaleDecision):
         rig.io.set(s, "dut_power", "on", decided_at=before)
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_what_was_decided_while_another_program_was_in_control_is_refused(rig, clean):
+    a, b = rig.session("A"), rig.session("B")
+    rig.io.set(a, "dut_power", "on")
+    before = rig.clock()
+    rig.clock.sleep(0.1)
+    rig.io.end_session(a, clean=clean)
+    with pytest.raises(StaleDecision):
+        rig.io.set(b, "fan", 40, decided_at=before)
+    rig.io.set(b, "fan", 40)
+
+
+def test_nobody_gets_control_before_the_last_program_has_been_cleaned_up_after(rig):
+    a, b = rig.session("A"), rig.session("B")
+    rig.io.set(a, "dut_power", "on")
+    rig.io._access.end(rig.io._access.sessions[a])              # its end has been heard of, and not begun
+    with pytest.raises(ControlDenied, match="controlled by A"):
+        rig.io.set(b, "fan", 40)
+    assert rig.board.outputs == {"dut_power": "on", "fan": 100.0}
 
 
 def test_the_note_is_on_disk_before_anything_leaves_safe(rig):

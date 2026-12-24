@@ -218,6 +218,7 @@ EXPECTED_ROOT_COMMANDS = (
     "mod",
     "psu",
     "raw",
+    "safe",
     "service",
     "set",
     "spectrum",

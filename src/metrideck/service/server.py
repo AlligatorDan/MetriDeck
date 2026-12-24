@@ -207,7 +207,7 @@ class ScopeService:
         # reloads publish in the order they read. Taken in this order: this, the service folder's lock
         # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
-        self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link)
+        self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of)
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._add_wanted_slots_locked()             # nothing else sees this object yet
@@ -1685,6 +1685,10 @@ class ScopeService:
         engine = self._engine_of(conn)
         stop = engine.safe_state(conn.out_session, request_id=self._op_id(h, "request_id", off=True))
         return {"ok": True, "result": to_wire(stop), "view": to_wire(engine.view())}, b""
+
+    def _power_off_of(self, pid: int) -> Callable[[], bool]:
+        with self._state:
+            return bench.power_off_of(pid, [slot.engine for slot in self._slots.values() if slot.engine is not None])
 
     def _op_bench_safe(self, conn: _Conn, h: dict, payload: bytes):
         """On any connection: every supply, load and I/O board, also one that is being removed."""

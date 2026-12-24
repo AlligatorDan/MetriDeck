@@ -38,9 +38,11 @@ _LONGEST_SILENCE_S = 3600.0
 
 
 class Boards:
-    def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None) -> None:
-        """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests)."""
-        self._folder, self._open_board = folder, open_board
+    def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
+                 power_off_of: Callable[[int], Callable[[], bool]]) -> None:
+        """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests).
+        `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off."""
+        self._folder, self._open_board, self._power_off_of = folder, open_board, power_off_of
         self._notes: ObligationStore | None = None
         self.ops = {
             "io_view": self._view, "io_refresh": self._refresh, "io_read": self._read, "io_errors": self._errors,
@@ -161,8 +163,7 @@ class Boards:
             only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
         return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
 
-    @staticmethod
-    def gone(conn: Any) -> None:
+    def gone(self, conn: Any) -> None:
         """Its connection has ended. Without `io_end` before, the program has crashed."""
         if conn.io_ended:
             return
@@ -172,7 +173,7 @@ class Boards:
             return
         log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
         try:
-            for r in conn.io.end_session(conn.io_session, clean=False):
+            for r in conn.io.end_session(conn.io_session, clean=False, power_off=self._power_off_of(conn.client.pid)):
                 log.info("%s %s after %s: %s %s", conn.io.instrument_id, r.channel, conn.client.name, r.outcome, r.detail)
         except DsoError as exc:                                 # the service is stopping, and has made it safe
             log.info("%s: %s", conn.io.instrument_id, exc)
@@ -251,7 +252,8 @@ class Boards:
         """The program has ended by itself: well (`clean`), or because of an error."""
         io, session = self._of(conn)
         conn.io_ended = True
-        return {"ok": True, "results": to_wire(io.end_session(session, clean=h.get("clean") is not False))}, b""
+        results = io.end_session(session, clean=h.get("clean") is not False, power_off=self._power_off_of(conn.client.pid))
+        return {"ok": True, "results": to_wire(results)}, b""
 
 
 def make_safe_and_close(io: IoController, why: str, power_off: Callable[[], bool] | None = None) -> None:

@@ -22,9 +22,10 @@ import secrets
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
+from concurrent.futures import Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
-from concurrent.futures import wait
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -61,6 +62,7 @@ class IoController(Talk):
         self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock, threads=start)
         self._access = Access(instrument_id, profile.display_name, self._incarnation, self._note.latch, clock)
         self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
+        self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
         self._worker.begin()
@@ -78,17 +80,37 @@ class IoController(Talk):
         self._worker.due_now()
         return s.id
 
-    def end_session(self, session: str, *, clean: bool) -> list[SafeStateResult]:
+    def end_session(self, session: str, *, clean: bool,
+                    power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         """A program ends. What was made safe because of that: after an abnormal end the whole board, unless it was
-        opened with `keep_outputs_on`; otherwise only what the program was never told of."""
+        opened with `keep_outputs_on`; otherwise only what the program was never told of. `power_off`: as for
+        `safe_state`, about this program's own supplies and loads. If they are still on, the answer comes at once: a
+        script closes them only after the board."""
         with self._lock:
             s = self._access.sessions.get(session)
             if s is None or s.over:
                 return []
-            s.over = True                       # what is still waiting of it is refused
+            self._access.end(s)
             urgent = not clean and self._access.controller is s
+            held = any(o.held for o in self._outs.values())     # (from here on it cannot add to them)
+        waits = urgent and held and not s.keep and power_off is not None and not is_true(power_off)
         with self._note.saved_afterwards():
-            return self._worker.call(lambda: self._end(s, clean), urgent=urgent)
+            done = self._worker.submit(lambda: self._end(s, clean, power_off if waits else None), urgent=urgent)
+            if not waits:
+                return done.result()
+            done.add_done_callback(partial(self._say_what_failed, s.name))
+            return [SafeStateResult(name, "unconfirmed", "goes safe once this program's supplies and loads are off, "
+                                    f"{_POWER_OFF_WITHIN_S:g} s later at most") for name in self._outs]
+
+    def _say_what_failed(self, name: str, done: Future) -> None:
+        """Nobody waits for this answer any more."""
+        try:
+            failed = [f"{r.channel} {r.detail}" for r in done.result() if r.outcome == "failed"]
+        except DsoError as exc:                 # the service is stopping, and has made it safe
+            log.info("%s: %s", self.instrument_id, exc)
+        else:
+            if failed:
+                log.error("%s: after %s: %s", self.instrument_id, name, "; ".join(failed))
 
     def _call(self, s: Session, work: Callable[[], Any]) -> Any:
         """`work` for this program, on the controller's thread."""
@@ -98,7 +120,7 @@ class IoController(Talk):
             s.on_wait()
         return done.result()
 
-    def _end(self, s: Session, clean: bool) -> list[SafeStateResult]:
+    def _end(self, s: Session, clean: bool, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         with self._lock:
             held = [o for o in self._outs.values() if o.held]
             if clean or s.keep:
@@ -106,7 +128,7 @@ class IoController(Talk):
             else:
                 outs = list(self._outs.values())
             in_control = self._access.controller is s
-        results = self._make_safe(outs) if in_control and held else []
+        results = self._make_safe(outs, power_off=power_off) if in_control and held else []
         with self._lock:
             self._access.close(s)
             self._unused_since = self._clock()
@@ -406,8 +428,9 @@ class IoController(Talk):
     # ---- Safe State --------------------------------------------------------------------------------------------
     def safe_state(self, by: str, *, power_off: Callable[[], bool] | None = None) -> IoStop:
         """Everything to its safe value, ahead of whatever else is going on, and locked until `rearm`. `power_off`:
-        outputs marked `after_power` wait until it is true, 2 s at most. Without contact it says so at once, and is done
-        as soon as the board answers."""
+        outputs marked `after_power` wait until it is true, 2 s at most; without it nothing waits, not even what is waiting
+        already because a program has failed. Without contact it says so at once, and is done as soon as the board
+        answers."""
         with self._lock:
             self._check_open()
             self._check_contact_locked()
@@ -418,11 +441,17 @@ class IoController(Talk):
             self._safe_again_at, lost = _NEVER, self._contact.state == "lost"
             if lost:
                 self._contact.try_now()
+            elif power_off is None:
+                self._wait_for_nothing = True
+
+        def work() -> list[SafeStateResult]:
+            self._wait_for_nothing = False
+            return self._make_safe(self._outs.values(), power_off=power_off)
         done = None
         if lost:
             self._worker.due_now()
         else:
-            done = self._worker.submit(lambda: self._make_safe(self._outs.values(), power_off=power_off), urgent=True)
+            done = self._worker.submit(work, urgent=True)
         try:
             self._note.save()      # (meanwhile the board is being made safe)
         except OSError as exc:
@@ -489,14 +518,14 @@ class IoController(Talk):
         decided = self._clock() if decided_at is None else decided_at
         with self._lock:
             s = self._session(session)
-            self._check_allowed_locked(s, decided)
+            self._check_allowed_locked(s, decided, soon=True)
         return s, decided
 
-    def _check_allowed_locked(self, s: Session, decided: float) -> None:
-        """May this program change something, by a decision made then?"""
+    def _check_allowed_locked(self, s: Session, decided: float, *, soon: bool = False) -> None:
+        """May this program change something, by a decision made then? (`soon`: see `Access.check`)"""
         self._check_open()
         self._check_contact_locked()
-        self._access.check(s, decided)
+        self._access.check(s, decided, soon=soon)
 
     def _check_last_moment_locked(self, s: Session, decided: float, what: str) -> None:
         """Right before the command goes out: a Safe State, or the end of the program, may have come meanwhile."""
@@ -540,7 +569,8 @@ class IoController(Talk):
             todo = outs
             if power_off is not None and not is_true(power_off):
                 self._send_safe([o for o in outs if o.spec.when == "now"], automatic)
-                self._pause(_POWER_OFF_WITHIN_S, until=lambda: self._worker.urgent or is_true(power_off))
+                self._pause(_POWER_OFF_WITHIN_S, until=lambda: self._worker.urgent or self._wait_for_nothing
+                            or is_true(power_off))
                 todo = [o for o in outs if o.spec.when != "now"]
             if everything and self.profile.safe is not None:
                 self._make_go_safe(todo, self._board.make_safe)
