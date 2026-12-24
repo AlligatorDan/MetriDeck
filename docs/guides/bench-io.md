@@ -271,6 +271,8 @@ Names, limits, `safe`, `when`, `readback`, `tolerance` and `faults` mean the sam
 
 So 40005 is `register: 4`. Some manuals count from 1 without that digit, and nothing in the number tells. If `io try` shows the value of the neighbour, subtract 1.
 
+**Write them without zeros in front:** `coil: 10`, not `coil: 00010`. YAML would read that as 8, so MetriDeck refuses it.
+
 ### Registers
 
 | Key | Meaning | Default |
@@ -278,6 +280,8 @@ So 40005 is `register: 4`. Some manuals count from 1 without that digit, and not
 | `type` | `int16`, `uint16`; in two registers `int32`, `uint32`, `float32` | `uint16` |
 | `word_order` | Which of two registers has the upper half: `big` (the first one) or `little`. If a value makes no sense at all, try the other one | `big` |
 | `scale`, `offset` | The value is what stands in the register, times `scale`, plus `offset`. 246 with `scale: 0.1` is 24.6 | 1, 0 |
+
+Coils are written one by one (function 5), and so are registers (function 6, or 16 for a value in two of them).
 
 `values` and `faults` are what stands in the register, without scale and offset. An action writes one coil or one register, either always the same `value` or its one parameter:
 
@@ -333,6 +337,8 @@ MetriDeck then asks something at least four times within that time. Whether it w
 ```text
 14:03:12  heater = 40: the module has no register 40 (illegal data address)  [sent: 01 06 00 28 01 90 08 3E]  [received: 01 86 02 C3 A1]
 ```
+
+Channels whose addresses follow each other are read together. If the module refuses that, because it does not have one of them or takes fewer at once, MetriDeck finds out which by asking for smaller parts, and the others keep their values.
 
 "No reply" from a serial module has nearly always one of these reasons: another `device_id`, `baudrate` or `parity` than the module is set to, or A and B exchanged on the cable.
 

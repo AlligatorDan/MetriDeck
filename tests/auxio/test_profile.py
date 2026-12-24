@@ -5,7 +5,8 @@ import copy
 
 import pytest
 
-from metrideck.auxio.profile import load_io_profile, parse_io_profile
+from metrideck.auxio.fields import digits
+from metrideck.auxio.profile import io_profile_from_text, load_io_profile, parse_io_profile
 
 from . import rig
 from .rig import described, profile
@@ -291,3 +292,52 @@ def test_a_network_device_may_have_the_number_255():
     assert profile(rig.MODBUS, connection="modbus-tcp", device_id=255).settings.device_id == 255
     with pytest.raises(ValueError, match="device_id.*247"):
         profile(rig.MODBUS, device_id=255)
+
+
+# ---- found by the review of the Modbus part ----------------------------------------------------------------------
+def reads(channel, value: float):
+    """What a module says that holds this value as well as it can."""
+    return channel.heard(digits(channel.modbus.unpack(channel.modbus.pack(value))))
+
+
+@pytest.mark.parametrize("word", [-9999.9, 9999.9, 999.9, 1e30, -9999, -999.25, 0.1])
+def test_a_fault_in_a_float_register_is_never_a_number(word):
+    """The register holds -9999.900390625: as near as it gets to the word of the file."""
+    probe = profile(rig.MODBUS, inputs={"t": {"register": 20, "type": "float32", "faults": {"open": word}}}).inputs["t"]
+    assert (reads(probe, word).value, reads(probe, word).fault) == (None, "open")
+    assert reads(probe, 24.5).value == 24.5
+
+
+def test_names_and_the_identity_in_a_float_register():
+    p = profile(rig.MODBUS, identify={"register": 40, "type": "float32", "value": 1.1},
+                inputs={"mode": {"register": 20, "type": "float32", "values": {"slow": 0.1, "fast": 0.2}}})
+    assert reads(p.inputs["mode"], 0.2).value == "fast"
+    assert p.identify.at.unpack(p.identify.at.pack(1.1)) == p.identify.value
+    with pytest.raises(ValueError, match="are the same"):
+        profile(rig.MODBUS, inputs={"mode": {"register": 20, "type": "float32", "values": {"a": 0.1, "b": 0.1000000001}}})
+
+
+def test_the_largest_and_the_smallest_value_of_a_float_register():
+    for most in [n / 10 for n in range(1, 100)]:
+        v = profile(rig.MODBUS, outputs={"v": {"register": 4, "type": "float32", "min": -most, "max": most, "safe": most}}
+                    ).outputs["v"]
+        for value in (most, -most):
+            assert v.wanted(value) == pytest.approx(value) and v.same(reads(v, value).value, v.wanted(value))
+        with pytest.raises(ValueError, match="takes a number"):
+            v.wanted(most + 0.001)
+        assert reads(v, most + 0.001).fault == "range"
+
+
+@pytest.mark.parametrize("written, meant", [("00010", 10), ("0100", 100), ("00_10", 10), ("00", 0)])
+def test_a_leading_zero_is_refused(written, meant):
+    """YAML reads 00010 as 8, and manuals write addresses like that."""
+    with pytest.raises(ValueError, match=rf"line 10: {written} has a leading zero.* Write {meant},"):
+        io_profile_from_text(rig.MODBUS.replace("coil: 0", f"coil: {written}"), source="test")
+
+
+def test_a_leading_zero_in_the_word_of_a_board():
+    with pytest.raises(ValueError, match="line .*leading zero.*quotes"):
+        io_profile_from_text(rig.TEXT.replace("{ off: 0, on: 1 }", "{ off: 00, on: 01 }"), source="test")
+    p = io_profile_from_text(rig.TEXT.replace("{ off: 0, on: 1 }", '{ off: "00", on: "01" }'), source="test")
+    assert p.outputs["dut_power"].values == {"off": "00", "on": "01"}
+    assert io_profile_from_text(rig.MODULE, source="test").inputs["t_board"].faults == {"open": "32767"}      # 0x7FFF

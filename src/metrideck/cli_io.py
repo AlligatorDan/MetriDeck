@@ -336,15 +336,22 @@ def _ask_for_everything(link: BoardLink, profile: IoProfile,
     """Each question of the file once, and what the board prints by itself, for as long as that may take."""
     found: dict[str, Reading] = {}
     failures: list[str] = []
+    refused: dict[str, str] = {}                # what became of a channel that was read together with others
+
+    def missed(exc: ExchangeFailed) -> None:
+        refused[exc.wanted] = f"{exc.sent}: {exc.why}"
+    link.missed = missed
     try:
         link.open()
-        for index in range(len(link.polls)):
+        for names in link.polls:
             try:
-                found.update(link.poll(index))
+                found.update(link.poll(link.polls.index(names)))
             except ExchangeFailed as exc:
                 failures.append(f"{exc.sent}: {exc.why}")
                 if exc.kind == "lost":
                     return found, failures
+            else:
+                failures += [refused[f"read {name}"] for name in names if name not in found and f"read {name}" in refused]
         until = clock() + profile.settings.stale_s
         while (missing := [n for n in link.printed if n not in found]) and (left := until - clock()) > 0:
             found.update(link.listen(left))

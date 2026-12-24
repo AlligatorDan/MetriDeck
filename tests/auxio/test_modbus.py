@@ -599,3 +599,104 @@ def test_a_connection_that_breaks(link):
     assert (e.value.kind, e.value.sent) == ("lost", hexed(K1_ON))
     with pytest.raises(ExchangeFailed, match="not connected"):
         link.poll(0)
+
+
+# ---- found by the review of the Modbus part ----------------------------------------------------------------------
+@pytest.mark.parametrize("code", [1, 2, 3, 4, 5, 6, 8])
+def test_a_module_that_refuses_a_question_has_answered(make_link, code):
+    """With 4 and 5 nobody knows whether something was written. A question it has answered, whatever it says."""
+    link = make_link()
+    link.says(READ_HEATER, (0.01, refusal(3, code)))
+    with pytest.raises(ExchangeFailed) as e:
+        link.poll(1)
+    assert e.value.kind == "refused"
+    link.says(READ_K1, (0.01, refusal(1, code)))
+    link.open()                                             # it is there, then
+
+
+def probes(*names: str) -> dict:
+    return {name: {"register": n} for n, name in enumerate(names)}
+
+
+def test_one_refused_address_does_not_take_its_neighbours_with_it(make_link):
+    link = make_link(outputs=None, inputs=probes("a", "b", "c", "d"), identify={"coil": 0, "value": 0})
+    for start, count in ((0, 4), (2, 2), (2, 1)):
+        link.says(rtu(1, read_registers(start, count)), (0.01, refusal(3, 4)))
+    link.says(rtu(1, read_registers(0, 2)), (0.01, registers(1, 2)))
+    link.says(rtu(1, read_registers(3, 1)), (0.01, registers(4)))
+    assert {name: r.value for name, r in link.poll(0).items()} == {"a": 1.0, "b": 2.0, "d": 4.0}
+    assert [exc.wanted for exc in link.missed_ones] == ["read a, b, c, d", "read c, d", "read c"]
+    link.sent.clear()                                       # from now on it knows
+    assert link.polls == (("a", "b"), ("c",), ("d",))
+    assert link.poll(0).keys() == {"a", "b"} and link.poll(2)["d"].value == 4.0
+    with pytest.raises(ExchangeFailed, match="read c: "):
+        link.poll(1)
+    link.close()
+    link.open()                                             # it may be another module by now
+    assert link.polls == (("a", "b", "c", "d"),)
+
+
+def test_a_module_that_takes_fewer_registers_at_once(make_link):
+    names = [f"r{n}" for n in range(20)]
+    link = make_link(outputs=None, inputs=probes(*names), identify={"coil": 0, "value": 0})
+    for start in range(20):
+        for count in range(1, 21 - start):
+            link.says(rtu(1, read_registers(start, count)),
+                      (0.01, registers(*range(start, start + count)) if count <= 8 else refusal(3, 3)))
+    assert {name: r.value for name, r in link.poll(0).items()} == {name: float(n) for n, name in enumerate(names)}
+    assert [len(polled) for polled in link.polls] == [5, 5, 5, 5]
+
+
+@pytest.mark.parametrize("code", [1, 6])
+def test_what_has_nothing_to_do_with_the_address_does_not_split_a_block(make_link, code):
+    link = make_link(outputs=None, inputs=probes("a", "b"), identify={"coil": 0, "value": 0})
+    link.says(rtu(1, read_registers(0, 2)), (0.01, refusal(3, code)))
+    with pytest.raises(ExchangeFailed):
+        link.poll(0)
+    assert link.polls == (("a", "b"),) and len(link.sent) == 1
+
+
+def test_a_split_block_is_not_read_to_the_end_when_somebody_is_in_a_hurry(make_link):
+    link = make_link(outputs=None, inputs=probes("a", "b", "c", "d"), identify={"coil": 0, "value": 0})
+    link.says(rtu(1, read_registers(0, 4)), (0.01, refusal(3, 2)))
+    link.hurry = lambda: True
+    with pytest.raises(ExchangeFailed, match="read a, b, c, d"):
+        link.poll(0)
+    assert len(link.sent) == 1
+
+
+def test_a_late_refusal_is_not_taken_for_that_of_the_next_command(make_link):
+    """A refusal does not say what it refuses. If it may be an older one, nobody knows what became of this command."""
+    link = make_link(actions={"speed": {"register": 30, "value": 1}, "move": {"register": 31, "value": 1}})
+    speed, move = rtu(1, write_register(30, 1)), rtu(1, write_register(31, 1))
+    link.says(speed, (0.6, refusal(6, 6)))
+    link.says(move, (0.01, move))
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.run("speed", {})
+    with pytest.raises(ExchangeFailed, match="busy.*earlier command") as e:
+        link.run("move", {})
+    assert e.value.kind == "garbled"
+    link.time.sleep(2.0)
+    link.says(move, (0.01, refusal(6, 6)))
+    with pytest.raises(ExchangeFailed) as e:
+        link.run("move", {})
+    assert e.value.kind == "refused"
+
+
+def test_a_damaged_late_reply_leaves_the_other_one_owed(make_link):
+    link = make_link(outputs=TWO, inputs=None)
+    answers = iter([coils(1)[:-1] + b"\0", coils(1)])
+    link.trace = lambda way, text: way == ">" and text == hexed(READ_K1) and link.says(READ_K1, (0.6, next(answers)))
+    link.says(READ_VALVE, (0.01, coils(0)))
+    with pytest.raises(ExchangeFailed, match="checksum"):
+        link.poll(0)                                        # asked twice: one answer was damaged, the other is to come
+    assert link.poll(1)["valve"].value == "off"
+
+
+def test_answers_with_another_number_are_named():
+    """Over TCP. Some devices number their answers as they like."""
+    described_board = profile(MODBUS.replace("modbus-rtu", "modbus-tcp"))
+    link = Linked(described_board)
+    link.board["*"] = [(0.01, bytes.fromhex("00 00 00 00 00 04 01 01 01 00"))]
+    with pytest.raises(ExchangeFailed, match="another message number"):
+        link.open()

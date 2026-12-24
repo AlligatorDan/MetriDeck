@@ -45,12 +45,14 @@ class Address:
     def raw(self, value: float) -> float:
         """What stands there for this value, rounded to what it can hold."""
         exact = (_exactly(value) - _exactly(self.offset)) / _exactly(self.scale)
-        if self.type != "float32":
-            return float(round(exact))
+        return float(round(exact)) if self.type != "float32" else self.held(float(exact))
+
+    def held(self, raw: float) -> float:
+        """This number as it stands there: a float32 has about seven digits, and makes 9.800000190734863 of 9.8."""
         try:
-            return float(struct.unpack(">f", struct.pack(">f", float(exact)))[0])
+            return raw if self.type != "float32" else float(struct.unpack(">f", struct.pack(">f", raw))[0])
         except OverflowError:
-            return float(exact)                 # (does not fit)
+            return raw                          # (does not fit)
 
     def value(self, raw: float) -> float:
         return float(_exactly(raw) * _exactly(self.scale) + _exactly(self.offset)) if math.isfinite(raw) else raw
@@ -151,7 +153,7 @@ def stands_there(value: object, where: str, at: Address) -> str:
     number = parsed(word)
     if not (number is not None and at.fits(number) or at.type == "float32" and word == "nan"):
         raise ValueError(f"{where}: {word} cannot stand in a {holds(at)}")
-    return word
+    return word if number is None or at.type != "float32" else digits(at.held(number))
 
 
 def holds(at: Address) -> str:

@@ -65,10 +65,12 @@ class Talk:
 
     def _ask_for(self, names: Collection[str]) -> None:
         """Ask the board for these channels, or wait until it has printed one of them."""
-        for index, polled in enumerate(self._board.polls):
-            if any(name in polled for name in names):
+        index = 0
+        while index < len(self._board.polls):                   # (there may be more of them after a poll)
+            if any(name in self._board.polls[index] for name in names):
                 self._between()
                 self._poll(index)
+            index += 1
         until = self._clock() + self.profile.settings.stale_s
         while any(name in self._board.printed for name in names):
             self._between()
@@ -78,11 +80,12 @@ class Talk:
 
     def _poll(self, index: int) -> None:
         heard: dict[str, Reading] = {}
+        names = self._board.polls[index]
         try:
             heard = self._exchange(self._board.poll, index)
             self._take(heard)
         finally:
-            self._not_heard(set(self._board.polls[index]) - set(heard))
+            self._not_heard(set(names) - set(heard))
 
     def _not_heard(self, names: Iterable[str]) -> None:
         with self._lock:
@@ -99,8 +102,8 @@ class Talk:
 
     def _look_at_everything(self) -> bool:
         """Every read once. One that fails does not stop the others; False then."""
-        fine = True
-        for index in range(len(self._board.polls)):
+        fine, index = True, 0
+        while index < len(self._board.polls):                   # (there may be more of them after a poll)
             self._between()
             try:
                 self._poll(index)
@@ -108,6 +111,7 @@ class Talk:
                 if exc.kind == "lost":
                     raise
                 fine = False
+            index += 1
         if self._board.printed:
             self._between()
             self._not_heard(set(self._board.printed) - set(self._listen(0.0)))

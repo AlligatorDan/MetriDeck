@@ -246,7 +246,11 @@ class Channel:
         return number + 0.0                                     # (no -0)
 
     def _within(self, number: float) -> bool:
-        return (self.min is None or number >= self.min) and (self.max is None or number <= self.max)
+        least, most, at = self.min, self.max, self.modbus
+        if at is not None and at.type == "float32":             # the limits, too, as near as it can hold them
+            least = None if least is None else min(least, at.value(at.raw(least)))
+            most = None if most is None else max(most, at.value(at.raw(most)))
+        return (least is None or number >= least) and (most is None or number <= most)
 
     def wire(self, value: Value) -> str:
         """The board's word for it."""
@@ -415,6 +419,9 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
         raise ValueError(f"{where}: min must be less than max")
     faults = {str(k): on_the_wire(v, f"{where}: faults: {k}")
               for k, v in a_table(data.get("faults", {}), f"{where}: faults").items()}
+    if at is not None:
+        values, faults = (words and {key: stands_there(word, f"{where}: {kind}: {key}", at) for key, word in words.items()}
+                          for kind, words in (("values", values), ("faults", faults)))
     for (a, first), (b, second) in itertools.combinations([*(values or {}).items(), *faults.items()], 2):
         if alike(first, second) or decimals is not None and rounded(first, decimals) == rounded(second, decimals):
             raise ValueError(f"{where}: {a} and {b} are the same to the board ({first!r} and {second!r}): each needs a word "
@@ -422,9 +429,6 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
     if at is not None:
         if values is not None and (at.scale, at.offset) != (1.0, 0.0):
             raise ValueError(f"{where}: values are what stands in the register, without scale and offset")
-        for kind, words in (("values", values or {}), ("faults", faults)):
-            for key, word in words.items():
-                stands_there(word, f"{where}: {kind}: {key}", at)
         for key, limit in (("min", lo), ("max", hi)) if limits and values is None else ():
             if not at.fits(raw := at.raw(limit)):
                 raise ValueError(f"{where}: {key} {limit:g} would be {digits(raw)} in the {holds(at)}")
@@ -608,9 +612,23 @@ def parse_io_profile(data: object, *, source: str) -> IoProfile:
         fingerprint=hashlib.sha256(repr(data).encode()).hexdigest(), data=data)
 
 
+class _Loader(yaml.SafeLoader):
+    """YAML without one surprise: to it, 00010 is 8. Manuals write addresses like that."""
+
+
+def _whole_number(loader: _Loader, node: yaml.ScalarNode) -> int:
+    if re.fullmatch(r"[+-]?0[0-9_]+", node.value):
+        raise ValueError(f"line {node.start_mark.line + 1}: {node.value} has a leading zero, which YAML reads as something "
+                         f"else. Write {int(node.value)}, or put it in quotes if it is a word of the board")
+    return loader.construct_yaml_int(node)
+
+
+_Loader.add_constructor("tag:yaml.org,2002:int", _whole_number)
+
+
 def io_profile_from_text(text: str, *, source: str) -> IoProfile:
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, _Loader)  # noqa: S506 (it is a SafeLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"the file is not valid YAML: {exc}") from None
     return replace(parse_io_profile(data, source=source), fingerprint=fingerprint(text), text=text)

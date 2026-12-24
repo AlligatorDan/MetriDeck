@@ -250,7 +250,7 @@ class IoController(Talk):
     def _set(self, s: Session, out: OutputState, value: Value, decided: float) -> SetResult:
         self._take_control(s, decided)
         self._start_its_timer(out.name)
-        spec, before, sent = out.spec, out.expected, []
+        spec, before, sent, failures = out.spec, out.expected, [], self._failures
 
         def last_moment() -> None:
             with self._lock:
@@ -267,16 +267,15 @@ class IoController(Talk):
         if not spec.readback:
             if failure is not None:
                 raise failure if refused else uncertain(failure)
+            self._check_it_still_counts(out, value)
             return self._set_result(s, out)
         try:
             self._pause(spec.settle_ms / 1000)
-            reading = self._read_back(out, value, answered=failure is None)
+            reading = self._read_back(out, value, failures)
         except ExchangeFailed as exc:
             raise failure if refused else uncertain(failure or exc) from exc
         if not refused and spec.same(reading.value, value):
-            if self._signals and not self._contact.timer_runs():        # (what was read may be a moment old)
-                raise uncertain(ExchangeFailed("the board does not confirm the sign of life, so it may have gone safe since",
-                                               kind="no reply", channel=out.name, wanted=f"{out.name} = {shown(value)}"))
+            self._check_it_still_counts(out, value)
             return self._set_result(s, out)
         with self._lock:                        # this is how it is, then: from here on it is expected to stay so
             out.expected, out.differs = reading.value, 0
@@ -293,11 +292,19 @@ class IoController(Talk):
             view = self.view()
             return SetResult(out.serial, view.output(out.name), view)
 
-    def _read_back(self, out: OutputState, value: Value, *, answered: bool) -> Reading:
+    def _check_it_still_counts(self, out: OutputState, value: Value) -> None:
+        """What the board has said may be a moment old: this PC may have slept, or the board's timer has run out."""
+        why = "contact with the board was lost right after that" if not self._contact.open else \
+            "the board does not confirm the sign of life" if self._signals and not self._contact.timer_runs() else ""
+        if why:
+            raise uncertain(ExchangeFailed(f"{why}, so it may have gone safe since", kind="no reply", channel=out.name,
+                                           wanted=f"{out.name} = {shown(value)}"))
+
+    def _read_back(self, out: OutputState, value: Value, failures: int) -> Reading:
         """What the output reads after it was set. One reply may be wrong: it takes two that agree to say that it failed, or
-        that it worked although the command was not `answered`, or a question since then (the board may have restarted)."""
+        that it worked although something has not been answered since there were so many `failures`: the command itself, or
+        a question after it (the board may have restarted)."""
         last: Reading | None = None
-        failures = self._failures
         for attempt in range(4):
             try:
                 self._ask_for({out.name})
@@ -307,8 +314,8 @@ class IoController(Talk):
                 continue
             reading = out.reading
             assert reading is not None
-            sure = answered and self._failures == failures
-            if last is not None and last.value == reading.value or sure and out.spec.same(reading.value, value):
+            if last is not None and last.value == reading.value or \
+                    self._failures == failures and out.spec.same(reading.value, value):
                 return reading
             last = reading
         assert last is not None

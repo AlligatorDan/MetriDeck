@@ -133,9 +133,10 @@ class BoardLink(Protocol):
     What it raises is raised, and nothing is sent then.
 
     Set by whoever uses the link: `hurry` says that something more urgent waits (then nothing is asked a second time, and
-    waiting ends with `Interrupted`), and `missed` gets a failure that the second attempt has made good."""
+    waiting ends with `Interrupted`), and `missed` gets a failure that is not raised: the second attempt has made it
+    good, or other channels of the same poll could be read."""
 
-    polls: tuple[tuple[str, ...], ...]          # what is read together
+    polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may split one of them into several
     printed: tuple[str, ...]                    # what the board says by itself
     trace: Callable[[str, str], None] | None
     hurry: Callable[[], bool]

@@ -1,7 +1,8 @@
 """A Modbus module, over a serial line (RTU) or the network (TCP). The whole transaction is done here: which function,
 number or checksum, the pause between messages, waiting, matching the reply to its question, and what a refusal means.
 
-A read that failed is asked once more. A write never is.
+A read that failed is asked once more. A write never is. If channels that are read together are refused together, they
+are read in smaller parts from then on: one bad address takes no other with it.
 
 Messages over TCP have a number. On a serial line they have none, and "coil 0 is on" looks just like "coil 8 is on". A
 module works through its questions in order, so after a missing reply no other question of that kind is asked before the
@@ -28,11 +29,13 @@ _OPEN_WITHIN_S = 10.0           # it may still be starting
 _ASK_EVERY_S = 1.0
 _QUIET_S = 0.05                 # nothing for so long is the end of a message, whatever it was
 _LONGEST = 512                  # bytes; no message has more than 260
+_LATE = 100                     # an answer to one of so many questions before this one is just late
 _READ = {"coil": 1, "discrete_input": 2, "register": 3, "input_register": 4}
 _WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS = 5, 6, 16
 _MOST_AT_ONCE = {1: 2000, 2: 2000, 3: 125, 4: 125}
-# What the module says when it refuses, and what that means for us: `refused` was not done; after `garbled` nobody knows;
-# with `no reply` it was a gateway that spoke, and not the module.
+_ABOUT_THE_ADDRESS = (2, 3, 4, 5, 8)    # refusals that another part of the same block may not get
+# What the module says when it refuses, and what that means for us: `refused` was not done; after `garbled` nobody knows
+# (if it was a command; a question is answered with that); with `no reply` it was a gateway that spoke, and not the module.
 _REFUSALS = {
     1: ("the module does not know this function (illegal function)", "refused"),
     2: ("the module has no {place} (illegal data address)", "refused"),
@@ -156,7 +159,7 @@ class _Block:
     names: tuple[str, ...]
 
 
-def _blocks(profile: IoProfile) -> tuple[_Block, ...]:
+def _blocks(profile: IoProfile) -> list[_Block]:
     """Channels without a gap between them are read in one message."""
     channels = [out for out in profile.outputs.values() if out.readback] + list(profile.inputs.values())
     placed = [(at, at.device_id or profile.settings.device_id, c.name) for c in channels if (at := c.modbus) is not None]
@@ -168,7 +171,7 @@ def _blocks(profile: IoProfile) -> tuple[_Block, ...]:
             blocks[-1] = replace(last, end=max(at.end, last.end), names=(*last.names, name))
         else:
             blocks.append(_Block(at.table, device, at.address, at.end, (name,)))
-    return tuple(blocks)
+    return blocks
 
 
 @dataclass
@@ -192,7 +195,6 @@ class ModbusLink:
         self._connect, self._clock, self._sleep = connect, clock, sleep
         self._numbered = (framing or profile.connection.removeprefix("modbus-")) == "tcp"
         self._blocks = _blocks(profile)
-        self.polls: tuple[tuple[str, ...], ...] = tuple(block.names for block in self._blocks)
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -202,6 +204,7 @@ class ModbusLink:
         self._buffer = bytearray()
         self._number = 0
         self._free_at = self._next_at = 0.0     # the line is, after the last byte; `pacing_ms` is over
+        self._refusal = 0                       # the number of the last one
         self._unclear = False                   # a reply is missing: wait until the line is quiet
         self._owed: dict[tuple[int, int], _Owed] = {}       # by device and function
         self._given_up = False
@@ -211,7 +214,7 @@ class ModbusLink:
         """Connect, and wait until the module has said who it is, or, if its file has no `identify`, anything at all."""
         self.close()
         self._stream = self._connect()
-        self._unclear = True
+        self._unclear, self._blocks = True, _blocks(self.profile)
         try:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
@@ -273,12 +276,54 @@ class ModbusLink:
                 stream.close()
 
     # ---- exchanges -------------------------------------------------------------------------------------------
-    def poll(self, index: int) -> dict[str, Reading]:
-        """One of `polls`: what each of its channels says."""
-        return self._read_block(self._blocks[index], f"read {', '.join(self.polls[index])}")
+    @property
+    def polls(self) -> tuple[tuple[str, ...], ...]:
+        return tuple(block.names for block in self._blocks)
 
-    def _read_block(self, block: _Block, wanted: str) -> dict[str, Reading]:
-        words, now, readings = self._read(block, wanted), self._clock(), {}
+    def poll(self, index: int) -> dict[str, Reading]:
+        """One of `polls`: what each of its channels says. (There may be more `polls` afterwards.)"""
+        block = self._blocks[index]
+        try:
+            return self._read_block(block)
+        except ExchangeFailed as exc:
+            if not self._may_be_apart(block, exc):
+                raise
+            return self._read_in_parts(index, exc)
+
+    def _may_be_apart(self, block: _Block, exc: ExchangeFailed) -> bool:
+        return exc.kind == "refused" and self._refusal in _ABOUT_THE_ADDRESS and len(block.names) > 1 and not self.hurry()
+
+    def _read_in_parts(self, index: int, why: ExchangeFailed) -> dict[str, Reading]:
+        """Halves, and halves of those, until each part is either read or a single channel. It stays so until the next
+        connection. Fails only if nothing at all could be read."""
+        self.missed(why)
+        todo, done, readings = self._halves(self._blocks[index]), [], {}
+        try:
+            while todo:
+                try:
+                    readings.update(self._read_block(todo[0]))
+                except ExchangeFailed as exc:
+                    if self._may_be_apart(todo[0], exc):
+                        todo[:1] = self._halves(todo[0])
+                        self.missed(exc)
+                        continue
+                    if exc.kind != "refused" or not (readings or todo[1:]):
+                        raise
+                    self.missed(exc)
+                done.append(todo.pop(0))
+        finally:
+            self._blocks[index:index + 1] = [*done, *todo]
+        return readings
+
+    def _halves(self, block: _Block) -> list[_Block]:
+        half, parts = len(block.names) // 2, []
+        for names in (block.names[:half], block.names[half:]):
+            at = [a for name in names if (a := self.profile.channel(name).modbus) is not None]
+            parts.append(replace(block, start=min(a.address for a in at), end=max(a.end for a in at), names=names))
+        return parts
+
+    def _read_block(self, block: _Block, wanted: str = "") -> dict[str, Reading]:
+        words, now, readings = self._read(block, wanted or f"read {', '.join(block.names)}"), self._clock(), {}
         for name in block.names:
             channel = self.profile.channel(name)
             at = channel.modbus
@@ -365,10 +410,17 @@ class ModbusLink:
                 for (of, function), owed in self._owed.items():
                     if of == device and function in _MOST_AT_ONCE:
                         owed.question = None
+            other_owed = (device, pdu[0]) in self._owed
             reply = self._reply(device, pdu, begins, length, sent_at)
             if reply[0] & 0x80:
+                self._refusal = reply[1]
                 why, kind = _REFUSALS.get(reply[1], (f"the module refused with the number {reply[1]}", "refused"))
-                raise ExchangeFailed(why.format(place=place), kind=kind, received=_hex(self._last))
+                why = why.format(place=place)
+                if pdu[0] in _MOST_AT_ONCE:
+                    kind = "refused" if kind == "garbled" else kind
+                elif other_owed and kind == "refused":          # (it does not say what it refuses)
+                    why, kind = f"{why}; that may be the late answer to an earlier command", "garbled"
+                raise ExchangeFailed(why, kind=kind, received=_hex(self._last))
             return reply
         except ExchangeFailed as exc:
             if exc.kind == "lost":
@@ -377,7 +429,7 @@ class ModbusLink:
                                  sent=_hex(raw)) from exc
 
     def _reply(self, device: int, pdu: bytes, begins: bytes, length: int, sent_at: float) -> bytes:
-        until, others = sent_at + self._timeout, []
+        until, others, misnumbered = sent_at + self._timeout, [], b""
         while (message := self._message(until)) is not None:
             said, mine = message.pdu, message.number == self._number if self._numbered else message.device == device
             if mine and (len(said) == 2 and said[0] == pdu[0] | 0x80
@@ -389,14 +441,19 @@ class ModbusLink:
             self._nobodys(message)
             if mine or not self._numbered:
                 others.append(message)
+            elif not (message.number and 0 < self._number - message.number < _LATE):    # (no question has the number 0)
+                misnumbered = message.raw
             if self._clock() >= until:
                 break
         unreadable = [m for m in others if not m.pdu]
         damaged = any(m.raw[0] == device and m.raw[1:2] in (pdu[:1], bytes([pdu[0] | 0x80])) for m in unreadable)
         if not self._numbered:
             self._unclear = True
-            if not damaged:                     # (that was the answer)
+            if not damaged:
                 self._is_missing(device, pdu, sent_at)
+            elif (owed := self._owed.get((device, pdu[0]))) is not None:
+                self._one_has_come(owed)        # one of the answers: another one is still to come
+                owed.question = pdu[:5] if owed.question == pdu[:5] else None
         received = _hex(b"".join(m.raw for m in others)[:80])
         hint = " (noise on the line, or a wrong baudrate or parity?)" if unreadable else ""
         if damaged:
@@ -405,6 +462,9 @@ class ModbusLink:
         if others:
             raise ExchangeFailed(f"no reply that fits within {self._timeout:g} s, only {received}{hint}", kind="garbled",
                                  received=received)
+        if misnumbered:
+            raise ExchangeFailed(f"no reply within {self._timeout:g} s, only an answer with another message number than the "
+                                 "question", kind="no reply", received=_hex(misnumbered))
         raise ExchangeFailed(f"no reply within {self._timeout:g} s", kind="no reply")
 
     # ---- which answer belongs to which question (RTU) -----------------------------------------------------------

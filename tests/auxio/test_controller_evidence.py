@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from metrideck.auxio.sim import SimStream
 from metrideck.errors import ControlEnded, DsoError, SafeStateLatched, StaleDecision
 
 from .rig import KEEPALIVE, MODULE, TEXT, described
@@ -394,3 +395,63 @@ def test_nothing_is_confirmed_that_its_timer_may_have_ended_meanwhile(make_rig, 
         assert "may have gone safe" in str(exc) or "still reads off" in str(exc)
     else:
         assert rig.board.outputs["dut_power"] == "on"
+
+
+# ---- found by the review of the Modbus part ----------------------------------------------------------------------
+@pytest.mark.parametrize("identify", [{"register": 40, "value": 1234}, None])
+@pytest.mark.parametrize("code", ["2", "3", "4", "5", "6", "8"])
+def test_an_output_beside_something_that_cannot_be_read_still_goes_off(make_rig, code, identify):
+    """The heater and a probe stand side by side and are read together. The probe comes off."""
+    rig = make_rig(MODULE, keepalive=None, identify=identify, actions=None,
+                   outputs={"heater": {"register": 4, "min": 0, "max": 100, "safe": 0}},
+                   inputs={"probe": {"register": 5}})
+    s = rig.session()
+    rig.io.set(s, "heater", 40)
+    rig.board.refuses.update(dict.fromkeys(["01 03 00 04 00 02", "01 03 00 05 00 01"], code))
+    rig.pass_time(5)
+    if code != "6":                                             # (busy: then the heater cannot be read either)
+        assert rig.io.view().output("heater").value == 40.0 and rig.io.view().controller == s
+        assert rig.io.read(s, "heater").value == 40.0
+    rig.io.safe_state("bench")
+    rig.pass_time(5)
+    assert rig.board.outputs["heater"] == 0.0 and rig.io.view().contact == "open"
+
+
+@pytest.mark.parametrize("at", range(9, 20))
+def test_a_restart_while_an_output_settles(make_rig, at):
+    """The board restarts at a sign of life during the pause, and then says once that the relay is on."""
+    for lie in range(1, 6):
+        rig = make_rig(MODULE, actions=None, outputs={"dut_power": {"coil": 0, "safe": "off", "settle_ms": 3000}})
+        s = rig.session()
+        rig.io.refresh(s)
+        rig.board.faults.update({at: "restart", at + lie: "wrong_reply"})
+        try:
+            rig.io.set(s, "dut_power", "on")
+        except DsoError:
+            continue
+        assert rig.board.outputs["dut_power"] == "on", lie
+
+
+@pytest.mark.parametrize("text, changes", [
+    (TEXT, {"keepalive": "any"}), (TEXT, {}), (MODULE, {}), (MODULE, {"connection": "modbus-tcp"}), (MODULE, {"keepalive": None}),
+], ids=["text any", "text", "rtu", "tcp", "without timer"])
+@pytest.mark.parametrize("readback", [True, "none"])
+def test_a_pc_that_slept_before_the_answer_came_confirms_nothing(make_rig, monkeypatch, text, changes, readback):
+    outputs = described(text)["outputs"]
+    outputs["dut_power"]["readback"] = readback
+    rig = make_rig(text, outputs=outputs, **changes)
+    s = rig.session()
+    rig.io.refresh(s)
+    command, question = ("K1 1", "STATUS?") if text == TEXT else ("01 05 00 00 FF 00", "01 01 00 00 00 01")
+    last, read, slept = question if readback is True else command, SimStream.read, []
+
+    def sleeps_once(self: SimStream, timeout: float) -> bytes:
+        data = read(self, timeout)
+        if data and not slept and command in rig.board.received and rig.board.received[-1] == last:
+            slept.append(True)
+            rig.clock.sleep(3600)
+        return data
+    monkeypatch.setattr(SimStream, "read", sleeps_once)
+    with pytest.raises(DsoError, match="may have"):
+        rig.io.set(s, "dut_power", "on")
+    assert slept and rig.io.view().controller is None

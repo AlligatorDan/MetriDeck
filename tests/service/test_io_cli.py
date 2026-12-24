@@ -306,15 +306,26 @@ def test_try_of_a_simulated_board(tcp_board, run):
 
 
 @pytest.fixture
-def tcp_module(tmp_path):
+def make_module(tmp_path):
     """The same with a Modbus module."""
-    file = tmp_path / "module.yaml"
-    file.write_text(MODULE.replace("connection: modbus-rtu", "connection: modbus-tcp"), "utf-8")
-    board = TcpBoard(load_io_profile(file))
-    board.file = file
+    boards = []
+
+    def make(**changes) -> TcpBoard:
+        file = tmp_path / "module.yaml"
+        file.write_text(yaml.safe_dump(described(MODULE, connection="modbus-tcp", **changes), sort_keys=False), "utf-8")
+        boards.append(TcpBoard(load_io_profile(file)))
+        boards[-1].file = file
+        return boards[-1]
+    yield make
+    for board in boards:
+        board.switch_off()
+
+
+@pytest.fixture
+def tcp_module(make_module):
+    board = make_module()
     board.set_input("t_board", 24.6)
-    yield board
-    board.switch_off()
+    return board
 
 
 def test_try_asks_a_module_for_every_channel_once(tcp_module, run):
@@ -326,12 +337,23 @@ def test_try_asks_a_module_for_every_channel_once(tcp_module, run):
                                    "01 02 00 00 00 01"]
 
 
-def test_try_says_which_channel_a_module_does_not_have(tcp_module, run):
+def test_try_says_which_channel_a_module_does_not_have(make_module, run):
+    tcp_module = make_module(identify=None)
     tcp_module.highest_register = 19
-    tcp_module.file.write_text(tcp_module.file.read_text("utf-8").replace("identify:", "# identify:"), "utf-8")
     r = run("io", "try", str(tcp_module.file), tcp_module.address)
     assert r.exit_code == 2 and "the module has no register 20 (illegal data address)" in r.output, r.output
     assert "fan = 100 %    t_board = nothing heard" in r.output
+
+
+@pytest.mark.parametrize("there", [False, True])
+def test_try_with_channels_that_are_read_together(make_module, run, there):
+    """The one that the module does not have is named, and the other is shown. Too long a question is no error."""
+    module = make_module(outputs=None, actions=None, inputs={"a": {"register": 4}, "b": {"register": 5}})
+    module.refuses = {"01 03 00 04 00 02": "3"} if there else dict.fromkeys(["01 03 00 04 00 02", "01 03 00 05 00 01"], "2")
+    r = run("io", "try", str(module.file), module.address)
+    assert r.exit_code == (0 if there else 2), r.output
+    assert ("a = 0    b = 0" if there else "a = 0    b = nothing heard") in r.output
+    assert ("the module has no register 5 (illegal data address)" in r.output) is not there
 
 
 # ---- check ------------------------------------------------------------------------------------------------------
