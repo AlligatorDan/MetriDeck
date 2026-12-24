@@ -17,6 +17,7 @@ from metrideck.auxio.contact import steady
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
                               VerificationFailed)
+from metrideck.pytest_plugin import _make_board_safe, _open_board
 from metrideck.service import app, boards
 
 from auxio.rig import MODULE, TEXT, described
@@ -645,3 +646,32 @@ def test_only_a_program_that_crashed_is_said_to_have_crashed(io, caplog):
     assert not [r for r in caplog.records if "without closing" in r.message]
     io.client("bad script").abort()
     wait_until(lambda: any("bad script" in r.message and "without closing" in r.message for r in caplog.records), timeout=5)
+
+
+# ---- a test with pytest that only tries what is refused ---------------------------------------------------------------
+@pytest.mark.parametrize("tries", ["an unknown value", "an unknown output", "an unknown action", "a locked board"])
+def test_what_is_refused_changes_nothing(io, tries):
+    """After a test everything is made safe that it may have changed. What was refused before anything went out is not."""
+    with io.client("somebody") as c:
+        c.set("dut_power", "on")
+    board = _open_board("fixture", fake=False)
+    try:
+        if tries == "a locked board":
+            with io.client("somebody else") as c:
+                c.safe_state()
+            with pytest.raises(SafeStateLatched):
+                board.set("dut_power", "on")
+        else:
+            with pytest.raises(ValueError):
+                board.run("dance") if "action" in tries else board.set(*(("lamp", "on") if "output" in tries else ("dut_power", "x")))
+            assert io.board.outputs["dut_power"] == "on"
+        assert not board.has_changed
+        _make_board_safe(board)
+        assert io.board.outputs["dut_power"] == ("off" if tries == "a locked board" else "on")
+        io.board.refuses["K1 0"] = "interlock"                  # (this did go out)
+        with pytest.raises(DsoError):
+            board.set("fan", 40) if tries == "a locked board" else board.set("dut_power", "off")
+        assert board.has_changed is (tries != "a locked board")
+        io.board.refuses.clear()
+    finally:
+        board.close()

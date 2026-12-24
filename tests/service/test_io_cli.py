@@ -17,6 +17,7 @@ from metrideck.instruments.registry import _save, add_instrument, find_instrumen
 
 from auxio.rig import MODBUS, MODULE, TEXT, described
 
+from .conftest import wait_until
 from .io_rig import TcpBoard
 
 
@@ -60,6 +61,31 @@ def test_status_shows_the_last_error_and_how_many_there_were(io, run):
         assert r.exit_code == 2 and "interlock" in r.output
     out = run("io", "status", "fixture").output
     assert "2 errors, the last" in out and "interlock" in out
+
+
+def test_the_status_of_everything_says_who_uses_a_board_and_what_is_on(make_io, run):
+    outputs = described()["outputs"]
+    io = make_io(outputs={**outputs, "lamp": {**outputs["dut_power"], "send": "LAMP {value}", "readback": "none"}})
+
+    def line() -> str:
+        return next(x for x in run("status").output.splitlines() if x.startswith("fixture"))
+    assert line().split(maxsplit=3)[3] == "free"
+    c = io.client("a script")
+    c.set("dut_power", "on")
+    c.set("lamp", "on")
+    assert re.search(r"controlled by a script \(PID \d+\)", line())
+    assert "dut_power on by a script" in line() and "lamp on (told; it cannot report itself) by a script" in line()
+    c.close()
+    assert "free  (" in line() and "dut_power on by a script" in line()
+    io.board.unplug()
+    wait_until(lambda: "No contact since" in line(), timeout=6)
+    assert "dut_power may be on by a script" in line()
+    io.board.plug_in()
+    wait_until(lambda: "open" in line(), timeout=6)
+    assert "lamp: off was sent; it cannot report its" in run("io", "safe", "fixture").output
+    assert "Safe State by" in line() and "until the board is enabled again" in line() and "dut_power" not in line()
+    assert run("io", "rearm", "fixture").exit_code == 0
+    wait_until(lambda: line().split(maxsplit=3)[3] == "free", timeout=5)
 
 
 def test_status_of_a_board_that_is_not_there(io, run):

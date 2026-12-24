@@ -1318,14 +1318,35 @@ def _status_line(ident: str, entry: dict) -> str:
     where, state = (entry["port"], entry["state"]) if "port" in entry else ("USB", entry["usb"])
     holder = entry.get("holder")
     engine = entry.get("outputs") if isinstance(entry.get("outputs"), dict) else {}
+    board = entry.get("io") if isinstance(entry.get("io"), dict) else {}
     use = "free" if holder is None else f"held by {holder['name']} (PID {holder['pid']})"
-    if holder is None and engine.get("controller") is not None:
-        use = f"controlled by {engine.get('controller_name')} (PID {engine.get('controller_pid')})"
+    controlled = engine or board
+    if holder is None and controlled.get("controller") is not None:
+        use = f"controlled by {controlled.get('controller_name')} (PID {controlled.get('controller_pid')})"
     if entry.get("waiting"):
         use += f", {len(entry['waiting'])} waiting"
     notes = (["being removed"] if entry.get("retiring") else []) + ([entry["error"]] if entry.get("error") else [])
-    notes += _outputs_notes(engine)
+    notes += _outputs_notes(engine) + _board_notes(board)
+    if board.get("note") and not entry.get("error"):            # (else that is the same)
+        notes.append(board["note"])
     return f"{ident:<12} {where:<6} {state:<7} {use}" + (f"  ({'; '.join(notes)})" if notes else "")
+
+
+def _board_notes(board: dict) -> list[str]:
+    """Which outputs of an I/O board are, or may be, away from their safe values."""
+    notes = []
+    for o in board.get("outputs") or ():
+        name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
+        state, asked = o.get("state"), o.get("asked")
+        says = o.get("value") if state == "away" else asked
+        if says is None or state != "away" and asked == o.get("safe"):
+            continue
+        says = f"{says if isinstance(says, str) else format(says, 'g')} {o.get('unit') or ''}".rstrip()
+        if state == "sent":
+            notes.append(f"{name} {says} (told; it cannot report itself){by}")
+        elif state in ("away", "unknown"):
+            notes.append(f"{name} {'may be ' if state == 'unknown' else ''}{says}{by}")
+    return notes
 
 
 def _outputs_notes(engine: dict) -> list[str]:

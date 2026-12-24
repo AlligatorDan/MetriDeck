@@ -137,14 +137,19 @@ class Boards:
         return IoController(profile, connect, instrument_id=config.id, on_state=write, inherited=notes.load(key),
                             latch=latch)
 
-    def after_a_change_of_its_file(self, slot: InstrumentSlot) -> IoController | None:
-        """The description file is looked at whenever a program opens the board. If it has changed, a new controller for
-        it, which the caller puts in the place of the old one, now closed. While a program uses the board, or something is
-        away from its safe value, the old description stays in force, and the view says so. Only if the board cannot be
-        reached, the new one may be what it takes, as long as it still has what may be on. With the reload lock held."""
+    @staticmethod
+    def what_its_file_says(slot: InstrumentSlot) -> str:
+        """Now. Empty if it is gone."""
+        return _text_of(slot.board.profile) or ""
+
+    def after_a_change_of_its_file(self, slot: InstrumentSlot, text: str) -> IoController | None:
+        """The description file is looked at whenever a program opens the board. If `text`, what it says now, is something
+        else than before, a new controller for it, which the caller puts in the place of the old one, now closed. While a
+        program uses the board, or something is away from its safe value, the old description stays in force, and the view
+        says so. Only if the board cannot be reached, the new one may be what it takes, as long as it still has what may be
+        on. With the reload lock held."""
         io = slot.board
-        text = _text_of(io.profile)
-        if text is None or fingerprint(text) == io.profile.fingerprint:
+        if not text or fingerprint(text) == io.profile.fingerprint:
             io.remark = ""
             return None
         io.remark = "Its description file has changed: that counts once no program uses the board and everything is safe."

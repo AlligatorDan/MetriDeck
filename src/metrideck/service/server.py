@@ -24,6 +24,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterable
+from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -86,6 +87,14 @@ _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
 _CLOSE_WAIT_S = 27.0
+
+
+def _answer(answer: Future, read: Callable[[], Any]) -> None:
+    try:
+        answer.set_result(read())
+    except Exception:  # noqa: BLE001 - nobody waits for it in vain
+        log.exception("a file could not be read")
+        answer.set_result(None)
 
 
 def _open_serial_link(config: InstrumentConfig):
@@ -213,6 +222,8 @@ class ScopeService:
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
+        self._reads_lock = threading.Lock()
+        self._reads: dict[str, Future] = {}         # what is being read from the disk: see `_from_disk`
         self._add_wanted_slots_locked()             # nothing else sees this object yet
         self._stopping_file_lock = threading.Lock()
         self._draining = False                      # stopping, with every broker closed
@@ -718,25 +729,29 @@ class ScopeService:
         with self._state:
             unusable = [self._wanted[ident] for ident in self._unusable if ident in self._wanted]
         if unusable:
-            looking = threading.Thread(target=self._look_at_the_files_of, args=(unusable,), name="scope-service-files",
-                                       daemon=True)
-            looking.start()
-            looking.join(within)
+            self._from_disk("the unusable ones", lambda: self._look_at_the_files_of(unusable), within)
+
+    def _from_disk(self, what: str, read: Callable[[], Any], within: float) -> Any:
+        """What `read` returns, or None if the disk takes longer than `within`. No lock is to be held meanwhile, and whoever
+        wants the same (`what`) as somebody who still waits for the disk waits for that."""
+        with self._reads_lock:
+            answer = self._reads.get(what)
+            if answer is None or answer.done():
+                answer = self._reads[what] = Future()
+                threading.Thread(target=_answer, args=(answer, read), name="scope-service-files", daemon=True).start()
+        return answer.result() if wait([answer], within).done else None
 
     def _look_at_the_files_of(self, unusable: list[InstrumentConfig]) -> None:
-        if not self._reload_lock.acquire(blocking=False):       # (a change of the instrument list does the same)
-            return
-        try:
-            why = {config.id: self._boards.why_unusable(config) for config in unusable}
-            with self._state:
-                if self._stopping:
-                    return
-                if all(why.values()):
-                    self._unusable.update(why)
-                    return
-                self._add_wanted_slots_locked()
-        finally:
-            self._reload_lock.release()
+        why = {config.id: self._boards.why_unusable(config) for config in unusable}
+        with self._state:
+            if self._stopping:
+                return
+            # (while the disk was read, one of them may have been removed, or added anew)
+            still = {c.id: why[c.id] for c in unusable if c.id in self._unusable and self._wanted.get(c.id) == c}
+            if all(still.values()):
+                self._unusable.update(still)
+                return
+            self._add_wanted_slots_locked()
         self._look_for_boards_left()
         self._changed()
 
@@ -1122,7 +1137,8 @@ class ScopeService:
             if protocol >= PROTOCOL:
                 model = HANTEK.model if conn.slot is None else conn.slot.config.model
                 reply.update(protocol=PROTOCOL, instruments=configured, instrument=instrument, model=model,
-                             features=FEATURES)
+                             features=FEATURES, bench_safe_within_s=bench.takes_at_most(
+                                 slot.board for slot in self._slots.values() if slot.board is not None))
             if engine is not None:
                 from ..outputs.wire import CAPABILITY, to_wire
 
@@ -1149,22 +1165,28 @@ class ScopeService:
         return reply, b""
 
     def _look_at_the_file_of(self, instrument: object) -> None:
-        """An I/O board is about to be opened: if its description file has changed, that counts from now on."""
+        """An I/O board is about to be opened: if its description file has changed, that counts from now on. (Unless the disk
+        hangs: then what the file said before is as good as anything.)"""
         if isinstance(instrument, str) and instrument in self._unusable:
             self._look_at_unusable_boards(_FILES_WAIT_S)
         with self._state:
             slot = self._slots.get(instrument) if isinstance(instrument, str) else None
         if slot is None or slot.board is None:
             return
-        with self._reload_lock:         # (no slot is retired meanwhile)
+        text = self._from_disk(slot.board.profile.source, lambda: self._boards.what_its_file_says(slot), _FILES_WAIT_S)
+        if text is None or not self._reload_lock.acquire(timeout=_FILES_WAIT_S):        # (no slot is retired meanwhile)
+            return
+        try:
             if slot.retiring:
                 return
-            new = self._boards.after_a_change_of_its_file(slot)
+            new = self._boards.after_a_change_of_its_file(slot, text)
             if new is not None:
                 with self._state:
                     slot.board, too_late = new, self._stopping
                 if too_late:                # (`stop` has closed the one before it)
                     new.close()
+        finally:
+            self._reload_lock.release()
 
     @staticmethod
     def _open_output_session(conn: _Conn, engine, c: ClientInfo, h: dict) -> None:

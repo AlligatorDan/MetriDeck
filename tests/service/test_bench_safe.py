@@ -1,6 +1,7 @@
 """One Safe State for the whole bench: supplies, loads and I/O boards, in one service, in real time."""
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import threading
@@ -18,6 +19,7 @@ from metrideck.instruments.registry import InstrumentConfig
 from metrideck.outputs.client import OutputClient
 from metrideck.outputs.sim import SimInstrument
 from metrideck.service import bench as bench_module
+from metrideck.service import boards as boards_module
 from metrideck.service import launch
 from metrideck.service.bench import BenchResult
 from metrideck.service.boards import Boards
@@ -162,6 +164,15 @@ def test_relays_go_as_soon_as_a_slow_supply_is_off(bench, long_wait):
     assert set(outcomes(bench.safe()).values()) == {"confirmed"}
     assert 0.5 < bench.when("psu1 CH1 off") - t < bench.when("fixture dut_power off") - t < long_wait
     assert bench.when("fixture fan 100") - t < 0.5 and bench.when("load1 input off") - t < 0.5
+
+
+def test_a_board_whose_outputs_take_long_gets_that_time(bench, monkeypatch):
+    monkeypatch.setattr(bench_module, "WITHIN_S", 1.0)
+    monkeypatch.setattr(bench_module, "_THERE_AND_BACK_S", 0.5)
+    bench.rig.edit("    safe: off\n", "    safe: off\n    settle_ms: 1800\n")
+    bench.relay_on()
+    r = bench.safe()
+    assert outcomes(r)[("fixture", "dut_power")] == "confirmed", r
 
 
 def test_a_supply_that_does_not_answer_holds_relays_up_for_two_seconds_at_most(bench, monkeypatch):
@@ -820,6 +831,78 @@ def test_a_slow_disk_holds_up_neither_the_status_nor_a_safe_state(bench, run, mo
         assert time.monotonic() - since < 5
     finally:
         reads.set()
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    """The disk hangs from now on, at the files of `slow.ident`s, until `slow.goes_on` is set."""
+    class Slow:
+        def __init__(self) -> None:
+            self.goes_on, self.idents, self.asked = threading.Event(), set(), []
+
+        def wait(self, model: str) -> None:
+            self.asked.append(model)
+            if model in self.idents:
+                self.goes_on.wait(30)
+    s = Slow()
+    text_of = boards_module._text_of
+
+    def slowly(profile):
+        text = text_of(profile)
+        s.wait(profile.id)
+        return text
+    monkeypatch.setattr(boards_module, "_text_of", slowly)
+    yield s
+    s.goes_on.set()
+
+
+@pytest.mark.parametrize("usable", [False, True])
+def test_a_slow_disk_holds_up_no_other_board(bench, run, slow, usable):
+    """`io safe` of a board that works does not wait for the file of another one, nor for its own."""
+    bench.relay_on("module")
+    if not usable:
+        with_options(bench.rig, timout_s=5)
+        bench.rig.service.reload_instruments()
+        wait_until(lambda: "fixture" not in bench.rig.service._slots)
+
+    def opens() -> None:
+        with contextlib.suppress(DsoError):
+            bench.rig.client("another script").close()
+    slow.idents, slow.asked[:] = {"bench-fixture"}, []
+    since = time.monotonic()
+    waiting = threading.Thread(target=opens, daemon=True)
+    waiting.start()
+    wait_until(lambda: "bench-fixture" in slow.asked)
+    r = run("io", "safe", "module")
+    assert r.exit_code == 0 and bench.rig.boards["module"].outputs["dut_power"] == "off", r.output
+    waiting.join(5)
+    assert not waiting.is_alive() and time.monotonic() - since < 5
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == (0 if usable else 2) and time.monotonic() - since < 6, r.output
+    assert slow.asked.count("bench-fixture") == 1                   # (and it is not asked again and again meanwhile)
+
+
+@pytest.mark.parametrize("then", ["removed", "corrected"])
+def test_a_board_that_is_removed_while_its_file_is_read(bench, run, slow, then):
+    """What was found out about it then is out of date."""
+    with_options(bench.rig, timout_s=5)
+    bench.rig.service.reload_instruments()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots)
+    slow.idents, slow.asked[:] = {"bench-fixture"}, []
+    assert "fixture cannot be used" in run("status").output
+    slow.idents, since = set(), time.monotonic()                    # (the look above still hangs)
+    if then == "removed":
+        bench.rig.remove("fixture")
+    else:
+        with_options(bench.rig, timeout_s=5)
+        bench.rig.service.reload_instruments()
+    assert time.monotonic() - since < 5
+    slow.goes_on.set()
+    time.sleep(0.3)
+    assert bench.rig.service._unusable == {}
+    assert ("fixture" in bench.rig.service._slots) is (then == "corrected")
+    r = run("safe")
+    assert r.exit_code == 0 and "cannot be used" not in r.output, r.output
 
 
 def test_a_file_that_was_edited_before_the_board_was_added(bench):

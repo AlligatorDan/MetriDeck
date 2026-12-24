@@ -4,12 +4,13 @@ A real board is reached only through the MetriDeck service (which is started if 
 (`fake=True`) has a controller of its own in this process, in virtual time. A script cannot tell them apart."""
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
-from ..errors import DsoError, SafeStateError
+from ..errors import ControlDenied, DsoError, SafeStateError, SafeStateLatched
 from .client import IoClient
 from .controller import IoController
 from .link import open_link
@@ -103,22 +104,32 @@ class IoDriver:
     # ---- changing ---------------------------------------------------------------------------------------------
     def set(self, output: str, value: object) -> Value:
         """Set an output, and return what the board then reads back (or was told, if it cannot say)."""
-        self.has_changed = True
-        out = self._backend.set(output, value).output
+        with self._a_change():
+            out = self._backend.set(output, value).output
         found = out.asked if out.value is None else out.value
         assert found is not None
         return found
 
     def run(self, action: str, **params: object) -> dict[str, str]:
         """Carry out an action; what the board answered, by the names in its reply. Never sent twice by itself."""
-        self.has_changed = True
-        return self._backend.run(action, params)
+        with self._a_change():
+            return self._backend.run(action, params)
 
     def check_timer(self, seconds: float) -> dict[str, Reading]:
         """Say nothing to the board for so long, and then what every channel reads: has it gone safe by itself?
         Everything is made safe afterwards."""
-        self.has_changed = True
-        return self._backend.check_timer(seconds)
+        with self._a_change():
+            return self._backend.check_timer(seconds)
+
+    @contextlib.contextmanager
+    def _a_change(self) -> Iterator[None]:
+        """Whatever becomes of it, it may have reached the board; but not if it was refused before anything was sent."""
+        before, self.has_changed = self.has_changed, True
+        try:
+            yield
+        except (ValueError, ControlDenied, SafeStateLatched):
+            self.has_changed = before
+            raise
 
     # ---- making safe ------------------------------------------------------------------------------------------
     def all_safe(self) -> list[SafeStateResult]:

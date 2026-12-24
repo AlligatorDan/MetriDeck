@@ -25,7 +25,8 @@ if TYPE_CHECKING:
     from ..outputs.engine import OutputEngine, OutputView, StopResult
 
 FEATURE = "bench_safe"
-WITHIN_S = 30.0                         # for all of them together
+WITHIN_S = 30.0                         # for all of them together, except a slow board (`_more_s`)
+_THERE_AND_BACK_S = 10.0                # and for a program that asks for it, so much more
 _ORDER = ("failed", "unconfirmed", "confirmed")
 _GROUPS = {"power_stimulus": "psu", "electronic_load": "load", "aux_io": "io"}     # what it is: its commands
 
@@ -90,14 +91,14 @@ def safe_bench(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoContr
     threads = [threading.Thread(target=ask, args=each, name=f"safe-{each[0]}", daemon=True) for each in asked.items()]
     for thread in threads:
         thread.start()
-    until = time.monotonic() + timeout
-    for thread in threads:
-        thread.join(max(0.0, until - time.monotonic()))
+    begun, patience = time.monotonic(), {ident: timeout + (_more_s(boards[ident]) if ident in boards else 0.0) for ident in asked}
+    for ident, thread in zip(asked, threads):
+        thread.join(max(0.0, begun + patience[ident] - time.monotonic()))
     given, results = dict(answers), []
     for ident, instrument in {**engines, **boards}.items():
         answer = given.get(ident)
         if answer is None or isinstance(answer, Exception):
-            why = (f"no answer within {timeout:g} s; it is still being tried" if answer is None else
+            why = (f"no answer within {patience[ident]:g} s; it is still being tried" if answer is None else
                    str(answer) or type(answer).__name__)
             results += [BenchResult(ident, channel, "failed", why) for channel in instrument.profile.outputs]
         else:
@@ -105,6 +106,16 @@ def safe_bench(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoContr
     kinds = {ident: "psu" if engine.profile.kind == "supply" else "load" for ident, engine in engines.items()}
     return BenchStop(_sorted(results), {**kinds, **dict.fromkeys(boards, "io")},
                      {ident: error for ident, answer in given.items() if (error := getattr(answer, "record_error", ""))})
+
+
+def _more_s(io: IoController) -> float:
+    """For a slow board: setting everything, and reading it twice, takes its file's time."""
+    return 3 * io.profile.takes_its_time_s
+
+
+def takes_at_most(boards: Iterable[IoController]) -> float:
+    """The answer to a Safe State of the bench is there within so many seconds."""
+    return WITHIN_S + max(map(_more_s, boards), default=0.0) + _THERE_AND_BACK_S
 
 
 def _switch_off(engine: OutputEngine, by: str, pid: int) -> StopResult:
@@ -157,7 +168,8 @@ def _request(endpoint, name: str, request: dict, older: str) -> tuple[dict, byte
         if FEATURE not in remote.features:
             raise DsoError(f"the running MetriDeck service is older than this program, and {older} restart it (metrideck "
                            "service --stop)")
-        return remote._request(request, waits=True, total_s=WITHIN_S + 10.0)
+        return remote._request(request, waits=True, total_s=remote.hello_reply.get(
+            "bench_safe_within_s", WITHIN_S + _THERE_AND_BACK_S))
     finally:
         remote.close(total_s=1.0)
 
