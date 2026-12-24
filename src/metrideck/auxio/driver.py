@@ -12,9 +12,9 @@ from ..drivers.protocols import SafeStateResult
 from ..errors import DsoError, SafeStateError
 from .client import IoClient
 from .controller import IoController
+from .link import open_link
 from .profile import IoProfile
 from .sim import SimBoard, VirtualClock
-from .textlink import TextLink
 from .types import ErrorEntry, IoStop, IoView, Reading, SetResult, Value
 
 log = logging.getLogger(__name__)
@@ -175,7 +175,7 @@ def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: boo
     if fake:
         profile, clock = profile.with_options(options), VirtualClock()
         sim = SimBoard(profile, clock=clock)
-        io = IoController(profile, lambda: TextLink(profile, sim.connect, clock=clock, sleep=clock.sleep),
+        io = IoController(profile, lambda: open_link(profile, sim.connect, clock=clock, sleep=clock.sleep),
                           instrument_id=instrument_id or profile.id, clock=clock, sleep=clock.sleep, start=False)
         return IoDriver(profile, LocalBoard(io, name=name, keep_outputs_on=keep), sim=sim, instrument_id=instrument_id)
     from ..instruments.registry import find_instrument, normal_endpoint

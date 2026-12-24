@@ -34,12 +34,16 @@ def test_each_description_file_in_the_guide_can_be_read():
 
 
 def test_each_part_of_a_file_in_the_guide_can_be_read():
-    """The short pieces, put into the first whole file: what the guide says about one key is accepted by the parser."""
-    whole = yaml.safe_load(whole_files()[0])
-    pieces = [yaml.safe_load(text) for text in blocks("yaml") if "archetype: io" not in text]
-    assert pieces
-    for piece in pieces:
-        parse_io_profile({**whole, **piece}, source="guide")
+    """The short pieces, put into the whole file before them: what the guide says about a key is accepted by the parser."""
+    whole, pieces = {}, 0
+    for text in blocks("yaml"):
+        piece = yaml.safe_load(text)
+        if "archetype: io" in text:
+            whole = piece
+        else:
+            pieces += 1
+            parse_io_profile({**whole, **piece}, source="guide")
+    assert pieces and whole["connection"] == "modbus-rtu"
 
 
 def test_the_python_of_the_guide_runs(board_files, capsys):
@@ -65,7 +69,8 @@ def test_the_pytest_example_of_the_guide_passes(pytester, board_files):
 
 def test_the_commands_of_the_guide_exist(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "bench-fixture.yaml").touch()                   # what `io try` is given
+    for name in ("bench-fixture", "relay-module"):
+        (tmp_path / f"{name}.yaml").touch()                     # what `io try` is given
     lines = [line.split("#")[0].strip() for text in blocks("bash") for line in text.splitlines()]
     lines = [line for line in lines if line.startswith("metrideck ")]
     assert any(line.startswith("metrideck io check") for line in lines)
@@ -87,6 +92,13 @@ def test_the_files_of_the_boards_for_the_check(name, connection):
     differs = ("id", "display_name", "connection", "baudrate", "default_port", "identify")
     assert ({k: v for k, v in board.data.items() if k not in differs}
             == {k: v for k, v in first.items() if k not in differs})
+
+
+def test_the_files_of_the_modules_for_the_check():
+    mega, pi = (load_io_profile(BOARDS / f"{name}.yaml") for name in ("mega-modbus", "pi-modbus"))
+    assert (mega.connection, pi.connection) == ("modbus-rtu", "modbus-tcp") and mega.identify.at == pi.identify.at
+    assert mega.identify.value != pi.identify.value and mega.keepalive == pi.keepalive == "any"
+    assert (mega.outputs, mega.inputs, mega.settings.timeout_s) == (pi.outputs, pi.inputs, pi.settings.timeout_s)
 
 
 def test_the_links_of_the_guide_lead_somewhere():

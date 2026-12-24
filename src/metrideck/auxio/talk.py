@@ -37,6 +37,7 @@ class Talk:
         self._next_poll = self._safe_again_at = _NEVER
         self._silence = False                   # on purpose: `check_timer`
         self._errors = ErrorLog(instrument_id)
+        self._failures = 0                      # so many exchanges have failed until now
         self._worker = Worker(instrument_id, self._periodic, clock=clock, sleep=sleep, start=start)
 
     # ---- what the controller decides -----------------------------------------------------------------------------
@@ -220,6 +221,7 @@ class Talk:
         return result
 
     def _log(self, exc: ExchangeFailed) -> None:
+        self._failures += 1
         self._errors.add(exc.channel, exc.wanted, exc.why, sent=exc.sent, received=exc.received)
 
     def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False) -> None:

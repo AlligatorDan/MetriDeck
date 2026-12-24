@@ -274,6 +274,9 @@ class IoController(Talk):
         except ExchangeFailed as exc:
             raise failure if refused else uncertain(failure or exc) from exc
         if not refused and spec.same(reading.value, value):
+            if self._signals and not self._contact.timer_runs():        # (what was read may be a moment old)
+                raise uncertain(ExchangeFailed("the board does not confirm the sign of life, so it may have gone safe since",
+                                               kind="no reply", channel=out.name, wanted=f"{out.name} = {shown(value)}"))
             return self._set_result(s, out)
         with self._lock:                        # this is how it is, then: from here on it is expected to stay so
             out.expected, out.differs = reading.value, 0
@@ -292,8 +295,9 @@ class IoController(Talk):
 
     def _read_back(self, out: OutputState, value: Value, *, answered: bool) -> Reading:
         """What the output reads after it was set. One reply may be wrong: it takes two that agree to say that it failed, or
-        that it worked although the command was not `answered`."""
+        that it worked although the command was not `answered`, or a question since then (the board may have restarted)."""
         last: Reading | None = None
+        failures = self._failures
         for attempt in range(4):
             try:
                 self._ask_for({out.name})
@@ -303,7 +307,8 @@ class IoController(Talk):
                 continue
             reading = out.reading
             assert reading is not None
-            if last is not None and last.value == reading.value or answered and out.spec.same(reading.value, value):
+            sure = answered and self._failures == failures
+            if last is not None and last.value == reading.value or sure and out.spec.same(reading.value, value):
                 return reading
             last = reading
         assert last is not None

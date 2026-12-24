@@ -8,9 +8,9 @@ import yaml
 
 from metrideck.auxio.contact import steady
 from metrideck.auxio.controller import IoController
+from metrideck.auxio.link import open_link
 from metrideck.auxio.profile import IoProfile, parse_io_profile
 from metrideck.auxio.sim import SimBoard, VirtualClock
-from metrideck.auxio.textlink import TextLink
 
 TEXT = """\
 format: 1
@@ -73,6 +73,30 @@ inputs:
   door: { discrete_input: 0 }
   t_sink: { input_register: 1, type: int16, scale: 0.1, unit: degC, min: -40, max: 150 }
 """
+
+MODULE = """\
+format: 1
+id: bench-fixture
+display_name: Bench fixture (module)
+archetype: io
+connection: modbus-rtu
+baudrate: 115200
+
+identify: { register: 40, value: 1234 }
+timeout_s: 2
+keepalive: any
+
+outputs:
+  dut_power: { coil: 0, safe: off }
+  fan: { register: 4, scale: 0.1, min: 0, max: 100, unit: "%", tolerance: 1, safe: 100, when: now }
+
+inputs:
+  t_board: { register: 20, type: int16, scale: 0.1, unit: degC, min: -40, max: 150, faults: { open: 0x7FFF } }
+  lid: { discrete_input: 0, values: { closed: 0, open: 1 } }
+
+actions:
+  move: { register: 9, type: int16, params: { steps: { min: -5000, max: 5000 } } }
+"""     # the board of TEXT, as a Modbus module
 
 KEEPALIVE = {"send": "ALIVE {timeout_ms}", "reply": "OK"}       # the line of TEXT
 
@@ -161,7 +185,7 @@ class Rig:
         self.io = self._controller(None)
 
     def _controller(self, inherited: dict | None) -> IoController:
-        link = TextLink(self.profile, lambda: self.board.connect(), clock=self.clock, sleep=self.clock.sleep)
+        link = open_link(self.profile, lambda: self.board.connect(), clock=self.clock, sleep=self.clock.sleep)
         return IoController(self.profile, lambda: link, instrument_id="fixture", on_state=self._save, inherited=inherited,
                             clock=self.clock, sleep=self.clock.sleep, start=False)
 

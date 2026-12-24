@@ -422,7 +422,7 @@ class ModbusLink:
 
     def _one_has_come(self, owed: _Owed) -> None:
         now = self._clock()
-        owed.until, owed.since = now + (now - owed.since) + self._timeout, now      # the next one may take as long
+        owed.until, owed.since = now + max(now - owed.since, self._timeout) + self._timeout, now    # the next may take as long
 
     def _nobodys(self, message: _Message) -> None:
         self._note("?", message.raw)

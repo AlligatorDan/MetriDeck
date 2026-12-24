@@ -75,7 +75,15 @@ def load(make_supply):
 
 
 @pytest.fixture
-def make_io(make_service, tmp_path, monkeypatch):
+def board_text():
+    """The description file of the board: a test can be run with others, too."""
+    from auxio.rig import TEXT
+
+    return TEXT
+
+
+@pytest.fixture
+def make_io(make_service, tmp_path, monkeypatch, board_text):
     """`make_io(**changes)`: a simulated I/O board behind a service, from a description file in a folder of its own."""
     from metrideck.drivers.loader import REGISTRY
 
@@ -84,8 +92,8 @@ def make_io(make_service, tmp_path, monkeypatch):
     monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(tmp_path / "profiles"))
     rigs = []
 
-    def make(*args, **changes) -> IoRig:
-        rigs.append(IoRig(make_service, tmp_path, *args, **changes))
+    def make(text: str = board_text, **changes) -> IoRig:
+        rigs.append(IoRig(make_service, tmp_path, text, **changes))
         return rigs[-1]
     yield make
     for r in rigs:

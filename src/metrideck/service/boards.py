@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..auxio.contact import steady
 from ..auxio.controller import BOARDS_FILE, IoController
+from ..auxio.link import open_link
 from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
 from ..auxio.stream import Stream, open_stream
-from ..auxio.textlink import TextLink
+from ..auxio.types import BoardLink
 from ..auxio.wire import CAPABILITY, IO_VERSION
 from ..errors import DsoError
 from ..instruments.registry import InstrumentConfig
@@ -92,9 +93,9 @@ class Boards:
     def _controller(self, config: InstrumentConfig, profile: IoProfile, latch: dict | None = None) -> IoController:
         notes, key = self._store(), record_key(config.model, config.endpoint)
 
-        def connect() -> TextLink:
-            return TextLink(profile, lambda: open_stream(profile, config.endpoint) if self._open_board is None
-                            else self._open_board(config))
+        def connect() -> BoardLink:
+            return open_link(profile, lambda: open_stream(profile, config.endpoint) if self._open_board is None
+                             else self._open_board(config))
 
         def write(records: list[dict], latch: dict | None) -> None:
             notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, latch=latch,

@@ -12,9 +12,9 @@ from click.testing import CliRunner
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
-from metrideck.instruments.registry import _save, add_instrument, instruments_path
+from metrideck.instruments.registry import _save, add_instrument, find_instrument, instruments_path
 
-from auxio.rig import TEXT, described
+from auxio.rig import MODBUS, MODULE, TEXT, described
 
 from .io_rig import TcpBoard
 
@@ -139,6 +139,24 @@ def test_errors(io, run):
     line = run("io", "errors", "fixture").output
     assert re.search(r"^\d\d:\d\d:\d\d  dut_power = on: the board said: interlock  \[sent: K1 1\]  "
                      r"\[received: ERR interlock\]  3 times since \d\d:\d\d:\d\d$", line.strip()), line
+
+
+def test_errors_of_a_module_in_words_and_hex(make_io, run):
+    io = make_io(MODBUS.replace("register: 4", "register: 40"))
+    io.board.highest_register = 10
+    assert run("io", "set", "fixture", "heater", "40").exit_code == 2
+    out = run("io", "errors", "fixture").output
+    assert "the module has no register 40 (illegal data address)" in out
+    assert "[sent: 01 06 00 28 00 00 09 C2]" in out and "[received: 01 86 02 " in out     # (its safe value goes out first)
+
+
+def test_two_modules_share_one_file(board_files, run):
+    (board_files / "relay-module.yaml").write_text(MODBUS, "utf-8")
+    REGISTRY.reload()
+    r = run("instruments", "add", "relay-module", "COM9", "--id", "relays-b", "--option", "device_id=2")
+    assert r.exit_code == 0, r.output
+    assert REGISTRY.get("relay-module").io.with_options(
+        find_instrument("relays-b").options_dict).settings.device_id == 2
 
 
 # ---- the file in force is not the one on disk --------------------------------------------------------------------
@@ -287,6 +305,35 @@ def test_try_of_a_simulated_board(tcp_board, run):
     assert r.exit_code == 2 and "address" in r.output
 
 
+@pytest.fixture
+def tcp_module(tmp_path):
+    """The same with a Modbus module."""
+    file = tmp_path / "module.yaml"
+    file.write_text(MODULE.replace("connection: modbus-rtu", "connection: modbus-tcp"), "utf-8")
+    board = TcpBoard(load_io_profile(file))
+    board.file = file
+    board.set_input("t_board", 24.6)
+    yield board
+    board.switch_off()
+
+
+def test_try_asks_a_module_for_every_channel_once(tcp_module, run):
+    r = run("io", "try", str(tcp_module.file), tcp_module.address)
+    assert r.exit_code == 0, r.output
+    assert "01 01 00 00 00 01\n" in r.output and "01 01 01 00\n" in r.output                    # the coil, and off
+    assert "dut_power = off    fan = 100 %    t_board = 24.6 degC    lid = closed" in r.output
+    assert tcp_module.received == ["01 03 00 28 00 01", "01 01 00 00 00 01", "01 03 00 04 00 01", "01 03 00 14 00 01",
+                                   "01 02 00 00 00 01"]
+
+
+def test_try_says_which_channel_a_module_does_not_have(tcp_module, run):
+    tcp_module.highest_register = 19
+    tcp_module.file.write_text(tcp_module.file.read_text("utf-8").replace("identify:", "# identify:"), "utf-8")
+    r = run("io", "try", str(tcp_module.file), tcp_module.address)
+    assert r.exit_code == 2 and "the module has no register 20 (illegal data address)" in r.output, r.output
+    assert "fan = 100 %    t_board = nothing heard" in r.output
+
+
 # ---- check ------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("timer, code, words", [(True, 0, "went safe by itself"), (False, 2, "did NOT go safe by itself")])
 def test_check_finds_out_whether_the_timer_works(make_io, run, timer, code, words):
@@ -294,6 +341,14 @@ def test_check_finds_out_whether_the_timer_works(make_io, run, timer, code, word
     r = run("io", "check", "fixture", "dut_power=on")
     assert r.exit_code == code and words in r.output, r.output
     assert not timer or "within 1.75 s without contact (by its file: after 0.5 s)" in r.output, r.output
+    assert io.board.outputs["dut_power"] == "off"
+
+
+@pytest.mark.parametrize("timer, code, words", [(True, 0, "went safe by itself"), (False, 2, "did NOT go safe by itself")])
+def test_check_finds_out_whether_a_module_has_such_a_timer(make_io, run, timer, code, words):
+    io = make_io(MODULE, timer=timer, timeout_s=0.5)
+    r = run("io", "check", "fixture", "dut_power=on")
+    assert r.exit_code == code and words in r.output, r.output
     assert io.board.outputs["dut_power"] == "off"
 
 

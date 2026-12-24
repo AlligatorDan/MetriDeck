@@ -344,6 +344,20 @@ def test_a_safe_value_never_waits_for_a_late_reply(make_link):
     assert link.poll(1)["valve"].value == "off" and link.time.now - before < 0.05
 
 
+def test_one_quick_answer_does_not_make_the_next_one_quick(make_link):
+    """Three answers to the same question, late, at once and late again: the last one is still waited for."""
+    link = make_link(outputs=TWO, inputs=None)
+    delays = iter([0.6, 0.01, 0.6])
+    link.trace = lambda way, text: way == ">" and text == READ_K1.hex(" ").upper() and link.says(
+        READ_K1, (next(delays), coils(1)))
+    link.poll(0)                                        # asked twice, and answered by the first answer
+    link.poll(0)                                        # answered by the second one: the third is still to come
+    with pytest.raises(ExchangeFailed):
+        link.set("dut_power", "on")
+    link.says(READ_VALVE, (0.01, coils(0)))
+    assert link.poll(1)["valve"].value == "off"
+
+
 def test_waiting_for_a_late_reply_ends_when_somebody_is_in_a_hurry(make_link):
     link = make_link(outputs=TWO, inputs=None)
     link.says(READ_K1)

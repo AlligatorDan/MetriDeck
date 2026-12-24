@@ -19,15 +19,17 @@ from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupt
                               VerificationFailed)
 from metrideck.service import app
 
-from auxio.rig import TEXT, described
+from auxio.rig import MODULE, TEXT, described
 
 from .conftest import call, connect, hello_header, wait_until
 from .io_rig import PtyBoard, TcpBoard
 
 SAFE = {"dut_power": "off", "fan": 100.0}
+BOTH = pytest.mark.parametrize("board_text", [TEXT, MODULE], ids=["text", "modbus"])
 
 
 # ---- how a program ends ----------------------------------------------------------------------------------------
+@BOTH
 def test_a_program_that_crashes_leaves_nothing_on(io):
     c = io.client()
     assert c.set("dut_power", "on").output.value == "on"
@@ -35,6 +37,7 @@ def test_a_program_that_crashes_leaves_nothing_on(io):
     wait_until(lambda: io.board.outputs["dut_power"] == "off")
 
 
+@BOTH
 def test_a_program_that_crashes_may_have_asked_for_its_outputs_to_stay(io):
     c = io.client(keep_outputs_on=True)
     c.set("dut_power", "on")
@@ -43,6 +46,7 @@ def test_a_program_that_crashes_may_have_asked_for_its_outputs_to_stay(io):
     assert io.board.outputs["dut_power"] == "on" and io.io.away()
 
 
+@BOTH
 def test_a_program_that_ends_well_leaves_what_it_was_told_of(io):
     c = io.client()
     c.set("dut_power", "on")
@@ -51,6 +55,7 @@ def test_a_program_that_ends_well_leaves_what_it_was_told_of(io):
     assert io.io.away()
 
 
+@BOTH
 def test_what_a_program_was_never_told_of_is_made_safe_when_it_ends_well(io):
     with io.raw() as send:
         assert send("io_set", output="dut_power", value="on", decided_at=steady())["ok"]
@@ -60,6 +65,7 @@ def test_what_a_program_was_never_told_of_is_made_safe_when_it_ends_well(io):
 
 
 # ---- how the service ends --------------------------------------------------------------------------------------
+@BOTH
 def test_the_service_makes_it_safe_before_it_stops(io):
     c = io.client()
     c.set("dut_power", "on")
@@ -70,6 +76,7 @@ def test_the_service_makes_it_safe_before_it_stops(io):
     assert io.note() == {}
 
 
+@BOTH
 def test_a_board_that_does_not_answer_does_not_hold_up_the_stop(make_io):
     io = make_io(poll_s=0.1)
     io.client().set("dut_power", "on")
@@ -80,6 +87,7 @@ def test_a_board_that_does_not_answer_does_not_hold_up_the_stop(make_io):
     assert io.note()                                            # the next service knows
 
 
+@BOTH
 def test_the_service_does_not_stop_for_being_idle_while_something_is_on(make_io):
     io = make_io(idle_s=0.2)
     c = io.client()
@@ -92,6 +100,7 @@ def test_the_service_does_not_stop_for_being_idle_while_something_is_on(make_io)
     assert io.service.wait(5.0)
 
 
+@BOTH
 def test_after_a_crash_of_the_service_the_next_one_makes_it_safe(make_io):
     io = make_io(keepalive=None)                                # its firmware does nothing by itself
     io.client().set("dut_power", "on")
@@ -103,6 +112,7 @@ def test_after_a_crash_of_the_service_the_next_one_makes_it_safe(make_io):
 
 
 # ---- the description file --------------------------------------------------------------------------------------
+@BOTH
 def test_a_changed_file_counts_once_the_board_is_free_and_safe(io):
     c = io.client()
     c.set("dut_power", "on")
@@ -116,6 +126,7 @@ def test_a_changed_file_counts_once_the_board_is_free_and_safe(io):
     assert view.output("fan").safe == 80.0 and view.note == ""
 
 
+@BOTH
 def test_a_changed_file_does_not_enable_a_locked_board(io):
     c = io.client()
     c.safe_state()
@@ -185,6 +196,7 @@ def test_after_a_crash_the_old_file_counts_until_the_board_is_safe(make_io):
     assert [o.channel for o in io.client().view().outputs] == ["fan"]              # and then the new one
 
 
+@BOTH
 def test_a_new_file_counts_if_the_board_cannot_be_reached_with_the_old_one(make_io):
     """It got other firmware after the crash, say."""
     io = make_io(keepalive=None)
@@ -217,6 +229,7 @@ def test_but_not_if_it_leaves_out_what_may_still_be_on(make_io):
 
 
 # ---- a board that is taken out of the list ----------------------------------------------------------------------
+@BOTH
 def test_a_board_that_was_removed_can_be_made_safe_until_it_is_gone(io):
     owner = io.client("owner")
     owner.set("dut_power", "on")
@@ -236,6 +249,7 @@ def test_a_board_that_was_removed_can_be_made_safe_until_it_is_gone(io):
     wait_until(lambda: "fixture" not in io.service._slots, timeout=5)
 
 
+@BOTH
 def test_removing_it_waits_for_the_program_that_uses_it_and_makes_it_safe(io):
     c = io.client()
     c.set("dut_power", "on")
@@ -336,6 +350,7 @@ def test_the_time_of_a_decision_is_when_the_program_took_it(io):
         assert "decided" in send("io_run", action="move", params={"steps": 1}, decided_at="now")["message"]
 
 
+@BOTH
 def test_a_safe_state_does_not_wait_for_what_the_same_program_is_doing(io):
     c, ended = io.client(), []
 
@@ -386,12 +401,17 @@ def test_the_status_of_the_service_says_how_it_is(io, capsys):
 
 
 # ---- real connections -----------------------------------------------------------------------------------------
-@pytest.mark.parametrize("served", [
-    pytest.param(TcpBoard, id="tcp"),
-    pytest.param(PtyBoard, id="serial", marks=pytest.mark.skipif(sys.platform == "win32", reason="no pseudo-terminals")),
+PTY = pytest.mark.skipif(sys.platform == "win32", reason="no pseudo-terminals")
+
+
+@pytest.mark.parametrize("board_text, served, connection", [
+    pytest.param(TEXT, TcpBoard, "tcp", id="tcp"),
+    pytest.param(MODULE, TcpBoard, "modbus-tcp", id="modbus-tcp"),
+    pytest.param(TEXT, PtyBoard, "serial", id="serial", marks=PTY),
+    pytest.param(MODULE, PtyBoard, "modbus-rtu", id="modbus-rtu", marks=PTY),
 ])
-def test_a_whole_run_over_a_real_connection(make_io, served):
-    io = make_io(served=served, connection="tcp" if served is TcpBoard else "serial")
+def test_a_whole_run_over_a_real_connection(make_io, served, connection):
+    io = make_io(served=served, connection=connection)
     io.board.set_input("t_board", 31.5)
     c = io.client()
     assert c.set("dut_power", "on").output.value == "on"
@@ -422,6 +442,7 @@ def test_a_real_board_through_the_service(io, monkeypatch):
 
 
 # ---- a program that dies while its request is being worked on -----------------------------------------------------
+@BOTH
 def test_nothing_is_done_for_a_program_that_died_meanwhile(io):
     """The board restarts when it is connected; the script is killed while it waits for that."""
     io.board.restarts_on_connect = 2.0

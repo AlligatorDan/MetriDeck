@@ -3,14 +3,13 @@
 It works on bytes, as a real one does, and through its commands one after the other, a late answer included."""
 from __future__ import annotations
 
-import re
-import string
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from ..errors import ExchangeFailed
-from .profile import Channel, Exchange, IoProfile, Output
+from .profile import Channel, IoProfile, Output
+from .sim_language import language_of
 from .types import Value
 
 FAULTS = ("lost_command", "lost_reply", "late_reply", "garbled_reply", "wrong_reply", "ignored", "restart", "hang",
@@ -57,8 +56,10 @@ class SimBoard:
         self.delay = 0.002                      # s, to answer
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
         self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
-        self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says
+        self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says (Modbus: its number)
         self.stuck: dict[str, Value] = {}       # what an output does from now on, whatever it is told
+        self.highest_register: int | None = None        # Modbus: beyond this it has nothing, whatever its file says
+        self.language = language_of(profile)
         self._lock = threading.RLock()
         self._outputs: dict[str, Value] = dict(self.firmware_safe)
         self._inputs: dict[str, str] = {name: _first(channel) for name, channel in profile.inputs.items()}
@@ -67,7 +68,6 @@ class SimBoard:
         self._hung = False
         self._unplugged_until = float("-inf")
         self._streams: list[SimStream] = []
-        self._commands = [(kind, name, _pattern(exchange.send), exchange) for kind, name, exchange in _known(profile)]
         self.prints = [x.reply for x in profile.reads if x.send is None and x.reply is not None]
 
     # ---- for whoever uses it ---------------------------------------------------------------------------------
@@ -84,7 +84,7 @@ class SimBoard:
             raise ValueError(f"{self.profile.id} has no input {name!r} (it has: {', '.join(self.profile.inputs)})")
         if str(value) in channel.faults:
             self._inputs[name] = channel.faults[str(value)]
-        elif str(value) == "nan":
+        elif str(value) == "nan" and (channel.modbus is None or channel.modbus.type == "float32"):
             self._inputs[name] = "nan"
         else:
             self._inputs[name] = channel.wire(channel.wanted(value))
@@ -93,7 +93,7 @@ class SimBoard:
         with self._lock:
             self._hung, self._alive_until = False, None
             self._silent_until = self.clock() + silent
-            self._all_safe(self.clock())
+            self.all_safe()
 
     def connect(self) -> SimStream:
         with self._lock:
@@ -115,30 +115,34 @@ class SimBoard:
         self._unplugged_until = float("-inf")
 
     # ---- its firmware ----------------------------------------------------------------------------------------
-    def _change(self, name: str, value: Value, at: float) -> None:
+    def change(self, name: str, value: Value, at: float | None = None) -> None:
         value = self.stuck.get(name, value)
         if self._outputs[name] != value:
             self._outputs[name] = value
-            self.history.append((at, name, value))
+            self.history.append((self.clock() if at is None else at, name, value))
 
-    def _all_safe(self, at: float) -> None:
+    def all_safe(self, at: float | None = None) -> None:
         for name, value in self.firmware_safe.items():
-            self._change(name, value, at)
+            self.change(name, value, at)
+
+    def sign_of_life(self, seconds: float | None = None) -> None:
+        if self.timer:
+            self._alive_until = self.clock() + (self.profile.settings.timeout_s if seconds is None else seconds)
 
     def _look_at_the_pins(self) -> None:
         """What has happened to them since the last time: the timer of its firmware, a fault."""
         for name in self.stuck:
-            self._change(name, self._outputs[name], self.clock())
+            self.change(name, self._outputs[name])
         if self._alive_until is not None and not self._hung and self.clock() >= self._alive_until:
             at, self._alive_until = self._alive_until, None
-            self._all_safe(at)
+            self.all_safe(at)
 
     def texts(self) -> dict[str, str]:
         """What it would say about each channel now."""
         return {**{name: self.profile.outputs[name].wire(value) for name, value in self.outputs.items()}, **self._inputs}
 
-    def take(self, line: str, stream: SimStream) -> None:
-        """A command has been sent to it."""
+    def take(self, line: str, stream: SimStream, number: int = 0) -> None:
+        """A command has been sent to it (over Modbus TCP with a number)."""
         with self._lock:
             self._look_at_the_pins()
             n = len(self.received)
@@ -156,45 +160,17 @@ class SimBoard:
             if fault == "lost_command" or self._hung or self.silent or self.clock() < self._silent_until:
                 return
             if line in self.refuses:
-                answer = self._error(self.refuses[line])
+                answer = self.language.refusal(line, self.refuses[line])
             else:
-                answer = self._do(line, really=fault != "ignored", wrong=fault == "wrong_reply")
-            if self.profile.keepalive == "any" and self.timer:
-                self._alive_until = self.clock() + self.profile.settings.timeout_s
+                answer = self.language.do(self, line, really=fault != "ignored", wrong=fault == "wrong_reply")
+            if self.profile.keepalive == "any":
+                self.sign_of_life()
             if answer is None or fault == "lost_reply":
                 return
-            if fault == "garbled_reply":
-                answer = "~" + answer[:len(answer) // 2]
             late = self.profile.settings.reply_timeout_ms / 1000 + 0.1 if fault == "late_reply" else 0.0
-            stream.answer(answer, self.delay + late)
+            stream.answer(self.language.spoken(answer, number, garbled=fault == "garbled_reply"), self.delay + late)
 
-    def _do(self, line: str, *, really: bool, wrong: bool) -> str | None:
-        for kind, name, pattern, exchange in self._commands:
-            m = pattern.fullmatch(line)
-            if m is None:
-                continue
-            if kind == "output":
-                value = self.profile.outputs[name].heard(m.group("value")).value
-                if value is None:
-                    return self._error(f"{name} cannot be {m.group('value')}")
-                if really:
-                    self._change(name, value, self.clock())
-            elif kind == "safe" and really:
-                self._all_safe(self.clock())
-            elif kind == "keepalive" and self.timer:
-                given = m.groupdict().get("timeout_ms")
-                self._alive_until = self.clock() + (self.profile.settings.timeout_s if given is None
-                                                    else float(given) / 1000)
-            texts = self.texts()
-            if wrong and kind == "read":
-                texts.update(self._lie(exchange.reply.names))
-            return None if exchange.reply is None else exchange.reply.render(texts)
-        return self._error(f"what is {line}")
-
-    def _error(self, message: str) -> str | None:
-        return None if self.profile.error is None else self.profile.error.render({"message": message})
-
-    def _lie(self, names: tuple[str, ...]) -> dict[str, str]:
+    def lie(self, names: tuple[str, ...]) -> dict[str, str]:
         """One output says what is not so: safe if one is away from it, else away."""
         outputs = [self.profile.outputs[name] for name in names if name in self.profile.outputs]
         for out in outputs:
@@ -218,16 +194,15 @@ class SimStream:
         if self.broken:
             raise ExchangeFailed("the connection is gone", kind="lost")
 
-    def answer(self, line: str, delay: float) -> None:
+    def answer(self, data: bytes, delay: float) -> None:
         self._busy_until = max(self._busy_until, self.board.clock()) + delay
-        self._coming.append((self._busy_until, line.encode("utf-8") + b"\r\n"))
+        self._coming.append((self._busy_until, data))
 
     def write(self, data: bytes) -> None:
         self._check()
-        *lines, self._partial = re.split(rb"[\r\n]", self._partial + data)
-        for line in lines:
-            if line:
-                self.board.take(line.decode("utf-8", "replace"), self)
+        commands, self._partial = self.board.language.split(self._partial + data)
+        for command, number in commands:
+            self.board.take(command, self, number)
 
     def read(self, timeout: float) -> bytes:
         self._check()
@@ -247,25 +222,6 @@ class SimStream:
 
     def close(self) -> None:
         self.broken = True
-
-
-def _known(profile: IoProfile) -> list[tuple[str, str, Exchange]]:
-    found = [("output", name, out.exchange) for name, out in profile.outputs.items() if out.exchange is not None]
-    found += [("action", name, action.exchange) for name, action in profile.actions.items()]
-    found += [("read", str(n), exchange) for n, exchange in enumerate(profile.reads) if exchange.send is not None]
-    for kind, exchange in (("identify", profile.identify), ("keepalive", profile.keepalive), ("safe", profile.safe)):
-        if isinstance(exchange, Exchange):
-            found.append((kind, "", exchange))
-    return found
-
-
-def _pattern(send: str | None) -> re.Pattern[str]:
-    parts = []
-    for literal, name, _spec, _conversion in string.Formatter().parse(send or ""):
-        parts.append(re.escape(literal))
-        if name is not None:
-            parts.append(rf"(?P<{name}>\S+)")
-    return re.compile("".join(parts))
 
 
 def _first(channel: Channel) -> str:

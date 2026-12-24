@@ -15,11 +15,11 @@ from pathlib import Path
 import click
 
 from .auxio.driver import IoDriver, open_io_driver, open_running_board
+from .auxio.link import open_link
 from .auxio.profile import IoProfile, load_io_profile
 from .auxio.sim import SimBoard, VirtualClock
 from .auxio.stream import open_stream
-from .auxio.textlink import TextLink
-from .auxio.types import ErrorEntry, IoView, OutputView, Reading, Value, shown
+from .auxio.types import BoardLink, ErrorEntry, IoView, OutputView, Reading, Value, shown
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
@@ -311,13 +311,13 @@ def try_(ctx: click.Context, file: Path, endpoint: str | None, fake: bool) -> No
 
         if _is_fake(ctx, fake):
             clock = VirtualClock()
-            link = TextLink(profile, SimBoard(profile, clock=clock).connect, clock=clock, sleep=clock.sleep)
+            link = open_link(profile, SimBoard(profile, clock=clock).connect, clock=clock, sleep=clock.sleep)
         else:
             if not endpoint:
                 raise ValueError("where is the board? Give its port or address, such as COM7 or 192.168.1.60:5020 "
                                  "(or --fake for a simulated one)")
             _refuse_if_the_service_has_it(profile, endpoint)
-            clock, link = time.monotonic, TextLink(profile, lambda: open_stream(profile, endpoint))
+            clock, link = time.monotonic, open_link(profile, lambda: open_stream(profile, endpoint))
         link.trace = show
         found, failures = _ask_for_everything(link, profile, clock)
         channels = {**profile.outputs, **profile.inputs}
@@ -331,7 +331,7 @@ def try_(ctx: click.Context, file: Path, endpoint: str | None, fake: bool) -> No
             raise DsoError("; ".join(failures))
 
 
-def _ask_for_everything(link: TextLink, profile: IoProfile,
+def _ask_for_everything(link: BoardLink, profile: IoProfile,
                         clock: Callable[[], float]) -> tuple[dict[str, Reading], list[str]]:
     """Each question of the file once, and what the board prints by itself, for as long as that may take."""
     found: dict[str, Reading] = {}

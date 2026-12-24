@@ -1,6 +1,6 @@
 # I/O boards: relays, fans and sensors
 
-MetriDeck can switch and read whatever is wired to a microcontroller or a Raspberry Pi: a relay in the supply line of the board under test, a fan, a temperature probe, a lid switch. You write the firmware, in any language. A short **description file** tells MetriDeck what to send, how to read the answer and what is safe.
+MetriDeck can switch and read whatever is wired to a microcontroller, a Raspberry Pi or a Modbus module: a relay in the supply line of the board under test, a fan, a temperature probe, a lid switch. You write the firmware, in any language (a Modbus module needs none). A short **description file** tells MetriDeck what to send, how to read the answer and what is safe.
 
 What you get for it:
 
@@ -11,13 +11,13 @@ What you get for it:
 > [!WARNING]
 > **This is not a safety device.** MetriDeck believes what the board says, and a relay contact can stick. For anything that could cause harm, use a hardware cut-off as well.
 
-**Contents:** [A board in ten minutes](#a-board-in-ten-minutes) · [The description file](#the-description-file) · [What the firmware has to do](#what-the-firmware-has-to-do) · [What happens when something fails](#what-happens-when-something-fails) · [Commands, Python and pytest](#commands-python-and-pytest) · [The rules](#the-rules) · [When something does not work](#when-something-does-not-work) · [Checked on the bench](#checked-on-the-bench)
+**Contents:** [A board in ten minutes](#a-board-in-ten-minutes) · [The description file](#the-description-file) · [Modbus modules](#modbus-modules) · [What the firmware has to do](#what-the-firmware-has-to-do) · [What happens when something fails](#what-happens-when-something-fails) · [Commands, Python and pytest](#commands-python-and-pytest) · [The rules](#the-rules) · [When something does not work](#when-something-does-not-work) · [Checked on the bench](#checked-on-the-bench)
 
 ---
 
 ## A board in ten minutes
 
-Serial ports need `pip install "metrideck[io]"`. Boards on the network need nothing extra.
+Serial ports need `pip install "metrideck[io]"`. Boards on the network need nothing extra. For a module you have bought, go to [Modbus modules](#modbus-modules).
 
 **1. Write the file.** This one is for a board that switches a relay and a fan and reads a temperature and a lid switch. Save it in your profile folder (`%APPDATA%\MetriDeck\profiles\` on Windows, `~/.config/MetriDeck/profiles/` on Linux):
 
@@ -218,6 +218,126 @@ safe: { send: "SAFE", reply: "OK" }
 
 ---
 
+## Modbus modules
+
+Relay, input and temperature modules that speak Modbus need no firmware from you, only a description file. It has **addresses instead of text**, and no `reads`, as each channel is read at its own address:
+
+```yaml
+format: 1
+id: relay-module
+display_name: Relay and probe module
+archetype: io
+connection: modbus-rtu            # or modbus-tcp
+baudrate: 9600
+device_id: 1                      # a channel can name another one: several modules on one cable
+
+outputs:
+  dut_power: { coil: 0, safe: off }
+  heater: { register: 4, type: uint16, scale: 0.1, min: 0, max: 100, unit: "%", safe: 0 }
+
+inputs:
+  door: { discrete_input: 0 }
+  t_sink: { input_register: 1, type: int16, scale: 0.1, unit: degC, min: -40, max: 150 }
+```
+
+You give the connection and the addresses, and MetriDeck does the rest: which function to use, checksums and message numbers, the pause between messages, matching each reply to its question, and saying what a refusal means. A read that failed is asked once more. **A write is never sent twice by itself.**
+
+```bash
+metrideck io try relay-module.yaml COM9
+metrideck instruments add relay-module COM9 --id relays
+```
+
+A module on the network has `connection: modbus-tcp`, and an address when it is added: `metrideck instruments add relay-module --address tcp://192.168.1.70 --id relays`.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `baudrate`, `parity`, `stopbits` | As the module is set. Many come with 9600 and `none`, others with 19200 and `even` | 9600, `none`, 1 |
+| `device_id` | The number of the module on its cable (also called slave or unit address): 1 to 247, on the network also 255 | 1 |
+| `default_port` | The TCP port, if the address has none | 502 |
+| `reply_timeout_ms`, `pacing_ms`, `timeout_s` and the others | As for text, see [Settings](#settings) | the same |
+
+Names, limits, `safe`, `when`, `readback`, `tolerance` and `faults` mean the same as for text. A coil or a discrete input is `off` or `on` if you give no `values`.
+
+### Addresses
+
+**Addresses count from 0,** as they do in the messages. Many manuals count from 1 and put a digit for the kind of address in front:
+
+| In the manual | In the file | Can be |
+| --- | --- | --- |
+| 1 to 9999, or 00001 | `coil: 0` and up | switched and read |
+| 10001 | `discrete_input: 0` | read |
+| 30001 | `input_register: 0` | read |
+| 40001, or 400001 | `register: 0` ("holding register") | written and read |
+
+So 40005 is `register: 4`. Some manuals count from 1 without that digit, and nothing in the number tells. If `io try` shows the value of the neighbour, subtract 1.
+
+### Registers
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `type` | `int16`, `uint16`; in two registers `int32`, `uint32`, `float32` | `uint16` |
+| `word_order` | Which of two registers has the upper half: `big` (the first one) or `little`. If a value makes no sense at all, try the other one | `big` |
+| `scale`, `offset` | The value is what stands in the register, times `scale`, plus `offset`. 246 with `scale: 0.1` is 24.6 | 1, 0 |
+
+`values` and `faults` are what stands in the register, without scale and offset. An action writes one coil or one register, either always the same `value` or its one parameter:
+
+```yaml
+inputs:
+  door: { discrete_input: 0, values: { closed: 0, open: 1 } }
+  t_sink: { input_register: 1, type: int16, scale: 0.1, unit: degC, faults: { open: 0x7FFF } }
+  power: { input_register: 10, type: float32, word_order: little, unit: W }
+actions:
+  reset_counter: { coil: 16, value: 1 }
+  move: { register: 9, type: int16, params: { steps: { min: -5000, max: 5000 } } }
+```
+
+### Is it the right module?
+
+`identify` is optional here, as not every module has something of its own to say. If yours does, such as a register with its type or serial number, use it, above all if you have several serial ports: they change places.
+
+```yaml
+identify: { register: 100, value: 7101 }
+```
+
+### Several modules on one cable
+
+All modules on one RS-485 cable are **one board** to MetriDeck, with one file and one name. Each channel can say on which module it is:
+
+```yaml
+outputs:
+  dut_power: { coil: 0, safe: off }                       # on the module with the device_id of the file
+  heater: { coil: 0, device_id: 2, safe: off }            # the same coil on the next one
+```
+
+One program then controls all of them, and two programs never talk on the same cable at once.
+
+Two modules of the same type **on cables of their own** share one file: `metrideck instruments add relay-module COM10 --id relays-b --option device_id=2`.
+
+### Does the module go safe by itself?
+
+Some modules switch their outputs off when no message has come for some time. The manual calls it watchdog, communication timeout, host watchdog or fail-safe. It is usually off when the module is new, and has to be set once, with the maker's program or by writing a register.
+
+If yours has it, set it to the time you give as `timeout_s`, and add this to the file:
+
+```yaml
+timeout_s: 2
+keepalive: any
+```
+
+MetriDeck then asks something at least four times within that time. Whether it works is what `metrideck io check relays dut_power=on` finds out. It also shows whether the module goes to the same safe values as the file says. Without `keepalive`, the outputs stay on if the PC fails, and `io status` says so.
+
+### When a module refuses
+
+`metrideck io errors relays` shows the last errors in words, with both messages in hex:
+
+```text
+14:03:12  heater = 40: the module has no register 40 (illegal data address)  [sent: 01 06 00 28 01 90 08 3E]  [received: 01 86 02 C3 A1]
+```
+
+"No reply" from a serial module has nearly always one of these reasons: another `device_id`, `baudrate` or `parity` than the module is set to, or A and B exchanged on the cable.
+
+---
+
 ## What the firmware has to do
 
 1. **Start with every output at its safe value.**
@@ -376,6 +496,10 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | The first commands after connecting are lost | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
 | `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
 | `the board does not confirm the sign of life` | The board does not answer the line under `keepalive` as its file says. Nothing but safe values is sent until it does |
+| `another module answers here` | What stands at the address of `identify` is not its `value`: another module, or the wrong address |
+| `the module does not answer` | Another `device_id`, `baudrate` or `parity` than the module is set to, or A and B exchanged on the cable |
+| `no reply with a right checksum` | Noise on the cable, a wrong `baudrate` or `parity`, or two modules with the same `device_id` |
+| `illegal data address` | The module has nothing at that address. They count from 0: 40005 in a manual is `register: 4` |
 | `did NOT go safe by itself` from `io check` | The timer in the firmware does not work, or it does not cover that output |
 | `no value after the silence` from `io check` | The board has not said the same twice in a row after the silence, so nobody knows whether it went safe |
 | `the board set it to 0 %, the file says 100 %` | The safe values of firmware and file differ |
@@ -386,7 +510,7 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 
 ## Checked on the bench
 
-Three small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and it says there how each step is done. They are examples, not firmware that MetriDeck supports.
+A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and it says there how each step is done. They are examples, not firmware that MetriDeck supports.
 
 | Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
 | --- | --- | --- | --- |
@@ -398,3 +522,14 @@ Three small programs under [`tools/io_boards`](../../tools/io_boards/README.md) 
 | Network interrupted with the LED on: off after about 2 s | - | - | not yet |
 | Unplugged with the LED on, and plugged in again: reported, and safe | not yet | not yet | not yet |
 | The file of another board: refused, and only `ID?` is sent | not yet | not yet | not yet |
+
+The same with Modbus:
+
+| Check | Arduino Mega (RTU, over USB) | Raspberry Pi Zero (TCP) |
+| --- | --- | --- |
+| `io try`, `instruments add`, `io status` | not yet | not yet |
+| `io check` with `dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet |
+| An address that does not exist: said in words, with both messages in hex | not yet | not yet |
+| Another `parity` and another `device_id`: no answer | not yet | - |
+| Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet |
+| Cable or network interrupted with the LED on: reported, and safe | not yet | not yet |

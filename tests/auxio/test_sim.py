@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import pytest
 
+from metrideck.auxio.link import open_link
 from metrideck.auxio.sim import FAULTS, SimBoard
 from metrideck.auxio.textlink import TextLink
 from metrideck.errors import ExchangeFailed
 
-from .rig import described, profile
+from .rig import MODBUS, MODULE, described, profile
 
 
 def linked(board: SimBoard) -> TextLink:
@@ -214,3 +215,95 @@ def test_every_file_gets_one():
     link = linked(board)
     link.set("dut_power", "on")
     assert board.outputs["dut_power"] == "on" and "dut_power" not in link.poll(0)
+
+
+# ---- a Modbus module -----------------------------------------------------------------------------------------
+@pytest.fixture(params=["modbus-rtu", "modbus-tcp"])
+def module(request):
+    def make(text: str = MODULE, **changes):
+        board = SimBoard(profile(text, connection=request.param, **changes))
+        link = open_link(board.profile, board.connect, clock=board.clock, sleep=board.clock.sleep)
+        link.open()
+        return board, link
+    return make
+
+
+def everything(link) -> dict:
+    return {name: r.value if r.fault is None else r.fault for i in range(len(link.polls)) for name, r in link.poll(i).items()}
+
+
+def test_a_module_answers_as_its_file_says(module):
+    board, link = module()
+    link.set("dut_power", "on")
+    link.set("fan", 40.0)
+    link.run("move", {"steps": -200.0})
+    board.set_input("t_board", 24.6)
+    assert everything(link) == {"dut_power": "on", "fan": 40.0, "t_board": 24.6, "lid": "closed"}
+    board.set_input("t_board", "open")
+    assert everything(link)["t_board"] == "open"
+    assert board.received[:4] == ["01 03 00 28 00 01", "01 05 00 00 FF 00", "01 06 00 04 01 90", "01 06 00 09 FF 38"]
+    assert [change[1:] for change in board.history] == [("dut_power", "on"), ("fan", 40.0)]
+
+
+def test_the_example_of_the_design_with_two_modules_on_one_cable(module):
+    board, link = module(MODBUS, outputs={**described(MODBUS)["outputs"],
+                                          "far": {"register": 2, "type": "float32", "device_id": 7, "min": 0, "max": 5, "safe": 0}})
+    link.set("far", 2.5)
+    link.set("heater", 40.0)
+    assert board.outputs == {"dut_power": "off", "heater": 40.0, "far": 2.5}
+    said = everything(link)
+    assert (said["far"], said["heater"], said["t_sink"], said["door"]) == (2.5, 40.0, 55.0, "off")
+
+
+@pytest.mark.parametrize("fault, happens, answered", [
+    ("lost_command", False, False), ("lost_reply", True, False), ("late_reply", True, False),
+    ("garbled_reply", True, False), ("ignored", False, True), ("cable", False, False)])
+def test_each_fault_of_a_module(module, fault, happens, answered):
+    board, link = module()
+    board.faults["01 05 00 00 FF 00"] = fault
+    try:
+        link.set("dut_power", "on")
+        got = True
+    except ExchangeFailed:
+        got = False
+    assert (board.outputs["dut_power"] == "on", got) == (happens, answered)
+    if fault != "cable":
+        link.set("dut_power", "on")
+        assert board.outputs["dut_power"] == "on" and everything(link)["dut_power"] == "on"
+
+
+def test_one_wrong_reply_of_a_module(module):
+    board, link = module()
+    link.set("dut_power", "on")
+    board.faults["01 01 00 00 00 01"] = "wrong_reply"
+    assert (everything(link)["dut_power"], everything(link)["dut_power"]) == ("off", "on")
+
+
+def test_what_a_module_refuses(module):
+    board, link = module()
+    board.highest_register = 10
+    with pytest.raises(ExchangeFailed, match="no register 20 .illegal data address"):
+        link.poll(link.polls.index(("t_board",)))
+    board.refuses["01 05 00 00 FF 00"] = "6"
+    with pytest.raises(ExchangeFailed, match="busy"):
+        link.set("dut_power", "on")
+    with pytest.raises(ExchangeFailed, match="illegal data value"):
+        link._write(link.profile.outputs["fan"].modbus, "1001", "fan", "fan", None)
+    assert board.outputs == {"dut_power": "off", "fan": 100.0}
+
+
+def test_the_timer_of_a_module(module):
+    board, link = module()
+    link.set("dut_power", "on")
+    board.clock.sleep(1.9)
+    link.poll(0)
+    board.clock.sleep(1.9)
+    assert board.outputs["dut_power"] == "on"
+    board.clock.sleep(0.2)
+    assert board.outputs["dut_power"] == "off"
+
+
+def test_a_register_cannot_say_nan(module):
+    board, _link = module()
+    with pytest.raises(ValueError, match="t_board"):
+        board.set_input("t_board", "nan")

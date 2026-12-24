@@ -61,7 +61,7 @@ io = ["pyserial>=3.5"]
 parquet = ["pyarrow>=14"]
 hdf5 = ["h5py>=3.10"]
 dev = ["pytest>=8", "pytest-qt", "pytest-xdist>=3.5", "pytest-timeout>=2.3", "openpyxl",
-       "pymodbus>=3.12,<3.14"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests; Modbus is checked against it
+       "pymodbus>=3.12,<3.13"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests; Modbus is checked against it (its interface changes with each 3.x)
 
 [project.scripts]
 metrideck = "metrideck.cli:main"

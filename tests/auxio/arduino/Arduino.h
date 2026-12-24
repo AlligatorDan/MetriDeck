@@ -16,6 +16,7 @@ typedef uint8_t byte;
 enum { LOW, HIGH };
 enum { INPUT, OUTPUT, INPUT_PULLUP };
 #define SERIAL_8N1 0
+#define SERIAL_8E1 0
 
 inline unsigned long micros() {
   using namespace std::chrono;

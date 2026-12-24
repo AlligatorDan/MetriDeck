@@ -15,7 +15,7 @@ import pytest
 from metrideck.auxio.sim import FAULTS
 from metrideck.errors import DsoError
 
-from .rig import Rig
+from .rig import MODULE, Rig
 
 PRINTED = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
 BOARDS: dict[str, Callable[[], Rig]] = {
@@ -23,8 +23,12 @@ BOARDS: dict[str, Callable[[], Rig]] = {
     "text-without-timer": lambda: Rig(keepalive=None),
     "printing": lambda: Rig(reads=PRINTED),
     "printing-without-timer": lambda: Rig(reads=PRINTED, keepalive=None),
+    "modbus-rtu": lambda: Rig(MODULE, keepalive=None),
+    "modbus-tcp": lambda: Rig(MODULE, connection="modbus-tcp", keepalive=None),
+    "modbus-with-timer": lambda: Rig(MODULE),
 }
-SWITCHES = {("dut_power", "on"): "K1 1", ("fan", 40): "FAN 40", ("move", 200): "MOVE 200"}
+SWITCHES = {("dut_power", "on"): ("K1 1", "01 05 00 00 FF 00"), ("fan", 40): ("FAN 40", "01 06 00 04 01 90"),
+            ("move", 200): ("MOVE 200", "01 06 00 09 00 C8")}
 PROGRAM = [("set", "dut_power", "on"), ("set", "fan", 40), ("run", "move", 200), ("read", "t_board", None),
            ("set", "dut_power", "off"), ("set", "dut_power", "on")]
 OTHER_FAULTS = ("program dies", "service dies", "answer lost", "gone for 1 s", "gone for 5 s")
@@ -86,9 +90,9 @@ class Run:
         rig = self.rig
         view, pins, outputs = rig.io.view(), rig.board.outputs, rig.profile.outputs
         away = {name for name, value in pins.items() if not outputs[name].same(value, outputs[name].safe)}
-        for asked, line in SWITCHES.items():
-            sent = rig.board.received.count(line)
-            assert sent <= self.asked.count(asked), f"{line} was sent {sent} times"
+        for asked, commands in SWITCHES.items():
+            sent = sum(map(rig.board.received.count, commands))
+            assert sent <= self.asked.count(asked), f"{commands} was sent {sent} times"
         for _at, name, value in rig.board.history:
             assert (name, value) in self.asked or value == outputs[name].safe, f"nobody asked for {name} = {value}"
         if self.fault == "hang" and self.happened:

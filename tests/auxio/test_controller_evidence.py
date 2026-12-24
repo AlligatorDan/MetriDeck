@@ -9,7 +9,7 @@ import pytest
 
 from metrideck.errors import ControlEnded, DsoError, SafeStateLatched, StaleDecision
 
-from .rig import KEEPALIVE, described
+from .rig import KEEPALIVE, MODULE, TEXT, described
 
 PRINTS = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
 ON = {"set": lambda io, s: io.set(s, "dut_power", "on"), "run": lambda io, s: io.run(s, "move", {"steps": 200})}
@@ -352,3 +352,45 @@ def test_nothing_is_written_once_it_is_closed(threaded_with_disk):
     written = len(disk.written)
     time.sleep(0.3)
     assert len(disk.written) == written
+
+
+@pytest.mark.parametrize("text, question, then", [
+    pytest.param(TEXT, "STATUS?", 1, id="text"),                # (after it asks who it is)
+    pytest.param(MODULE, "01 01 00 00 00 01", 0, id="modbus"),
+])
+def test_after_a_missing_reply_one_reading_is_not_enough(make_rig, text, question, then):
+    """The board restarted right after the command, and then said once that the relay was on."""
+    rig = make_rig(text, keepalive=None)
+    s = rig.session()
+    rig.io.refresh(s)
+    asked = []
+
+    def before(_n: int, line: str) -> None:
+        if line == question and rig.board.received[-2:-1] == [{TEXT: "K1 1", MODULE: "01 05 00 00 FF 00"}[text]]:
+            rig.board.restart(0.3)
+            rig.board.faults[len(rig.board.received) + then] = "wrong_reply"
+            asked.append(line)
+    rig.board.before = before
+    with pytest.raises(DsoError, match="still reads off"):
+        rig.io.set(s, "dut_power", "on")
+    assert asked and rig.board.outputs["dut_power"] == "off"
+
+
+@pytest.mark.parametrize("phase", range(10))
+def test_nothing_is_confirmed_that_its_timer_may_have_ended_meanwhile(make_rig, phase):
+    """It stops hearing the signs of life right after the command, but goes on printing."""
+    rig = make_rig(reads=PRINTS)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.pass_time(phase / 10)
+
+    def before(n: int, line: str) -> None:
+        if line.startswith("ALIVE") and "K1 1" in rig.board.received:
+            rig.board.faults[n] = "lost_command"
+    rig.board.before = before
+    try:
+        rig.io.set(s, "dut_power", "on")
+    except DsoError as exc:
+        assert "may have gone safe" in str(exc) or "still reads off" in str(exc)
+    else:
+        assert rig.board.outputs["dut_power"] == "on"
