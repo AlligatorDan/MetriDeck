@@ -481,7 +481,7 @@ with open_instrument("fixture") as io:          # fake=True for the simulated bo
 
 After an exception in the block every output is made safe. At its normal end the outputs stay as they are.
 
-In `pytest` every output is back at its safe value after each test. If one is not, that test fails; one that cannot report itself is a warning. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
+In `pytest` every output is back at its safe value after each test that has changed something. If one is not, that test fails; one that cannot report itself is a warning. Tests that only read switch nothing, not even what `metrideck io set` has left on. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
 
 ```python
 import pytest

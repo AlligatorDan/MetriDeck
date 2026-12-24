@@ -206,11 +206,12 @@ def _open_board(ident: str, fake: bool) -> IoDriver | None:
 
 
 def _make_board_safe(board: IoDriver) -> tuple[bool, SafeStateError | None]:
-    """After a test: every output at its safe value. Whether the next test can use the same connection (not if another
-    program has taken the board, or the connection is gone), and what is not safe, or cannot be told any more."""
+    """After a test: every output at its safe value, if a test has changed anything; only looking at a board switches
+    nothing. Whether the next test can use the same connection (not if another program has taken the board, or the
+    connection is gone), and what is not safe, or cannot be told any more."""
     try:
         view = board.status(refresh=False)
-        if view.controller in (None, board.session):        # (it is not ours to change what another program does)
+        if board.has_changed and view.controller in (None, board.session):      # (not what another program does)
             moved = {o.channel for o in view.outputs if o.asked not in (None, o.safe)}
             unsure = [r.channel for r in board.all_safe() if r.outcome == "unconfirmed" and r.channel in moved]
             if unsure:

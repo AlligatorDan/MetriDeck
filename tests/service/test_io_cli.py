@@ -9,6 +9,7 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
+from metrideck import cli_io
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
@@ -298,6 +299,17 @@ def test_try_does_not_disturb_the_service(make_io, run, tmp_path):
     assert "ID?" not in io.board.received[before:]
 
 
+@pytest.mark.parametrize("port, state, refused", [("/dev/ttyACM0", "open", False), ("COM3", "open", False),
+                                                  ("tcp://{address}", "open", True), ("tcp://{address}", "closed", False)])
+def test_try_does_not_stumble_over_the_ports_of_other_instruments(tcp_board, run, monkeypatch, port, state, refused):
+    """Such as a meter on Linux, whose port is no address on the network."""
+    status = {"instruments": {"other": {"port": port.format(address=tcp_board.address.removeprefix("tcp://")), "state": state}}}
+    monkeypatch.setattr(cli_io.launch, "find_service", lambda: "there")
+    monkeypatch.setattr(cli_io.launch, "fetch_status", lambda service, protocol: status)
+    r = run("io", "try", str(tcp_board.file), tcp_board.address)
+    assert (r.exit_code, "in use" in r.output) == ((2, True) if refused else (0, False)), r.output
+
+
 def test_try_of_a_simulated_board(tcp_board, run):
     r = run("io", "try", str(tcp_board.file), "--fake")
     assert r.exit_code == 0 and "> STATUS?" in r.output and tcp_board.received == []
@@ -354,6 +366,18 @@ def test_try_with_channels_that_are_read_together(make_module, run, there):
     assert r.exit_code == (0 if there else 2), r.output
     assert ("a = 0    b = 0" if there else "a = 0    b = nothing heard") in r.output
     assert ("the module has no register 5 (illegal data address)" in r.output) is not there
+
+
+def test_try_asks_each_module_that_can_only_be_written_to(make_module, run):
+    """The question whether it is there is all that can be asked."""
+    blind = {"safe": "off", "readback": "none"}
+    module = make_module(outputs={"k1": {"coil": 0, **blind}, "k2": {"coil": 0, "device_id": 2, **blind}}, inputs=None,
+                         actions=None)
+    r = run("io", "try", str(module.file), module.address)
+    assert r.exit_code == 0 and {line[:2] for line in module.received} == {"01", "02"}, r.output
+    module.silent_modules.add(2)
+    r = run("io", "try", str(module.file), module.address)
+    assert r.exit_code == 2 and "device id 2" in r.output, r.output
 
 
 # ---- check ------------------------------------------------------------------------------------------------------

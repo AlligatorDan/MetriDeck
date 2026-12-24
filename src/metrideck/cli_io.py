@@ -327,10 +327,17 @@ def _refuse_if_the_service_has_it(profile: IoProfile, endpoint: str) -> None:
                                    default_port=profile.settings.default_port) or ""
         return os.path.realpath(with_all) if with_all.startswith("/") else with_all.casefold()
 
+    def is_here(port: object) -> bool:
+        try:
+            return same_place(port) == here
+        except ValueError:                      # a port of another kind, such as /dev/ttyACM0 for a board on the network
+            return False
+
+    here = same_place(endpoint)
     service = launch.find_service()
     status = None if service is None else launch.fetch_status(service, protocol=2)
     for name, entry in ((status or {}).get("instruments") or {}).items():
-        if entry.get("port") and entry.get("state") != "closed" and same_place(entry["port"]) == same_place(endpoint):
+        if entry.get("port") and entry.get("state") != "closed" and is_here(entry["port"]):
             raise DsoError(f"{endpoint} is in use: the MetriDeck service has a connection to it open, as {name!r}. "
                            f"`metrideck io status {name}` shows it; the service lets go of it when it stops "
                            "(metrideck service --stop)")
@@ -388,15 +395,18 @@ def _ask_for_everything(link: BoardLink, profile: IoProfile,
     link.missed = missed
     try:
         link.open()
-        for names in link.polls:
+        index = 0                               # (two modules that can only be written to have the same, empty, names)
+        while index < len(link.polls):
+            names, before, module = link.polls[index], len(link.polls), link.module_of(index)
             try:
-                found.update(link.poll(link.polls.index(names)))
+                found.update(link.poll(index))
             except ExchangeFailed as exc:
-                failures.append(f"{exc.sent}: {exc.why}")
+                failures.append(f"{f'device id {module.device}: ' * module.one_of_several}{exc.sent}: {exc.why}")
                 if exc.kind == "lost":
                     return found, failures
             else:
                 failures += [refused[f"read {name}"] for name in names if name not in found and f"read {name}" in refused]
+            index += 1 + len(link.polls) - before       # (it may have been split, and all its parts were read)
         until = clock() + profile.settings.stale_s
         while (missing := [n for n in link.printed if n not in found]) and (left := until - clock()) > 0:
             found.update(link.listen(left))

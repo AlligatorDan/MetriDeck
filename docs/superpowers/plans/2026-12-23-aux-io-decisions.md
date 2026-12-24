@@ -162,6 +162,8 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - the timer of such a board has run out after twice `timeout_s` at the latest, not after once — until contact counts as lost, MetriDeck has to ask whether the board is there — written in the guide.
 - `instruments forget` goes by model and port, not by port alone, and asks for `--model` if several models left something on there — one yes of a person is about one instrument — nothing.
 - a board that cannot be used is looked at again with each `status`, each attempt to open it and each `metrideck safe` (after everything else is safe), for 0.3 s at most — the owner's disk can stall for more than a minute, and whoever waits longer for the status takes the service for dead — a corrected file may count one command later.
+- **Corrected: a `pytest` test that only reads switches nothing off afterwards**, also if it fails — "only looking at a board never switches anything" goes before "everything safe after each test" — what `metrideck io set` has left on stays on during a run that only reads.
+- with a mistake in the description file `io status`, `read`, `errors`, `safe` and `rearm` still only name the mistake if no program uses the board (guide, K47) — `metrideck status` and `metrideck safe` do not need the file, and the mistake has to be corrected anyway — one more step for the user.
 - the description on record is left out if the board's options do not fit it any more — otherwise a corrected file would never count — an output that only the old file had is no longer switched; the log says so.
 
 ## Small findings of the reviews that were left as they are

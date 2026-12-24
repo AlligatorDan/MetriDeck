@@ -303,6 +303,28 @@ def test_a_board_is_back_at_safe_for_the_next_test(pytester, board_files):
     pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
 
 
+@pytest.mark.parametrize("ends", ["pass", "assert False"])
+def test_a_test_that_only_looks_at_a_board_switches_nothing(pytester, board_files, ends):
+    """Somebody has left the relay on with `metrideck io set`."""
+    pytester.makepyfile(f"""
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.sim.change("dut_power", "on")
+            assert io.read("lid").value == "closed"
+            {ends}
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.sim.outputs["dut_power"] == "on"
+            io.set("fan", 40)
+
+        def test_three(instrument):
+            assert instrument("bench-fixture").sim.outputs == {{"dut_power": "off", "fan": 100}}
+    """)
+    failed = int(ends != "pass")
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=3 - failed, failed=failed)
+
+
 def test_a_board_that_cannot_be_made_safe_fails_the_test_that_used_it(pytester, board_files):
     pytester.makepyfile("""
         def test_one(instrument):
