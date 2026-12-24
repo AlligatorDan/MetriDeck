@@ -242,9 +242,7 @@ class Talk:
                 self._errors.add("", "connect", why, sent=getattr(exc, "sent", ""), received=getattr(exc, "received", ""))
             raise ExchangeFailed(why, kind="lost", wanted="connect") from exc
         with self._lock:
-            self._check_contact_locked()                # it may have taken too long: then it is left alone first
-            if not lost and started < self._contact.quiet_until(self._held_locked()):
-                raise ExchangeFailed("no contact with the board", kind="lost", wanted="connect")
+            self._check_contact_locked()                # (it may have taken too long: then everything is made safe)
             self._contact.opened()
             self._listening_since = self._clock()
             for out in self._outs.values():

@@ -527,19 +527,22 @@ def test_many_values_of_such_a_module_do_not_look_old():
         assert {r.fault for r in rig.io.view().inputs} == {None}
 
 
-def test_a_block_that_a_sign_of_life_splits_in_the_middle_of_a_round():
-    """The round goes on with what is left to read, wherever that stands now."""
+@pytest.mark.parametrize("device", [1, 9])
+def test_a_block_that_a_sign_of_life_splits_in_the_middle_of_a_round(device):
+    """The round goes on with what is left to read, wherever that stands now: before the block, or behind it."""
     rig = cable(inputs={"t1": {"register": 30, "device_id": 3}, "t2": {"register": 31, "device_id": 3},
                         "t9": {"register": 0, "device_id": 9}})
     rig.board.highest_register = 30                             # t2 is not there
     rig.io._connected()
     between, polls = rig.io._between, rig.io._board.polls
 
-    def and_the_sensors_are_asked(*whom, **how):
-        rig.io._between = between
-        rig.io._poll(polls.index(("t1", "t2")))
-        between(*whom, **how)
+    def and_the_sensors_are_asked(module, **how):
+        if module.device == device:
+            rig.io._between = between
+            rig.io._poll(polls.index(("t1", "t2")))
+        between(module, **how)
     rig.io._between = and_the_sensors_are_asked
+    rig.io._board.module("t1").next_at = rig.clock.now + 0.05   # (so they are not the next ones by themselves)
     rig.io._poll_all(lambda _n: True)
     assert len(rig.io._board.polls) == len(polls) + 1
     assert {name for name, r in rig.io._inputs.items() if r.value is not None} == {"t1", "t9"}

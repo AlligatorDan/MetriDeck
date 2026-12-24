@@ -284,8 +284,10 @@ def test_a_new_connection_does_not_start_the_time_anew(board, at, boot):
             raise ExchangeFailed("the connection is gone", kind="lost")
         rig.board.faults[n] = "lost_reply"
     rig.board.before = before
-    rig.pass_time(6)
-    assert broken and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
+    rig.pass_time(4.3)
+    since = rig.io.view().lost_since
+    assert broken and rig.board.outputs["dut_power"] == "off"
+    assert since == pytest.approx(rig.io._contact.time_of_day(begun), abs=0.3)      # (not since it could say that)
 
 
 @pytest.mark.parametrize("boot", [500, 1500, 5000])
