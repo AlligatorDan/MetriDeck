@@ -35,7 +35,7 @@ from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, Reg
                                     registry_lock)
 from ..outputs.records import ObligationStore, record_key
 from ..transport import Transport
-from . import bench
+from . import bench, launch
 from .boards import Boards, UnusableBoard
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
@@ -67,6 +67,8 @@ def _finite(value: object) -> float | None:
     return v if math.isfinite(v) else None
 # A reload waits this long for its two locks together: its client waits 30 s, and closing ports may take 27.
 _REGISTRY_LOCK_WAIT_S = 2.0
+# Whoever asks for the status waits 1 s for it, and takes no answer for no service.
+_FILES_WAIT_S = 0.3
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
@@ -704,10 +706,39 @@ class ScopeService:
     def _look_for_boards_left(self) -> None:
         with self._state:
             boards = [slot.config for slot in self._slots.values() if slot.board is not None]
+            unusable = [self._wanted[ident] for ident in self._unusable if ident in self._wanted]
         try:
-            self._boards.look_for_what_is_left(boards)
+            self._boards.look_for_what_is_left(boards, unusable)
         except OSError as exc:
             log.error("the notes about I/O boards cannot be read: %s", exc)
+
+    def _look_at_unusable_boards(self, within: float) -> None:
+        """One whose description file has been corrected can be used at once. A disk that takes longer than `within` holds
+        up nobody: what was found counts for whoever asks next."""
+        with self._state:
+            unusable = [self._wanted[ident] for ident in self._unusable if ident in self._wanted]
+        if unusable:
+            looking = threading.Thread(target=self._look_at_the_files_of, args=(unusable,), name="scope-service-files",
+                                       daemon=True)
+            looking.start()
+            looking.join(within)
+
+    def _look_at_the_files_of(self, unusable: list[InstrumentConfig]) -> None:
+        if not self._reload_lock.acquire(blocking=False):       # (a change of the instrument list does the same)
+            return
+        try:
+            why = {config.id: self._boards.why_unusable(config) for config in unusable}
+            with self._state:
+                if self._stopping:
+                    return
+                if all(why.values()):
+                    self._unusable.update(why)
+                    return
+                self._add_wanted_slots_locked()
+        finally:
+            self._reload_lock.release()
+        self._look_for_boards_left()
+        self._changed()
 
     # ---- broker cleanup --------------------------------------------------------------
     def _cleanup(self, c: ClientInfo, abnormal: bool) -> None:
@@ -818,6 +849,8 @@ class ScopeService:
             conn.send(error_header(DsoError(f"no connected client with id {cid!r}")))
             return
         protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
+        if protocol >= PROTOCOL:                    # (protocol 1 asks for the Hantek, and whether the service is there)
+            self._look_at_unusable_boards(_FILES_WAIT_S)
         sub = Subscriber(conn.sock, None if cid is None else int(cid), protocol)
         # Register first, then acknowledge: the OK means "registered", so a release request sent the moment the
         # client sees it is delivered. Events queue up (the sender thread is not running yet) and none reaches
@@ -1067,8 +1100,7 @@ class ScopeService:
             slot = self._slots.get(instrument) if isinstance(instrument, str) else None     # (None for the Hantek)
             # refused before any lock is taken (an I/O board can be made safe until it is gone)
             if slot is None and isinstance(instrument, str) and instrument in self._unusable:
-                raise DsoError(f"{instrument} cannot be used: {self._unusable[instrument]}. Correct its description file, or "
-                               "remove it and add it again with other options")
+                raise DsoError(launch.cannot_be_used(instrument, self._unusable[instrument]))
             if instrument not in configured and (slot is None or slot.board is None):
                 raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
             if expected is not None:                            # refused before anything is bound or taken
@@ -1118,6 +1150,7 @@ class ScopeService:
 
     def _look_at_the_file_of(self, instrument: object) -> None:
         """An I/O board is about to be opened: if its description file has changed, that counts from now on."""
+        self._look_at_unusable_boards(_FILES_WAIT_S)
         with self._state:
             slot = self._slots.get(instrument) if isinstance(instrument, str) else None
         if slot is None or slot.board is None:
@@ -1252,6 +1285,7 @@ class ScopeService:
         return _OK, b""
 
     def _op_status(self, conn: _Conn, h: dict, payload: bytes):
+        self._look_at_unusable_boards(_FILES_WAIT_S)
         status = self.status_v2() if conn.protocol >= PROTOCOL else self.status_v1()
         return {"ok": True, "status": status}, b""
 
@@ -1715,6 +1749,13 @@ class ScopeService:
         stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
                                 {ident: slot.board for ident, slot in slots.items() if slot.board is not None},
                                 by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
+        if unusable:                    # (only now: a Safe State waits for no file)
+            self._look_at_unusable_boards(_FILES_WAIT_S)
+            with self._state:
+                before, slots, unusable = set(slots), dict(self._slots), dict(self._unusable)
+            stop = stop.and_also(bench.safe_bench(
+                {}, {ident: slot.board for ident, slot in slots.items() if ident not in before and slot.board is not None},
+                by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S))
         stop = stop.and_failed([*self._nobody_looks_after(slots.values()), *(
             bench.BenchResult(ident, "all outputs", "failed", f"it cannot be used: {why}") for ident, why in unusable.items())])
         return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")
@@ -1726,10 +1767,8 @@ class ScopeService:
         except OSError as exc:
             log.error("the notes about supplies and loads cannot be read: %s", exc)
             return [bench.BenchResult("the service", "notes", "failed", f"what earlier instruments left on is not known: {exc}")]
-        return [bench.BenchResult(f"{entry['model']} on {entry['endpoint']}", channel, "failed",
-                                  "nobody looks after it: it is not in the instrument list any more, or its description "
-                                  "file cannot be read. Once you have looked, and it is off: metrideck instruments forget "
-                                  f"{entry['endpoint']}") for entry in left for channel in entry["outputs"]]
+        return [bench.BenchResult(f"{entry['model']} on {entry['endpoint']}", channel, "failed", bench.what_to_do(entry))
+                for entry in left for channel in entry["outputs"]]
 
     def _supplies_left(self, slots: Iterable[InstrumentSlot]) -> list[dict]:
         """As `Boards.left`: supplies and loads that may still be on, and that no slot has."""
@@ -1739,20 +1778,31 @@ class ScopeService:
                 for key, entry in self._supply_records().entries().items() if key not in here and entry.get("records")]
 
     def _op_forget_left(self, conn: _Conn, h: dict, payload: bytes):
-        """A person has looked at what nobody looks after any more: it is off. (Only for what is not in the list.)"""
-        endpoint = str(h.get("endpoint", "")).strip()
+        """A person has looked at what nobody looks after any more: it is off. Only for what is not in the list, and for one
+        `model` at a time: another instrument may have had the same port, or has it now."""
+        endpoint, model = str(h.get("endpoint", "")).strip(), h.get("model")
 
         def there(other: object) -> bool:
             return str(other).strip().casefold() == endpoint.casefold()
         with self._reload_lock:                 # nothing is added or removed meanwhile
             with self._state:
-                slots = list(self._slots.values())
+                slots, unusable = list(self._slots.values()), dict(self._unusable)
                 known = {**{c.id: c for c in self._wanted.values()}, **{slot.config.id: slot.config for slot in slots}}
-            if (ident := next((i for i, c in known.items() if there(c.endpoint)), None)) is not None:
-                raise DsoError(f"{endpoint} is in the instrument list, as {ident}: make that one safe instead. Only what is no "
-                               "longer in the list can be forgotten")
-            supplies, boards = ([e for e in left if there(e["endpoint"])]
+            listed = {record_key(c.model, c.endpoint): ident for ident, c in known.items() if there(c.endpoint)}
+            supplies, boards = ([e for e in left if there(e["endpoint"]) and model in (None, e["model"])]
                                 for left in (self._supplies_left(slots), self._boards.left))
+            for entry in supplies + boards:
+                if (ident := listed.get(record_key(entry["model"], entry["endpoint"]))) in unusable:
+                    raise DsoError(f"{launch.cannot_be_used(ident, unusable[ident])}. It is made safe then. To forget it, "
+                                   "remove it first")
+                if ident is not None:
+                    raise DsoError(f"{endpoint} is in the instrument list, as {ident}: make that one safe instead")
+            if not supplies and not boards and listed:
+                raise DsoError(f"nothing is on record for {endpoint} but what is in the instrument list, as "
+                               f"{', '.join(listed.values())}: make that one safe instead")
+            if len(models := sorted({e["model"] for e in supplies + boards})) > 1:
+                raise DsoError(f"more than one instrument has left something on at {endpoint}. Say which one you have looked "
+                               "at: " + ", or ".join(f"--model {each}" for each in models))
             for store, left in ((self._supply_records(), supplies), (self._boards.notes(), boards)):
                 for entry in left:
                     key = record_key(entry["model"], entry["endpoint"])

@@ -53,9 +53,23 @@ class BenchStop:
     def and_failed(self, more: Iterable[BenchResult]) -> BenchStop:
         return replace(self, results=_sorted([*more, *self.results]))
 
+    def and_also(self, other: BenchStop) -> BenchStop:
+        return BenchStop(_sorted([*self.results, *other.results]), self.locked | other.locked,
+                         self.record_errors | other.record_errors)
+
 
 def _sorted(results: Iterable[BenchResult]) -> tuple[BenchResult, ...]:
     return tuple(sorted(results, key=lambda r: _ORDER.index(r.outcome) if r.outcome in _ORDER else 0))
+
+
+def what_to_do(left: Mapping[str, object]) -> str:
+    """About an instrument that no controller looks after, and that has left something on (`Boards.left`)."""
+    if "listed" in left:
+        return f"nobody looks after it: it is {left['listed']} in the instrument list, which cannot be used. Correct that, " \
+               "and it is made safe"
+    return "nobody looks after it: it is not in the instrument list any more, or its description file could not be read. " \
+           "Add it again (metrideck instruments add), or correct the file and restart the service (metrideck service --stop). " \
+           f"Once you have looked, and it is off: metrideck instruments forget {left['endpoint']} --model {left['model']}"
 
 
 # ---- in the service ---------------------------------------------------------------------------------------------
@@ -148,11 +162,12 @@ def _request(endpoint, name: str, request: dict, older: str) -> tuple[dict, byte
         remote.close(total_s=1.0)
 
 
-def forget(at: str, name: str) -> list[dict]:
+def forget(at: str, name: str, model: str | None = None) -> list[dict]:
     """A person has looked at what was left on there, by an instrument that is no longer in the list: it is off."""
     from . import launch
 
-    return _request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at}, "cannot do this:")[0]["forgotten"]
+    return _request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at, "model": model},
+                    "cannot do this:")[0]["forgotten"]
 
 
 def _not_reached(known: Collection[str]) -> list[BenchResult]:

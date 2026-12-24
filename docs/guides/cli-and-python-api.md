@@ -44,7 +44,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck drivers list` | List built-in, YAML-profile, LAN-scope, and entry-point drivers with hardware-tested vs. protocol-compatible status |
 | `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
-| `metrideck instruments forget PORT_OR_ADDRESS` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. It switches nothing |
+| `metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. `--model` says which one, if several have had that port. It switches nothing |
 | `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
 | `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |

@@ -160,6 +160,9 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - **Corrected: `readback: none` after a restart.** Review 1 let it stand that such an output just stays "told" after a short interruption, and said that the guide says so. It did not; the design and the guide say the opposite, and they are right: everything is made safe — nobody knows whether it is still on — a script with such an output on loses control at each short interruption of the connection.
 - once contact is lost with `keepalive: any`, nothing is sent for 1.1 times `timeout_s` and 0.3 s, a Safe State included — a board that hears but cannot be heard would never go safe while it is asked; pressing Safe State again and again would keep it on, too — a board that comes back sooner is made safe that much later.
 - the timer of such a board has run out after twice `timeout_s` at the latest, not after once — until contact counts as lost, MetriDeck has to ask whether the board is there — written in the guide.
+- `instruments forget` goes by model and port, not by port alone, and asks for `--model` if several models left something on there — one yes of a person is about one instrument — nothing.
+- a board that cannot be used is looked at again with each `status`, each attempt to open it and each `metrideck safe` (after everything else is safe), for 0.3 s at most — the owner's disk can stall for more than a minute, and whoever waits longer for the status takes the service for dead — a corrected file may count one command later.
+- the description on record is left out if the board's options do not fit it any more — otherwise a corrected file would never count — an output that only the old file had is no longer switched; the log says so.
 
 ## Small findings of the reviews that were left as they are
 

@@ -464,7 +464,7 @@ When contact comes back within `timeout_s` and every output says again that it i
 
 Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe, also because it cannot report itself.
 
-`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is.
+`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. If the description file has a mistake and no program uses the board, they only name the mistake: correct it first. `metrideck status` and `metrideck safe` work in any case.
 
 If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
 
@@ -550,7 +550,8 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
 - **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
 - **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe.
-- **A board that is no longer in the instrument list, or whose file cannot be read, cannot be switched.** If one of its outputs may still be on, `metrideck status` and `metrideck safe` say so until the file is corrected, or the board is added again on the same port. If that is not possible, because it has another COM number now, for example, look at the board yourself. Once you know that it is safe, run `metrideck instruments forget COM7` with the old port.
+- **A board whose options do not fit its description file cannot be used.** `metrideck status` and `metrideck safe` say what is wrong. Correct the file, and the next command uses the board again and makes safe what it had left on. The service does not have to be restarted.
+- **A board that is no longer in the instrument list, or whose file could not be read when the service started, cannot be switched.** If one of its outputs may still be on, `metrideck status` and `metrideck safe` say so until the board is added again on the same port, or the file is corrected and the service restarted (`metrideck service --stop`; the next command starts it). If that is not possible, because it has another COM number now, for example, look at the board yourself. Once you know that it is safe, run the command that they show, such as `metrideck instruments forget COM7 --model bench-fixture`. It counts for that model only, whatever is on COM7 now.
 
 ---
 

@@ -20,6 +20,7 @@ from metrideck.outputs.sim import SimInstrument
 from metrideck.service import bench as bench_module
 from metrideck.service import launch
 from metrideck.service.bench import BenchResult
+from metrideck.service.boards import Boards
 
 from auxio.rig import MODULE, TEXT
 
@@ -760,6 +761,84 @@ def test_a_board_with_an_option_that_does_not_fit_takes_nothing_else_away(bench,
     assert status.exit_code == 0 and "fixture cannot be used" in status.output and "timout_s" in status.output
 
 
+def test_whoever_opens_it_is_told_why(bench, run):
+    """And not that the service has to be restarted, which would not help."""
+    with_options(bench.rig, timout_s=5)
+    bench.rig.service.reload_instruments()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots)
+    for command in (("io", "status", "fixture"), ("io", "safe", "fixture"), ("io", "read", "fixture", "lid")):
+        r = run(*command)
+        assert r.exit_code == 2 and "fixture cannot be used" in r.output and "timout_s" in r.output, r.output
+    with pytest.raises(DsoError, match="fixture cannot be used: .*timout_s"):
+        metrideck.open_instrument("fixture")
+
+
+@pytest.mark.parametrize("opens", ["a program", "the status", "metrideck safe"])
+def test_its_file_is_corrected_while_the_service_runs(bench, run, opens):
+    bench.relay_on()
+    bench.rig.dies()
+    with_options(bench.rig, reply_timeout_ms=1000)              # (a quarter of `timeout_s` at most)
+    bench.rig.start()
+    assert "fixture cannot be used" in run("status").output
+    bench.rig.edit("timeout_s: 2", "timeout_s: 3")
+    assert "at most 750" in run("status").output
+    bench.rig.edit("timeout_s: 3", "timeout_s: 5")
+    if opens == "a program":
+        with bench.rig.client("a script") as c:
+            assert c.view().timeout_s == 5
+    elif opens == "the status":
+        assert "cannot be used" not in run("status").output
+    else:
+        assert run("safe").exit_code == 0
+    wait_until(lambda: bench.board.outputs["dut_power"] == "off")      # what it had left on
+
+
+def test_a_mistake_in_a_corrected_file_is_named(bench, run):
+    with_options(bench.rig, timout_s=5)
+    bench.rig.service.reload_instruments()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots)
+    bench.rig.edit("archetype: io", "archetype: io\nbaudrat: 9600")
+    assert "baudrat" in run("status").output
+
+
+def test_a_slow_disk_holds_up_neither_the_status_nor_a_safe_state(bench, run, monkeypatch):
+    with_options(bench.rig, timout_s=5)
+    bench.rig.service.reload_instruments()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots)
+    bench.supply_on()
+    reads = threading.Event()
+    monkeypatch.setattr(Boards, "why_unusable", staticmethod(lambda config: "" if reads.wait(20) else "slow"))
+    try:
+        since = time.monotonic()
+        assert "fixture cannot be used" in run("status").output
+        assert "psu1 CH1" in run("safe").output and not bench.supply.is_on("CH1")
+        assert time.monotonic() - since < 5
+    finally:
+        reads.set()
+
+
+def test_a_file_that_was_edited_before_the_board_was_added(bench):
+    """`instruments add` has looked at the file as it is now. So does the service."""
+    bench.rig.edit("timeout_s: 2", "timeout_s: 5")
+    bench.rig.configs.append(InstrumentConfig("second", "bench-fixture", "COM9", options=(("reply_timeout_ms", 1000),)))
+    bench.rig.boards["second"] = bench.board
+    bench.rig.save()
+    bench.rig.service.reload_instruments()
+    assert "second" in bench.rig.service._slots and not bench.rig.service._unusable
+
+
+def test_an_option_that_does_not_fit_the_old_file_does_not_make_it_unusable(bench):
+    """What it left on was switched on by the old file. If that cannot be used any more, the new one has to do."""
+    bench.relay_on()
+    bench.rig.dies()
+    bench.rig.edit("timeout_s: 2", "timeout_s: 5")
+    with_options(bench.rig, reply_timeout_ms=1000)
+    REGISTRY.reload()
+    bench.rig.start()
+    wait_until(lambda: bench.board.outputs["dut_power"] == "off")
+    assert not bench.rig.service._unusable
+
+
 def test_what_is_added_after_a_board_that_cannot_be_used_is_there(bench):
     bench.rig.configs += [InstrumentConfig("second", "bench-fixture", "COM9", options=(("stopbits", 3),)),
                           InstrumentConfig("psu2", ONE_OUTPUT, "COM30")]
@@ -818,6 +897,54 @@ def test_a_person_can_say_that_what_was_left_on_is_off(bench, run):
     bench.rig.service.stop()
     bench.rig.start()                                           # nor does the next service know of it
     assert run("safe").exit_code == 0
+
+
+def test_also_if_something_else_has_its_port_now(bench, run):
+    """Windows gives the number to whatever is plugged in next."""
+    moved_to_another_port(bench)
+    bench.rig.configs.append(InstrumentConfig("meter", "fluke123", "COM7"))
+    bench.rig.save()
+    bench.rig.service.reload_instruments()
+    assert run("safe").exit_code == 2
+    r = run("instruments", "forget", "COM7")
+    assert r.exit_code == 0 and "bench-fixture on COM7: dut_power" in r.output, r.output
+    assert run("safe").exit_code == 0
+    r = run("instruments", "forget", "COM7")
+    assert r.exit_code == 2 and "nothing is on record" in r.output and "as meter" in r.output
+
+
+def test_two_that_were_on_the_same_port_are_not_forgotten_together(bench, run):
+    """A person has looked at one of them."""
+    out_of_reach(bench)
+    removed(bench)
+    bench.rig.service._supply_records().save_state(
+        f"{ONE_OUTPUT}@com7", model=ONE_OUTPUT, endpoint="COM7", identity="PSU-1", latch=None,
+        records=[{"channel": "CH1", "by": "a script"}])
+    r = run("instruments", "forget", "COM7")
+    assert r.exit_code == 2 and f"--model {ONE_OUTPUT}" in r.output and "--model bench-fixture" in r.output, r.output
+    assert "forget COM7 --model bench-fixture" in run("safe").output
+    r = run("instruments", "forget", "COM7", "--model", "bench-fixture")
+    assert r.exit_code == 0 and ONE_OUTPUT not in r.output
+    r = run("safe")
+    assert r.exit_code == 2 and f"{ONE_OUTPUT} on COM7" in r.output and "bench-fixture on COM7" not in r.output
+    assert run("instruments", "forget", "COM7").exit_code == 0 and run("safe").exit_code == 0
+
+
+def test_a_board_in_the_list_that_cannot_be_used_is_not_to_be_forgotten(bench, run):
+    """It is corrected, and then made safe. Nobody is sent to a command that refuses."""
+    out_of_reach(bench)
+    bench.rig.dies()
+    with_options(bench.rig, timout_s=5)
+    bench.rig.start()
+    for command in ("status", "safe"):
+        output = run(command).output
+        assert "dut_power" in output and "forget" not in output and "fixture cannot be used" in output.replace(
+            "it cannot", "fixture cannot"), output
+    r = run("instruments", "forget", "COM7")
+    assert r.exit_code == 2 and "fixture" in r.output and "timout_s" in r.output and "remove it first" in r.output, r.output
+    removed(bench)
+    assert "metrideck instruments forget COM7" in run("safe").output
+    assert run("instruments", "forget", "COM7").exit_code == 0
 
 
 def test_that_does_not_lift_its_safe_state(bench, run):

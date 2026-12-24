@@ -67,13 +67,19 @@ class Boards:
         if registration is None or registration.io is None:
             return None
         profile = registration.io
+        try:
+            profile = _as_it_is_now(profile)
+        except ValueError as exc:
+            log.error("%s: its description file cannot be used any more, so what it said before counts: %s", config.id, exc)
         left = self.notes().load(record_key(config.model, config.endpoint)) or {}
         for text in {r["text"] for r in left.get("records", ()) if isinstance(r.get("text"), str)} - {profile.text}:
             try:
-                profile = io_profile_from_text(text, source=profile.source)
-            except ValueError as exc:                           # (written by another version)
+                old = io_profile_from_text(text, source=profile.source)
+                old.with_options(config.options_dict)
+            except ValueError as exc:                           # (written by another version, or added with other options)
                 log.error("%s: the description on record cannot be used (%s)", config.id, exc)
             else:
+                profile = old
                 log.warning("%s: its description file has changed while something was away from its safe value. That counts "
                             "once everything is safe", config.id)
         try:
@@ -82,17 +88,35 @@ class Boards:
             raise UnusableBoard(str(exc)) from exc
         return self._controller(config, profile)
 
+    @staticmethod
+    def why_unusable(config: InstrumentConfig) -> str:
+        """What is wrong with a board that could not be used, by what its description file says now. Empty: nothing any
+        more."""
+        from ..drivers.loader import REGISTRY
+
+        registration = REGISTRY.get(config.model)
+        if registration is None or registration.io is None:
+            return "its description file cannot be read"
+        try:
+            _as_it_is_now(registration.io).with_options(config.options_dict)
+        except ValueError as exc:
+            return str(exc)
+        return ""
+
     def notes(self) -> ObligationStore:
         if self._notes is None:
             self._notes = ObligationStore(self._folder(), BOARDS_FILE)
         return self._notes
 
-    def look_for_what_is_left(self, boards: Iterable[InstrumentConfig]) -> None:
+    def look_for_what_is_left(self, boards: Iterable[InstrumentConfig], unusable: Iterable[InstrumentConfig] = ()) -> None:
         """Outputs that may be away from their safe values on a board that is not among these: its description file cannot
-        be read, or it is no longer in the instrument list. Nobody can switch them then, so at least it is said."""
+        be read, or it is no longer in the instrument list. Nobody can switch them then, so at least it is said. One that
+        is `unusable` is named (`listed`): it is still in the list, and is made safe once that is corrected."""
         known, before = {record_key(c.model, c.endpoint) for c in boards}, self.left
+        listed = {record_key(c.model, c.endpoint): c.id for c in unusable}
         self.left = [{"model": entry.get("model"), "endpoint": entry.get("endpoint"),
-                      "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())})}
+                      "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())}),
+                      **({"listed": listed[key]} if key in listed else {})}
                      for key, entry in self.notes().entries().items() if key not in known and entry.get("records")]
         for board in self.left:
             if board not in before:
@@ -288,6 +312,17 @@ def _has_gone(conn: Any) -> bool:
         return False
     except (OSError, ValueError):
         return True
+
+
+def _as_it_is_now(profile: IoProfile) -> IoProfile:
+    """By its file, which may have been changed since this process has read it. `ValueError`: it cannot be used."""
+    text = _text_of(profile)
+    if text is None or text == profile.text:
+        return profile
+    now = io_profile_from_text(text, source=profile.source)
+    if now.id != profile.id:
+        raise ValueError(f"{profile.source} describes {now.id!r} now, and no longer {profile.id!r}")
+    return now
 
 
 def _text_of(profile: IoProfile) -> str | None:
