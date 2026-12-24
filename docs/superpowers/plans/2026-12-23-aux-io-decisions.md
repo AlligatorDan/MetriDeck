@@ -2,7 +2,7 @@
 
 The 90 points on which the [plan](2026-12-23-aux-io.md) and the [design](../specs/2026-12-23-aux-io-controller-design.md) left something open, or
 something else was done than they say. Each entry gives what was decided, why, and what it costs if that was wrong.
-None of them was confirmed by the owner one by one. K numbers are entries in the [known issues](../../known-issues.md).
+The owner has not confirmed them one by one, except where it says so. K numbers are entries in the [known issues](../../known-issues.md).
 
 ## Before the first task
 
@@ -137,7 +137,7 @@ None of them was confirmed by the owner one by one. K numbers are entries in the
 
 ## Last review
 
-- When the service stops (supplies left on on purpose stay on when the service stops, and the relay opens under load) — only the documents are corrected (K46), the behaviour stays as in v0.4.0; the owner is asked — a relay opens under load at a stop if a program left its supply on on purpose.
+- Supplies left on on purpose stay on when the service stops, and the relay opens under load — only the documents are corrected (K46), the behaviour stays as in v0.4.0; confirmed by the owner on 2026-12-24 — a relay opens under load at a stop if a program left its supply on on purpose.
 - `instruments forget` works only for what is no longer in the instrument list, and keeps the lock of a Safe State — for everything in the list there are Safe State and `rearm` — somebody who adds the board again on the old port still has to run `io rearm`.
 - a board whose options do not fit is left out with an error, and `metrideck safe` counts it as failed — the other instruments must go on working — exit code 2 although that board may be off.
 - Left open by the reviewer: real boards, serial timing and the sketches: stands, that is the agreed check at the bench — what only real hardware shows is not known yet.
