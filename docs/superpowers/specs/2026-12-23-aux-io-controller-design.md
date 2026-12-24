@@ -184,6 +184,7 @@ inputs:
 | Serial (RTU) | the port, when the board is added; `baudrate`, `parity` (`none`, `even`, `odd`), `stopbits` (1, 2) | 9600, `none`, 1 |
 | Network (TCP) | IP address and port, when the board is added | port 502 |
 | Both | `device_id`; `timeout_s`; `reply_timeout_ms`; `pacing_ms` (a pause between two commands) | 1; 2; 500; 0 |
+| Both | `min_poll_hz`: each module is asked something at least so often (the owner's addition, 2026-12-23) | 1 per second |
 
 They stand in the file, and each can be given for one board when it is added. So two modules of the same type share one
 file: `metrideck instruments add relay-module COM9 --id relays-b --option device_id=2`.
@@ -199,6 +200,8 @@ A write is never sent twice by itself.
 - One cable is one board to MetriDeck, however many modules are on it. So one program controls all of them, and two
   programs never talk on the same cable at once.
 - `keepalive: any` says that the module has a timer of its own that any message restarts. Text boards can use it too.
+- A module that is dead takes no other on the cable with it: contact is lost when none of them answers. If an output of
+  the dead one may be on, everything is made safe after `timeout_s`.
 
 ### Errors are logged
 

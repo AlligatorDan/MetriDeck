@@ -15,8 +15,10 @@ import pytest
 from metrideck.auxio.sim import FAULTS
 from metrideck.errors import DsoError
 
-from .rig import MODULE, Rig
+from .rig import MODULE, Rig, described
 
+ON_TWO = described(MODULE)["outputs"]
+ON_TWO["fan"]["device_id"] = 2          # each has a timer of its own
 PRINTED = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
 BOARDS: dict[str, Callable[[], Rig]] = {
     "text": Rig,
@@ -26,8 +28,10 @@ BOARDS: dict[str, Callable[[], Rig]] = {
     "modbus-rtu": lambda: Rig(MODULE, keepalive=None),
     "modbus-tcp": lambda: Rig(MODULE, connection="modbus-tcp", keepalive=None),
     "modbus-with-timer": lambda: Rig(MODULE),
+    "two-modules": lambda: Rig(MODULE, identify=None, outputs=ON_TWO),
 }
-SWITCHES = {("dut_power", "on"): ("K1 1", "01 05 00 00 FF 00"), ("fan", 40): ("FAN 40", "01 06 00 04 01 90"),
+SWITCHES = {("dut_power", "on"): ("K1 1", "01 05 00 00 FF 00"),
+            ("fan", 40): ("FAN 40", "01 06 00 04 01 90", "02 06 00 04 01 90"),
             ("move", 200): ("MOVE 200", "01 06 00 09 00 C8")}
 PROGRAM = [("set", "dut_power", "on"), ("set", "fan", 40), ("run", "move", 200), ("read", "t_board", None),
            ("set", "dut_power", "off"), ("set", "dut_power", "on")]

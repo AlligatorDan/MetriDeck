@@ -56,6 +56,7 @@ class SimBoard:
         self.delay = 0.002                      # s, to answer
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
         self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
+        self.silent_modules: set[int] = set()   # Modbus: so do these, by their device id
         self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says (Modbus: its number)
         self.stuck: dict[str, Value] = {}       # what an output does from now on, whatever it is told
         self.highest_register: int | None = None        # Modbus: beyond this it has nothing, whatever its file says
@@ -63,7 +64,7 @@ class SimBoard:
         self._lock = threading.RLock()
         self._outputs: dict[str, Value] = dict(self.firmware_safe)
         self._inputs: dict[str, str] = {name: _first(channel) for name, channel in profile.inputs.items()}
-        self._alive_until: float | None = None
+        self._alive_until: dict[int, float] = {}        # for each module whose timer runs (0: a board that speaks text)
         self._silent_until = float("-inf")
         self._hung = False
         self._unplugged_until = float("-inf")
@@ -91,7 +92,8 @@ class SimBoard:
 
     def restart(self, silent: float = _RESTART_S) -> None:
         with self._lock:
-            self._hung, self._alive_until = False, None
+            self._hung = False
+            self._alive_until.clear()
             self._silent_until = self.clock() + silent
             self.all_safe()
 
@@ -121,21 +123,23 @@ class SimBoard:
             self._outputs[name] = value
             self.history.append((self.clock() if at is None else at, name, value))
 
-    def all_safe(self, at: float | None = None) -> None:
+    def all_safe(self, at: float | None = None, module: int | None = None) -> None:
         for name, value in self.firmware_safe.items():
-            self.change(name, value, at)
+            if module is None or self.language.module(name) == module:
+                self.change(name, value, at)
 
-    def sign_of_life(self, seconds: float | None = None) -> None:
+    def sign_of_life(self, seconds: float | None = None, module: int = 0) -> None:
         if self.timer:
-            self._alive_until = self.clock() + (self.profile.settings.timeout_s if seconds is None else seconds)
+            self._alive_until[module] = self.clock() + (self.profile.settings.timeout_s if seconds is None else seconds)
 
     def _look_at_the_pins(self) -> None:
         """What has happened to them since the last time: the timer of its firmware, a fault."""
         for name in self.stuck:
             self.change(name, self._outputs[name])
-        if self._alive_until is not None and not self._hung and self.clock() >= self._alive_until:
-            at, self._alive_until = self._alive_until, None
-            self.all_safe(at)
+        for module, at in list(self._alive_until.items()) if not self._hung else ():
+            if self.clock() >= at:
+                del self._alive_until[module]
+                self.all_safe(at, module)
 
     def texts(self) -> dict[str, str]:
         """What it would say about each channel now."""
@@ -157,14 +161,16 @@ class SimBoard:
                 self.restart()
             if fault == "hang":
                 self._hung = True
-            if fault == "lost_command" or self._hung or self.silent or self.clock() < self._silent_until:
+            module = self.language.asked(line)
+            if fault == "lost_command" or self._hung or self.silent or self.clock() < self._silent_until \
+                    or module in self.silent_modules:
                 return
             if line in self.refuses:
                 answer = self.language.refusal(line, self.refuses[line])
             else:
                 answer = self.language.do(self, line, really=fault != "ignored", wrong=fault == "wrong_reply")
             if self.profile.keepalive == "any":
-                self.sign_of_life()
+                self.sign_of_life(module=module)
             if answer is None or fault == "lost_reply":
                 return
             late = self.profile.settings.reply_timeout_ms / 1000 + 0.1 if fault == "late_reply" else 0.0

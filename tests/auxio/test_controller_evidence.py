@@ -455,3 +455,31 @@ def test_a_pc_that_slept_before_the_answer_came_confirms_nothing(make_rig, monke
     with pytest.raises(DsoError, match="may have"):
         rig.io.set(s, "dut_power", "on")
     assert slept and rig.io.view().controller is None
+
+
+TWO_READS = [{"send": "IN?", "reply": "T={t_board} LID={lid}"}, {"send": "OUT?", "reply": "K1={dut_power} FAN={fan}"}]
+
+
+def test_a_read_without_an_answer_does_not_put_off_the_others(make_rig):
+    """What an output does now is found out in the same round, and what was missing soon afterwards."""
+    rig = make_rig(TEXT, reads=TWO_READS, keepalive=None)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(3)
+    rig.board.faults["IN?"], asked = "lost_reply", []
+    rig.board.before = lambda _n, line: asked.append((rig.clock.now, line))
+    rig.pass_time(3)
+    lost = next(at for at, line in asked if line == "IN?")
+    for line in ("OUT?", "IN?"):
+        assert next(at for at, said in asked if at > lost and said == line) < lost + 0.6
+
+
+def test_a_read_that_is_refused_does_not_stop_making_safe(make_rig):
+    """The first one is about an output that the board cannot report just now, the second about one that is off."""
+    reads = [{"send": "FAN?", "reply": "FAN={fan}"}, {"send": "K1?", "reply": "K1={dut_power} T={t_board} LID={lid}"}]
+    rig = make_rig(TEXT, reads=reads)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.refuses["FAN?"] = "busy"
+    results = {r.channel: r.outcome for r in rig.io.safe_state("bench").results}
+    assert results == {"dut_power": "confirmed", "fan": "failed"}

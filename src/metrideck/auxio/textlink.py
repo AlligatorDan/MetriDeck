@@ -17,7 +17,7 @@ from ..errors import ExchangeFailed, InstrumentMismatch
 from .contact import steady
 from .profile import Exchange, IoProfile, Reply
 from .stream import Stream
-from .types import Reading, Value, shown
+from .types import Module, Reading, Value, shown
 
 _OPEN_WITHIN_S = 10.0           # a board that restarts when it is connected needs a few seconds
 _ASK_EVERY_S = 1.0
@@ -38,6 +38,7 @@ class TextLink:
         self._printing = tuple(x.reply for x in profile.reads if x.send is None and x.reply is not None)
         self.polls: tuple[tuple[str, ...], ...] = tuple(x.reply.names if x.reply else () for x in self._asked)
         self.printed: tuple[str, ...] = tuple(name for reply in self._printing for name in reply.names)
+        self.modules = (Module(),)
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False                          # (nothing is asked a second time here)
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -109,6 +110,12 @@ class TextLink:
                 stream.close()
 
     # ---- exchanges -------------------------------------------------------------------------------------------
+    def module(self, name: str) -> Module:
+        return self.modules[0]
+
+    def module_of(self, index: int) -> Module:
+        return self.modules[0]
+
     def poll(self, index: int) -> dict[str, Reading]:
         """One of `polls`: ask, and what each of its channels says."""
         names = self.polls[index]

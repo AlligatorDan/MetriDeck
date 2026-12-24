@@ -175,6 +175,6 @@ def identity_of(data: object, connection: str) -> Identity:
 
 
 def no_modbus(data: Mapping, where: str) -> None:
-    for key in (*TABLES, "device_id"):
+    for key in (*TABLES, "device_id", "min_poll_hz"):
         if key in data:
             raise ValueError(f"{where}: {key} is only for a Modbus module (`connection: modbus-rtu` or `modbus-tcp`)")

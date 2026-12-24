@@ -22,6 +22,14 @@ class TextLanguage:
         self.profile = profile
         self._commands = [(kind, name, _pattern(exchange.send), exchange) for kind, name, exchange in _known(profile)]
 
+    def module(self, _name: str) -> int:
+        """Where a channel is, if there are several modules on one cable."""
+        return 0
+
+    def asked(self, _command: str) -> int:
+        """Which module a command is for."""
+        return 0
+
     def split(self, data: bytes) -> tuple[list[tuple[str, int]], bytes]:
         """The commands in it, and what is left for the next time."""
         *lines, rest = re.split(rb"[\r\n]", data)
@@ -69,6 +77,14 @@ class ModbusLanguage:
 
     def _device(self, at: Address) -> int:
         return at.device_id or self.profile.settings.device_id
+
+    def module(self, name: str) -> int:
+        at = self.profile.channel(name).modbus
+        assert at is not None
+        return self._device(at)
+
+    def asked(self, command: str) -> int:
+        return int(command[:2], 16)
 
     def split(self, data: bytes) -> tuple[list[tuple[str, int]], bytes]:
         found = []

@@ -69,6 +69,8 @@ Not in any release yet: they come with `v0.5.0`.
 | K33 | An answer to `identify` from before the connection is believed | Only something between MetriDeck and the board that keeps old text for the next connection could do that, such as a serial-to-network converter: a serial port is emptied when it is opened, and a new network connection starts empty | Found by reading the code |
 | K34 | Whether an output that was just set reads right is decided by one reading, if the board has accepted the command | If the board ignored the command and that one reading is wrong as well, the program hears that it worked. The next readings, about a second later, find out, and everything is made safe | By design |
 | K35 | The warning that a board nobody looks after may still have something on is only in the service | `metrideck status` shows it while the service runs. After that it is in `service.log`, and again as soon as the service runs | Found by reading the code |
+| K36 | On a cable with several Modbus modules, a dead one can keep the others out of reach if it is the one that `identify` asks | Only on a new connection: nothing is sent before the right module has answered, as it could be another cable. While the connection stands, the others can always be reached and made safe | By design. The guide says which module to choose |
+| K37 | If three or more modules on one cable die at the same moment, the timers of the others may run out | Each of them is waited for once, 0.5 s by default, before the healthy ones are asked again. Their outputs then go safe by themselves, and the program loses control. A shorter `reply_timeout_ms` avoids it | Calculated, not measured |
 
 ## Not checked on a real instrument
 

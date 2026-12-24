@@ -125,6 +125,35 @@ class IoStop:
     record_error: str = ""
 
 
+@dataclass(eq=False)
+class Module:
+    """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
+
+    `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). `misses`:
+    messages without an answer since; `tried`: when the last of them was given up."""
+
+    device: int = 0
+    one_of_several: bool = False
+    reached: float | None = None
+    tried: float = float("-inf")
+    misses: int = 0
+
+    @property
+    def silent(self) -> bool:
+        """It does not answer, while others may. (If it is the only one, that is what `Contact` is for.)"""
+        return self.one_of_several and self.misses >= 2
+
+    def answered(self, sent_at: float) -> None:
+        self.reached, self.misses = sent_at, 0
+
+    def missed(self, now: float) -> None:
+        self.tried, self.misses = now, self.misses + 1
+
+    def cut_off(self, now: float, timeout: float) -> bool:
+        """For it, contact is lost."""
+        return self.one_of_several and self.reached is not None and now - self.reached >= timeout
+
+
 class BoardLink(Protocol):
     """How the controller talks to a board, whatever it speaks. Used from one thread, except `give_up`. Everything may
     raise `ExchangeFailed`; after the kind `lost` it has to be opened anew.
@@ -137,6 +166,7 @@ class BoardLink(Protocol):
     good, or other channels of the same poll could be read."""
 
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may split one of them into several
+    modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
     printed: tuple[str, ...]                    # what the board says by itself
     trace: Callable[[str, str], None] | None
     hurry: Callable[[], bool]
@@ -145,6 +175,8 @@ class BoardLink(Protocol):
     def open(self) -> None: ...
     def give_up(self) -> None: ...
     def close(self) -> None: ...
+    def module(self, name: str) -> Module: ...          # of a channel or an action
+    def module_of(self, index: int) -> Module: ...      # of one of `polls`
     def poll(self, index: int) -> dict[str, Reading]: ...
     def set(self, output: str, value: Value, last_moment: Callable[[], None] | None = None) -> None: ...
     def make_safe(self) -> bool: ...

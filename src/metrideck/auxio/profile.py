@@ -32,7 +32,7 @@ _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _DECIMALS = re.compile(r"\.(\d)f")
 
 _SETTINGS = ("baudrate", "parity", "stopbits", "dtr", "default_port", "eol", "timeout_s", "reply_timeout_ms", "pacing_ms",
-             "boot_delay_ms", "poll_s", "stale_s", "device_id")
+             "boot_delay_ms", "poll_s", "stale_s", "device_id", "min_poll_hz")
 _TOP = ("format", "id", "display_name", "archetype", "connection", "identify", "keepalive", "error", "safe", "outputs",
         "inputs", "reads", "actions", "notes")
 _CHANNEL = ("unit", "min", "max", "values", "faults")
@@ -331,6 +331,7 @@ class Settings:
     poll_s: float = 1.0
     stale_s: float = 5.0
     device_id: int = 1                          # Modbus
+    min_poll_hz: float = 1.0                    # Modbus: each module is asked something at least this often
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,8 @@ def _settings(data: Mapping, where: str, connection: str) -> Settings:
         pacing_ms=int(a_number(data, "pacing_ms", where, 0, least=0, most=longest)),
         boot_delay_ms=int(a_number(data, "boot_delay_ms", where, 0, least=0, most=30_000)),
         poll_s=a_number(data, "poll_s", where, 1.0, least=0.05), stale_s=a_number(data, "stale_s", where, 5.0, least=0.1),
-        device_id=device_id_of(data, where, connection) or 1)
+        device_id=device_id_of(data, where, connection) or 1,
+        min_poll_hz=a_number(data, "min_poll_hz", where, 1.0, least=0.01, most=100))
 
 
 def parse_io_profile(data: object, *, source: str) -> IoProfile:

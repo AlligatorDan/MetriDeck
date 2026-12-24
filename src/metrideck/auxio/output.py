@@ -25,6 +25,7 @@ class OutputState:
     held: bool = False
     owed: bool = False
     accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
+    sent_at: float = float("-inf")      # when that was sent last
     trouble: str = ""                   # why it could not be made safe
     by: Session | None = None           # who set it last
     serial: int = 0

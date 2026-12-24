@@ -35,7 +35,7 @@ from .journal import BoardNote, hms
 from .output import OutputState
 from .profile import IoProfile, Output
 from .talk import Talk
-from .types import BoardLink, ErrorEntry, IoStop, IoView, Reading, SetResult, Value, shown, uncertain
+from .types import BoardLink, ErrorEntry, IoStop, IoView, Module, Reading, SetResult, Value, shown, uncertain
 from .worker import is_true
 
 log = logging.getLogger(__name__)
@@ -147,8 +147,9 @@ class IoController(Talk):
         def work() -> IoView:
             with contextlib.suppress(DsoError):
                 self._get_ready()
-                self._look_at_everything()
-                if any(o.safe_streak == 1 and not o.held for o in self._outs.values()):
+                fine = self._look_at_everything()
+                if any(o.safe_streak == 1 and not o.held for o in self._outs.values()) or \
+                        not fine and len(self._board.modules) > 1:
                     self._look_at_everything()          # safe only counts after the second time
             view = self.view()
             return replace(view, inputs=tuple(r.asked_for() for r in view.inputs))
@@ -187,7 +188,12 @@ class IoController(Talk):
         """What a person should know."""
         lost = self._contact.words([o.name for o in self._outs.values() if o.held], self.profile.goes_safe_by_itself)
         trouble = [f"{o.name} {o.trouble}." for o in self._outs.values() if o.owed and o.trouble and not lost]
-        return " ".join(filter(None, (lost, *trouble, self._access.words(), self.remark)))
+        silent = [f"{self._since(module)}." for module in (self._board.modules if self._contact.open else ()) if module.silent]
+        return " ".join(filter(None, (lost, *silent, *trouble, self._access.words(), self.remark)))
+
+    def _since(self, module: Module) -> str:
+        return f"The module with device id {module.device} does not answer since " \
+               f"{hms(self._contact.time_of_day(module.reached or 0.0))}"
 
     def errors(self) -> list[ErrorEntry]:
         """The last 100, the newest last."""
@@ -295,6 +301,7 @@ class IoController(Talk):
     def _check_it_still_counts(self, out: OutputState, value: Value) -> None:
         """What the board has said may be a moment old: this PC may have slept, or the board's timer has run out."""
         why = "contact with the board was lost right after that" if not self._contact.open else \
+            "control has ended right after that" if out.owed else \
             "the board does not confirm the sign of life" if self._signals and not self._contact.timer_runs() else ""
         if why:
             raise uncertain(ExchangeFailed(f"{why}, so it may have gone safe since", kind="no reply", channel=out.name,
@@ -376,6 +383,9 @@ class IoController(Talk):
                 with self._lock:                # no sign of life before the outputs have been read
                     self._silence, self._contact.alive_at = False, self._clock()
                     self._contact.answered()
+                    for module in self._board.modules:
+                        if module.reached is not None:
+                            module.reached = self._clock()
             try:
                 while self._board.printed and self._listen(0.0):
                     pass                        # what it has printed meanwhile
@@ -538,8 +548,8 @@ class IoController(Talk):
             for _attempt in range(2):
                 if self._send_safe(todo, automatic):
                     self._confirm(outs)
-                todo = [o for o in outs if o.owed]
-            if everything and not todo:
+                todo = [o for o in outs if o.owed and not self._board.module(o.name).silent]
+            if everything and not any(o.owed for o in outs):
                 self._looked_after = True
         except Interrupted:
             why = "something more urgent came first"
@@ -549,20 +559,31 @@ class IoController(Talk):
             return [out.result(why) for out in outs]
 
     def _send_safe(self, outs: Iterable[OutputState], automatic: bool) -> bool:
-        """Send each its safe value; False if there was nothing to send."""
-        sent = False
-        for out in outs:
-            if automatic and out.wait_to_send(self._clock()):
+        """Send each its safe value; False if there was nothing to send. Modules that answer come first. One that does not
+        gets only one of them each time, in turn: it may hear, all the same."""
+        left = [o for o in outs if not (automatic and o.wait_to_send(self._clock()))]
+        sent, tried = bool(left), []
+
+        def order(out: OutputState) -> tuple:
+            module = self._board.module(out.name)
+            return module.misses, *((out.sent_at, not out.held) if module.silent else ())
+        while left:
+            out = min(left, key=order)
+            left.remove(out)
+            module = self._board.module(out.name)
+            if module.silent and module in tried:
+                out.trouble = f"was not set to {out.safe}: the module with device id {module.device} does not answer"
                 continue
+            tried.append(module)
             self._make_go_safe([out], self._board.set, out.name, out.spec.safe)
-            if automatic:
+            out.sent_at = self._clock()
+            if automatic and not module.silent:
                 out.resent.append(self._clock())
-            sent = True
         return sent
 
     def _make_go_safe(self, outs: list[OutputState], what: Callable[..., Any], *args: Any) -> None:
         """One command that sets these to their safe values."""
-        self._between()
+        self._between(safe_value=True)
         failure = self._send(outs, what, *args)
         if failure is not None and failure.kind == "lost":
             raise failure
@@ -588,7 +609,7 @@ class IoController(Talk):
 
     def _confirm(self, outs: list[OutputState]) -> None:
         """Look whether they are safe now; those that are are done. One that was, and is not any more, is owed again."""
-        waiting = [o for o in outs if o.owed]
+        waiting = [o for o in outs if o.owed and not self._board.module(o.name).silent]
         self._pause(max((o.spec.settle_ms for o in waiting), default=0) / 1000)
         self._read_until_clear(waiting)
         with self._lock:
@@ -658,6 +679,9 @@ class IoController(Talk):
             if self._compare():
                 return
             unclear = {name for name in unclear if self._outs[name].differs or self._outs[name].silent}
+            if all(self._board.module(name).silent for name in unclear):
+                unclear = {name for name in unclear if self._outs[name].held}       # (the others were safe)
+                break
         if unclear:
             self._upset(f"after an interruption {', '.join(sorted(unclear))} cannot be read")
 
@@ -680,6 +704,7 @@ class IoController(Talk):
     def _check_contact_locked(self) -> None:
         """No answer for `timeout_s`: contact is lost, whoever notices it first."""
         if self._silence or not self._contact.overdue():
+            self._check_modules_locked()
             return
         if self._contact.up and not self._can_be_asked:
             self._contact.answered()                    # nobody can tell
@@ -692,6 +717,23 @@ class IoController(Talk):
         self._looked_after = False
         self._forget_the_outputs()
         self._contact.lose(self._needed_locked())
+
+    def _check_modules_locked(self) -> None:
+        """The same for one of several modules on a cable: if nobody knows what an output on it does, everything is made
+        safe, on the others too. (With nothing on there, it is only a fault.)"""
+        if self._silence or not self._contact.open:
+            return
+        for out in self._outs.values():
+            module = self._board.module(out.name)
+            if out.held and not out.owed and module.cut_off(self._clock(), self._contact.timeout):
+                since = self._since(module)
+                why = f"the output {out.name} is out of reach: {since[0].lower()}{since[1:]}"
+                self._errors.add("", "", why)
+                self._access.end_control(f"{why}, so everything is made safe")
+                for each in self._outs.values():
+                    each.owed = True
+                self._safe_again_at = _NEVER
+                return
 
     # ---- what is due -------------------------------------------------------------------------------------------
     def run_due(self) -> float:
@@ -713,6 +755,7 @@ class IoController(Talk):
                 needed = self._needed_locked() or self._contact.last_good is not None
                 return max(0.0, self._contact.next_try - self._clock()) if needed else 3600.0
             due = [self._next_poll, self._next_sign_of_life()]
+
             if not self._needed_locked():
                 due.append(self._unused_since + _UNUSED_S)
             if any(o.owed for o in self._outs.values()):

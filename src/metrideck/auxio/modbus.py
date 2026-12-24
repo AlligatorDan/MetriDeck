@@ -1,8 +1,9 @@
 """A Modbus module, over a serial line (RTU) or the network (TCP). The whole transaction is done here: which function,
 number or checksum, the pause between messages, waiting, matching the reply to its question, and what a refusal means.
 
-A read that failed is asked once more. A write never is. If channels that are read together are refused together, they
-are read in smaller parts from then on: one bad address takes no other with it.
+A read that failed is asked once more (if there are several modules on the cable, by whoever wants it: the others come
+first). A write never is. If channels that are read together are refused together, they are read in smaller parts from
+then on: one bad address takes no other with it.
 
 Messages over TCP have a number. On a serial line they have none, and "coil 0 is on" looks just like "coil 8 is on". A
 module works through its questions in order, so after a missing reply no other question of that kind is asked before the
@@ -23,7 +24,7 @@ from .contact import steady
 from .fields import digits
 from .profile import IoProfile
 from .stream import Stream
-from .types import Reading, Value, shown
+from .types import Module, Reading, Value, shown
 
 _OPEN_WITHIN_S = 10.0           # it may still be starting
 _ASK_EVERY_S = 1.0
@@ -34,6 +35,7 @@ _READ = {"coil": 1, "discrete_input": 2, "register": 3, "input_register": 4}
 _WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS = 5, 6, 16
 _MOST_AT_ONCE = {1: 2000, 2: 2000, 3: 125, 4: 125}
 _ABOUT_THE_ADDRESS = (2, 3, 4, 5, 8)    # refusals that another part of the same block may not get
+_BY_THE_GATEWAY = (10, 11)              # and those that do not come from the module
 # What the module says when it refuses, and what that means for us: `refused` was not done; after `garbled` nobody knows
 # (if it was a command; a question is answered with that); with `no reply` it was a gateway that spoke, and not the module.
 _REFUSALS = {
@@ -159,10 +161,24 @@ class _Block:
     names: tuple[str, ...]
 
 
+def _device(profile: IoProfile, at: Address) -> int:
+    return at.device_id or profile.settings.device_id
+
+
+def _modules(profile: IoProfile) -> dict[int, Module]:
+    """In the order of the file."""
+    places = [c.modbus for c in (*profile.outputs.values(), *profile.inputs.values(), *profile.actions.values())]
+    if isinstance(profile.identify, Identity):
+        places.append(profile.identify.at)
+    devices = dict.fromkeys(_device(profile, at) for at in places if at is not None)
+    return {device: Module(device, len(devices) > 1) for device in devices}
+
+
 def _blocks(profile: IoProfile) -> list[_Block]:
-    """Channels without a gap between them are read in one message."""
+    """Channels without a gap between them are read in one message. If there are several modules, one with nothing to read
+    gets a block without a channel: only so can it be asked whether it is there."""
     channels = [out for out in profile.outputs.values() if out.readback] + list(profile.inputs.values())
-    placed = [(at, at.device_id or profile.settings.device_id, c.name) for c in channels if (at := c.modbus) is not None]
+    placed = [(at, _device(profile, at), c.name) for c in channels if (at := c.modbus) is not None]
     blocks: list[_Block] = []
     for at, device, name in sorted(placed, key=lambda p: (TABLES.index(p[0].table), p[1], p[0].address)):
         last = blocks[-1] if blocks else None
@@ -171,7 +187,19 @@ def _blocks(profile: IoProfile) -> list[_Block]:
             blocks[-1] = replace(last, end=max(at.end, last.end), names=(*last.names, name))
         else:
             blocks.append(_Block(at.table, device, at.address, at.end, (name,)))
+    modules = _modules(profile)
+    for device in modules if len(modules) > 1 else ():
+        if all(block.device != device for block in blocks):
+            at = _some_place(profile, device)
+            blocks.append(_Block(at.table, device, at.address, at.end, ()))
     return blocks
+
+
+def _some_place(profile: IoProfile, device: int) -> Address:
+    """An address that this module has, by its file."""
+    identify = [profile.identify] if isinstance(profile.identify, Identity) else []
+    places = [i.at for i in identify] + [c.modbus for c in (*profile.outputs.values(), *profile.actions.values())]
+    return next(at for at in places if at is not None and _device(profile, at) == device)
 
 
 @dataclass
@@ -195,6 +223,8 @@ class ModbusLink:
         self._connect, self._clock, self._sleep = connect, clock, sleep
         self._numbered = (framing or profile.connection.removeprefix("modbus-")) == "tcp"
         self._blocks = _blocks(profile)
+        self._modules = _modules(profile)
+        self.modules = tuple(self._modules.values())
         self.trace: Callable[[str, str], None] | None = None
         self.hurry: Callable[[], bool] = lambda: False
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -219,6 +249,8 @@ class ModbusLink:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
             self._wait_for_it()
+            for module in self.modules:         # (whatever was before the connection broke still counts)
+                module.reached = self._clock() if module.reached is None else module.reached
         except BaseException:
             self.close()
             raise
@@ -250,18 +282,19 @@ class ModbusLink:
         if other:
             raise InstrumentMismatch(f"another module answers here, or this one has not started within {_OPEN_WITHIN_S:.0f} "
                                      f"s: {other} ({self.profile.display_name})")
-        s = self.profile.settings
+        s, identify = self.profile.settings, self.profile.identify
+        asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [b.device for b in first_of_each]
         line = "" if self._numbered else f", {s.baudrate} baud, parity {s.parity}, stopbits {s.stopbits}"
         raise ExchangeFailed(f"the module does not answer within {_OPEN_WITHIN_S:.0f} s (device id "
-                             f"{', '.join(str(block.device) for block in first_of_each) or s.device_id}{line}): {why}",
+                             f"{', '.join(map(str, asked))}{line}): {why}",
                              kind="lost", wanted="connect", sent=sent)
 
     def _who(self, wanted: str) -> str:
         """Empty if it is the module of the file, else what it says instead."""
         identify = self.profile.identify
         assert isinstance(identify, Identity)
-        at, device = identify.at, identify.at.device_id or self.profile.settings.device_id
-        stands = at.unpack(self._read(_Block(at.table, device, at.address, at.end, ()), wanted))
+        at = identify.at
+        stands = at.unpack(self._read(_Block(at.table, _device(self.profile, at), at.address, at.end, ()), wanted))
         return "" if stands == identify.value else f"{at} reads {stands:.10g}, not {identify.value:.10g}"
 
     def give_up(self) -> None:
@@ -280,12 +313,22 @@ class ModbusLink:
     def polls(self) -> tuple[tuple[str, ...], ...]:
         return tuple(block.names for block in self._blocks)
 
+    def module(self, name: str) -> Module:
+        channel = self.profile.actions.get(name) or self.profile.channel(name)
+        assert channel.modbus is not None
+        return self._modules[_device(self.profile, channel.modbus)]
+
+    def module_of(self, index: int) -> Module:
+        return self._modules[self._blocks[index].device]
+
     def poll(self, index: int) -> dict[str, Reading]:
         """One of `polls`: what each of its channels says. (There may be more `polls` afterwards.)"""
         block = self._blocks[index]
         try:
-            return self._read_block(block)
+            return self._read_block(block, "" if block.names else "are you there")
         except ExchangeFailed as exc:
+            if exc.kind == "refused" and not block.names:
+                return {}                       # it is there, and that was the question
             if not self._may_be_apart(block, exc):
                 raise
             return self._read_in_parts(index, exc)
@@ -371,7 +414,7 @@ class ModbusLink:
                 data = self._ask(block.device, question, bytes([size]), 2 + size, place, "", wanted)[2:]
                 break
             except ExchangeFailed as exc:
-                if not once_more or exc.kind not in ("no reply", "garbled") or self.hurry():
+                if not once_more or exc.kind not in ("no reply", "garbled") or self.hurry() or len(self.modules) > 1:
                     raise
                 self.missed(exc)
         if bits:
@@ -385,8 +428,7 @@ class ModbusLink:
         else:
             command = write_register(at.address, words[0]) if len(words) == 1 else write_registers(at.address, words)
         place = f"{at}{as_in_a_manual(at.table, at.address)}"
-        self._ask(at.device_id or self.profile.settings.device_id, command, command[1:5], 5, place, channel, wanted,
-                  last_moment)
+        self._ask(_device(self.profile, at), command, command[1:5], 5, place, channel, wanted, last_moment)
 
     # ---- one question and its answer -------------------------------------------------------------------------
     def _ask(self, device: int, pdu: bytes, begins: bytes, length: int, place: str, channel: str, wanted: str,
@@ -411,7 +453,11 @@ class ModbusLink:
                     if of == device and function in _MOST_AT_ONCE:
                         owed.question = None
             other_owed = (device, pdu[0]) in self._owed
-            reply = self._reply(device, pdu, begins, length, sent_at)
+            reply, module = self._reply(device, pdu, begins, length, sent_at), self._modules[device]
+            if reply[0] & 0x80 and reply[1] in _BY_THE_GATEWAY:
+                module.missed(self._clock())
+            else:
+                module.answered(sent_at)
             if reply[0] & 0x80:
                 self._refusal = reply[1]
                 why, kind = _REFUSALS.get(reply[1], (f"the module refused with the number {reply[1]}", "refused"))
@@ -445,6 +491,7 @@ class ModbusLink:
                 misnumbered = message.raw
             if self._clock() >= until:
                 break
+        self._modules[device].missed(self._clock())
         unreadable = [m for m in others if not m.pdu]
         damaged = any(m.raw[0] == device and m.raw[1:2] in (pdu[:1], bytes([pdu[0] | 0x80])) for m in unreadable)
         if not self._numbered:

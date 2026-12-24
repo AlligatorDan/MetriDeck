@@ -254,7 +254,10 @@ A module on the network has `connection: modbus-tcp`, and an address when it is 
 | `baudrate`, `parity`, `stopbits` | As the module is set. Many come with 9600 and `none`, others with 19200 and `even` | 9600, `none`, 1 |
 | `device_id` | The number of the module on its cable (also called slave or unit address): 1 to 247, on the network also 255 | 1 |
 | `default_port` | The TCP port, if the address has none | 502 |
+| `min_poll_hz` | Each module is asked something at least so many times a second, whatever else is going on (0.01 to 100) | 1 |
 | `reply_timeout_ms`, `pacing_ms`, `timeout_s` and the others | As for text, see [Settings](#settings) | the same |
+
+**How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_hz` is the least that *each module* hears from MetriDeck, also if `poll_s` is long, while an output settles, or while another module does not answer. Set it if your module needs messages more often than that. `timeout_s` may ask for more: MetriDeck never asks less than twice within that time, and four times with `keepalive: any`. A question that is under way is always finished first, so a module can wait up to `reply_timeout_ms` longer. A slow line sets a limit, too: at 9600 baud one question and its answer take about 30 ms.
 
 Names, limits, `safe`, `when`, `readback`, `tolerance` and `faults` mean the same as for text. A coil or a discrete input is `off` or `on` if you give no `values`.
 
@@ -315,6 +318,18 @@ outputs:
 
 One program then controls all of them, and two programs never talk on the same cable at once.
 
+**If one of them stops answering, the others go on.** `io status` says which one, and since when. It is asked once a second whether it is back.
+
+- If all of its outputs were safe, or it has only inputs, your script carries on. Its inputs become `stale`.
+- If one of its outputs was not at its safe value, nobody knows what that output does. After `timeout_s` everything is made safe, on the other modules too, and the script is told with an exception.
+- A Safe State goes to the modules that answer first. The dead one is tried again until it says that it is safe.
+- Until then, no program can switch anything on this cable.
+
+Two things to know when you write the file:
+
+- `identify` is asked first on every new connection, and **nothing else is sent before the right answer**. If that very module is dead and the connection has to be opened again, the others cannot be reached either. So let it be the module with the most important outputs, or leave `identify` out.
+- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms.
+
 Two modules of the same type **on cables of their own** share one file: `metrideck instruments add relay-module COM10 --id relays-b --option device_id=2`.
 
 ### Does the module go safe by itself?
@@ -328,7 +343,7 @@ timeout_s: 2
 keepalive: any
 ```
 
-MetriDeck then asks something at least four times within that time. Whether it works is what `metrideck io check relays dut_power=on` finds out. It also shows whether the module goes to the same safe values as the file says. Without `keepalive`, the outputs stay on if the PC fails, and `io status` says so.
+MetriDeck then asks each module something at least four times within that time. With several modules on one cable, **every one with outputs needs the timer**: `keepalive` is a promise for the whole file. Whether it works is what `metrideck io check relays dut_power=on` finds out. It also shows whether the module goes to the same safe values as the file says. Without `keepalive`, the outputs stay on if the PC fails, and `io status` says so.
 
 ### When a module refuses
 
@@ -407,6 +422,7 @@ After `timeout_s` without contact, everything is to be safe. Who sees to it depe
 | The service crashes | **The board does, after 2 s** | Its outputs stay as they are until the service runs again, which then makes it safe |
 | The PC dies or sleeps, or the cable is pulled | **The board does, after 2 s** | **Its outputs stay as they are** until there is contact again |
 | The firmware hangs | Nobody, unless the chip has a watchdog | Nobody |
+| One of several Modbus modules on a cable dies | MetriDeck makes the others safe, if an output of the dead one may be on | The same |
 
 A board that gets its power from the same USB cable is simply off when the cable is pulled. What its outputs do then is up to the resistors that hold them.
 
@@ -505,6 +521,8 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | `another module answers here` | What stands at the address of `identify` is not its `value`: another module, or the wrong address |
 | `the module does not answer` | Another `device_id`, `baudrate` or `parity` than the module is set to, or A and B exchanged on the cable |
 | `no reply with a right checksum` | Noise on the cable, a wrong `baudrate` or `parity`, or two modules with the same `device_id` |
+| `The module with device id 3 does not answer since ...` | That one has no power, or its part of the cable is broken. The others go on, see [Several modules on one cable](#several-modules-on-one-cable) |
+| `the output heater is out of reach` | Its module has not answered for `timeout_s`, so everything was made safe |
 | `illegal data address` | The module has nothing at that address. They count from 0: 40005 in a manual is `register: 4` |
 | `did NOT go safe by itself` from `io check` | The timer in the firmware does not work, or it does not cover that output |
 | `no value after the silence` from `io check` | The board has not said the same twice in a row after the silence, so nobody knows whether it went safe |
