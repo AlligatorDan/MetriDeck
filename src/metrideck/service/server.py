@@ -1128,7 +1128,9 @@ class ScopeService:
             new = self._boards.after_a_change_of_its_file(slot)
             if new is not None:
                 with self._state:
-                    slot.board = new
+                    slot.board, too_late = new, self._stopping
+                if too_late:                # (`stop` has closed the one before it)
+                    new.close()
 
     @staticmethod
     def _open_output_session(conn: _Conn, engine, c: ClientInfo, h: dict) -> None:

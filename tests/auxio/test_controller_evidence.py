@@ -501,3 +501,50 @@ def test_a_late_answer_to_the_command_before_does_not_confirm_the_safe_value(mak
     else:
         rig.io.safe_state("somebody")
     assert rig.board.outputs["heater"] == 0 and not rig.io.away()
+
+
+# ---- what Neon's review found besides ----------------------------------------------------------------------------
+def test_a_lock_is_not_lifted_while_the_service_stops(rig):
+    """The next service would find the board enabled."""
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    stop = rig.io.safe_state("somebody")
+    rig.io.nothing_more("the service is stopping")
+    with pytest.raises(DsoError, match="the service is stopping"):
+        rig.io.rearm(s, stop.revision)
+    rig.io.make_safe_and_close("the service is stopping")
+    assert rig.saved[-1][1]["by"] == "somebody"
+
+
+def test_a_board_without_anything_that_waits_does_not_wait(make_rig):
+    """Only fans: no supply holds them up, and one message is enough."""
+    fans = {name: {"send": f"{name.upper()} {{value:.0f}}", "reply": "OK", "min": 0, "max": 100, "safe": 100, "when": "now"}
+            for name in ("fan", "pump")}
+    rig = make_rig(outputs=fans, inputs=None, reads=[{"send": "STATUS?", "reply": "F={fan} P={pump}"}], actions=None)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.io.set(s, "pump", 40)
+    begun, before = rig.clock.now, len(rig.board.received)
+    results = rig.io.safe_state("somebody", power_off=lambda: False).results
+    assert {r.outcome for r in results} == {"confirmed"} and rig.clock.now - begun < 0.1
+    assert sorted(line for line in rig.board.received[before:] if line != "STATUS?") == ["FAN 100", "PUMP 100"]
+
+
+@pytest.mark.parametrize("fault", ["refuses", "says nothing"])
+def test_a_safe_value_that_was_not_taken_is_not_shown_as_told(make_rig, fault):
+    """Nobody can read this output. All there is to know is that the board has not taken it."""
+    outputs = described(TEXT)["outputs"]
+    outputs["dut_power"]["readback"] = "none"
+    rig = make_rig(outputs=outputs, reads=[{"send": "STATUS?", "reply": "FAN={fan} T={t_board} LID={lid}"}])
+    rig.io.set(rig.session(), "dut_power", "on")
+    if fault == "refuses":
+        rig.board.refuses["K1 0"] = "stuck"
+    else:
+        rig.board.before = lambda _n, line: line == "K1 0" and rig.board.faults.update({"K1 0": "lost_command"})
+    assert {r.channel: r.outcome for r in rig.io.safe_state("somebody").results}["dut_power"] == "failed"
+    out = rig.io.view().output("dut_power")
+    assert (out.state, out.value) == ("unknown", None) and "dut_power was not set to off" in rig.io.view().note
+    rig.board.refuses.clear()
+    rig.board.before = None
+    rig.pass_time(35)
+    assert (rig.io.view().output("dut_power").state, rig.board.outputs["dut_power"]) == ("sent", "off")

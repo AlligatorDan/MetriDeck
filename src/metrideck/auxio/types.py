@@ -47,7 +47,8 @@ class Reading:
 @dataclass(frozen=True)
 class OutputView:
     """One output as the controller knows it. `safe`: the board has said so twice in a row. `away`: it is not at its safe
-    value. `sent`: it cannot report itself, `asked` is what it was told last. `unknown`: nobody can say right now."""
+    value. `sent`: it cannot report itself, `asked` is what it was told last. `unknown`: nobody can say right now, or it
+    should be safe, and the board has not taken that."""
 
     channel: str
     state: Literal["safe", "away", "sent", "unknown"]

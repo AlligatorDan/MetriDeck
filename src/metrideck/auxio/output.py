@@ -100,7 +100,7 @@ class OutputState:
         """`reading`: its last one, if that still counts."""
         spec = self.spec
         if not spec.readback:
-            state = "unknown" if self.expected is None else "sent"
+            state = "unknown" if self.expected is None or self.owed and not self.accepted else "sent"
         elif reading.value is None:
             state = "unknown"
         elif self.held or not spec.same(reading.value, spec.safe):

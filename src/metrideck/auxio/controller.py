@@ -50,17 +50,18 @@ _NEVER = float("-inf")
 class IoController(Talk):
     def __init__(self, profile: IoProfile, connect: Callable[[], BoardLink], *, instrument_id: str,
                  on_state: Callable[[list[dict], dict | None], None] | None = None, inherited: dict | None = None,
-                 clock: Callable[[], float] = steady, sleep: Callable[[float], None] = time.sleep,
-                 start: bool = True) -> None:
+                 latch: dict | None = None, clock: Callable[[], float] = steady,
+                 sleep: Callable[[float], None] = time.sleep, start: bool = True) -> None:
         """`on_state(records, latch)` writes the note and the lock to disk; `inherited`: what it had written before the
-        service was restarted. `start=False`: no thread, the caller calls `run_due()`."""
+        service was restarted. `latch`: the lock of the controller before this one, which may not be on disk.
+        `start=False`: no thread, the caller calls `run_due()`."""
         super().__init__(profile, connect, instrument_id=instrument_id, clock=clock, sleep=sleep, start=start)
         self._incarnation = secrets.token_hex(4)
         self._seq, self._serials = itertools.count(1), itertools.count(1)
         self._unused_since = clock()
         self.remark = ""                        # what the service adds to the view's note
         self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock, threads=start)
-        self._access = Access(instrument_id, profile.display_name, self._incarnation, self._note.latch, clock)
+        self._access = Access(instrument_id, profile.display_name, self._incarnation, latch or self._note.latch, clock)
         self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
         self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
         for out in self._outs.values() if self._note.records else ():
@@ -478,11 +479,15 @@ class IoController(Talk):
         with self._note.saved_afterwards():
             self._worker.due_now()
 
+    def nothing_more(self, why: str) -> None:
+        """From now on nothing is changed for any program, nor is the board enabled again."""
+        with self._lock:
+            self._access.over = why
+
     def make_safe_and_close(self, why: str, *, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe.
         `power_off`: as for `safe_state`."""
-        with self._lock:
-            self._access.over = why             # (else another program could switch something on again before `close`)
+        self.nothing_more(why)                  # (else another program could switch something on again before `close`)
 
         def work() -> list[SafeStateResult]:
             with self._lock:
@@ -573,7 +578,7 @@ class IoController(Talk):
                 raise ExchangeFailed("it is sent as soon as the board answers", kind="lost")
             self._connected()
             todo = outs
-            if power_off is not None and not is_true(power_off):
+            if power_off is not None and any(o.spec.when != "now" for o in outs) and not is_true(power_off):
                 self._send_safe([o for o in outs if o.spec.when == "now"], automatic)
                 self._pause(_POWER_OFF_WITHIN_S, until=lambda: self._worker.urgent or self._wait_for_nothing
                             or is_true(power_off))

@@ -113,6 +113,8 @@ class Access:
         return self.latch
 
     def rearm(self, s: Session, revision: int) -> None:
+        if self.over:
+            raise DsoError(f"{self._board}: nothing is changed any more: {self.over}")
         if revision != self.revision:
             raise StaleDecision(f"{self._board}: there has been another Safe State since: look again before you enable it")
         if self.latch is not None:              # (otherwise nothing changes for the program in control)

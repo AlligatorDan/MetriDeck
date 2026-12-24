@@ -111,6 +111,25 @@ def test_after_a_crash_of_the_service_the_next_one_makes_it_safe(make_io):
     wait_until(lambda: not io.note(), timeout=5)
 
 
+def test_nothing_is_changed_any_more_from_the_moment_the_service_stops():
+    """Also on the boards whose turn has not come yet, however slowly that begins."""
+    order = []
+
+    class Board:
+        def __init__(self, name):
+            self.instrument_id, self.profile = name, type("Profile", (), {"takes_its_time_s": 0})
+
+        def nothing_more(self, why):
+            order.append((self.instrument_id, "nothing more", why))
+
+        def make_safe_and_close(self, why, *, power_off):
+            order.append((self.instrument_id, "safe", why))
+            return []
+    boards.Boards.make_all_safe_and_close([Board("a"), Board("b")], "it stops", power_off=lambda: True)
+    assert [(name, what) for name, what, _why in order[:2]] == [("a", "nothing more"), ("b", "nothing more")]
+    assert sorted(order[2:]) == [("a", "safe", "it stops"), ("b", "safe", "it stops")]
+
+
 # ---- the description file --------------------------------------------------------------------------------------
 @BOTH
 def test_a_changed_file_counts_once_the_board_is_free_and_safe(io):
@@ -138,6 +157,47 @@ def test_a_changed_file_does_not_enable_a_locked_board(io):
         c.set("dut_power", "on")
     c.rearm(e.value.revision)
     assert c.set("dut_power", "on").output.value == "on"
+
+
+def test_nor_does_it_enable_one_whose_lock_could_not_be_written_to_disk(io, monkeypatch):
+    c = io.client()
+    c.set("dut_power", "on")
+    c.close()                                                   # (so there is a note, and it knows of no lock)
+
+    def disk_is_full(*_args, **_kw):
+        raise OSError("no space left on the disk")
+    with monkeypatch.context() as patched:
+        patched.setattr(io.service._boards.notes(), "save_state", disk_is_full)
+        io.board.unplug()
+        assert io.io.safe_state("somebody").record_error
+        wait_until(lambda: io.io.view().contact == "lost", timeout=10)
+    io.edit("Bench fixture (Mega)", "Bench fixture (Mega, second one)")
+    b = io.client("b")
+    assert io.io.profile.display_name == "Bench fixture (Mega, second one)" and b.view().latched
+    with pytest.raises(SafeStateLatched, match="somebody"):
+        b.set("dut_power", "on")
+    wait_until(lambda: io.note()["bench-fixture@com7"]["latch"])        # and the next service knows it, too
+
+
+def test_a_file_that_is_read_again_while_the_service_stops(io, monkeypatch):
+    """The controller for the new description is not left behind: it would keep the port."""
+    made, go_on, make = threading.Event(), threading.Event(), io.service._boards._controller
+    new = []
+
+    def slowly(*args, **kw):
+        made.set()
+        go_on.wait(10)
+        new.append(make(*args, **kw))
+        return new[0]
+    monkeypatch.setattr(io.service._boards, "_controller", slowly)
+    io.edit("Bench fixture (Mega)", "Bench fixture (Mega, second one)")
+    looks = threading.Thread(target=io.service._look_at_the_file_of, args=("fixture",))
+    looks.start()
+    assert made.wait(5)
+    io.service.stop()
+    go_on.set()
+    looks.join(5)
+    wait_until(lambda: not new[0]._worker._thread.is_alive())
 
 
 def test_a_file_that_was_broken_meanwhile(io):

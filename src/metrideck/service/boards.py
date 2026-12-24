@@ -110,8 +110,8 @@ class Boards:
         def write(records: list[dict], latch: dict | None) -> None:
             notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, latch=latch,
                              records=[{**r, "text": profile.text} for r in records])
-        return IoController(profile, connect, instrument_id=config.id, on_state=write,
-                            inherited=notes.load(key) or {"latch": latch})
+        return IoController(profile, connect, instrument_id=config.id, on_state=write, inherited=notes.load(key),
+                            latch=latch)
 
     def after_a_change_of_its_file(self, slot: InstrumentSlot) -> IoController | None:
         """The description file is looked at whenever a program opens the board. If it has changed, a new controller for
@@ -148,6 +148,8 @@ class Boards:
         `IoController.safe_state`. (A slow board: setting everything, and reading it twice, takes its file's time.)"""
         until = time.monotonic() + _STOP_WITHIN_S
         threads = [(io, threading.Thread(target=make_safe_and_close, args=(io, why, power_off), daemon=True)) for io in ios]
+        for io, _thread in threads:
+            io.nothing_more(why)
         for _io, thread in threads:
             thread.start()
         for io, thread in threads:
