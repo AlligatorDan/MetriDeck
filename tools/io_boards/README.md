@@ -54,9 +54,9 @@ During the 4 s of silence in `io check` the LED has to go off.
 Then, for the table at the end of the guide:
 
 - **Service killed.** Switch the LED on (`metrideck io set mega dut_power on`), then end the service hard (in PowerShell: `Stop-Process -Force -Id (Get-Content "$env:LOCALAPPDATA\MetriDeck\service\service.json" | ConvertFrom-Json).pid`), not with `metrideck service --stop`, which makes everything safe first. The LED has to go off by itself, 1.5 to 2 s later (the last sign of life may be half a second old). **Watch it before the next `metrideck` command:** that one starts the service again, which opens the port and restarts the Mega.
-- **Network interrupted (Pi).** Switch the LED on, then cut the network and not the power, on the Pi with `sudo sh -c 'ip link set wlan0 down; sleep 15; ip link set wlan0 up'`. The LED has to go off after 1.5 to 2 s, and `metrideck io status pi` has to say that contact was lost, and later that everything is safe.
+- **Network interrupted (Pi).** Switch the LED on, then cut the network and not the power, on the Pi with `sudo sh -c 'nohup sh -c "ip link set wlan0 down; sleep 15; ip link set wlan0 up" >/dev/null 2>&1 &'`. (It goes on by itself when your own connection to the Pi breaks with it. If the Pi is not on Wi-Fi, `ip -brief address` shows the name to use for `wlan0`.) The LED has to go off after 1.5 to 2 s, and `metrideck io status pi` has to say that contact was lost, and later that everything is safe.
 - **Unplugged (Mega and Nucleo).** They get their power from the USB cable, so the LED goes dark at once: this says nothing about the timer. What counts is what `metrideck io status mega` says before and after the cable is back. Note the COM number then: it may be another one.
-- **The file of another board.** With the LED off: `metrideck io try tools/io_boards/mega-text.yaml` with the port of the Nucleo, and the other way round. It has to say that another board answers, and `ID?` is the only line with `>`.
+- **The file of another board.** With the LED off, and after `metrideck service --stop`, as the service keeps the port otherwise: `metrideck io try tools/io_boards/mega-text.yaml` with the port of the Nucleo, and the other way round. It has to say that another board answers, and `ID?` is the only line with `>`.
 
 ## The check with Modbus
 
@@ -72,7 +72,7 @@ metrideck instruments add pi-modbus --address tcp://192.168.1.60:5021 --id pi-mo
 metrideck io check pi-module dut_power=on fan=40
 ```
 
-Then the service killed, the network interrupted and the cable pulled, as above, and one more:
+Then the service killed, the network interrupted and the cable pulled, as above, and two more. `io try` needs the port for itself, so run `metrideck service --stop` before them:
 
 - **An address that does not exist.** In a copy of the file, change `register: 4` to `register: 5`, and `io try` it. It has to say `the module has no register 5 (illegal data address)`, with `83 02` in the reply.
 - **Wrong settings.** `io try` a copy with `parity: none`, and one with `device_id: 2`. The Mega must not answer. (A Pi answers to any `device_id`, as devices with an address of their own do.)
