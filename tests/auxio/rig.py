@@ -11,6 +11,7 @@ from metrideck.auxio.controller import IoController
 from metrideck.auxio.link import open_link
 from metrideck.auxio.profile import IoProfile, parse_io_profile
 from metrideck.auxio.sim import SimBoard, VirtualClock
+from metrideck.auxio.types import BoardLink
 
 TEXT = """\
 format: 1
@@ -185,8 +186,9 @@ class Rig:
         self.io = self._controller(None)
 
     def _controller(self, inherited: dict | None) -> IoController:
-        link = open_link(self.profile, lambda: self.board.connect(), clock=self.clock, sleep=self.clock.sleep)
-        return IoController(self.profile, lambda: link, instrument_id="fixture", on_state=self._save, inherited=inherited,
+        def connect() -> BoardLink:                     # (a new one each time, as in the service)
+            return open_link(self.profile, lambda: self.board.connect(), clock=self.clock, sleep=self.clock.sleep)
+        return IoController(self.profile, connect, instrument_id="fixture", on_state=self._save, inherited=inherited,
                             clock=self.clock, sleep=self.clock.sleep, start=False)
 
     @property

@@ -130,13 +130,15 @@ class Module:
     """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
 
     `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). `misses`:
-    messages without an answer since; `tried`: when the last of them was given up."""
+    messages without an answer since; `tried`: when the last of them was given up. `next_at`: until then it is to be sent
+    nothing at all (`min_poll_ms`)."""
 
     device: int = 0
     one_of_several: bool = False
     reached: float | None = None
     tried: float = float("-inf")
     misses: int = 0
+    next_at: float = float("-inf")
 
     @property
     def silent(self) -> bool:
@@ -148,6 +150,10 @@ class Module:
 
     def missed(self, now: float) -> None:
         self.tried, self.misses = now, self.misses + 1
+
+    def goes_on(self, before: Module) -> None:
+        """The same module on a new connection: what was before still counts."""
+        self.reached, self.tried, self.misses, self.next_at = before.reached, before.tried, before.misses, before.next_at
 
     def cut_off(self, now: float, timeout: float) -> bool:
         """For it, contact is lost."""

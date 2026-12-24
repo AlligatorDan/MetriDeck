@@ -112,8 +112,8 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 
 - a refused block is halved until each part is read or is one channel, and stays split until the next connection; refusals 1 (function) and 6 (busy) do not split — they say nothing about the address — a module that says "busy" for one bad probe still takes its neighbours with it.
 - numbers with a leading zero are refused in every description file, text boards too (`off: 00` was sent as `0`) — a file that relied on that needs quotes.
-- `min_poll_hz` is the least that EACH MODULE hears, beside `poll_s` (how often everything is read) — a module's own timer needs any message, not all of its values — if the owner meant "all values at least so often", that is `poll_s`; the name can change until the release.
-- `timeout_s` may ask for more than `min_poll_hz` (twice in it, four times with `keepalive: any`) — else a low rate would lose contact by itself — nothing.
+- `min_poll_hz` is the least that EACH MODULE hears — **wrong, corrected by the owner on 2026-12-24:** the opposite was meant, see "`min_poll_ms`" below.
+- each module is asked twice within `timeout_s`, four times with `keepalive: any`, however long `poll_s` is — else contact would be lost by itself — nothing.
 - contact is lost when no module answers; an output that may be on, on a module without an answer for `timeout_s`, makes everything safe; a dead module without such an output is a fault only — the review's C1 — a script goes on with stale sensors, and has to look at them.
 - `identify` stays strict on a new connection even if other modules answer — it protects against swapped cables — K36.
 - with several modules a read is not repeated at once by the link; the others come first, and whoever wants the value asks again — else one dead module takes 1 s each time — nothing.
@@ -144,6 +144,15 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - Left open by the reviewer: shutting down or signing out of Windows while a relay is on: not tried; a board with a timer goes safe by itself, one without may stay on, as the guide says of a PC that dies — a user may expect a normal shutdown to switch off.
 - Left open by the reviewer: `metrideck safe` with a very slow disk: stands, relays wait 2 s at most for the supplies, and only the answers come late (seen with 1.3 s and more for each write) — a slow answer.
 - Left open by the reviewer: plan, older tests and K31 to K45 not read: stands, the first two reviews covered them, and K42 was corrected — a mistake there would be one in a text.
+
+## `min_poll_ms` (the owner, 2026-12-24)
+
+- The owner: some Modbus devices have a shortest time between polls, such as 400 ms, and are overloaded otherwise; in ms, 100 by default. It takes the place of `min_poll_hz`.
+- it counts for each message to a module, from the start of one to the start of the next, and for each module by itself — a device does not care why it is asked — reading many separate channels of one module takes longer than `poll_s`.
+- a Safe State keeps to it, too — a command that an overloaded module misses is worse than one that comes 0.4 s later, and what is away from safe goes first — with 100 ms, the last of 16 relays of one module goes off after 1.6 s.
+- a quarter of `timeout_s` at most, and the message says which `timeout_s` it takes — one lost message must not use up the time — a device that needs 1 s between polls needs `timeout_s: 4`.
+- while a module has its pause, the others on the cable are asked, and a value counts as old only after twice the time that reading everything takes — nothing.
+- when the service stops, each board gets 5 s and three times what its file adds (pauses, `settle_ms`) — else a slow one would be left half safe — a stop can take that much longer if such a board does not answer properly.
 
 ## Small findings of the reviews that were left as they are
 

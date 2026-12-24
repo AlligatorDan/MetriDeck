@@ -32,7 +32,7 @@ _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _DECIMALS = re.compile(r"\.(\d)f")
 
 _SETTINGS = ("baudrate", "parity", "stopbits", "dtr", "default_port", "eol", "timeout_s", "reply_timeout_ms", "pacing_ms",
-             "boot_delay_ms", "poll_s", "stale_s", "device_id", "min_poll_hz")
+             "boot_delay_ms", "poll_s", "stale_s", "device_id", "min_poll_ms")
 _TOP = ("format", "id", "display_name", "archetype", "connection", "identify", "keepalive", "error", "safe", "outputs",
         "inputs", "reads", "actions", "notes")
 _CHANNEL = ("unit", "min", "max", "values", "faults")
@@ -331,7 +331,7 @@ class Settings:
     poll_s: float = 1.0
     stale_s: float = 5.0
     device_id: int = 1                          # Modbus
-    min_poll_hz: float = 1.0                    # Modbus: each module is asked something at least this often
+    min_poll_ms: float = 100.0                  # Modbus: from one message to a module until the next one to it
 
 
 @dataclass(frozen=True)
@@ -357,6 +357,12 @@ class IoProfile:
     def goes_safe_by_itself(self) -> bool:
         """Whether the board does so when it hears nothing for `timeout_s` (its file says so)."""
         return self.keepalive is not None
+
+    @property
+    def takes_its_time_s(self) -> float:
+        """What its file adds to the time in which everything is set, or read, once: the slowest output, and the pauses."""
+        pauses = (len(self.outputs) + len(self.inputs)) * self.settings.min_poll_ms / 1000 if "modbus" in self.connection else 0
+        return pauses + max((out.settle_ms / 1000 for out in self.outputs.values()), default=0.0)
 
     def channel(self, name: str) -> Channel:
         return self._find("channel", name, {**self.outputs, **self.inputs})
@@ -519,6 +525,10 @@ def _settings(data: Mapping, where: str, connection: str) -> Settings:
     eol = data.get("eol", "\n")
     if eol not in ("\n", "\r\n", "\r"):
         raise ValueError(f'{where}: eol must be "\\n", "\\r\\n" or "\\r"')
+    pause = a_number(data, "min_poll_ms", where, 100, least=0)
+    if pause > longest:
+        raise ValueError(f"{where}: min_poll_ms must be at most a quarter of timeout_s, which is {longest:g} here, not "
+                         f"{pause:g}: for that, timeout_s has to be {pause * 4 / 1000:g} or more")
     return Settings(
         baudrate=int(a_number(data, "baudrate", where, 9600, least=50)),
         parity=a_choice(data, "parity", where, "none", ("none", "even", "odd")),
@@ -528,8 +538,7 @@ def _settings(data: Mapping, where: str, connection: str) -> Settings:
         pacing_ms=int(a_number(data, "pacing_ms", where, 0, least=0, most=longest)),
         boot_delay_ms=int(a_number(data, "boot_delay_ms", where, 0, least=0, most=30_000)),
         poll_s=a_number(data, "poll_s", where, 1.0, least=0.05), stale_s=a_number(data, "stale_s", where, 5.0, least=0.1),
-        device_id=device_id_of(data, where, connection) or 1,
-        min_poll_hz=a_number(data, "min_poll_hz", where, 1.0, least=0.01, most=100))
+        device_id=device_id_of(data, where, connection) or 1, min_poll_ms=pause)
 
 
 def parse_io_profile(data: object, *, source: str) -> IoProfile:

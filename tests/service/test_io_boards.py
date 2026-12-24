@@ -17,7 +17,7 @@ from metrideck.auxio.contact import steady
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
                               VerificationFailed)
-from metrideck.service import app
+from metrideck.service import app, boards
 
 from auxio.rig import MODULE, TEXT, described
 
@@ -532,6 +532,21 @@ def test_a_slow_output_is_waited_for(make_io, monkeypatch):
     monkeypatch.setattr(client, "_WAIT_S", 2.0)             # shorter than two of them
     c = make_io(outputs=outputs).client()
     assert c.set("dut_power", "on").output.value == "on"    # (the first change makes everything safe before)
+
+
+@pytest.mark.parametrize("text, changes", [
+    (TEXT, {"outputs": {**(OUTS := described()["outputs"]), "dut_power": {**OUTS["dut_power"], "settle_ms": 1500}}}),
+    (MODULE, {"outputs": {f"k{n}": {"coil": 2 * n, "safe": "off"} for n in range(5)}, "min_poll_ms": 200}),
+], ids=["it settles slowly", "it needs a pause between messages"])
+def test_a_slow_board_is_waited_for_when_the_service_stops(make_io, monkeypatch, text, changes):
+    monkeypatch.setattr(boards, "_STOP_WITHIN_S", 0.5)
+    io = make_io(text, **changes)
+    c = io.client()
+    relays = changes["outputs"].keys() - {"fan"}
+    for name in relays:
+        c.set(name, "on")
+    io.service.stop()
+    assert {io.board.outputs[name] for name in relays} == {"off"} and io.note() == {}
 
 
 # ---- a note that nobody can act on ----------------------------------------------------------------------------------

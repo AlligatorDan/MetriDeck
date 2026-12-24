@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("metrideck.service")
 
 _OK = {"ok": True}
-_STOP_WITHIN_S = 5.0            # for all boards together, when the service stops
+_STOP_WITHIN_S = 5.0            # for each board, side by side, when the service stops; and longer for a slow one
 _LONGEST_SILENCE_S = 3600.0
 
 
@@ -145,13 +145,13 @@ class Boards:
     @staticmethod
     def make_all_safe_and_close(ios: Iterable[IoController], why: str, *, power_off: Callable[[], bool]) -> None:
         """Side by side, and not longer than `_STOP_WITHIN_S`: what is not safe by then is on record. `power_off`: see
-        `IoController.safe_state`."""
+        `IoController.safe_state`. (A slow board: setting everything, and reading it twice, takes its file's time.)"""
         until = time.monotonic() + _STOP_WITHIN_S
         threads = [(io, threading.Thread(target=make_safe_and_close, args=(io, why, power_off), daemon=True)) for io in ios]
         for _io, thread in threads:
             thread.start()
         for io, thread in threads:
-            thread.join(max(0.0, until - time.monotonic()))
+            thread.join(max(0.0, until + 3 * io.profile.takes_its_time_s - time.monotonic()))
             if thread.is_alive():
                 log.error("%s: the service stops before the board has been made safe", io.instrument_id)
                 io.close()

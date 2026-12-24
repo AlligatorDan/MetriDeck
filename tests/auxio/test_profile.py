@@ -207,10 +207,14 @@ def test_two_modules_share_one_modbus_file():
     assert (p.settings.device_id, p.settings.parity) == (2, "even")
 
 
-def test_the_least_poll_rate():
-    assert profile(rig.MODBUS).settings.min_poll_hz == 1.0
-    assert profile(rig.MODBUS, min_poll_hz=5).settings.min_poll_hz == 5.0
-    assert profile(rig.MODBUS).with_options({"min_poll_hz": 2.5}).settings.min_poll_hz == 2.5
+def test_the_shortest_time_between_two_polls():
+    assert profile(rig.MODBUS).settings.min_poll_ms == 100
+    assert profile(rig.MODBUS, min_poll_ms=400).settings.min_poll_ms == 400
+    assert profile(rig.MODBUS).with_options({"min_poll_ms": 0}).settings.min_poll_ms == 0
+    assert profile(rig.MODBUS, timeout_s=0.5).settings.min_poll_ms == 100
+    assert profile(rig.MODBUS, min_poll_ms=1000, timeout_s=4).settings.min_poll_ms == 1000
+    with pytest.raises(ValueError, match=r"min_poll_ms.*500 here, not 1000.*timeout_s has to be 4 or more"):
+        profile(rig.MODBUS, min_poll_ms=1000)       # else one lost message would use up `timeout_s`
 
 
 def test_a_modbus_identity():
@@ -252,9 +256,9 @@ REGISTER = {"register": 4, "min": 0, "max": 100, "safe": 0}
     (_modbus("keepalive", to={"send": "ALIVE", "reply": "OK"}), "keepalive.*any"),
     (_modbus("device_id", to=0), "device_id.*1"),
     (_modbus("device_id", to=248), "device_id.*247"),
-    (_modbus("min_poll_hz", to=0), "min_poll_hz.*0.01"),
-    (_modbus("min_poll_hz", to=1000), "min_poll_hz.*100"),
-    (_modbus("min_poll_hz", to="fast"), "min_poll_hz.*fast"),
+    (_modbus("min_poll_ms", to=-1), "min_poll_ms.*at least 0"),
+    (_modbus("min_poll_ms", to="slow"), "min_poll_ms.*slow"),
+    (_modbus("min_poll_hz", to=2), "min_poll_hz.*did you mean 'min_poll_ms'"),
     (_modbus(*K1, "device_id", to=300), "dut_power.*device_id.*247"),
     (_modbus(*K1, "coil", to=65536), "dut_power.*65535"),
     (_modbus(*HEATER, "register", to=400005), "heater.*65535.*count from 0.*400005.*register: 4"),
@@ -293,8 +297,8 @@ def test_a_module_that_can_be_asked_nothing_needs_an_identity():
 def test_modbus_settings_in_a_text_file():
     with pytest.raises(ValueError, match="device_id.*Modbus"):
         profile(device_id=2)
-    with pytest.raises(ValueError, match="min_poll_hz.*Modbus"):
-        profile(min_poll_hz=2)
+    with pytest.raises(ValueError, match="min_poll_ms.*Modbus"):
+        profile(min_poll_ms=400)
     with pytest.raises(ValueError, match="fan.*coil.*Modbus"):
         parse_io_profile(_changed("outputs", "fan", "coil", to=3), source="test")
 

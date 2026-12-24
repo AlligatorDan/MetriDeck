@@ -186,7 +186,7 @@ inputs:
 | Serial (RTU) | the port, when the board is added; `baudrate`, `parity` (`none`, `even`, `odd`), `stopbits` (1, 2) | 9600, `none`, 1 |
 | Network (TCP) | IP address and port, when the board is added | port 502 |
 | Both | `device_id`; `timeout_s`; `reply_timeout_ms`; `pacing_ms` (a pause between two commands) | 1; 2; 500; 0 |
-| Both | `min_poll_hz`: each module is asked something at least so often (the owner's addition, 2026-12-23) | 1 per second |
+| Both | `min_poll_ms`: the shortest time between two messages to one module, as some are overloaded otherwise (the owner's addition, 2026-12-23; made clear on 2026-12-24) | 100 |
 
 They stand in the file, and each can be given for one board when it is added. So two modules of the same type share one
 file: `metrideck instruments add relay-module COM9 --id relays-b --option device_id=2`.

@@ -475,8 +475,8 @@ def test_a_safe_state_in_the_very_last_moment(rig, change):
     rig.io.set(s, "fan", 50)
     between, calls = rig.io._between, []
 
-    def and_then_somebody_presses_safe_state(**how):
-        between(**how)
+    def and_then_somebody_presses_safe_state(*whom, **how):
+        between(*whom, **how)
         calls.append(1)
         if len(calls) == 1:
             rig.io.safe_state("x")

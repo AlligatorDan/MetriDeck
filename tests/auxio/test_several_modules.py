@@ -77,7 +77,7 @@ def test_a_dead_module_does_not_keep_another_one_on(changes):
     rig.board.silent_modules.add(1)
     before = rig.clock.now
     results = {r.channel: r for r in rig.io.safe_state("bench").results}
-    assert went_off(rig, "heater") - before < 0.6 and rig.clock.now - before < 1.2
+    assert went_off(rig, "heater") - before < 0.6 and rig.clock.now - before < 1.4
     assert rig.board.outputs["heater"] == "off" and results["heater"].outcome == "confirmed"
     assert {results[name].outcome for name in ("k1", "k2", "k5")} == {"failed"} and "no reply" in results["k1"].detail
     rig.pass_time(20)
@@ -161,7 +161,7 @@ def test_a_settling_time_on_a_dead_module_holds_up_nobody():
     rig.board.silent_modules.add(1)
     before = rig.clock.now
     rig.io.safe_state("bench")
-    assert rig.clock.now - before < 1.2
+    assert rig.clock.now - before < 1.4
 
 
 def test_a_dead_module_with_one_output():
@@ -171,7 +171,7 @@ def test_a_dead_module_with_one_output():
     rig.board.silent_modules.add(1)
     before = rig.clock.now
     rig.io.safe_state("bench")
-    assert rig.clock.now - before < 1.2
+    assert rig.clock.now - before < 1.4
 
 
 def test_after_all_of_them_were_silent_each_is_made_safe_at_once():
@@ -186,7 +186,7 @@ def test_after_all_of_them_were_silent_each_is_made_safe_at_once():
     rig.pass_time(3.5)
     assert set(rig.board.outputs.values()) == {"off", 0.0} and not rig.io.away()
     times = [at for at, _name, value in rig.board.history if value == "off"]
-    assert len(times) == 5 and max(times) - min(times) < 0.3
+    assert len(times) == 5 and max(times) - min(times) < 0.35         # (four of them on one module, 0.1 s apart)
 
 
 def test_an_output_that_is_set_while_another_module_dies():
@@ -373,8 +373,9 @@ HORN = {"horn": {"coil": 0, "device_id": 4, "safe": "off", "readback": "none"}}
 @pytest.mark.parametrize("dead", [set(), {3}, {3, 5}])
 @pytest.mark.parametrize("changes", [
     {}, {"poll_s": 5}, {"timeout_s": 1}, {"timeout_s": 1, "poll_s": 5}, {"connection": "modbus-tcp"},
-    {"outputs": outputs(k1={"settle_ms": 3000})}, {"outputs": {**outputs(), **HORN}},
-], ids=["plain", "poll_s 5", "timeout_s 1", "both", "tcp", "settle_ms", "blind"])
+    {"outputs": outputs(k1={"settle_ms": 3000})}, {"outputs": {**outputs(), **HORN}}, {"min_poll_ms": 500},
+    {"min_poll_ms": 400, "poll_s": 0.05},
+], ids=["plain", "poll_s 5", "timeout_s 1", "both", "tcp", "settle_ms", "blind", "slow", "slow, much to read"])
 def test_every_module_hears_something_in_time(changes, dead):
     changes = {"inputs": {**yaml.safe_load(CABLE)["inputs"], "p": {"register": 0, "device_id": 5}}, **changes}
     rig = cable(keepalive="any", **changes)
@@ -408,38 +409,167 @@ def test_a_module_that_cannot_be_read_at_all_is_no_error():
     assert rig.board.outputs["horn"] == "on" and rig.io.view().controller == s and not rig.io.errors()
 
 
-# ---- how often at least -------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("changes, least", [
-    ({}, 1), ({"min_poll_hz": 4}, 4), ({"min_poll_hz": 4, "connection": "modbus-tcp"}, 4), ({"min_poll_hz": 20}, 20),
-    ({"min_poll_hz": 0.05}, 1), ({"min_poll_hz": 0.05, "timeout_s": 10}, 0.2), ({"timeout_s": 10}, 1),
-    ({"min_poll_hz": 0.05, "timeout_s": 10, "keepalive": "any"}, 0.4), ({"min_poll_hz": 4, "keepalive": "any"}, 4),
-], ids=str)
-def test_the_least_poll_rate_holds_for_every_module(changes, least):
-    """Also while an output settles, and if everything is read only once a minute. `timeout_s` may ask for more."""
-    rig = cable(poll_s=60, outputs=outputs(k1={"settle_ms": 3000}), **changes)
-    quiet = Quiet(rig)
+# ---- not more often than a module can take ------------------------------------------------------------------------
+class Pace(Quiet):
+    """The shortest time between two messages to each module, too, and how many there were."""
+
+    def __init__(self, rig: Rig) -> None:
+        super().__init__(rig)
+        self.shortest, self.count = {}, {}
+
+    def __call__(self, n: int, line: str) -> None:
+        module = int(line[:2], 16)
+        gap = self.rig.clock.now - self.last.get(module, float("-inf"))
+        self.shortest[module] = min(self.shortest.get(module, gap), gap)
+        self.count[module] = self.count.get(module, 0) + 1
+        super().__call__(n, line)
+
+    def again(self) -> None:
+        self.last, self.longest, self.shortest, self.count = {}, {}, {}, {}
+
+
+def use_it(rig: Rig) -> None:
+    """Whatever may be asked of a board, one thing right after the other, and some of it goes wrong."""
     s = rig.session()
     rig.io.set(s, "heater", "on")
-    rig.pass_time(2)
-    quiet.last.clear()
-    quiet.longest.clear()
-    asked, since = len(rig.board.received), rig.clock.now
-    rig.pass_time(20)
-    seconds = rig.clock.now - since
-    for module in (1, 2, 3):
-        times = sum(line.startswith(f"{module:02X}") for line in rig.board.received[asked:])
-        assert least * seconds * 0.95 <= times <= least * seconds * 1.1 + 4, (module, times)
+    for value in (10, 20):
+        rig.io.set(s, "k5", value)
+        rig.io.read(s, "t1")
+    rig.board.faults[len(rig.board.received) + 1] = "lost_reply"
+    rig.board.faults[len(rig.board.received) + 6] = "garbled_reply"
+    rig.io.refresh(s)
+    rig.pass_time(3)
+    rig.board.unplug(0.1)
+    rig.pass_time(3)
+    rig.io.safe_state("bench")
+    rig.io.rearm(s, rig.io.view().stop_revision)
     rig.io.set(s, "k1", "on")
-    assert set(quiet.longest) == {1, 2, 3} and max(quiet.longest.values()) <= 1 / least + 0.06, quiet.longest
+    rig.board.silent_modules.add(3)
+    rig.pass_time(5)
+    rig.io.end_session(s, clean=False)
+    assert set(rig.board.outputs.values()) == {"off", 0.0}
 
 
-def test_a_single_module_is_asked_as_often():
-    rig = Rig(MODULE, keepalive=None, poll_s=60, min_poll_hz=5)
+@pytest.mark.parametrize("changes, least", [
+    ({}, 0.1), ({"min_poll_ms": 400}, 0.4), ({"min_poll_ms": 400, "keepalive": "any"}, 0.4),
+    ({"min_poll_ms": 400, "connection": "modbus-tcp"}, 0.4), ({"min_poll_ms": 500, "keepalive": "any"}, 0.5),
+    ({"min_poll_ms": 400, "identify": IDENTITY}, 0.4),
+], ids=str)
+def test_no_module_is_asked_more_often_than_it_can_take(changes, least):
+    """Not by a command, a second attempt, a new connection or a Safe State either."""
+    rig = cable(poll_s=0.05, **changes)
+    pace = Pace(rig)
+    use_it(rig)
+    assert set(pace.shortest) == {1, 2, 3} and min(pace.shortest.values()) >= least - 1e-6, pace.shortest
+
+
+def test_without_a_pause():
+    rig = cable(poll_s=0.05, min_poll_ms=0)
+    pace = Pace(rig)
+    use_it(rig)
+    assert max(pace.shortest.values()) < 0.05
+
+
+def test_a_single_module_is_not_asked_more_often_either():
+    """Here the link itself asks a second time."""
+    rig = Rig(MODULE, poll_s=0.05, min_poll_ms=400)
+    pace = Pace(rig)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    for n in range(3, 30, 4):
+        rig.board.faults[len(rig.board.received) + n] = "garbled_reply"
+    rig.pass_time(15)
+    rig.io.safe_state("bench")
+    assert rig.board.outputs["dut_power"] == "off" and min(pace.shortest.values()) >= 0.4 - 1e-6
+    assert pace.count[1] >= 0.8 * rig.clock.now / 0.4                   # and as often as that allows
+
+
+def test_while_one_module_waits_the_others_are_asked():
+    """The pause is one for each module: together they are read as fast as the slowest of them."""
+    rig = cable(poll_s=0.05, min_poll_ms=400)
     rig.session()
     rig.pass_time(3)
-    asked = len(rig.board.received)
-    rig.pass_time(10)
-    assert 48 <= len(rig.board.received) - asked <= 52
+    pace = Pace(rig)
+    rig.pass_time(20)
+    # (module 1 has five things to read, module 2 one, module 3 three)
+    assert pace.count[1] >= 45 and pace.count[3] >= 0.9 * pace.count[1] * 3 / 5, pace.count
+
+
+@pytest.mark.parametrize("min_poll_ms", [400, 500])
+@pytest.mark.parametrize("lost", [None, "lost_reply", "lost_command"])
+def test_its_timer_goes_on_with_such_a_module(min_poll_ms, lost):
+    rig = cable(keepalive="any", min_poll_ms=min_poll_ms)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.io.set(s, "heater", "on")
+    for n in range(5, 100, 9) if lost else ():
+        rig.board.faults[len(rig.board.received) + n] = lost
+    rig.pass_time(40)
+    assert rig.board.outputs["k1"] == rig.board.outputs["heater"] == "on" and rig.io.view().controller == s
+
+
+def test_what_is_on_goes_off_first():
+    """With such a pause it takes a while until the last output of a module has had its turn."""
+    rig = cable(min_poll_ms=400)
+    s = rig.session()
+    rig.io.set(s, "k4", "on")
+    before = rig.clock.now
+    rig.io.safe_state("bench")
+    assert rig.board.outputs["k4"] == "off" and went_off(rig, "k4") - before <= 0.4 + 0.01
+    assert {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+def test_many_values_of_such_a_module_do_not_look_old():
+    many = {f"t{n}": {"register": 10 * n, "device_id": 3} for n in range(1, 26)}
+    rig = cable(min_poll_ms=400, inputs=many)
+    s = rig.session()
+    rig.io.set(s, "heater", "on")
+    rig.pass_time(25)
+    for _ in range(40):
+        rig.pass_time(0.5)
+        assert {r.fault for r in rig.io.view().inputs} == {None}
+
+
+def test_a_block_that_a_sign_of_life_splits_in_the_middle_of_a_round():
+    """The round goes on with what is left to read, wherever that stands now."""
+    rig = cable(inputs={"t1": {"register": 30, "device_id": 3}, "t2": {"register": 31, "device_id": 3},
+                        "t9": {"register": 0, "device_id": 9}})
+    rig.board.highest_register = 30                             # t2 is not there
+    rig.io._connected()
+    between, polls = rig.io._between, rig.io._board.polls
+
+    def and_the_sensors_are_asked(*whom, **how):
+        rig.io._between = between
+        rig.io._poll(polls.index(("t1", "t2")))
+        between(*whom, **how)
+    rig.io._between = and_the_sensors_are_asked
+    rig.io._poll_all(lambda _n: True)
+    assert len(rig.io._board.polls) == len(polls) + 1
+    assert {name for name, r in rig.io._inputs.items() if r.value is not None} == {"t1", "t9"}
+    assert [out.name for out in rig.io._outs.values() if out.silent] == []
+
+
+def test_a_safe_state_while_it_waits_to_connect_again(monkeypatch):
+    """That is no failed attempt, and nothing to report."""
+    from metrideck.auxio.worker import Worker
+
+    rig = cable(min_poll_ms=400, identify=IDENTITY)             # (module 1 has to say who it is)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.board.unplug(0.1)
+    with pytest.raises(DsoError):
+        rig.io.read(s, "heater")                                # (another module, so that does not wait)
+    errors, connected = len(rig.io.errors()), rig.board.connect
+    with monkeypatch.context() as m:
+        def connect():
+            m.setattr(Worker, "urgent", True)
+            return connected()
+        m.setattr(rig.board, "connect", connect)
+        rig.pass_time(0.25)
+        assert Worker.urgent is True
+    assert len(rig.io.errors()) == errors
+    rig.io.safe_state("bench")
+    assert rig.board.outputs["k1"] == "off" and not rig.io.away()
 
 
 # ---- at every moment ----------------------------------------------------------------------------------------------

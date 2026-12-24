@@ -201,7 +201,7 @@ class IoController(Talk):
             return Reading(name, None, self.profile.channel(name).unit)
         oldest = self.profile.settings.stale_s
         if self._link is None or name not in self._link.printed:
-            oldest = max(oldest, 2 * self.profile.settings.poll_s)
+            oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took)
         if self._contact.last_good is None or self._clock() - reading.at > oldest:
             return replace(reading, value=None, fault="stale")
         return reading
@@ -593,14 +593,15 @@ class IoController(Talk):
             return [out.result(why) for out in outs]
 
     def _send_safe(self, outs: Iterable[OutputState], automatic: bool) -> bool:
-        """Send each its safe value; False if there was nothing to send. Modules that answer come first. One that does not
-        gets only one of them each time, in turn: it may hear, all the same."""
+        """Send each its safe value; False if there was nothing to send. Modules that answer come first, then those that need
+        no pause just now, then what is away from safe. One that does not answer gets only one of them each time, in turn:
+        it may hear, all the same."""
         left = [o for o in outs if not (automatic and o.wait_to_send(self._clock()))]
         sent, tried = bool(left), []
 
         def order(out: OutputState) -> tuple:
             module = self._board.module(out.name)
-            return module.misses, *((out.sent_at, not out.held) if module.silent else ())
+            return module.misses, self._pause_of(module), out.sent_at if module.silent else 0.0, not out.held
         while left:
             out = min(left, key=order)
             left.remove(out)
@@ -617,7 +618,7 @@ class IoController(Talk):
 
     def _make_go_safe(self, outs: list[OutputState], what: Callable[..., Any], *args: Any) -> None:
         """One command that sets these to their safe values."""
-        self._between(safe_value=True)
+        self._between(self._board.module(outs[0].name) if outs else None, safe_value=True)
         failure = self._send(outs, what, *args)
         if failure is not None and failure.kind == "lost":
             raise failure
@@ -792,7 +793,7 @@ class IoController(Talk):
             if not self._contact.up:
                 needed = self._needed_locked() or self._contact.last_good is not None
                 return max(0.0, self._contact.next_try - self._clock()) if needed else 3600.0
-            due = [self._next_poll, self._next_sign_of_life()]
+            due = [self._next_poll, self._due_for_a_sign()]
 
             if not self._needed_locked():
                 due.append(self._unused_since + _UNUSED_S)

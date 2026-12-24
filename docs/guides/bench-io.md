@@ -256,10 +256,18 @@ A module on the network has `connection: modbus-tcp`, and an address when it is 
 | `baudrate`, `parity`, `stopbits` | As the module is set. Many come with 9600 and `none`, others with 19200 and `even` | 9600, `none`, 1 |
 | `device_id` | The number of the module on its cable (also called slave or unit address): 1 to 247, on the network also 255 | 1 |
 | `default_port` | The TCP port, if the address has none | 502 |
-| `min_poll_hz` | Each module is asked something at least so many times a second, whatever else is going on (0.01 to 100) | 1 |
+| `min_poll_ms` | The shortest time from one message to a module until the next one to the same module (0 for no pause, a quarter of `timeout_s` at most) | 100 |
 | `reply_timeout_ms`, `pacing_ms`, `timeout_s` and the others | As for text, see [Settings](#settings) | the same |
 
-**How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_hz` is the least that *each module* hears from MetriDeck, also if `poll_s` is long, while an output settles, or while another module does not answer. Set it if your module needs messages more often than that. `timeout_s` may ask for more: MetriDeck never asks less than twice within that time, and four times with `keepalive: any`. A question that is under way is always finished first, so a module can wait up to `reply_timeout_ms` longer. A slow line sets a limit, too: at 9600 baud one question and its answer take about 30 ms.
+**How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_ms` keeps MetriDeck from asking a module more often than it can take: if the manual says "at least 400 ms between polls", write `min_poll_ms: 400`. It holds for each message to that module: questions, commands, a second attempt, and a Safe State too, because a module that is overloaded might miss the command. Several modules on one cable each have a pause of their own, and the others are asked meanwhile. `pacing_ms` is a pause between any two messages on the cable, whichever module they are for.
+
+What such a pause costs, here with 400 ms:
+
+- Setting an output takes two messages, the command and the question whether it worked, so up to 0.8 s.
+- In a Safe State the outputs of one module go to their safe values one after the other, 0.4 s apart. Those that are away from their safe value come first.
+- Channels without a gap between their addresses are read in one message. A module with ten separate ones takes 4 s to read, whatever `poll_s` says.
+
+MetriDeck also needs to hear from each module: never less than twice within `timeout_s`, and four times with `keepalive: any`, also if `poll_s` is long. That is why `min_poll_ms` can be a quarter of `timeout_s` at most. A slow line sets a limit, too: at 9600 baud one question and its answer take about 30 ms.
 
 Names, limits, `safe`, `when`, `readback`, `tolerance` and `faults` mean the same as for text. A coil or a discrete input is `off` or `on` if you give no `values`.
 

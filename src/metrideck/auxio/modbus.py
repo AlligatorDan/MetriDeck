@@ -249,7 +249,7 @@ class ModbusLink:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
             self._wait_for_it()
-            for module in self.modules:         # (whatever was before the connection broke still counts)
+            for module in self.modules:
                 module.reached = self._clock() if module.reached is None else module.reached
         except BaseException:
             self.close()
@@ -439,21 +439,26 @@ class ModbusLink:
         try:
             if self._stream is None:
                 raise ExchangeFailed("not connected", kind="lost")
+            module = self._modules[device]
             self._get_clear(device, pdu)
-            if (pause := self._next_at - self._clock()) > 0:
-                self._sleep(pause)
+            while (pause := max(self._next_at, module.next_at) - self._clock()) > 0:
+                self._check_hurry()
+                self._sleep(min(pause, _QUIET_S))
             if last_moment is not None:
                 last_moment()
             self._note(">", raw)
-            self._stream.write(raw)
-            sent_at = self._clock()
+            try:
+                self._stream.write(raw)
+            finally:                            # (if that failed, it may have been sent all the same)
+                sent_at = self._clock()
+                module.next_at = sent_at + self.profile.settings.min_poll_ms / 1000
             self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
             if pdu[0] not in _MOST_AT_ONCE:
                 for (of, function), owed in self._owed.items():
                     if of == device and function in _MOST_AT_ONCE:
                         owed.question = None
             other_owed = (device, pdu[0]) in self._owed
-            reply, module = self._reply(device, pdu, begins, length, sent_at), self._modules[device]
+            reply = self._reply(device, pdu, begins, length, sent_at)
             if reply[0] & 0x80 and reply[1] in _BY_THE_GATEWAY:
                 module.missed(self._clock())
             else:
@@ -554,12 +559,16 @@ class ModbusLink:
                 del self._owed[key]
             elif owed.question == pdu[:5] or pdu[0] not in _MOST_AT_ONCE:       # a command never waits
                 break
-            elif self.hurry():
-                raise Interrupted(f"{self.profile.display_name}: cut short, something more urgent came first")
-            elif (message := self._message(min(owed.until, self._clock() + _QUIET_S))) is not None:
-                self._nobodys(message)
+            else:
+                self._check_hurry()
+                if (message := self._message(min(owed.until, self._clock() + _QUIET_S))) is not None:
+                    self._nobodys(message)
         if (left := self._free_at - self._clock()) > 0:
             self._sleep(left)
+
+    def _check_hurry(self) -> None:
+        if self.hurry():
+            raise Interrupted(f"{self.profile.display_name}: cut short, something more urgent came first")
 
     # ---- bytes -----------------------------------------------------------------------------------------------
     def _message(self, until: float) -> _Message | None:

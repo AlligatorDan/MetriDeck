@@ -34,10 +34,9 @@ class IoClient:
         self.first_view = view_from(remote.hello_reply["view"])
         head, text = _request(remote, "io_describe", _WAIT_S, {})
         self.profile = io_profile_from_text(text.decode("utf-8"), source=head["source"]).with_options(head["options"])
-        slowest = max((out.settle_ms / 1000 for out in self.profile.outputs.values()), default=0.0)
         prints = any(x.send is None for x in self.profile.reads)
         # (before its first change everything is made safe, in two attempts, and each waits for the slowest output)
-        self._wait_s = _WAIT_S + 4 * (slowest + (self.profile.settings.stale_s if prints else 0.0))
+        self._wait_s = _WAIT_S + 4 * (self.profile.takes_its_time_s + (self.profile.settings.stale_s if prints else 0.0))
         self._end = OneEnd(instrument_id)
 
     @classmethod

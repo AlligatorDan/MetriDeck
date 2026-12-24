@@ -472,8 +472,8 @@ def test_a_read_without_an_answer_does_not_put_off_the_others(make_rig):
     rig.board.before = lambda _n, line: asked.append((rig.clock.now, line))
     rig.pass_time(3)
     lost = next(at for at, line in asked if line == "IN?")
-    for line in ("OUT?", "IN?"):
-        assert next(at for at, said in asked if at > lost and said == line) < lost + 0.6
+    for line, within in (("OUT?", 0.6), ("IN?", 1.1)):          # (after 0.5 s without an answer)
+        assert next(at for at, said in asked if at > lost and said == line) < lost + within
 
 
 def test_a_read_that_is_refused_does_not_stop_making_safe(make_rig):

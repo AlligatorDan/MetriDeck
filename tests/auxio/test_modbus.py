@@ -171,8 +171,8 @@ class Linked(ModbusLink):
 
 @pytest.fixture
 def make_link():
-    def make(text: str = MODBUS, **changes) -> Linked:
-        link = Linked(profile(text, **changes))
+    def make(text: str = MODBUS, *, min_poll_ms: float = 0, **changes) -> Linked:
+        link = Linked(profile(text, min_poll_ms=min_poll_ms, **changes))
         link.open()
         link.sent.clear()
         return link
@@ -182,6 +182,24 @@ def make_link():
 @pytest.fixture
 def link(make_link):
     return make_link()
+
+
+def test_no_two_messages_within_the_shortest_time_between_polls(make_link):
+    """Also for `io try`, which has no controller. Whoever is in a hurry does not wait for it."""
+    link = make_link(min_poll_ms=400)
+    link.says(READ_K1)
+    begun = link.time.now
+    with pytest.raises(ExchangeFailed):
+        link.poll(0)
+    link.says(K1_ON, (0.01, K1_ON))
+    link.set("dut_power", "on")
+    link.set("dut_power", "on")
+    assert link.time.now - begun >= 0.4 + 0.5 + 0.4 and len(link.sent) == 4
+    link.hurry = lambda: True
+    sent, begun = len(link.sent), link.time.now
+    with pytest.raises(Interrupted):
+        link.set("dut_power", "on", lambda: pytest.fail("it is not to be sent"))
+    assert len(link.sent) == sent and link.time.now - begun < 0.01
 
 
 def test_a_write_and_its_echo(link):
