@@ -11,7 +11,7 @@ import contextlib
 import json
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -125,26 +125,37 @@ def ask_the_service(name: str) -> BenchStop:
         except ServiceGone:                 # it stopped just now
             if not again:
                 raise
-    return stop.and_failed(_not_reached(stop.locked))
+    return stop.and_failed(_not_reached({*stop.locked, *(r.instrument for r in stop.results)}))
 
 
 def _ask(endpoint, name: str) -> BenchStop:
+    stop = json.loads(_request(endpoint, name, {"op": "bench_safe"}, "has no Safe State for the whole bench. Use metrideck psu "
+                               "safe NAME and metrideck load safe NAME now, then")[1])
+    return BenchStop(tuple(BenchResult(**r) for r in stop["results"]), stop["locked"], stop["record_errors"])
+
+
+def _request(endpoint, name: str, request: dict, older: str) -> tuple[dict, bytes]:
+    """`older`: what to say if the running service does not know this."""
     from .client import RemoteTransport
 
     remote = RemoteTransport.connect(endpoint, name=name, share=True, protocol=2, hello_deadline_s=WITHIN_S)
     try:
         if FEATURE not in remote.features:
-            raise DsoError("the running MetriDeck service is older than this program, and has no Safe State for the whole "
-                           "bench. Use metrideck psu safe NAME and metrideck load safe NAME now, then restart it (metrideck "
+            raise DsoError(f"the running MetriDeck service is older than this program, and {older} restart it (metrideck "
                            "service --stop)")
-        payload = remote._request({"op": "bench_safe"}, waits=True, total_s=WITHIN_S + 10.0)[1]
+        return remote._request(request, waits=True, total_s=WITHIN_S + 10.0)
     finally:
         remote.close(total_s=1.0)
-    stop = json.loads(payload)
-    return BenchStop(tuple(BenchResult(**r) for r in stop["results"]), stop["locked"], stop["record_errors"])
 
 
-def _not_reached(locked: Mapping[str, str]) -> list[BenchResult]:
+def forget(at: str, name: str) -> list[dict]:
+    """A person has looked at what was left on there, by an instrument that is no longer in the list: it is off."""
+    from . import launch
+
+    return _request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at}, "cannot do this:")[0]["forgotten"]
+
+
+def _not_reached(known: Collection[str]) -> list[BenchResult]:
     """The supplies, loads and boards in the instrument list that are not among these."""
     from ..drivers.loader import REGISTRY
 
@@ -152,7 +163,7 @@ def _not_reached(locked: Mapping[str, str]) -> list[BenchResult]:
     for config in load_instruments():
         found = REGISTRY.get(config.model)
         groups = [group for what, group in _GROUPS.items() if found is not None and what in found.model.capabilities]
-        if not groups or config.id in locked:
+        if not groups or config.id in known:
             continue
         why = ("the running service does not have it: restart the service (metrideck service --stop), then try again"
                if found.io or found.profile else

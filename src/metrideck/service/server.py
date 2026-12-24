@@ -36,7 +36,7 @@ from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, Reg
 from ..outputs.records import ObligationStore, record_key
 from ..transport import Transport
 from . import bench
-from .boards import Boards
+from .boards import Boards, UnusableBoard
 from .broker import Broker, ClientInfo
 from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
 from .events import EventHub, Subscriber
@@ -210,6 +210,7 @@ class ScopeService:
         self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of)
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
+        self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
         self._add_wanted_slots_locked()             # nothing else sees this object yet
         self._stopping_file_lock = threading.Lock()
         self._draining = False                      # stopping, with every broker closed
@@ -235,18 +236,19 @@ class ScopeService:
             "out_acknowledge_off": self._op_out_acknowledge_off, "out_release": self._op_out_release,
             "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_end": self._op_out_end,
-            "out_told": self._op_out_told, "bench_safe": self._op_bench_safe,
+            "out_told": self._op_out_told, "bench_safe": self._op_bench_safe, "forget_left": self._op_forget_left,
             **self._boards.ops,
         }
 
     def _new_slot(self, config: InstrumentConfig,
                   open_link: Callable[[InstrumentConfig], FlukeLink]) -> InstrumentSlot:
+        board = self._boards.controller(config)
         # a client queued for a meter is told, whether it asked for the lock or only for one op
         slot = InstrumentSlot(config, open_link, self._slot_changed,
                               acquire=lambda conn: self._acquire(conn, conn.wait_s, notify=True),
                               ended=self._meter_lock_ended)
         slot.engine = self._new_engine(config, open_link)
-        slot.board = self._boards.controller(config)
+        slot.board = board
         return slot
 
     def _new_engine(self, config: InstrumentConfig, open_link: Callable[[InstrumentConfig], FlukeLink]):
@@ -260,9 +262,7 @@ class ScopeService:
         profile = None if registration is None else registration.profile
         if profile is None or profile.archetype not in ("power_stimulus", "electronic_load"):
             return None
-        if self._records is None:
-            self._records = ObligationStore(self._endpoint_dir or service_dir())
-        store, key = self._records, record_key(config.model, config.endpoint)
+        store, key = self._supply_records(), record_key(config.model, config.endpoint)
         entry = store.load(key)
         made: list = []
 
@@ -280,6 +280,11 @@ class ScopeService:
         made.append(engine)
         engine.add_listener(lambda _status: self._slot_changed())
         return engine
+
+    def _supply_records(self) -> ObligationStore:
+        if self._records is None:
+            self._records = ObligationStore(self._endpoint_dir or service_dir())
+        return self._records
 
     # ---- lifecycle -------------------------------------------------------------------
     def start(self) -> Endpoint:
@@ -496,7 +501,7 @@ class ScopeService:
         reserved = {slot.config.port for slot in self._slots.values() if slot.config.port}
         reserved.update(config.port for config in self._wanted.values() if config.port)
         return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
-                "reserved_ports": sorted(reserved), "io_left": self._boards.left}
+                "reserved_ports": sorted(reserved), "io_left": self._boards.left, "unusable": dict(self._unusable)}
 
     @staticmethod
     def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
@@ -667,11 +672,19 @@ class ScopeService:
 
     def _add_wanted_slots_locked(self) -> None:
         """Create each wanted meter that has no slot, unless a slot, a retiring one included, still has its id
-        or its endpoint: that one is created when the retiring slot has closed."""
+        or its endpoint: that one is created when the retiring slot has closed. An I/O board whose options do not fit its
+        description file gets none, and takes nothing else away."""
         endpoints = {slot.config.endpoint for slot in self._slots.values()}
+        self._unusable = {}
         for ident, config in self._wanted.items():
             if ident not in self._slots and config.endpoint not in endpoints:
-                self._slots[ident] = self._new_slot(config, self._open_fluke_link)
+                try:
+                    slot = self._new_slot(config, self._open_fluke_link)
+                except UnusableBoard as exc:
+                    self._unusable[ident] = str(exc)
+                    log.error("%s cannot be used: %s", ident, exc)
+                    continue
+                self._slots[ident] = slot
                 endpoints.add(config.endpoint)
 
     def _finish_retiring(self, slot: InstrumentSlot) -> None:
@@ -1053,6 +1066,9 @@ class ScopeService:
             configured = self._instrument_ids_locked()          # without the retiring ones
             slot = self._slots.get(instrument) if isinstance(instrument, str) else None     # (None for the Hantek)
             # refused before any lock is taken (an I/O board can be made safe until it is gone)
+            if slot is None and isinstance(instrument, str) and instrument in self._unusable:
+                raise DsoError(f"{instrument} cannot be used: {self._unusable[instrument]}. Correct its description file, or "
+                               "remove it and add it again with other options")
             if instrument not in configured and (slot is None or slot.board is None):
                 raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
             if expected is not None:                            # refused before anything is bound or taken
@@ -1693,27 +1709,59 @@ class ScopeService:
     def _op_bench_safe(self, conn: _Conn, h: dict, payload: bytes):
         """On any connection: every supply, load and I/O board, also one that is being removed."""
         with self._state:
-            slots = dict(self._slots)
+            slots, unusable = dict(self._slots), dict(self._unusable)
         stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
                                 {ident: slot.board for ident, slot in slots.items() if slot.board is not None},
                                 by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
-        stop = stop.and_failed(self._nobody_looks_after(slots.values()))
+        stop = stop.and_failed([*self._nobody_looks_after(slots.values()), *(
+            bench.BenchResult(ident, "all outputs", "failed", f"it cannot be used: {why}") for ident, why in unusable.items())])
         return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")
 
     def _nobody_looks_after(self, slots: Iterable[InstrumentSlot]) -> list[bench.BenchResult]:
         """What is on record as switched on, by instruments that no slot has: nobody can switch it off."""
-        here = {record_key(slot.config.model, slot.config.endpoint) for slot in slots}
         try:
-            supplies = ObligationStore(self._endpoint_dir or service_dir()).entries()
+            left = self._supplies_left(slots) + self._boards.left
         except OSError as exc:
             log.error("the notes about supplies and loads cannot be read: %s", exc)
             return [bench.BenchResult("the service", "notes", "failed", f"what earlier instruments left on is not known: {exc}")]
-        left = [(entry, sorted({r["channel"] for r in entry["records"]})) for key, entry in supplies.items()
-                if key not in here and entry.get("records")]
-        left += [(entry, entry["outputs"]) for entry in self._boards.left]
         return [bench.BenchResult(f"{entry['model']} on {entry['endpoint']}", channel, "failed",
                                   "nobody looks after it: it is not in the instrument list any more, or its description "
-                                  "file cannot be read") for entry, channels in left for channel in channels]
+                                  "file cannot be read. Once you have looked, and it is off: metrideck instruments forget "
+                                  f"{entry['endpoint']}") for entry in left for channel in entry["outputs"]]
+
+    def _supplies_left(self, slots: Iterable[InstrumentSlot]) -> list[dict]:
+        """As `Boards.left`: supplies and loads that may still be on, and that no slot has."""
+        here = {record_key(slot.config.model, slot.config.endpoint) for slot in slots}
+        return [{"model": entry["model"], "endpoint": entry["endpoint"],
+                 "outputs": sorted({r["channel"] for r in entry["records"]})}
+                for key, entry in self._supply_records().entries().items() if key not in here and entry.get("records")]
+
+    def _op_forget_left(self, conn: _Conn, h: dict, payload: bytes):
+        """A person has looked at what nobody looks after any more: it is off. (Only for what is not in the list.)"""
+        endpoint = str(h.get("endpoint", "")).strip()
+
+        def there(other: object) -> bool:
+            return str(other).strip().casefold() == endpoint.casefold()
+        with self._reload_lock:                 # nothing is added or removed meanwhile
+            with self._state:
+                slots = list(self._slots.values())
+                known = {**{c.id: c for c in self._wanted.values()}, **{slot.config.id: slot.config for slot in slots}}
+            if (ident := next((i for i, c in known.items() if there(c.endpoint)), None)) is not None:
+                raise DsoError(f"{endpoint} is in the instrument list, as {ident}: make that one safe instead. Only what is no "
+                               "longer in the list can be forgotten")
+            supplies, boards = ([e for e in left if there(e["endpoint"])]
+                                for left in (self._supplies_left(slots), self._boards.left))
+            for store, left in ((self._supply_records(), supplies), (self._boards.notes(), boards)):
+                for entry in left:
+                    key = record_key(entry["model"], entry["endpoint"])
+                    old = store.load(key) or {}
+                    store.save_state(key, model=entry["model"], endpoint=entry["endpoint"], identity=None, records=[],
+                                     latch=old.get("latch"))
+                    log.warning("%s on %s: %s may have been on; %s (PID %s) says that somebody has looked", entry["model"],
+                                entry["endpoint"], ", ".join(entry["outputs"]), conn.client.name, conn.client.pid)
+        self._look_for_boards_left()
+        self._changed()
+        return {"ok": True, "forgotten": supplies + boards}, b""
 
     def _op_out_release(self, conn: _Conn, h: dict, payload: bytes):
         released, moved = self._engine_of(conn).release_control(conn.out_session)

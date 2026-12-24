@@ -420,7 +420,7 @@ After `timeout_s` without contact, everything is to be safe. Who sees to it depe
 | What fails | With the timer | Without |
 | --- | --- | --- |
 | Your script crashes | MetriDeck makes the board safe, [its supplies and loads first](#one-safe-state-for-the-whole-bench) | The same |
-| The service is stopped | MetriDeck makes the board safe first | The same |
+| The service is stopped | MetriDeck makes the board safe first ([what that means for supplies](#one-safe-state-for-the-whole-bench)) | The same |
 | The service crashes | **The board does, after 2 s** | Its outputs stay as they are until the service runs again, which then makes it safe |
 | The PC dies or sleeps, or the cable is pulled | **The board does, after 2 s** | **Its outputs stay as they are** until there is contact again |
 | The firmware hangs | Nobody, unless the chip has a watchdog | Nobody |
@@ -434,7 +434,7 @@ One more use of the timer: **a relay between a supply and the board under test c
 
 While an output may still be on, MetriDeck tries to reach a lost board every 2 seconds; otherwise less and less often, every 30 seconds in the end.
 
-When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception.
+When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception. A connection that comes back but breaks again each time before the outputs could be read counts as none.
 
 ---
 
@@ -512,7 +512,7 @@ You get one line for each output, with what may still be on at the top, and then
 | **It names, and cannot switch** | A supply or load whose driver is a plugin (use `metrideck psu safe NAME`), one that the running service does not have, and one that was left on and is no longer in the instrument list |
 | **It leaves alone** | The generator of the oscilloscope, and everything that MetriDeck only measures with |
 
-When the service stops, it makes everything safe in the same order.
+**When the service stops,** the outputs of all programs that still use it are switched off in the same order. A supply or load that a program left on on purpose, by closing properly, stays on. The boards go safe all the same, so a relay may then open under load. To avoid that, run `metrideck safe` first.
 
 **A script that fails** has the same order for what it uses itself: its supplies and loads go off, and its relays wait for them, 2 s at the most. Other programs' supplies are not waited for. If the board is closed first, as in `with supply, board:`, the script does not wait: `close()` answers `unconfirmed`, and the service makes the board safe a moment later. Should that not work, `io status` and the service's log say so. A supply that the script leaves on on purpose (`keep_outputs_on`) costs those 2 s.
 
@@ -540,7 +540,7 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
 - **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
 - **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe.
-- **A board that is no longer in the instrument list, or whose file cannot be read, cannot be switched.** If one of its outputs may still be on, `metrideck status` says so until the file is corrected, or the board is added again on the same port.
+- **A board that is no longer in the instrument list, or whose file cannot be read, cannot be switched.** If one of its outputs may still be on, `metrideck status` and `metrideck safe` say so until the file is corrected, or the board is added again on the same port. If that is not possible, because it has another COM number now, for example, look at the board yourself. Once you know that it is safe, run `metrideck instruments forget COM7` with the old port.
 
 ---
 
@@ -552,6 +552,8 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | `the board did not say who it is` | Wrong port, wrong `baudrate`, or a wrong end of line (`eol`). `io try` shows what does come |
 | `no reply that fits`, and a line with `?` in `io try` | The `reply` in the file does not look like that line. Spaces count as one, everything else has to be the same |
 | `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short |
+| `fixture cannot be used: ...` | An option of this board no longer fits its description file. Correct the file, or remove the board and add it again with other options. All other instruments go on working |
+| `nobody looks after it` from `metrideck safe` | A supply, load or board that may still be on is no longer in the instrument list. Add it again, or see [the last rule](#the-rules) if it has another port now |
 | The first commands after connecting are lost | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
 | `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
 | `the board does not confirm the sign of life` | The board does not answer the line under `keepalive` as its file says. Nothing but safe values is sent until it does |

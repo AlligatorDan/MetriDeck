@@ -478,6 +478,9 @@ class IoController(Talk):
     def make_safe_and_close(self, why: str, *, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe.
         `power_off`: as for `safe_state`."""
+        with self._lock:
+            self._access.over = why             # (else another program could switch something on again before `close`)
+
         def work() -> list[SafeStateResult]:
             with self._lock:
                 self._access.end_control(why)
@@ -697,7 +700,8 @@ class IoController(Talk):
 
     def _look_whether_all_is_as_it_was(self) -> None:
         """After an interruption, however short: the board may have restarted. Unless every output that can says that it
-        still is as it was set, everything is made safe."""
+        still is as it was set, everything is made safe. If the connection breaks again each time, that is as good as none:
+        it may go on so for `timeout_s` in all."""
         unclear = {o.name for o in self._outs.values() if o.spec.readback}
         until, tries = self._clock() + self.profile.settings.stale_s, 0
         while unclear and tries < 4 and self._clock() < until:
@@ -706,7 +710,10 @@ class IoController(Talk):
                 self._ask_for(unclear)
             except ExchangeFailed as exc:
                 if exc.kind == "lost":
-                    raise
+                    if self._clock() - (self._unclear_since or 0.0) < self._contact.timeout:
+                        raise
+                    self._looked_after = False          # no signs of life either, so that its own timer runs out
+                    break
             if self._compare():
                 return
             unclear = {name for name in unclear if self._outs[name].differs or self._outs[name].silent}
@@ -722,10 +729,10 @@ class IoController(Talk):
         with self._lock:
             self._check_contact_locked()
         self._connected()
-        if not self._as_it_was:
+        if self._unclear_since is not None:
             if self._looked_after:
                 self._look_whether_all_is_as_it_was()
-            self._as_it_was = True
+            self._unclear_since = None
         if any(o.owed for o in self._outs.values()):
             self._make_owed_safe()
 

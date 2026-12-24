@@ -391,3 +391,19 @@ def test_check_needs_an_output_that_leaves_its_safe_value(io, run):
     for given in ((), ("dut_power=off",)):
         r = run("io", "check", "fixture", *given)
         assert r.exit_code == 0 and "whether it goes safe by itself was not looked at" in r.output, r.output
+
+
+# ---- options that do not fit ------------------------------------------------------------------------------------
+@pytest.mark.parametrize("option", ["timout_s=5", "timeout_s=0.1", "device_id=2", "stopbits=3"])
+def test_an_option_that_does_not_fit_is_refused_when_the_board_is_added(io, run, option):
+    before = instruments_path().read_text("utf-8")
+    r = run("instruments", "add", "bench-fixture", "COM9", "--id", "second", "--option", option)
+    assert r.exit_code == 2 and option.split("=")[0] in r.output, r.output
+    assert instruments_path().read_text("utf-8") == before
+
+
+def test_options_that_fit(io, run):
+    r = run("instruments", "add", "bench-fixture", "COM9", "--id", "second", "--option", "timeout_s=3",
+            "--option", "keep_outputs_on=true")
+    assert r.exit_code == 0, r.output
+    assert find_instrument("second").options_dict == {"timeout_s": 3, "keep_outputs_on": True}

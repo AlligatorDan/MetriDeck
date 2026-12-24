@@ -37,6 +37,10 @@ _STOP_WITHIN_S = 5.0            # for all boards together, when the service stop
 _LONGEST_SILENCE_S = 3600.0
 
 
+class UnusableBoard(ValueError):
+    """The options it was added with do not fit its description file (any more)."""
+
+
 class Boards:
     def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
                  power_off_of: Callable[[int], Callable[[], bool]]) -> None:
@@ -56,14 +60,14 @@ class Boards:
     def controller(self, config: InstrumentConfig) -> IoController | None:
         """The controller of a board (None for any other instrument). It knows what the last one left on record. If its
         file has changed since an output was left away from its safe value, the old description counts until it is safe:
-        the new one may not even have that output."""
+        the new one may not even have that output. Raises `UnusableBoard`."""
         from ..drivers.loader import REGISTRY
 
         registration = REGISTRY.get(config.model)
         if registration is None or registration.io is None:
             return None
         profile = registration.io
-        left = self._store().load(record_key(config.model, config.endpoint)) or {}
+        left = self.notes().load(record_key(config.model, config.endpoint)) or {}
         for text in {r["text"] for r in left.get("records", ()) if isinstance(r.get("text"), str)} - {profile.text}:
             try:
                 profile = io_profile_from_text(text, source=profile.source)
@@ -72,9 +76,13 @@ class Boards:
             else:
                 log.warning("%s: its description file has changed while something was away from its safe value. That counts "
                             "once everything is safe", config.id)
-        return self._controller(config, profile.with_options(config.options_dict))
+        try:
+            profile = profile.with_options(config.options_dict)
+        except ValueError as exc:
+            raise UnusableBoard(str(exc)) from exc
+        return self._controller(config, profile)
 
-    def _store(self) -> ObligationStore:
+    def notes(self) -> ObligationStore:
         if self._notes is None:
             self._notes = ObligationStore(self._folder(), BOARDS_FILE)
         return self._notes
@@ -85,7 +93,7 @@ class Boards:
         known, before = {record_key(c.model, c.endpoint) for c in boards}, self.left
         self.left = [{"model": entry.get("model"), "endpoint": entry.get("endpoint"),
                       "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())})}
-                     for key, entry in self._store().entries().items() if key not in known and entry.get("records")]
+                     for key, entry in self.notes().entries().items() if key not in known and entry.get("records")]
         for board in self.left:
             if board not in before:
                 log.error("%s on %s: %s may not be at the safe value, and nobody looks after that board: its description file "
@@ -93,7 +101,7 @@ class Boards:
                           ", ".join(board["outputs"]))
 
     def _controller(self, config: InstrumentConfig, profile: IoProfile, latch: dict | None = None) -> IoController:
-        notes, key = self._store(), record_key(config.model, config.endpoint)
+        notes, key = self.notes(), record_key(config.model, config.endpoint)
 
         def connect() -> BoardLink:
             return open_link(profile, lambda: open_stream(profile, config.endpoint) if self._open_board is None

@@ -37,6 +37,7 @@ class Access:
         # (starts anywhere, so that a number from before a restart of the service never fits a later Safe State)
         self.revision = int(latch["revision"]) if latch else secrets.randbelow(2 ** 48)
         self.why = ""                           # what the last program to lose control was told
+        self.over = ""                          # why nothing is changed any more, by anybody
         self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control
 
     def open(self, name: str, pid: int, keep: bool, only_safe: str = "") -> Session:
@@ -55,6 +56,8 @@ class Access:
         ended, has been cleaned up after?"""
         self.session(s.id)
         c = self.controller
+        if self.over:
+            raise DsoError(f"{self._board}: nothing is changed any more: {self.over}")
         if s.only_safe:
             raise ControlDenied(f"{self._board} {s.only_safe}: it can only be looked at and made safe")
         if self.latch is not None:

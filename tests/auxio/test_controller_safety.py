@@ -515,3 +515,23 @@ def test_without_a_reply_one_reading_is_not_enough(rig):
     rig.board.faults.update({"K1 1": "lost_command", "STATUS?": "wrong_reply"})     # it says on, and is off
     with pytest.raises(VerificationFailed, match="still reads off"):
         rig.io.set(s, "dut_power", "on")
+
+
+# ---- the service stops, for good --------------------------------------------------------------------------------
+@pytest.mark.parametrize("change", [lambda io, s: io.set(s, "dut_power", "on"), lambda io, s: io.run(s, "move", {"steps": 5}),
+                                    lambda io, s: io.set(s, "fan", 40)])
+def test_once_the_board_is_made_safe_for_good_no_other_program_changes_anything(rig, change):
+    first, second = rig.session("first"), rig.session("second")
+    rig.io.set(first, "dut_power", "on")
+    really_close, refused = rig.io.close, []
+
+    def another_one_comes_in_between() -> bool:
+        try:
+            change(rig.io, second)
+        except DsoError as exc:
+            refused.append(str(exc))
+        return really_close()
+    rig.io.close = another_one_comes_in_between
+    rig.io.make_safe_and_close("the MetriDeck service is stopping")
+    assert rig.board.outputs == {"dut_power": "off", "fan": 100.0} and "MOVE 5" not in rig.board.received
+    assert len(refused) == 1 and "the MetriDeck service is stopping" in refused[0]

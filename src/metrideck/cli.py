@@ -1362,16 +1362,16 @@ def status(ctx: click.Context):
             return
         if "instruments" in current:
             data = {"instruments": current["instruments"]}
-            if current.get("io_left"):
-                data["io_left"] = current["io_left"]
+            data |= {key: current[key] for key in ("io_left", "unusable") if current.get(key)}
         else:
             hantek = {key: current.get(key) for key in ("usb", "resource", "holder", "waiting")}
             data = {"protocol": 1, "instruments": {HANTEK.id: hantek}}
             click.echo(_OLD_SERVICE_NOTICE, err=True)
         lines = [_status_line(*item) for item in data["instruments"].items()]
         lines += [f"{b['model']} on {b['endpoint']}: {', '.join(b['outputs'])} may not be at the safe value, and nobody looks "
-                  "after that board: correct its description file, or add it again (metrideck instruments add)"
-                  for b in data.get("io_left", ())]
+                  "after that board: correct its description file, or add it again (metrideck instruments add). Once you have "
+                  f"looked, and it is off: metrideck instruments forget {b['endpoint']}" for b in data.get("io_left", ())]
+        lines += [f"{ident} cannot be used: {why}" for ident, why in data.get("unusable", {}).items()]
         _emit(ctx, data, "\n".join(lines))
 
 
@@ -1515,6 +1515,24 @@ def instruments_remove(ctx: click.Context, ident):
         remove_instrument(ident)
         _emit(ctx, {"removed": ident}, f"removed {ident}")
         _tell_service()
+
+
+@instruments.command(name="forget")
+@click.argument("endpoint", metavar="PORT_OR_ADDRESS")
+@click.pass_context
+def instruments_forget(ctx: click.Context, endpoint):
+    """Say that you have looked, and that what was left on at this port or address is off.
+
+    Only for a supply, load or I/O board that is no longer in the instrument list, for example because it has another COM
+    port now. MetriDeck switches nothing: it no longer says that something may still be on there."""
+    from .service import bench
+
+    with _exit_codes(ctx):
+        forgotten = bench.forget(endpoint, "metrideck instruments")
+        if not forgotten:
+            raise DsoError(f"nothing is on record for {endpoint}")
+        _emit(ctx, {"forgotten": forgotten}, "\n".join(
+            f"{f['model']} on {f['endpoint']}: {', '.join(f['outputs'])} noted as off" for f in forgotten))
 
 
 @instruments.command(name="scan")

@@ -142,6 +142,10 @@ bench-wide Safe State (`metrideck safe`), when the service stops, and when a pro
 2. All other outputs of the boards follow once every supply and load has given its result, after 2 s at the latest: one
    that does not answer must not keep a relay closed.
 
+When the service stops, the first step covers what connected programs have on. A supply or load that a program left on on
+purpose stays on, as without a board, and the boards go safe all the same: a relay may then open under load
+([K46](../known-issues.md)).
+
 When a program fails, only its own supplies and loads are waited for. An output that cannot report itself (CH3 of an
 SPD3303X) counts as off here once it was told so. The engine knows nothing of all this, and was not changed for it.
 

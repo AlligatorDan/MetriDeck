@@ -1,9 +1,11 @@
 """One Safe State for the whole bench: supplies, loads and I/O boards, in one service, in real time."""
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -709,3 +711,144 @@ def test_when_the_power_is_off(off, view):
              "needs_off": False, "uncertain": False, "evidence_at": None, "responsible_pid": 1}
     engine = SimpleNamespace(view=lambda: SimpleNamespace(outputs=[OutputView(**{**known, **view})]))
     assert bench_module.power_off_of(1, [engine])() is off
+
+
+# ---- the service stops, and a program goes on asking -----------------------------------------------------------
+def test_nothing_goes_on_again_while_the_service_stops(bench):
+    bench.everything_on()
+    other, over = bench.rig.client("it waits for its turn"), threading.Event()
+
+    def insists() -> None:
+        while not over.is_set():
+            try:
+                other.set("dut_power", "on")
+            except DsoError as exc:
+                if "stopping" in str(exc) or "closed" in str(exc) or "connection" in str(exc):
+                    return
+    thread = threading.Thread(target=insists, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    bench.rig.service.stop()
+    over.set()
+    thread.join(5)
+    assert bench.board.outputs["dut_power"] == "off" and not bench.supply.is_on("CH1")
+    assert [what for _at, what in bench.log if what.startswith("fixture dut_power")] == [
+        "fixture dut_power on", "fixture dut_power off"]
+
+
+# ---- a board that cannot be used -------------------------------------------------------------------------------
+def with_options(rig: IoRig, **options) -> None:
+    """As an instrument list may have it: written by hand, or the description file has changed since."""
+    rig.configs = [replace(c, options=tuple(options.items())) if c.id == "fixture" else c for c in rig.configs]
+    rig.save()
+
+
+def test_a_board_with_an_option_that_does_not_fit_takes_nothing_else_away(bench, run, caplog):
+    bench.supply_on()
+    bench.relay_on()
+    bench.rig.dies()
+    with_options(bench.rig, timout_s=5)
+    bench.rig.start()                                           # what it left on is still switched off
+    assert any(r.levelname == "ERROR" and "fixture" in r.message and "timout_s" in r.message for r in caplog.records)
+    with pytest.raises(DsoError, match="fixture cannot be used: .*timout_s"):
+        bench.rig.client("a script")
+    results = bench.safe()
+    assert outcomes(results)[("psu1", "CH1")] == outcomes(results)[("module", "dut_power")] == "confirmed"
+    mine = [r for r in results if r.instrument == "fixture"]
+    assert [(r.channel, r.outcome) for r in mine] == [("all outputs", "failed")] and "timout_s" in mine[0].detail
+    status = run("status")
+    assert status.exit_code == 0 and "fixture cannot be used" in status.output and "timout_s" in status.output
+
+
+def test_what_is_added_after_a_board_that_cannot_be_used_is_there(bench):
+    bench.rig.configs += [InstrumentConfig("second", "bench-fixture", "COM9", options=(("stopbits", 3),)),
+                          InstrumentConfig("psu2", ONE_OUTPUT, "COM30")]
+    bench.rig.save()
+    bench.rig.service.reload_instruments()
+    assert "psu2" in bench.rig.service._slots and "second" not in bench.rig.service._slots
+
+
+@pytest.mark.filterwarnings("error")
+def test_a_board_can_be_used_again_once_its_option_is_corrected(bench):
+    with_options(bench.rig, stopbits=3)
+    bench.rig.service.reload_instruments()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots)
+    with_options(bench.rig, timeout_s=3)
+    bench.rig.service.reload_instruments()
+    bench.relay_on()
+    assert bench.rig.io.profile.settings.timeout_s == 3
+    assert {r.outcome for r in bench.safe()} == {"confirmed"}
+
+
+# ---- what was left on by something that is no longer there -----------------------------------------------------
+def out_of_reach(bench: Bench) -> None:
+    """The cable is pulled with the relay on."""
+    bench.relay_on()
+    bench.board.unplug()
+    wait_until(lambda: bench.rig.io.view().contact == "lost", timeout=5)
+    for c in bench.rig.clients:
+        c.abort()
+
+
+def removed(bench: Bench) -> None:
+    bench.rig.remove()
+    wait_until(lambda: "fixture" not in bench.rig.service._slots, timeout=5)
+
+
+def moved_to_another_port(bench: Bench) -> None:
+    """The cable was pulled with the relay on, and the board is COM12 now."""
+    out_of_reach(bench)
+    board = bench.board
+    removed(bench)
+    board.plug_in()
+    bench.rig.boards["moved"] = board
+    bench.rig.configs.append(InstrumentConfig("moved", "bench-fixture", "COM12"))
+    bench.rig.save()
+    bench.rig.service.reload_instruments()
+
+
+def test_a_person_can_say_that_what_was_left_on_is_off(bench, run):
+    moved_to_another_port(bench)
+    r = run("safe")
+    assert r.exit_code == 2 and "bench-fixture on COM7 dut_power" in r.output
+    assert "metrideck instruments forget COM7" in r.output and "metrideck instruments forget COM7" in run("status").output
+    r = run("instruments", "forget", "com7")
+    assert r.exit_code == 0 and "bench-fixture on COM7: dut_power" in r.output, r.output
+    assert run("safe").exit_code == 0 and "COM7" not in run("status").output
+    bench.rig.service.stop()
+    bench.rig.start()                                           # nor does the next service know of it
+    assert run("safe").exit_code == 0
+
+
+def test_that_does_not_lift_its_safe_state(bench, run):
+    out_of_reach(bench)
+    bench.safe()
+    removed(bench)
+    assert run("instruments", "forget", "COM7").exit_code == 0
+    note = bench.rig.note()["bench-fixture@com7"]
+    assert not note["records"] and note["latch"]
+
+
+def test_the_same_for_a_supply(bench, run):
+    bench.supply_on()
+    bench.rig.dies()
+    bench.rig.configs = [c for c in bench.rig.configs if c.id != "psu1"]
+    bench.rig.save()
+    bench.rig.start()
+    assert "metrideck instruments forget COM20" in run("safe").output
+    assert json.loads(run("--json", "instruments", "forget", "COM20").output) == {
+        "forgotten": [{"model": ONE_OUTPUT, "endpoint": "COM20", "outputs": ["CH1"]}]}
+    assert run("safe").exit_code == 0
+
+
+def test_only_what_nobody_looks_after_can_be_forgotten(bench, run):
+    bench.everything_on()
+    for endpoint in ("COM7", "COM20"):
+        r = run("instruments", "forget", endpoint)
+        assert r.exit_code == 2 and "is in the instrument list" in r.output, r.output
+    r = run("instruments", "forget", "COM99")
+    assert r.exit_code == 2 and "nothing is on record" in r.output
+    bench.rig.dies()
+    bench.rig.start()                                           # both are still on record
+    assert bench.rig.note()["bench-fixture@com7"]["records"]
+    assert {r.outcome for r in bench.safe()} == {"confirmed"} and not bench.supply.is_on("CH1")

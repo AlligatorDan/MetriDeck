@@ -44,6 +44,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck drivers list` | List built-in, YAML-profile, LAN-scope, and entry-point drivers with hardware-tested vs. protocol-compatible status |
 | `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
+| `metrideck instruments forget PORT_OR_ADDRESS` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. It switches nothing |
 | `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
 | `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
@@ -74,7 +75,7 @@ MetriDeck treats an output as OFF only once the instrument has reported it, twic
 | It closes properly: `close()`, the normal end of a `with` block, or a finished CLI command | Stay as they are, if the program was told they are on (see below) |
 | A `with` block ends with an exception or Ctrl+C, or a CLI command fails | Switched off |
 | It ends without `close()`, is killed, or its connection to the service is lost | Switched off by the service |
-| Another program takes it over with **Override**, or the service stops | Switched off |
+| Another program takes it over with **Override**, or the service stops while the program still uses it | Switched off |
 
 "Switched off" means that OFF is sent, checked where the instrument can report it, and tried once more on a new connection. If that fails too, the output may still be on: the log says so, `metrideck status` shows it, and nobody else may change the instrument until the output is confirmed off. If the OFF did not even reach the instrument (a cable, a network, its mains), it goes out by itself as soon as the instrument can be reached again.
 

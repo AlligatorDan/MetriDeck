@@ -36,7 +36,8 @@ class Talk:
         self._outs = {name: OutputState(spec) for name, spec in profile.outputs.items()}
         self._inputs: dict[str, Reading] = {}
         self._looked_after = False              # everything has been made safe since contact began, or set since
-        self._as_it_was = False                 # and on this connection every output has said that it still is so
+        self._unclear_since: float | None = None        # the connection broke then, and not every output has said since that
+        #                                                 it still is so
         self._link: BoardLink | None = None
         self._next_poll = self._safe_again_at = _NEVER
         self._silence = False                   # on purpose: `check_timer`
@@ -192,11 +193,12 @@ class Talk:
             raise ExchangeFailed(why, kind="lost", wanted="connect") from exc
         with self._lock:
             self._check_contact_locked()                # it may have taken too long
+            if self._unclear_since is None:
+                self._unclear_since = self._clock() if self._contact.last_good is None else self._contact.last_good
             self._contact.opened()
             for out in self._outs.values():
                 out.resent.clear()
             self._forget_the_outputs()
-            self._as_it_was = False
             self._next_poll = self._safe_again_at = _NEVER
         self._errors.over()
 
