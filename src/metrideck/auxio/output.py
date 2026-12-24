@@ -42,6 +42,11 @@ class OutputState:
     def with_unit(self, value: Value | None) -> str:
         return value if isinstance(value, str) else f"{shown(value)} {self.spec.unit}".rstrip()
 
+    @property
+    def silent(self) -> bool:
+        """It has not said what it is, since `forget_reading`."""
+        return self.reading is None or self.reading.value is None
+
     def says(self) -> str:
         return "nothing" if self.reading is None else str(self.reading)
 

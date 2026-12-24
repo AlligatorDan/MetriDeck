@@ -5,6 +5,8 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
+from .journal import hms
+
 _NEVER = float("-inf")
 _AGAIN_S = 0.2                          # a connection that broke is tried again this often, until contact counts as lost
 _RETRY_S = (1.0, 2.0, 5.0, 10.0, 30.0)  # and after that (the last one over and over)
@@ -18,15 +20,17 @@ def steady() -> float:
 
 
 class Contact:
-    """`up`: the connection is open. `last_good`: when the board answered last; None: closed, or lost."""
+    """`up`: the connection is open. `last_good`: when the board answered last; None: closed, or lost. `alive_at`: when
+    the last sign of life was sent."""
 
     def __init__(self, timeout_s: float, clock: Callable[[], float]) -> None:
         self.timeout, self._clock = timeout_s, clock
         self.up = False
         self.last_good: float | None = None
         self.lost_since: float | None = None
-        self.next_try = _NEVER
+        self.next_try = self.alive_at = _NEVER
         self._tries = 0
+        self._timer_from = _NEVER
 
     @property
     def open(self) -> bool:
@@ -38,6 +42,16 @@ class Contact:
 
     def opened(self) -> None:
         self.up, self.last_good, self.lost_since, self._tries = True, self._clock(), None, 0
+        self.alive_at = self._timer_from = _NEVER       # (it may have restarted)
+
+    def timer_started(self) -> None:
+        """The board has confirmed the last sign of life."""
+        self._timer_from = self.alive_at
+
+    def timer_runs(self, part: float = 1.0) -> bool:
+        """The timer of its firmware runs for certain: the last sign of life that the board confirmed is less than (this
+        part of) `timeout_s` old."""
+        return self._clock() - self._timer_from < part * self.timeout
 
     def answered(self) -> None:
         if self.last_good is not None:              # (not if somebody has just seen that it took too long)
@@ -73,3 +87,18 @@ class Contact:
     def closed(self) -> None:
         """On purpose: nobody needs it."""
         self.last_good = self.lost_since = None
+
+    def time_of_day(self, at: float) -> float:
+        return time.time() - (self._clock() - at)
+
+    def words(self, held: list[str], goes_safe_by_itself: bool) -> str:
+        """What a person should know while there is none. `held`: outputs that were away from their safe values."""
+        if self.lost_since is None:
+            return ""
+        words = f"No contact since {hms(self.time_of_day(self.lost_since))}."
+        if held and goes_safe_by_itself:
+            at = hms(self.time_of_day(self.lost_since + self.timeout))
+            words += f" The board should have gone safe by itself at {at}, not confirmed."
+        elif held:
+            words += f" These may still be on: {', '.join(held)}."
+        return words

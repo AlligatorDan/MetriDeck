@@ -111,6 +111,15 @@ class Worker:
             done.set_exception(self.closed_error())
 
 
+def is_true(condition: Callable[[], bool]) -> bool:
+    """What somebody else can tell. That it fails is never a reason not to make something safe."""
+    try:
+        return bool(condition())
+    except Exception:
+        log.exception("whether the power is off cannot be told")
+        return False
+
+
 def _carry_out(work: Callable[[], Any], done: Future) -> None:
     try:
         done.set_result(work())

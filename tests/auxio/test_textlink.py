@@ -219,3 +219,23 @@ def test_a_connection_that_breaks(link):
     with pytest.raises(ExchangeFailed, match="dut_power.*the cable is gone") as e:
         link.set("dut_power", "on")
     assert (e.value.kind, e.value.sent) == ("lost", "K1 1")
+
+
+@pytest.mark.parametrize("change", [lambda link, check: link.set("dut_power", "on", check),
+                                    lambda link, check: link.run("move", {"steps": 9.0}, check)])
+def test_the_last_moment_is_right_before_the_command(make_link, change):
+    """After it has got back in step, and after the pause."""
+    link = make_link(pacing_ms=100)
+    link.open()
+    link._in_step = False
+    link.sent.clear()
+    seen, before = [], link.time.now
+
+    def not_any_more() -> None:
+        seen.append((list(link.sent), link.time.now - before))
+        raise KeyError("not any more")
+    with pytest.raises(KeyError):
+        change(link, not_any_more)
+    assert seen[0][0] == link.sent == ["ID?"] and seen[0][1] >= 0.1
+    change(link, lambda: None)
+    assert len(link.sent) == 2                          # it is still in step

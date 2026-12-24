@@ -366,6 +366,27 @@ def test_nothing_is_done_for_a_program_that_died_meanwhile(io):
     assert not {"K1 1", "MOVE 200"} & set(io.board.received) and io.board.history == []
 
 
+def test_nothing_is_done_for_a_program_that_died_while_the_note_was_written(io):
+    c = io.client()
+    c.set("fan", 40)
+    writing, go_on, write = threading.Event(), threading.Event(), io.io._note._write
+
+    def slow_disk(records, latch):
+        writing.set()
+        go_on.wait(5)
+        write(records, latch)
+    io.io._note._write = slow_disk
+    t = threading.Thread(target=lambda: pytest.raises(DsoError, c.set, "dut_power", "on"))
+    t.start()
+    assert writing.wait(2)
+    c.abort()
+    time.sleep(0.05)
+    go_on.set()
+    t.join(5)
+    wait_until(lambda: not io.io.away())
+    assert "K1 1" not in io.board.received and io.board.outputs == SAFE
+
+
 def test_a_program_that_dies_during_a_long_request_is_noticed_at_once(make_io):
     io = make_io(timer=False)
     c = io.client()

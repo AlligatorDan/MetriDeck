@@ -1,0 +1,270 @@
+"""The controller of an I/O board: nothing leaves its safe value, and nothing counts as safe or as it was, without evidence
+from the board. Found by the second review."""
+from __future__ import annotations
+
+import pytest
+
+from metrideck.errors import ControlEnded, DsoError, SafeStateLatched
+
+from .rig import KEEPALIVE, described
+
+PRINTS = [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]
+ON = {"set": lambda io, s: io.set(s, "dut_power", "on"), "run": lambda io, s: io.run(s, "move", {"steps": 200})}
+LINE = {"set": "K1 1", "run": "MOVE 200"}
+
+
+# ---- the timer of its firmware ----------------------------------------------------------------------------------
+@pytest.mark.parametrize("change", ON)
+@pytest.mark.parametrize("fault", ["lost_command", "lost_reply"])
+def test_nothing_is_changed_before_the_timer_runs_for_certain(rig, change, fault):
+    s = rig.session()
+    rig.board.faults["ALIVE 2000"] = fault
+    ON[change](rig.io, s)
+    sent = rig.board.received
+    assert sent[:sent.index(LINE[change])].count("ALIVE 2000") == 2
+
+
+@pytest.mark.parametrize("change", ON)
+def test_a_board_that_never_confirms_its_timer_is_not_changed(rig, change):
+    s = rig.session()
+    rig.board.refuses["ALIVE 2000"] = "what is ALIVE"
+    with pytest.raises(DsoError, match="its timer"):
+        ON[change](rig.io, s)
+    assert LINE[change] not in rig.board.received and not rig.io.away()
+    assert rig.io.set(s, "dut_power", "off").output.value == "off"              # what is safe can always be set
+
+
+def test_after_a_silence_the_timer_is_started_anew(rig):
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.check_timer(s, 4)
+    sent = len(rig.board.received)
+    rig.io.set(s, "dut_power", "on")
+    assert "ALIVE 2000" in rig.board.received[sent:rig.board.received.index("K1 1", sent)]
+    rig.clock.sleep(60)                                                         # the service dies here
+    assert rig.board.outputs["dut_power"] == "off"
+
+
+def test_after_a_short_break_the_timer_is_started_anew(rig):
+    s = rig.session()
+    rig.io.set(s, "fan", 100)
+    rig.board.unplug(0)
+    with pytest.raises(DsoError):
+        rig.io.read(s, "fan")
+    rig.board.restart(0)
+    rig.clock.sleep(0.1)
+    sent = len(rig.board.received)
+    rig.io.set(s, "dut_power", "on")
+    assert "ALIVE 2000" in rig.board.received[sent:rig.board.received.index("K1 1", sent)]
+
+
+def test_a_sign_of_life_that_is_no_longer_answered_does_not_count_for_long(rig):
+    """The board answers everything else, so there is contact; but its timer may have stopped."""
+    s = rig.session()
+    rig.io.set(s, "dut_power", "off")
+    rig.board.refuses["ALIVE 2000"] = "busy"
+    rig.pass_time(1.5)
+    with pytest.raises(DsoError, match="its timer"):
+        rig.io.set(s, "dut_power", "on")
+    assert "K1 1" not in rig.board.received
+
+
+# ---- what `io check` goes by ------------------------------------------------------------------------------------
+def test_one_wrong_reply_after_the_silence_proves_no_timer(make_rig):
+    rig = make_rig(timer=False)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.faults[len(rig.board.received)] = "wrong_reply"                   # the first word after the silence
+    assert rig.io.check_timer(s, 4)["dut_power"].value == "on"
+
+
+def test_an_output_that_says_nothing_clear_after_the_silence_has_no_value(make_rig):
+    rig = make_rig(timer=False)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    take, sent = rig.board.texts, len(rig.board.received)
+    rig.board.texts = lambda: {**take(), **({"dut_power": str(len(rig.board.received) % 2)}
+                                            if len(rig.board.received) > sent else {})}
+    reading = rig.io.check_timer(s, 4)["dut_power"]
+    assert (reading.value, reading.fault) == (None, "stale")
+
+
+def test_what_was_read_before_the_silence_does_not_count(make_rig):
+    rig = make_rig(timer=False, reads=PRINTS, stale_s=20)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.prints = []
+    assert {r.fault for r in rig.io.check_timer(s, 4).values()} == {"stale"}
+
+
+# ---- the last moment --------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("change", ON)
+@pytest.mark.parametrize("end, error", [("safe_state", SafeStateLatched), ("over", DsoError)])
+def test_it_is_looked_at_again_right_before_the_bytes_go_out(make_rig, change, end, error):
+    """The pause after each command is where a program may end, or somebody press Safe State."""
+    rig = make_rig(keepalive=None, pacing_ms=400)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    link, sleep = rig.io._board, rig.clock.sleep
+
+    def meanwhile(seconds: float) -> None:
+        sleep(seconds)
+        if link._unanswered_line == LINE[change]:
+            link._sleep = sleep
+            if end == "over":
+                rig.io._access.sessions[s].over = True
+            else:
+                rig.io.safe_state("Pat")
+    write = link._write
+
+    def noted(line: str, *args) -> None:
+        link._unanswered_line = line
+        write(line, *args)
+    link._unanswered_line, link._write, link._sleep = "", noted, meanwhile
+    with pytest.raises(error):
+        ON[change](rig.io, s)
+    assert LINE[change] not in rig.board.received and rig.board.outputs["dut_power"] == "off"
+
+
+def test_what_was_never_sent_is_not_uncertain(rig):
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.io.acknowledge(s, rig.io.set(s, "fan", 40).serial)
+    rig.io._board._in_step = False
+    rig.board.faults["ID?"] = "lost_command"                    # it does not get as far as the command
+    with pytest.raises(DsoError) as e:
+        rig.io.set(s, "dut_power", "on")
+    assert "may have been done" not in str(e.value) and "K1 1" not in rig.board.received
+    assert not rig.io._outs["dut_power"].held and rig.io._outs["dut_power"].expected == "off"
+
+
+# ---- safe, and no longer ----------------------------------------------------------------------------------------
+def test_an_output_that_comes_on_again_while_the_others_settle(make_rig):
+    outputs = described()["outputs"]
+    outputs["fan"]["settle_ms"] = 5000
+    rig = make_rig(keepalive=None, outputs=outputs)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    start, again = rig.clock(), []
+
+    def comes_on_again(_n: int, line: str) -> None:
+        if rig.clock() - start > 2.5 and not again:
+            again.append(True)
+            rig.board.outputs["dut_power"] = "on"
+    rig.board.before = comes_on_again
+    stop = rig.io.safe_state("Pat")
+    assert again and rig.board.outputs["dut_power"] == "off"            # it was sent again
+    assert [r.outcome for r in stop.results] == ["confirmed", "confirmed"] and not rig.io.away()
+
+
+def test_an_output_that_does_not_stay_off_while_the_others_settle(make_rig):
+    outputs = described()["outputs"]
+    outputs["fan"]["settle_ms"] = 5000
+    rig = make_rig(keepalive=None, outputs=outputs)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    start = rig.clock()
+
+    def comes_on_again(_n: int, line: str) -> None:
+        if rig.clock() - start > 2.5:
+            rig.board.outputs["dut_power"] = "on"
+    rig.board.before = comes_on_again
+    assert rig.io.safe_state("Pat").results[0].outcome == "failed"
+    assert rig.io.away() and rig.saved[-1][0]
+
+
+# ---- somebody who asks for everything all the time --------------------------------------------------------------
+def refresh_often(rig, s: str, seconds: float) -> None:
+    for _ in range(int(seconds / 0.3)):
+        rig.clock.sleep(0.3)
+        rig.io.refresh(s)
+        rig.io.run_due()
+
+
+def test_asking_for_everything_does_not_put_off_the_look_at_the_outputs(make_rig):
+    rig = make_rig(keepalive=None)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.safe_state("Pat")
+    rig.board.outputs["dut_power"] = "on"
+    refresh_often(rig, s, 3)
+    assert rig.board.outputs["dut_power"] == "off"
+
+
+def test_nor_the_end_of_control_if_one_is_not_as_it_was_set(make_rig):
+    rig = make_rig(keepalive=None)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.set(s, "fan", 40)
+    rig.board.outputs["fan"] = 0.0
+    refresh_often(rig, s, 3)
+    assert rig.board.outputs == {"dut_power": "off", "fan": 100.0} and rig.io.view().controller is None
+
+
+# ---- after a short break ----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("keepalive", [None, KEEPALIVE])
+def test_a_board_that_prints_has_to_say_first_how_its_outputs_are(make_rig, keepalive):
+    rig = make_rig(keepalive=keepalive, reads=PRINTS)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.board.unplug(0)
+    with pytest.raises(DsoError):
+        rig.io.run(s, "move", {"steps": 1})
+    rig.board.restart(0)
+    rig.clock.sleep(0.1)
+    with pytest.raises(ControlEnded, match="fan"):
+        rig.io.run(s, "move", {"steps": 200})
+    assert "MOVE 200" not in rig.board.received
+
+
+def test_a_break_and_a_lost_answer(make_rig):
+    rig = make_rig(keepalive=None)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.io.set(s, "fan", 40)
+    rig.board.unplug(0)
+    with pytest.raises(DsoError):
+        rig.io.read(s, "t_board")
+    rig.board.outputs["fan"] = 0.0
+    rig.board.faults["STATUS?"] = "lost_reply"
+    with pytest.raises(ControlEnded, match="fan"):
+        rig.io.run(s, "move", {"steps": 200})
+    assert "MOVE 200" not in rig.board.received and rig.board.outputs["dut_power"] == "off"
+
+
+def test_an_output_that_cannot_be_read_after_a_break(make_rig):
+    rig = make_rig(keepalive=None)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.unplug(0)
+    with pytest.raises(DsoError):
+        rig.io.read(s, "t_board")
+    rig.board.refuses["STATUS?"] = "busy"
+    with pytest.raises(DsoError):
+        rig.io.run(s, "move", {"steps": 200})
+    assert "MOVE 200" not in rig.board.received and rig.board.outputs["dut_power"] == "off"
+    assert rig.io.view().controller is None
+
+
+def test_a_board_that_is_as_it_was_after_a_break_goes_on(make_rig):
+    rig = make_rig(keepalive=KEEPALIVE, reads=PRINTS)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.board.unplug(0.5)
+    with pytest.raises(DsoError):
+        rig.io.run(s, "move", {"steps": 1})
+    rig.pass_time(1.5)
+    rig.io.run(s, "move", {"steps": 200})
+    assert rig.board.outputs["fan"] == 40.0 and "MOVE 200" in rig.board.received
+
+
+# ---- what nobody has heard --------------------------------------------------------------------------------------
+def test_whoever_asks_for_everything_sees_what_has_never_come(make_rig):
+    rig = make_rig(outputs=None, actions=None, identify=None, keepalive=None, reads=[{"reply": "T={t_board} LID={lid}"}])
+    rig.board.prints = []
+    assert {(r.value, r.fault) for r in rig.io.refresh(rig.session()).inputs} == {(None, "stale")}
+
+
+def test_nor_without_contact(rig):
+    rig.board.unplug()
+    assert {(r.value, r.fault) for r in rig.io.refresh(rig.session()).inputs} == {(None, "stale")}

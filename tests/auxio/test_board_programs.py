@@ -67,33 +67,39 @@ SAFE = {"dut_power": "off", "fan": 100.0, "t_board": 24.6, "lid": "closed"}
 def talks_as_its_file_says(name: str, address: str) -> None:
     with link(name, address) as board:
         assert values(board) == SAFE
+        board.keepalive(5000)
         board.set("dut_power", "on")
         board.set("fan", 40.0)
         assert values(board) == {**SAFE, "dut_power": "on", "fan": 40.0}
-        for wrong in ("K1 2", "FAN 101", "FAN", "K1 1 1", "x" * 200):
+        for wrong in ("K1 2", "FAN 101", "FAN", "K1 1 1", "ALIVE 0", "x" * 200):
             board._write(wrong)
             with pytest.raises(ExchangeFailed, match="the board said"):
                 board._reply(board.profile.outputs["fan"].exchange.reply, 1.0)
         assert values(board) == {**SAFE, "dut_power": "on", "fan": 40.0}
         board.set("dut_power", "off")
         board.set("fan", 100.0)
+        board.keepalive(1)                      # (its timer has run out for the next one)
+        time.sleep(0.1)
 
 
 def goes_safe_by_itself(name: str, address: str) -> None:
     with link(name, address) as board:
-        board.set("dut_power", "on")            # without a sign of life its timer does not run
-        time.sleep(0.4)
-        assert values(board)["dut_power"] == "on"
+        stays_safe_without_its_timer(board)
         board.keepalive(300)
+        board.set("dut_power", "on")
         time.sleep(0.1)
         assert values(board)["dut_power"] == "on"
         time.sleep(0.4)
         assert values(board) == SAFE
-        time.sleep(0.1)
-        board.set("dut_power", "on")            # and waits for new commands then, with no timer
-        time.sleep(0.4)
-        assert values(board)["dut_power"] == "on"
-        board.set("dut_power", "off")
+        stays_safe_without_its_timer(board)     # a command that comes late
+
+
+def stays_safe_without_its_timer(board: TextLink) -> None:
+    for output, value in (("dut_power", "on"), ("fan", 40.0)):
+        with pytest.raises(ExchangeFailed, match="ALIVE"):
+            board.set(output, value)
+        board.set(output, SAFE[output])         # what is safe can always be set
+    assert values(board) == SAFE
 
 
 def test_the_pi_talks_as_its_file_says(pi):

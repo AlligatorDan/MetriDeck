@@ -221,21 +221,34 @@ safe: { send: "SAFE", reply: "OK" }
 1. **Start with every output at its safe value.**
 2. **Answer each line with one line, in order, within half a second.** A job that takes longer answers at once and reports its progress through an input. Anything else that you print is ignored, if it does not look like an answer.
 3. **Go safe when nobody is there any more.** This is recommended for anything that carries power, and it is the only thing that helps when the PC dies. `ALIVE 2000` means: if the next one does not come within 2000 ms, set everything to safe. Then wait for new commands, and do not go back to the old values.
-4. Recommended: answers that name what they are about (`K1=1`, not `1`).
+4. **While that timer does not run, refuse every value that is not safe** (`ERR ...`), and always accept the safe ones. Otherwise a command that was held up on its way switches something on after the timer has run out, and nothing switches it off again. MetriDeck does its part: it sends nothing but safe values until the board has answered `ALIVE`.
+5. Recommended: answers that name what they are about (`K1=1`, not `1`).
 
-The third one in an Arduino sketch:
+Number 3 and 4 in an Arduino sketch:
 
 ```cpp
 unsigned long lastAlive = 0, aliveFor = 0;      // aliveFor 0: the timer does not run
 
-void loop() {
+void lookAtTheTime() {
   if (aliveFor != 0 && millis() - lastAlive > aliveFor) {
     aliveFor = 0;
     allSafe();                                  // your function: every output to its safe value
   }
-  // ... read a line; for "ALIVE <ms>":  lastAlive = millis();  aliveFor = <ms>;  answer "OK"
+}
+
+void answer(const char *line) {
+  lookAtTheTime();                              // the line may have waited for long
+  // "ALIVE <ms>":  lastAlive = millis();  aliveFor = <ms>;  answer "OK"
+  // a value that is not safe, and aliveFor is 0:  change nothing, answer "ERR ALIVE has to come first"
+}
+
+void loop() {
+  lookAtTheTime();
+  // ... read a line, if there is one, and answer it
 }
 ```
+
+With `keepalive: any` every line starts the timer again, also the one that switches something on, so number 4 does not apply.
 
 **The safe values are now in two places,** the file and the firmware. `metrideck io check` finds out whether they agree.
 

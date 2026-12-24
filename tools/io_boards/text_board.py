@@ -35,6 +35,7 @@ class Board:
             self.set(**SAFE)
 
     def answer(self, line):
+        self.look_at_the_time()                 # (the command may have waited here for long)
         name, _, value = line.partition(" ")
         number = int(value) if value.isdecimal() else -1
         if line == "ID?":
@@ -44,6 +45,8 @@ class Board:
         if name == "ALIVE" and number > 0:
             self.alive_until = time.monotonic() + number / 1000
         elif (name == "K1" and number in (0, 1)) or (name == "FAN" and 0 <= number <= 100):
+            if number != SAFE[name] and self.alive_until is None:
+                return "ERR ALIVE has to come first"        # nothing would switch it off again
             self.set(**{name: number})
         else:
             return "ERR unknown command"

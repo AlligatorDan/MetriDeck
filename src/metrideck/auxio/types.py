@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from ..drivers.protocols import SafeStateResult
+from ..errors import ExchangeFailed, UncertainExecution
 
 Value = str | float         # a name from the description file ("on"), or a number
 
@@ -15,6 +16,11 @@ def shown(value: Value | None) -> str:
     if value is None:
         return "-"
     return value if isinstance(value, str) else f"{value:g}"
+
+
+def uncertain(exc: ExchangeFailed) -> UncertainExecution:
+    """A command went out, and nobody knows what became of it."""
+    return UncertainExecution(f"{exc}. It may have been done all the same; it is not sent again.")
 
 
 @dataclass(frozen=True)
@@ -27,6 +33,10 @@ class Reading:
     unit: str = ""
     fault: str | None = None
     at: float | None = None
+
+    def asked_for(self) -> Reading:
+        """The same once somebody has asked: that nothing has come is a fault then."""
+        return self if self.value is not None or self.fault is not None else replace(self, fault="stale")
 
     def __str__(self) -> str:
         if self.fault is not None:
@@ -117,7 +127,10 @@ class IoStop:
 
 class BoardLink(Protocol):
     """How the controller talks to a board, whatever it speaks. Used from one thread, except `give_up`. Everything may
-    raise `ExchangeFailed`; after the kind `lost` it has to be opened anew."""
+    raise `ExchangeFailed`; after the kind `lost` it has to be opened anew.
+
+    `last_moment` is called right before the command itself goes out, after any wait and whatever has to be asked first.
+    What it raises is raised, and nothing is sent then."""
 
     polls: tuple[tuple[str, ...], ...]          # what is read together
     printed: tuple[str, ...]                    # what the board says by itself
@@ -127,9 +140,10 @@ class BoardLink(Protocol):
     def give_up(self) -> None: ...
     def close(self) -> None: ...
     def poll(self, index: int) -> dict[str, Reading]: ...
-    def set(self, output: str, value: Value) -> None: ...
+    def set(self, output: str, value: Value, last_moment: Callable[[], None] | None = None) -> None: ...
     def make_safe(self) -> bool: ...
-    def run(self, action: str, params: dict[str, Value]) -> dict[str, str]: ...
+    def run(self, action: str, params: dict[str, Value],
+            last_moment: Callable[[], None] | None = None) -> dict[str, str]: ...
     def keepalive(self, timeout_ms: int) -> None: ...
     def ask_who(self) -> None: ...
     def listen(self, timeout: float) -> dict[str, Reading]: ...

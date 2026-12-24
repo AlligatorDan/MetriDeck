@@ -20,22 +20,37 @@ void setOutputs(int newK1, int newFan) {
   digitalWrite(LED, k1 ? HIGH : LOW);
 }
 
+void lookAtTheTime() {
+  if (aliveFor != 0 && millis() - lastAlive > aliveFor) {       // nobody there any more: safe, and wait
+    aliveFor = 0;
+    setOutputs(0, SAFE_FAN);
+  }
+}
+
+void change(int newK1, int newFan, bool toSafe) {
+  if (!toSafe && aliveFor == 0) {
+    Serial.println("ERR ALIVE has to come first");              // nothing would switch it off again
+  } else {
+    setOutputs(newK1, newFan);
+    Serial.println("OK");
+  }
+}
+
 void answer(const char *command) {
   long number;
   unsigned long ms;
   char rest, reply[60];
+  lookAtTheTime();                              // (the command may have waited here for long)
   if (strcmp(command, "ID?") == 0) {
     Serial.println(NAME);
   } else if (strcmp(command, "STATUS?") == 0) {
     snprintf(reply, sizeof reply, "K1=%d FAN=%d T=24.6 LID=%d", k1, fan, digitalRead(LID) == LOW ? 0 : 1);
     Serial.println(reply);
   } else if (strcmp(command, "K1 0") == 0 || strcmp(command, "K1 1") == 0) {
-    setOutputs(command[3] == '1', fan);
-    Serial.println("OK");
+    change(command[3] == '1', fan, command[3] == '0');
   } else if (sscanf(command, "FAN %ld%c", &number, &rest) == 1 && number >= 0 && number <= 100) {
-    setOutputs(k1, (int)number);
-    Serial.println("OK");
-  } else if (sscanf(command, "ALIVE %lu%c", &ms, &rest) == 1) {
+    change(k1, (int)number, number == SAFE_FAN);
+  } else if (sscanf(command, "ALIVE %lu%c", &ms, &rest) == 1 && ms > 0) {
     lastAlive = millis();
     aliveFor = ms;
     Serial.println("OK");
@@ -52,10 +67,7 @@ void setup() {
 }
 
 void loop() {
-  if (aliveFor != 0 && millis() - lastAlive > aliveFor) {       // nobody there any more: safe, and wait
-    aliveFor = 0;
-    setOutputs(0, SAFE_FAN);
-  }
+  lookAtTheTime();
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n') {

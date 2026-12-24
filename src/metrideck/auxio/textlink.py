@@ -112,9 +112,9 @@ class TextLink:
         names = self.polls[index]
         return self._readings(self._exchange(self._asked[index], {}, "", f"read {', '.join(names)}"))
 
-    def set(self, output: str, value: Value) -> None:
+    def set(self, output: str, value: Value, last_moment: Callable[[], None] | None = None) -> None:
         out = self.profile.outputs[output]
-        self._exchange(out.exchange, {"value": out.wire(value)}, output, f"{output} = {shown(value)}")
+        self._exchange(out.exchange, {"value": out.wire(value)}, output, f"{output} = {shown(value)}", last_moment)
 
     def make_safe(self) -> bool:
         """The file's one line that makes everything safe; False if it has none."""
@@ -123,9 +123,10 @@ class TextLink:
         self._exchange(self.profile.safe, {}, "", "make everything safe")
         return True
 
-    def run(self, action: str, params: dict[str, Value]) -> dict[str, str]:
+    def run(self, action: str, params: dict[str, Value],
+            last_moment: Callable[[], None] | None = None) -> dict[str, str]:
         a = self.profile.actions[action]
-        return self._exchange(a.exchange, a.wire(params), action, action)
+        return self._exchange(a.exchange, a.wire(params), action, action, last_moment)
 
     def keepalive(self, timeout_ms: int) -> None:
         if isinstance(self.profile.keepalive, Exchange):
@@ -144,12 +145,13 @@ class TextLink:
         heard, self._heard = self._heard, {}
         return heard
 
-    def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str) -> dict[str, str]:
+    def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str,
+                  last_moment: Callable[[], None] | None = None) -> dict[str, str]:
         line = exchange.render(values)
         about = {"channel": channel, "wanted": wanted, "sent": line}
         try:
             self._get_in_step()
-            self._write(line)
+            self._write(line, last_moment)
             if exchange.reply is None:
                 self._unanswered = True
                 return {}
@@ -206,10 +208,12 @@ class TextLink:
             self._unexpected(line)
 
     # ---- lines -----------------------------------------------------------------------------------------------
-    def _write(self, line: str) -> None:
+    def _write(self, line: str, last_moment: Callable[[], None] | None = None) -> None:
         assert self._stream is not None
         if (pause := self._next_at - self._clock()) > 0:
             self._sleep(pause)
+        if last_moment is not None:
+            last_moment()
         self._note(">", line)
         self._unanswered = False
         self._stream.write((line + self.profile.settings.eol).encode("utf-8"))
