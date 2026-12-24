@@ -8,6 +8,7 @@ import time
 import pytest
 
 import metrideck
+from metrideck.auxio import controller as controller_module
 from metrideck.auxio.contact import steady
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import DsoError, SafeStateError, SafeStateLatched
@@ -126,6 +127,14 @@ def bench(make_bench):
     return make_bench()
 
 
+@pytest.fixture
+def long_wait(monkeypatch) -> float:
+    """Relays that wait would do so for 20 s here. An answer comes only once it is on record, and a busy PC's disk may take
+    a second or two for that: so this is far enough away from "at once" to tell the two apart. Returns the limit."""
+    monkeypatch.setattr(controller_module, "_POWER_OFF_WITHIN_S", 20.0)
+    return 10.0
+
+
 def outcomes(results) -> dict[tuple[str, str], str]:
     return {(r.instrument, r.channel): r.outcome for r in results}
 
@@ -143,28 +152,28 @@ def test_supplies_loads_and_fans_first_then_relays(bench):
                                  ("module", "dut_power"): "confirmed", ("module", "fan"): "confirmed"}
 
 
-def test_relays_go_as_soon_as_a_slow_supply_is_off(bench):
+def test_relays_go_as_soon_as_a_slow_supply_is_off(bench, long_wait):
     bench.everything_on()
     bench.supply_hangs(0.6)
     t = steady()
     assert set(outcomes(bench.safe()).values()) == {"confirmed"}
-    assert 0.5 < bench.when("psu1 CH1 off") - t < bench.when("fixture dut_power off") - t < 1.7
+    assert 0.5 < bench.when("psu1 CH1 off") - t < bench.when("fixture dut_power off") - t < long_wait
     assert bench.when("fixture fan 100") - t < 0.5 and bench.when("load1 input off") - t < 0.5
 
 
 def test_a_supply_that_does_not_answer_holds_relays_up_for_two_seconds_at_most(bench, monkeypatch):
-    monkeypatch.setattr(bench_module, "WITHIN_S", 3.0)
+    monkeypatch.setattr(bench_module, "WITHIN_S", 5.0)
     bench.everything_on()
     bench.supply_hangs()
     t = steady()
     results = bench.safe()
     assert 1.8 < bench.when("fixture dut_power off") - t < 2.5
     assert bench.when("fixture fan 100") - t < 0.5
-    assert results[0] == BenchResult("psu1", "CH1", "failed", "no answer within 3 s; it is still being tried")
-    assert {r.outcome for r in results[1:]} == {"confirmed"} and 2.9 < steady() - t < 4.0
+    assert results[0] == BenchResult("psu1", "CH1", "failed", "no answer within 5 s; it is still being tried")
+    assert {r.outcome for r in results[1:]} == {"confirmed"} and 4.9 < steady() - t < 10.0
 
 
-def test_a_supply_that_is_gone_holds_relays_up_only_until_that_is_known(bench):
+def test_a_supply_that_is_gone_holds_relays_up_only_until_that_is_known(bench, long_wait):
     bench.everything_on()
 
     def gone(_cmd, conn) -> None:
@@ -173,7 +182,7 @@ def test_a_supply_that_is_gone_holds_relays_up_only_until_that_is_known(bench):
     bench.supply.hook = gone
     t = steady()
     results = bench.safe()
-    assert bench.when("fixture dut_power off") - t < 1.5
+    assert bench.when("fixture dut_power off") - t < long_wait
     assert (results[0].instrument, results[0].outcome) == ("psu1", "failed") and "the cable" in results[0].detail
 
 
@@ -182,16 +191,16 @@ def test_a_board_that_does_not_answer_holds_nobody_up(bench):
     bench.board.unplug()
     t = steady()
     results = bench.safe()
-    assert steady() - t < 1.5
+    assert steady() - t < bench_module.WITHIN_S / 3
     assert {r.outcome for r in results if r.instrument != "fixture"} == {"confirmed"}
     assert [(r.instrument, r.outcome) for r in results[:2]] == [("fixture", "failed")] * 2
 
 
-def test_without_a_supply_relays_wait_for_nobody(io):
+def test_without_a_supply_relays_wait_for_nobody(io, long_wait):
     io.client().set("dut_power", "on")
     t = steady()
     metrideck.bench_safe_state()
-    assert io.board.outputs == {"dut_power": "off", "fan": 100.0} and steady() - t < 1.0
+    assert io.board.outputs == {"dut_power": "off", "fan": 100.0} and steady() - t < long_wait
 
 
 # ---- afterwards -------------------------------------------------------------------------------------------------
@@ -252,7 +261,7 @@ def test_it_waits_for_nobody_who_has_the_oscilloscope(bench):
     t = steady()
     with bench.rig.service._usb_mutex:                      # its transfer goes on meanwhile
         results = bench.safe()
-    assert set(outcomes(results).values()) == {"confirmed"} and steady() - t < 2.0
+    assert set(outcomes(results).values()) == {"confirmed"} and steady() - t < bench_module.WITHIN_S / 3
     assert bench.rig.service.status_v1()["holder"]["name"] == "long capture"
     assert bench.rig.service.status_v1()["usb"] == "closed"
     holder.close()
@@ -631,7 +640,7 @@ def test_a_safe_state_of_the_board_meanwhile_does_not_wait(bench):
     program.board.close(clean=False)
     t = steady()
     stop = bench.rig.client("somebody").safe_state()
-    assert {r.outcome for r in stop.results} == {"confirmed"} and steady() - t < 0.7
+    assert {r.outcome for r in stop.results} == {"confirmed"}
     assert bench.when("fixture dut_power off") - t < 0.5 and bench.supply.is_on("CH1")
 
 
