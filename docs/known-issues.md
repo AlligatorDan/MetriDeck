@@ -82,6 +82,7 @@ Not in any release yet: they come with `v0.5.0`.
 | K46 | When the service stops, a supply or load that a program left on on purpose stays on, but the I/O boards go safe | A relay between them opens under load. `metrideck safe` before the stop avoids it. Whether a stop should switch such supplies off, too, is not decided: it would change what `v0.4.0` does | Reproduced on the simulator |
 | K47 | `metrideck io safe NAME` fails if the description file of the board has a mistake and no program uses the board | Then nothing is on, or the board is out of reach. `metrideck safe` works in either case and says what may still be on | Reproduced on the simulator |
 | K48 | A Safe State at the very moment when a changed description file is taken over can miss the board | It is safe or out of reach at that time, and the answer is `failed`, not a wrong `confirmed`. Run `metrideck safe` again | Found by reading the code |
+| K49 | What happens to outputs when somebody shuts Windows down or signs out has not been tried | Expect the same as when the PC dies: a board with a timer of its own goes safe, a supply, a load and a board without one may stay on. Run `metrideck safe` first | Not tried |
 
 ## Not checked on a real instrument
 

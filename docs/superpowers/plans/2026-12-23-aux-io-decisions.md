@@ -1,0 +1,156 @@
+# Decisions made while building the I/O boards
+
+The 90 points on which the [plan](2026-12-23-aux-io.md) and the [design](../specs/2026-12-23-aux-io-controller-design.md) left something open, or
+something else was done than they say. Each entry gives what was decided, why, and what it costs if that was wrong.
+None of them was confirmed by the owner one by one. K numbers are entries in the [known issues](../../known-issues.md).
+
+## Before the first task
+
+- work in the main folder on feat/aux-io, no separate worktree — it is a feature branch of its own, the owner's two untracked folders stay untouched — nothing lost if wrong.
+
+## Task 1
+
+- extra setting `eol` ("\n", "\r\n", "\r"), and lines from a board end at either \r or \n — existing firmware can stay as it is (design goal 2) — one setting more to document.
+- an input that is in none of the reads is refused, too — it would never have a value — a file with a forgotten input is not loaded.
+- a value is rounded as its command carries it ({value:.0f}) before it is sent, checked and shown — else a fine value would "fail" its read-back — `set(fan, 40.4)` says 40.
+- numbers without exponent on the wire; readings of the model empty until the desktop part (the Log would offer them).
+
+## Task 2
+
+- when the board does not answer `identify` after a missed reply, the link closes and says `lost`; it is the controller that opens it anew — one place decides when to try again — none.
+- `Scripted` lives in rig.py from the start (Task 11 wanted it there); `give_up()` added, so closing does not wait 10 s for a silent board; the same wrong answer three times in a row is `another board`, without waiting 10 s.
+
+## Tasks 4 and 5
+
+- built and committed together — it is one state machine, and Task 5's tests decide how Task 4's code has to look — one larger commit to review.
+- controller.py is below 900 lines because the thread (worker.py), contact (contact.py), one output's state (output.py), errors and the note (journal.py) are modules of their own, about 400 lines more — each is a unit of its own; the plan's 900 was for one file — the total for this part is about 1,300 lines instead of 900.
+- a safe value that did not take is sent a second time within the same call, so set(off) succeeds if the first one was lost — the design allows it for safe values — none.
+- refresh() never fails; what is wrong is in the view (contact, last_error) — `io status` has to work without contact — a script that relies on refresh() raising would not notice; read() does raise.
+- an unused board is still read for 30 s after the last program, until the connection closes — else the next command 5 s later would find "contact lost" — a few more exchanges.
+- the note is written on the thread of whoever asks, not on the controller's — a slow disk never holds up a sign of life or a safe value — none.
+- a common clock steady() (CLOCK_BOOTTIME on Linux) — Linux's other clocks stop while the PC sleeps, so an hour's sleep would not be noticed — none.
+- errors: the same one within 60 s is one entry with a count, even if another came in between — else two alternating errors fill the list — none.
+
+## Task 6
+
+- the list also has pairs (a fault and one believable wrong reply 1 to 3 exchanges later), contact lost for 1 and 5 s, an answer the program never gets, and faults after the program has ended — the agreed fault model has them, and the plan's list missed "one read is enough" — runs 6 s with -n 10.
+- a set that the board acknowledged is taken as done after one reading that fits; if its reply was missing, two — the design says "reads the output"; a wrong reading on top of an ignored command comes out within a second, and everything goes safe — for that second a script may believe in a value that is not there.
+
+## Task 7
+
+- the I/O part of the service is a module of its own, service/boards.py — server.py has 1,700 lines already — nothing if wrong, only where code stands.
+- the slot's field is `slot.board`, not `slot.io` — `slot.io` is already the lock of the slot's port — none.
+- `decided_at` is `auxio.contact.steady()`, not `perf_counter()` — the controller's own clock, the same on Windows; on Linux it goes on while the PC sleeps — none.
+- a Safe State goes on a short connection of its own, or on the program's connection if there is none to be had — so that a long `check_timer` does not hold it up — a few ms more.
+- the registration's `open_link` of an I/O board refuses instead of opening — the controller opens its board from its own description, so that nobody else can reach it — a plugin that wants the raw port has to open it itself.
+- `stop_from` also takes the names of the outputs — else an unusable answer could not name them — none.
+
+## Task 8
+
+- "cannot be logged yet" stands in datalog/definition.py, not in cli.py — the definition is checked before the CLI looks at the instruments, and the desktop's log uses the same check — none.
+- settings (`options`) that differ from those a real board was added with are refused instead of ignored — a script that asks for timeout_s: 1 must not silently get 2 — a script has to change the registered instrument.
+- after a test, a board that another program controls by then is left alone — making it safe would take it from that program — its outputs are then that program's.
+
+## Task 9
+
+- the tests are in tests/service/test_io_cli.py, not tests/auxio/test_cli.py — they need the service's fixtures — none.
+- `io errors` shows what was attempted ("dut_power = on: the board said: interlock") instead of a column with the channel alone — it says more in the same space — none.
+- a command that fails after it took control makes the whole board safe (end of a program that failed); one refused before that (a typo, a wrong value) changes nothing — decision 10: a program has the whole board — an output left on by an earlier command goes off when a later one is refused by the board.
+- `io try` refuses a port the service has open or is trying to reach (any state but closed) — two programs would take each other's answers — the user has to stop the service first if the board is lost.
+- `meter`, `psu`, `load` with an I/O board say "use metrideck io" — it was an AttributeError — none.
+
+## Task 10
+
+- three description files (mega-text, nucleo-text, pi-text) instead of one bench-fixture.yaml — the check with swapped COM ports needs boards that say different names, and nothing has to be edited at the bench; a test keeps them otherwise the same — none.
+- the sketch is also compiled with g++ and run on Linux, with a small stand-in for the Arduino core (tests/auxio/arduino) — it cannot be compiled for the boards here, and a mistake in it would cost the owner's time at the bench — about 90 lines of test code to keep.
+- the review comes before the check on the boards, not after it — it needs no boards, and what it finds is then fixed before the owner spends time on the check — what the check changes afterwards is reviewed with Task 12.
+
+## Review 1
+
+- an answer to `identify` that does not fit is waited out for the full 10 s, no shortcut after three equal wrong ones — a board may say the same line several times while it starts — a really wrong board is refused after 10 s instead of about 1 s.
+- the count of safe values sent again by itself starts anew with each new connection and each `set` — it is there against an endless fight with a front panel, not against a loose cable — a board that breaks contact again and again is switched each time.
+- the end of a program that crashed is as urgent as a Safe State and cuts short what other programs are reading — its relay must not wait for a slow read — another program's read may end with "cut short".
+- the service is not kept alive for outputs left on at a board without a readable description or registration; it says so in the log and in `metrideck status` — it could do nothing for them — they stay on until the file is corrected or the board is added again.
+- `io read` asks a second time after one lost answer, and a value that never came is the fault `stale` — one garbled line must not end a script, and a missing value must not look like none — an answer may take twice as long.
+- programs get the description from the running service (new request `io_describe`), not from their own file — limits and names would differ from what the service does — one more request per connection.
+- what the reviewer declined to judge stands: a refused change that a script catches; `readback: none` after a restart; one wrong reading on top of an ignored command; long `pacing_ms`; the sketch not compiled with the Arduino tools — each is in the guide, in the design or comes out at the check — see there.
+- while an output may be away from its safe value, a lost board is tried every 2 s, not 2, 5, 10, 30 s as planned — a relay on a board without a timer stayed on for up to 30 s after the cable was plugged in again — a few more attempts to connect.
+
+## Astra's review
+
+- C5 (an output without readback is reported as safe) fixed as far as the approved design goes: `io safe` says it is not confirmed and exits with 2, `io check` and the pytest plugin say so; the next program is not kept from the board — the design has such outputs confirmed by a person only after ON — a relay that ignored its OFF and cannot say so is only a line of text to the next program.
+- C9 (an old line in the buffer taken for the board's name) declined, K33 — the serial buffer is emptied at each open, a new TCP connection starts empty, and another board that gives exactly the expected name is no believable wrong reply — a board swapped for one with the same name is not noticed.
+- C13 (damaged note file) declined, K31 — it is written in one step, damage to files is outside the fault model, supplies do the same (K17), and the first change makes everything safe first — after a crash AND a damaged file, a relay stays on until a program changes something.
+- C11, `nan` as an explicit word of a description file stays allowed — it is what the file says, and `nan` as a number is the fault `invalid` — none.
+- C14, a board removed from the list: its owner may go on until it ends, all others can only look and make safe — taking it away in the middle of a test would be a Safe State nobody asked for — the board leaves the list later than the user expects.
+- one matching reading after an acknowledged change is enough (K34), two agreeing ones only after errors — the acknowledgement is the other evidence — one believable wrong reply right after an ignored change is noticed at the next poll, not at once.
+- a changed description file also counts if the board cannot be reached with the old one, as long as it still has every output on record — else a wrong port setting in the file could never be corrected — the new safe values count for what the old file switched on.
+- the number for `rearm` starts at random instead of being kept on disk — nothing more to write during a Safe State — an old number fits by chance once in about 3e14.
+
+## Task 11
+
+- an address such as `register: 40005` is taken as it stands (0 to 65535 are all real addresses, and some modules use those), and only one beyond 65535 is refused; if the module says "illegal data address", the error adds that a manual's 40005 is `register: 4` — refusing it would shut out real modules — somebody who copies the manual's number finds out when the module refuses, not when the file is loaded.
+- `device_id: 255` is allowed over TCP — many network devices only answer that — none.
+- on RTU no other question of the same function goes to a module while an earlier answer is missing, until that has come or 2 x reply_timeout_ms are over — messages have no number there, and "coil 0 is on" would be taken for "coil 8 is on" — reading may pause for up to 1 s after a lost message; a command never waits. A module slower than about three times reply_timeout_ms can still be misread.
+- gateway refusals 10 and 11 count as no reply (the module itself said nothing), 4 and 5 as "nobody knows whether it was done" — else a gateway in front of a dead module would keep contact open — none.
+- an action writes one coil or register: `value`, or one parameter; an action may not write where an output is — it would change the output behind its back — a file that has both has to drop the action.
+- a file without `identify` and without anything that can be read is refused — nobody could tell whether the module is there — a write-only module needs an `identify`.
+- links have two hooks set by the controller, `hurry` (no second question while a Safe State waits) and `missed` (the first failure of a read that then worked is logged, too) — the owner wants every error logged — two attributes.
+
+## Task 12
+
+- `open_link` lives in auxio/link.py, not in auxio/__init__.py — profile, textlink and modbus import each other's parts, and importing them from the package's __init__ would be circular — nothing if wrong (one import line).
+- the simulated board's side of both languages is auxio/sim_language.py — sim.py would have had 420 lines — nothing.
+- test_errors_of_a_module_in_words_and_hex looks for `01 06 00 28 00 00` (heater = 0), not `01 90` — the first change after a connection makes everything safe first, and the module refuses that already, so the program's 40 % never goes out — nothing.
+- CLI tests are in tests/service/test_io_cli.py (there is no tests/auxio/test_cli.py) — nothing.
+- two description files, mega-modbus.yaml and pi-modbus.yaml, instead of one relay-module.yaml — the connection is not a setting, and each needs an `identify` of its own so that swapped boards are noticed — one file more.
+- service tests use MODULE (the fixture board as a Modbus module) instead of MODBUS — then the same test runs word for word on both — nothing.
+- found by the fault list, fixed with a named test each: (a) after a missing reply one reading no longer confirms a value that was set (a board that restarted right after the command, and one wrong reading, had the program told "on" while it was off), also for text boards; (b) nothing is confirmed once the board's timer may have run out since the reading; (c) RTU: after one quick late answer the next one is waited for as long as any other — a second question after a lost reply, and up to 1 s of waiting before another question on a slow RTU module.
+- pymodbus is held at 3.12.x (`<3.13`, the plan said `<3.14`) — 3.13 has another interface, and CI would have taken it — the comparison has to be adapted for a newer one some day.
+
+## Review 2
+
+- a refused block is halved until each part is read or is one channel, and stays split until the next connection; refusals 1 (function) and 6 (busy) do not split — they say nothing about the address — a module that says "busy" for one bad probe still takes its neighbours with it.
+- numbers with a leading zero are refused in every description file, text boards too (`off: 00` was sent as `0`) — a file that relied on that needs quotes.
+- `min_poll_hz` is the least that EACH MODULE hears, beside `poll_s` (how often everything is read) — a module's own timer needs any message, not all of its values — if the owner meant "all values at least so often", that is `poll_s`; the name can change until the release.
+- `timeout_s` may ask for more than `min_poll_hz` (twice in it, four times with `keepalive: any`) — else a low rate would lose contact by itself — nothing.
+- contact is lost when no module answers; an output that may be on, on a module without an answer for `timeout_s`, makes everything safe; a dead module without such an output is a fault only — the review's C1 — a script goes on with stale sensors, and has to look at them.
+- `identify` stays strict on a new connection even if other modules answer — it protects against swapped cables — K36.
+- with several modules a read is not repeated at once by the link; the others come first, and whoever wants the value asks again — else one dead module takes 1 s each time — nothing.
+
+## Task 13
+
+- `safe_bench` returns `BenchStop` (results, which instruments are locked and by which commands, record errors), not only a list — `metrideck safe` has to name the `rearm` commands and a lock that is not on record; `bench_safe_state()` still returns the list — nothing.
+- `metrideck safe` ends with 2 also for an output that cannot report itself (as `io safe` does; `psu safe` alone ends with 0) — "something may still be on" — a supply with a blind output always gives 2 until somebody changes the rule.
+- an instrument in the list that the service does not have, a plugin's supply, and what is on record for an instrument no longer in the list count as `failed` ("not reached") — the command promises the whole bench — exit code 2 although it may be off.
+- `metrideck -i NAME safe` and `metrideck --fake safe` are refused, with the right command named — the one would switch off more than was asked for, the other nothing — nothing.
+- when the service stops, supplies end side by side (before: one after the other, 30 s each, and only then the boards), and the boards at the same time in the order of a Safe State; an engine that is closed already no longer keeps the boards from being made safe — nothing.
+- CLI tests are in tests/service/test_bench_safe.py (the brief names tests/auxio/test_cli.py, which does not exist) — nothing.
+
+## Task 14
+
+- an output that cannot report itself counts as off once it was told so — otherwise every failing program with an SPD3303X costs 2 s — a relay can open under load if that OFF was ignored.
+- a supply opened with `keep_outputs_on` is not waited for once its program has gone (nobody answers for it any more); while its program is still connected it costs 2 s — nothing.
+- a program that wants the board while the last one is still being cleaned up after waits its turn instead of being refused with "controlled by ..."; a change of control counts from the moment the program ended — a script that retries at once — nothing.
+- `io safe` cuts the wait short, `metrideck safe` does not — whoever makes one board safe wants it now; the bench-wide one has its own order — a relay may open under load after `io safe`.
+- the answer reads "goes safe once this program's supplies and loads are off, 2 s later at most" (brief: "... supplies are off, 2 s at the latest") — loads count too — nothing.
+
+## Last review
+
+- When the service stops (supplies left on on purpose stay on when the service stops, and the relay opens under load) — only the documents are corrected (K46), the behaviour stays as in v0.4.0; the owner is asked — a relay opens under load at a stop if a program left its supply on on purpose.
+- `instruments forget` works only for what is no longer in the instrument list, and keeps the lock of a Safe State — for everything in the list there are Safe State and `rearm` — somebody who adds the board again on the old port still has to run `io rearm`.
+- a board whose options do not fit is left out with an error, and `metrideck safe` counts it as failed — the other instruments must go on working — exit code 2 although that board may be off.
+- Left open by the reviewer: real boards, serial timing and the sketches: stands, that is the agreed check at the bench — what only real hardware shows is not known yet.
+- Left open by the reviewer: shutting down or signing out of Windows while a relay is on: not tried; a board with a timer goes safe by itself, one without may stay on, as the guide says of a PC that dies — a user may expect a normal shutdown to switch off.
+- Left open by the reviewer: `metrideck safe` with a very slow disk: stands, relays wait 2 s at most for the supplies, and only the answers come late (seen with 1.3 s and more for each write) — a slow answer.
+- Left open by the reviewer: plan, older tests and K31 to K45 not read: stands, the first two reviews covered them, and K42 was corrected — a mistake there would be one in a text.
+
+## Small findings of the reviews that were left as they are
+
+- `io status` of a board that does not answer takes up to 20 s (its attempt to connect waits 10 s).
+- `instruments add` says "the running service will use it after a restart" also if no service is running (older than this branch).
+- drivers/loader.py reads a description file twice (id, then all).
+- `io check` ends with a second all_safe() after the board went safe by itself.
+- `io safe NAME` fails if the description file has a mistake and no program uses the board; `metrideck safe` works (K47).
+- a Safe State at the moment when a changed description file is taken over can miss the board; the answer is `failed` (K48).
+- `_access.close(s)` in `controller._end` is not in a `finally`; nothing was found that triggers it.
