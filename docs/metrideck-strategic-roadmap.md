@@ -236,7 +236,8 @@ Every PR or feature implementation must enforce these nine rules:
 * **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
 * **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest.
 * **[P3.5] In the Desktop (second part, a plan of its own):** Built once the first part has been checked on the real boards, and before `v0.5.0` is released:
-  * A card for each board in **Meters**: a control for each output, the inputs, buttons for actions, the last error, and what happens if the PC fails.
+  * An **I/O tab** with a card for each board: a control for each output, the inputs, buttons for actions, the last error, and what happens if the PC fails.
+  * A **tab for supplies and loads**, whose panels are in **Meters** today. They move there; no panel is in two tabs ([ADR 001](adr/001-meter-workspace.md), which needs an update for both tabs).
   * Its channels in the **Log**, as columns and as triggers.
   * A **Safe State** button for the whole bench.
   * Taking a board over from another program, and letting go of it while staying connected. Until then the way is a Safe State, then `metrideck io rearm`.
