@@ -51,23 +51,36 @@ def _is_fake(ctx: click.Context, fake: bool) -> bool:
 
 
 def _open(ctx: click.Context, target: str, fake: bool) -> IoDriver:
-    """The board of that name, or for `--fake` also a description file's id."""
-    config = find_instrument(target)
+    """The board of that name, to change something; for `--fake` also a description file's id."""
+    config, name = find_instrument(target), f"metrideck io {ctx.info_name}"
     model = target if config is None else config.model
-    registration, name = REGISTRY.get(model), f"metrideck io {ctx.info_name}"
+    registration = REGISTRY.get(model)
     if registration is None or registration.io is None:
-        # its file may be broken just now: the service still has the board
-        running = None if _is_fake(ctx, fake) or registration is not None else open_running_board(target, name=name)
-        if running is not None:
-            return running
         known = registration.model if registration is not None else all_models().get(model)
         if known is not None:
             raise DsoError(f"{target!r} is a {known.display_name}, not an I/O board")
+        if config is not None:
+            raise DsoError(f"{target!r} is a {model!r}, and there is no description file for that, or it cannot be read "
+                           "(`metrideck io try FILE` says what is wrong with a file)")
         boards = [c.id for c in load_instruments() if (r := REGISTRY.get(c.model)) is not None and r.io is not None]
         raise DsoError(f"no instrument named {target!r} (I/O boards: {', '.join(boards) or 'none'})")
     return open_io_driver(registration.io, None if config is None else config.endpoint, fake=_is_fake(ctx, fake),
                           options={} if config is None else config.options_dict,
                           instrument_id=None if config is None else config.id, name=name)
+
+
+def _open_to_look(ctx: click.Context, target: str, fake: bool) -> IoDriver:
+    """To look at a board, or to make it safe. The running service may still have one that the instrument list and the
+    description file no longer have, or not like that: it can be reached all the same."""
+    try:
+        return _open(ctx, target, fake)
+    except (DsoError, ValueError) as exc:
+        running = None if _is_fake(ctx, fake) else open_running_board(target, name=f"metrideck io {ctx.info_name}")
+        if running is None:
+            raise
+        click.echo(f"This is {target} on {running.where}, as the running service has it. To change something: {exc}",
+                   err=True)
+        return running
 
 
 def _with_unit(value: Value | None, unit: str) -> str:
@@ -111,7 +124,8 @@ def _status_lines(name: str, profile: IoProfile, where: str, view: IoView) -> li
     lines += [_output_line(out, width) for out in view.outputs]
     lines += [f"  {r.channel:<{width}}  {r}" for r in view.inputs]
     if view.outputs:
-        lines.append(f"Goes safe by itself after {view.timeout_s:g} s without contact" if view.goes_safe_by_itself
+        lines.append(f"By its file, it goes safe by itself after {view.timeout_s:g} s without contact (`metrideck io check` "
+                     "tries that)" if view.goes_safe_by_itself
                      else "Stays on if this PC fails: the board has no timer of its own")
     if view.note:
         lines.append(view.note)
@@ -126,12 +140,6 @@ def _about(e: ErrorEntry) -> str:
     return f"{e.wanted}: {e.why}" if e.wanted and e.wanted not in e.why else e.why
 
 
-def _where(drv: IoDriver) -> str:
-    if drv.sim is not None:
-        return "simulated"
-    config = find_instrument(drv.instrument_id)
-    return str(config.endpoint) if config is not None else "in the running service"
-
 
 @io.command()
 @click.argument("target")
@@ -139,9 +147,9 @@ def _where(drv: IoDriver) -> str:
 @click.pass_context
 def status(ctx: click.Context, target: str, fake: bool) -> None:
     """Ask the board for everything: outputs, inputs, who controls it, and what happens if this PC fails."""
-    with _exit_codes(ctx), _open(ctx, target, fake) as drv:
+    with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         view = drv.status()
-        _emit(ctx, to_wire(view), "\n".join(_status_lines(target, drv.profile, _where(drv), view)))
+        _emit(ctx, to_wire(view), "\n".join(_status_lines(target, drv.profile, drv.where, view)))
         if view.contact != "open":
             why = f" ({view.last_error.why})" if view.last_error is not None else ""
             raise DsoError(f"{target}: no contact with the board{why}")
@@ -154,7 +162,7 @@ def status(ctx: click.Context, target: str, fake: bool) -> None:
 @click.pass_context
 def read(ctx: click.Context, target: str, channels: tuple[str, ...], fake: bool) -> None:
     """Read inputs or outputs. A fault, such as an open probe, is shown and is an error (exit code 2)."""
-    with _exit_codes(ctx), _open(ctx, target, fake) as drv:
+    with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         for channel in channels:
             drv.profile.channel(channel)            # all of them, before the first is read
         found = {channel: drv.read(channel) for channel in channels}
@@ -170,7 +178,7 @@ def read(ctx: click.Context, target: str, channels: tuple[str, ...], fake: bool)
 @click.pass_context
 def errors(ctx: click.Context, target: str, fake: bool) -> None:
     """What went wrong with the board lately: the last 100 errors, the newest at the bottom."""
-    with _exit_codes(ctx), _open(ctx, target, fake) as drv:
+    with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         entries = drv.errors()
         lines = []
         for e in entries:
@@ -231,16 +239,18 @@ def _safe_line(target: str, profile: IoProfile, r: SafeStateResult) -> str:
 def safe(ctx: click.Context, target: str, fake: bool) -> None:
     """Safe State: every output to its safe value now, whoever controls the board.
 
-    Nothing is changed again until `io rearm`. Exit code 2 if an output may not be safe. This board only: supplies and
-    loads have their own (`psu safe`, `load safe`)."""
-    with _exit_codes(ctx), _open(ctx, target, fake) as drv:
+    Nothing is changed again until `io rearm`. Exit code 2 if an output may not be safe, also because it cannot report
+    itself. This board only: supplies and loads have their own (`psu safe`, `load safe`)."""
+    with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         failed: SafeStateError | None = None
         try:
             results = drv.safe_state()
         except SafeStateError as exc:
             results, failed = exc.results, exc
         record_error = drv.last_stop.record_error if drv.last_stop is not None else ""
-        _emit(ctx, {"instrument": target, "safe": failed is None, "record_error": record_error or None,
+        to_confirm = [r.channel for r in results if r.outcome == "unconfirmed"]
+        _emit(ctx, {"instrument": target, "safe": failed is None and not to_confirm, "to_confirm": to_confirm,
+                    "record_error": record_error or None,
                     "outputs": {r.channel: {"outcome": r.outcome, "detail": r.detail} for r in results}},
               "\n".join(_safe_line(target, drv.profile, r) for r in results) or f"{target}: it has no outputs")
         click.echo(f"{target} is locked until `metrideck io rearm {target}`.", err=True)
@@ -249,6 +259,8 @@ def safe(ctx: click.Context, target: str, fake: bool) -> None:
                        "not know of it.", err=True)
         if failed is not None:
             raise failed
+        if to_confirm:
+            raise DsoError(f"{target}: {', '.join(to_confirm)} cannot report itself, so it may not be safe: look at it")
 
 
 @io.command()
@@ -257,7 +269,7 @@ def safe(ctx: click.Context, target: str, fake: bool) -> None:
 @click.pass_context
 def rearm(ctx: click.Context, target: str, fake: bool) -> None:
     """Let the board be used again after a Safe State. It switches nothing on."""
-    with _exit_codes(ctx), _open(ctx, target, fake) as drv:
+    with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         drv.rearm()
         _emit(ctx, {"instrument": target, "rearmed": True}, f"{target}: enabled again")
 
@@ -366,7 +378,7 @@ def check(ctx: click.Context, target: str, outputs: tuple[str, ...], fake: bool)
                 click.echo(text)
 
         view = drv.status()
-        say("\n".join(_status_lines(target, profile, _where(drv), view)))
+        say("\n".join(_status_lines(target, profile, drv.where, view)))
         read_back = {}
         for name, value in wanted.items():
             spec = profile.outputs[name]
@@ -375,11 +387,12 @@ def check(ctx: click.Context, target: str, outputs: tuple[str, ...], fake: bool)
                 "it cannot report itself: look at it"
             say(f"{name}: set to {_with_unit(value, spec.unit)}, {reads}")
         timer, problems = _look_for_its_timer(drv, view, say)
-        drv.all_safe()
-        say("everything is at its safe value again")
+        to_confirm = [r.channel for r in drv.all_safe() if r.outcome == "unconfirmed"]
+        say(f"{', '.join(to_confirm)} was told its safe value and cannot report itself: look at it" if to_confirm
+            else "everything is at its safe value again")
         if _as_json(ctx):
             click.echo(json.dumps({"instrument": target, "read_back": read_back, "goes_safe_by_itself": timer,
-                                   "problems": problems}))
+                                   "to_confirm": to_confirm, "problems": problems}))
         if problems:
             raise DsoError("; ".join(problems))
 
@@ -411,5 +424,6 @@ def _look_for_its_timer(drv: IoDriver, view: IoView, say: Callable[[str], None])
         else:
             problems.append(f"{name}: the board set it to {_with_unit(now.value, out.unit)}, the file says {safe_value}")
     if not problems:
-        say(f"went safe by itself: {', '.join(away)}")
+        say(f"went safe by itself: {', '.join(away)}, within {seconds:g} s without contact (by its file: after "
+            f"{view.timeout_s:g} s)")
     return not problems, problems

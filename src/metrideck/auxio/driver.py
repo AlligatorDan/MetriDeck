@@ -76,8 +76,8 @@ class IoDriver:
     """A board, by the names in its description file. Used with `with`, an exception in the block makes it safe."""
 
     def __init__(self, profile: IoProfile, backend: IoClient | LocalBoard, *, sim: SimBoard | None = None,
-                 instrument_id: str | None = None) -> None:
-        self.profile, self._backend = profile, backend
+                 instrument_id: str | None = None, where: str = "simulated") -> None:
+        self.profile, self._backend, self.where = profile, backend, where
         self.sim = sim                              # the simulated board, for `fake=True`
         self.instrument_id = instrument_id or profile.id
         self.has_changed = False                    # it has asked for a change, so it was in control
@@ -122,7 +122,8 @@ class IoDriver:
 
     # ---- making safe ------------------------------------------------------------------------------------------
     def all_safe(self) -> list[SafeStateResult]:
-        """Every output to its safe value. `SafeStateError` if one may not be there."""
+        """Every output to its safe value. `SafeStateError` if one is not there; one that cannot report itself is only
+        `unconfirmed`. While another program controls the board this is a `safe_state()`."""
         return self._checked(self._backend.all_safe())
 
     def safe_state(self) -> list[SafeStateResult]:
@@ -203,16 +204,16 @@ def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: boo
                        "service started (metrideck service --stop, then try again)")
     client = IoClient.connect(found[0], instrument_id, name=name, keep_outputs_on=keep,
                               expect={"model": profile.id, "endpoint": where})
-    return IoDriver(client.profile, client, instrument_id=instrument_id)
+    return IoDriver(client.profile, client, instrument_id=instrument_id, where=str(where))
 
 
 def open_running_board(instrument_id: str, *, name: str) -> IoDriver | None:
-    """The board of that name in the running service, whatever the instrument list and the description file say by now.
-    None if no service runs, or it has no such board."""
+    """The board of that name in the running service, whatever the instrument list and the description file say by now:
+    to look at it, and to make it safe. None if no service runs, or it has no such board."""
     from ..service import launch
 
-    found = launch.service_entry(instrument_id)
+    found = launch.service_entry(instrument_id, leaving=True)
     if found is None or not found[1].get("io"):
         return None
     client = IoClient.connect(found[0], instrument_id, name=name)
-    return IoDriver(client.profile, client, instrument_id=instrument_id)
+    return IoDriver(client.profile, client, instrument_id=instrument_id, where=str(found[1].get("port")))

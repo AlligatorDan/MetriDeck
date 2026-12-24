@@ -1032,9 +1032,10 @@ class ScopeService:
             if self._stopping:
                 raise _Closed()
             configured = self._instrument_ids_locked()          # without the retiring ones
-            if instrument not in configured:                    # refused before any lock is taken
+            slot = self._slots.get(instrument) if isinstance(instrument, str) else None     # (None for the Hantek)
+            # refused before any lock is taken (an I/O board can be made safe until it is gone)
+            if instrument not in configured and (slot is None or slot.board is None):
                 raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
-            slot = None if instrument == HANTEK.id else self._slots[instrument]
             if expected is not None:                            # refused before anything is bound or taken
                 self._check_port(instrument, slot, expected)
             if protocol >= PROTOCOL and slot is not None:

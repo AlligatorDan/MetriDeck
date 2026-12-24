@@ -218,7 +218,7 @@ def test_it_stays_open_while_something_is_on(rig):
     rig.io.end_session(s, clean=True)
     rig.pass_time(120)
     assert rig.io.view().contact == "open" and rig.board.outputs["dut_power"] == "on"
-    assert rig.io.away() and not rig.io.idle()
+    assert rig.io.away() and not rig.io.free()
 
 
 def test_a_board_whose_sign_of_life_is_any_message(make_rig):

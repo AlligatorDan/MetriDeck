@@ -51,13 +51,25 @@ class Boards:
 
     # ---- controllers -------------------------------------------------------------------------------------------
     def controller(self, config: InstrumentConfig) -> IoController | None:
-        """The controller of a board (None for any other instrument). It knows what the last one left on record."""
+        """The controller of a board (None for any other instrument). It knows what the last one left on record. If its
+        file has changed since an output was left away from its safe value, the old description counts until it is safe:
+        the new one may not even have that output."""
         from ..drivers.loader import REGISTRY
 
         registration = REGISTRY.get(config.model)
         if registration is None or registration.io is None:
             return None
-        return self._controller(config, registration.io.with_options(config.options_dict))
+        profile = registration.io
+        left = self._store().load(record_key(config.model, config.endpoint)) or {}
+        for text in {r["text"] for r in left.get("records", ()) if isinstance(r.get("text"), str)} - {profile.text}:
+            try:
+                profile = io_profile_from_text(text, source=profile.source)
+            except ValueError as exc:                           # (written by another version)
+                log.error("%s: the description on record cannot be used (%s)", config.id, exc)
+            else:
+                log.warning("%s: its description file has changed while something was away from its safe value. That counts "
+                            "once everything is safe", config.id)
+        return self._controller(config, profile.with_options(config.options_dict))
 
     def _store(self) -> ObligationStore:
         if self._notes is None:
@@ -85,22 +97,23 @@ class Boards:
                             else self._open_board(config))
 
         def write(records: list[dict], latch: dict | None) -> None:
-            notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, records=records,
-                             latch=latch)
+            notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, latch=latch,
+                             records=[{**r, "text": profile.text} for r in records])
         return IoController(profile, connect, instrument_id=config.id, on_state=write,
                             inherited=notes.load(key) or {"latch": latch})
 
     def after_a_change_of_its_file(self, slot: InstrumentSlot) -> IoController | None:
         """The description file is looked at whenever a program opens the board. If it has changed, a new controller for
         it, which the caller puts in the place of the old one, now closed. While a program uses the board, or something is
-        away from its safe value, the old description stays in force, and the view says so. With the reload lock held."""
+        away from its safe value, the old description stays in force, and the view says so. Only if the board cannot be
+        reached, the new one may be what it takes, as long as it still has what may be on. With the reload lock held."""
         io = slot.board
         text = _text_of(io.profile)
         if text is None or fingerprint(text) == io.profile.fingerprint:
             io.remark = ""
             return None
-        if not io.idle():
-            io.remark = "Its description file has changed: that counts once no program uses the board and everything is safe."
+        io.remark = "Its description file has changed: that counts once no program uses the board and everything is safe."
+        if not io.free():
             return None
         try:
             profile = io_profile_from_text(text, source=io.profile.source).with_options(slot.config.options_dict)
@@ -110,8 +123,8 @@ class Boards:
             raise DsoError(f"{profile.source} describes {profile.id!r} now, and no longer {slot.config.model!r}, which "
                            f"{slot.config.id} is: change it back, or remove the instrument and add it again")
         latch = io.latch
-        if not io.close(only_if_idle=True):
-            return None                                         # somebody has just opened it
+        if not io.on_record() <= set(profile.outputs) or not io.close(only_if_free=True):
+            return None                                         # (or somebody has just opened it)
         from ..drivers.loader import REGISTRY
 
         REGISTRY.reload()
@@ -141,8 +154,9 @@ class Boards:
             if _has_gone(conn):
                 self.gone(conn)
         conn.io_urgent = bool(h.get("io_urgent"))
-        conn.io, conn.io_session = slot.board, slot.board.open_session(c.name, pid=c.pid, on_wait=on_wait,
-                                                                       keep_outputs_on=c.keep_outputs_on)
+        conn.io, conn.io_session = slot.board, slot.board.open_session(
+            c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on,
+            only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
         return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
 
     @staticmethod

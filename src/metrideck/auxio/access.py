@@ -19,6 +19,7 @@ class Session:
     name: str
     pid: int
     keep: bool                          # its outputs may stay as they are even if it ends badly
+    only_safe: str = ""                 # why it can do no more than look and make safe
     ended: str = ""                     # why its control has been taken away
     over: bool = False                  # it has ended
     on_wait: Callable[[], None] = lambda: None      # called now and then while a request of it is being worked on
@@ -38,8 +39,8 @@ class Access:
         self.why = ""                           # what the last program to lose control was told
         self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control
 
-    def open(self, name: str, pid: int, keep: bool) -> Session:
-        s = Session(f"{self._prefix}-{next(self._ids)}", name, pid, keep)
+    def open(self, name: str, pid: int, keep: bool, only_safe: str = "") -> Session:
+        s = Session(f"{self._prefix}-{next(self._ids)}", name, pid, keep, only_safe)
         self.sessions[s.id] = s
         return s
 
@@ -53,6 +54,8 @@ class Access:
         """May this program change something, by a decision made then?"""
         self.session(s.id)
         c = self.controller
+        if s.only_safe:
+            raise ControlDenied(f"{self._board} {s.only_safe}: it can only be looked at and made safe")
         if self.latch is not None:
             raise SafeStateLatched(f"{self._board}: locked by the Safe State of {self.latch['by']} at "
                                    f"{hms(self.latch['at'])}. Nothing is changed until the board is enabled again "

@@ -109,6 +109,8 @@ A board on the network has `connection: tcp` in its file, and an address instead
 metrideck io check fixture dut_power=on fan=40
 ```
 
+What it shows is that the board goes safe within that silence, not the exact moment. If you need to know whether `timeout_s` is kept, watch the output with a clock.
+
 ---
 
 ## The description file
@@ -126,7 +128,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `safe` | **Required.** The value it is to have when something fails |
 | `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
 | `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
-| `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed |
+| `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look |
 | `when: now` | For the coming Safe State of the whole bench: at once, not only after supplies and loads are off. For a fan |
 
 `{value:.0f}` works for numbers, and for `values` whose words on the right are all numbers.
@@ -259,7 +261,7 @@ A program on the network should accept a new connection even if it still has one
 ### Three facts about hardware that no software changes
 
 - **While a board restarts, its pins are undefined.** Each output needs a resistor that holds it at its safe value.
-- **Connecting to an Arduino Mega usually restarts it.** MetriDeck waits until it answers `identify`, and keeps the connection open from then on.
+- **Connecting to an Arduino Mega usually restarts it,** also if it is only to look (`io try`, `io status`). MetriDeck waits until it answers `identify`, and keeps the connection open from then on.
 - **If the firmware hangs, its timer hangs too.** The chip's own watchdog helps against that. Try it on your board before you rely on it: some older Mega bootloaders do not start again after a watchdog reset.
 
 ### The network
@@ -280,13 +282,15 @@ After `timeout_s` without contact, everything is to be safe. Who sees to it depe
 | The PC dies or sleeps, or the cable is pulled | **The board does, after 2 s** | **Its outputs stay as they are** until there is contact again |
 | The firmware hangs | Nobody, unless the chip has a watchdog | Nobody |
 
-A board without the timer may have outputs; existing firmware rarely has one. `io status` then always says "Stays on if this PC fails".
+A board that gets its power from the same USB cable is simply off when the cable is pulled. What its outputs do then is up to the resistors that hold them.
+
+A board without the timer may have outputs; existing firmware rarely has one. `io status` then always says "Stays on if this PC fails". With the timer it says what the file promises, and `io check` tries it.
 
 One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
 
 While an output may still be on, MetriDeck tries to reach a lost board every 2 seconds; otherwise less and less often, every 30 seconds in the end.
 
-When contact comes back within `timeout_s` and every output still reads as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted), everything is made safe and the script is told with an exception.
+When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception.
 
 ---
 
@@ -304,7 +308,9 @@ When contact comes back within `timeout_s` and every output still reads as it wa
 | `metrideck io check fixture dut_power=on` | Tests a finished board, see above |
 | `metrideck io try FILE PORT` | Tries a file while you are writing it, see above |
 
-Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe.
+Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe, also because it cannot report itself.
+
+`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is.
 
 If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
 
@@ -321,7 +327,7 @@ with open_instrument("fixture") as io:          # fake=True for the simulated bo
 
 After an exception in the block every output is made safe. At its normal end the outputs stay as they are.
 
-In `pytest` every output is back at its safe value after each test. If one may not be, that test fails. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
+In `pytest` every output is back at its safe value after each test. If one is not, that test fails; one that cannot report itself is a warning. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
 
 ```python
 import pytest
@@ -348,12 +354,13 @@ def test_an_open_probe_is_a_fault(instrument):
 They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-state), a little simpler:
 
 - **A real board is reached only through the MetriDeck service,** which is started if it is not running.
-- **One program controls the whole board.** The first one that changes something is in control until it ends. Others can read the board and make it safe.
+- **One program controls the whole board.** The first one that changes something is in control until it ends. Others can read the board and make it safe, which is then always a Safe State with its lock (`all_safe()` too).
 - **A crashed program's outputs go to their safe values.** To keep them anyway, for a long test for example, open the board with `options={"keep_outputs_on": True}`.
 - **Safe means that the board has said so twice in a row.** If an output later reads something else, the safe value is sent again.
 - **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
-- **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime.
+- **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
+- **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe.
 - **A board that is no longer in the instrument list, or whose file cannot be read, cannot be switched.** If one of its outputs may still be on, `metrideck status` says so until the file is corrected, or the board is added again on the same port.
 
 ---
@@ -368,7 +375,9 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short |
 | The first commands after connecting are lost | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
 | `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
+| `the board does not confirm the sign of life` | The board does not answer the line under `keepalive` as its file says. Nothing but safe values is sent until it does |
 | `did NOT go safe by itself` from `io check` | The timer in the firmware does not work, or it does not cover that output |
+| `no value after the silence` from `io check` | The board has not said the same twice in a row after the silence, so nobody knows whether it went safe |
 | `the board set it to 0 %, the file says 100 %` | The safe values of firmware and file differ |
 
 `metrideck io errors fixture` lists what went wrong lately, with what was sent and received. The same is in `service.log`.
@@ -377,14 +386,15 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 
 ## Checked on the bench
 
-Three small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check. They are examples, not firmware that MetriDeck supports.
+Three small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and it says there how each step is done. They are examples, not firmware that MetriDeck supports.
 
 | Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
 | --- | --- | --- | --- |
 | Connected by | USB | USB (ST-LINK) | network |
 | `io try`, `instruments add`, `io status` | not yet | not yet | not yet |
-| `io check fixture dut_power=on fan=40` | not yet | not yet | not yet |
+| `io check fixture dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet | not yet |
 | Restarts when it is connected | not yet | not yet | not yet |
-| Cable or network pulled with the LED on | not yet | not yet | not yet |
-| Service killed with the LED on | not yet | not yet | not yet |
-| COM ports of the two swapped | not yet | not yet | - |
+| Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet | not yet |
+| Network interrupted with the LED on: off after about 2 s | - | - | not yet |
+| Unplugged with the LED on, and plugged in again: reported, and safe | not yet | not yet | not yet |
+| The file of another board: refused, and only `ID?` is sent | not yet | not yet | not yet |

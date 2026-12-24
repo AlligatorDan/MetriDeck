@@ -69,15 +69,16 @@ def find_service(directory: Path | None = None, *, cancel: threading.Event | Non
     return ep
 
 
-def service_entry(instrument_id: str, *, model: str | None = None,
-                  endpoint: str | None = None) -> tuple[Endpoint, dict] | None:
+def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str | None = None,
+                  leaving: bool = False) -> tuple[Endpoint, dict] | None:
     """The running service and what it says about this instrument. None: no service runs, or it does not have
     the instrument, so whoever wants it connects to it directly.
 
     Going past a service that does have it would put two programs on one instrument without either knowing. So a
     service that is there but does not answer is an error, and so is one that is just letting go of it.
     `model` and `endpoint` are what the caller takes the instrument for: another one by the same name (the registry
-    was changed since the service read it) raises `InstrumentMismatch`."""
+    was changed since the service read it) raises `InstrumentMismatch`. `leaving`: one that the service is letting go
+    of will do, too."""
     ep = find_service()
     if ep is None:
         ep = read_endpoint()                        # it may only be slow to answer
@@ -90,7 +91,7 @@ def service_entry(instrument_id: str, *, model: str | None = None,
     entry = (status.get("instruments") or {}).get(instrument_id)
     if not entry:
         return None
-    if entry.get("retiring"):
+    if entry.get("retiring") and not leaving:
         raise DsoError(f"the MetriDeck service is just letting go of {instrument_id}: try again in a moment")
     here, there = entry.get("port"), endpoint
     if (model not in (None, entry.get("model", model))

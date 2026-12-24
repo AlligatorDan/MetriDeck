@@ -5,7 +5,8 @@
 - `instrument` (function scope): `instrument("fluke123")` is the configured meter of that id, connected through
   the scope service when first asked for and kept for the whole run; `instrument("hantek")` is `scope`. A run
   that only asks for meters never opens the scope. A meter's settings are not restored. An I/O board is connected once
-  as well, and every output is back at its safe value after each test; if one may not be, that test fails.
+  as well, and every output is back at its safe value after each test; if one is not, that test fails (one that cannot
+  report itself is a warning).
 - Options: --metrideck-fake (simulated scope), --metrideck-resource, --metrideck-artifacts DIR (default metrideck-artifacts),
   --metrideck-direct (open the scope's USB itself, bypassing the scope service; meters still go through it),
   --metrideck-wait-scope S (give up waiting for another program's turn on the scope or a meter after S seconds;
@@ -18,6 +19,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -209,7 +211,11 @@ def _make_board_safe(board: IoDriver) -> tuple[bool, SafeStateError | None]:
     try:
         view = board.status(refresh=False)
         if view.controller in (None, board.session):        # (it is not ours to change what another program does)
-            board.all_safe()
+            moved = {o.channel for o in view.outputs if o.asked not in (None, o.safe)}
+            unsure = [r.channel for r in board.all_safe() if r.outcome == "unconfirmed" and r.channel in moved]
+            if unsure:
+                warnings.warn(f"{board.instrument_id}: {', '.join(unsure)} cannot report itself: it was told its safe value, "
+                              "and whether it is there, only a look at it can tell", stacklevel=2)
     except SafeStateError as exc:
         return True, exc
     except DsoError as exc:

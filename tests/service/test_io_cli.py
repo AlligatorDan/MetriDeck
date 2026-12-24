@@ -1,6 +1,7 @@
 """`metrideck io ...`, with a service and a simulated board, or a board behind a real socket."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 
@@ -11,7 +12,7 @@ from click.testing import CliRunner
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
-from metrideck.instruments.registry import add_instrument
+from metrideck.instruments.registry import _save, add_instrument, instruments_path
 
 from auxio.rig import TEXT, described
 
@@ -41,7 +42,7 @@ def test_set_leaves_it_on_and_status_says_what_happens_if_the_pc_fails(io, run):
     r = run("io", "status", "fixture")
     assert r.exit_code == 0, r.output
     assert "dut_power  on" in r.output and "safe: off" in r.output
-    assert "Goes safe by itself after 2 s without contact" in r.output
+    assert "By its file, it goes safe by itself after 2 s without contact" in r.output
     assert "24" not in r.output or "t_board" in r.output
     assert io.board.outputs["dut_power"] == "on"
 
@@ -172,6 +173,60 @@ def test_an_output_that_has_another_name_in_the_new_file(io, run):
     assert io.board.outputs["fan"] == 40.0
 
 
+@pytest.mark.parametrize("change", ["the file", "the list", "removed"])
+def test_a_board_that_is_another_one_by_now_can_still_be_made_safe(make_io, run, change):
+    io = make_io(keepalive=None)
+    owner = io.client("long test")
+    owner.set("dut_power", "on")
+    if change == "the file":
+        io.edit("connection: serial", "connection: tcp")
+    elif change == "the list":
+        io.configs[1] = dataclasses.replace(io.configs[1], port="COM9")
+        _save(instruments_path(), io.configs[1:])
+    else:
+        io.remove()
+    REGISTRY.reload()
+    status = run("io", "status", "fixture")
+    assert status.exit_code == 0 and "dut_power  on" in status.output and "COM7" in status.output, status.output
+    refused = run("io", "set", "fixture", "fan", "40")
+    assert refused.exit_code == 2 and io.board.outputs["fan"] == 100.0, refused.output
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 0 and "dut_power: off (confirmed)" in r.output and "COM7" in r.output, r.output
+    assert io.board.outputs["dut_power"] == "off" and owner.view().latched
+
+
+def test_without_its_file_a_board_is_only_looked_at_and_made_safe(io, run):
+    (io.folder / "fixture.yaml").unlink()
+    REGISTRY.reload()
+    for args in (("set", "fixture", "dut_power", "on"), ("run", "fixture", "move", "steps=1"),
+                 ("check", "fixture", "dut_power=on")):
+        r = run("io", *args)
+        assert r.exit_code == 2 and "description file" in r.output, r.output
+    assert io.board.history == []
+    assert run("io", "status", "fixture").exit_code == 0
+    assert run("io", "safe", "fixture").exit_code == 0
+
+
+# ---- an output that cannot report itself -------------------------------------------------------------------------
+@pytest.fixture
+def blind(make_io):
+    outputs = described()["outputs"]
+    outputs["dut_power"]["readback"] = "none"
+    return make_io(outputs=outputs, reads=[{"send": "STATUS?", "reply": "FAN={fan} T={t_board} LID={lid}"}], timeout_s=0.5)
+
+
+def test_what_cannot_report_itself_is_never_said_to_be_safe(blind, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    r = run("io", "safe", "fixture")
+    assert r.exit_code == 2 and "look at it" in r.output and "dut_power cannot report itself" in r.output, r.output
+    found = json.loads(run("--json", "io", "safe", "fixture").output.splitlines()[0])
+    assert found["safe"] is False and found["to_confirm"] == ["dut_power"]
+    run("io", "rearm", "fixture")
+    r = run("io", "check", "fixture", "dut_power=on", "fan=40")
+    assert r.exit_code == 0 and "everything is at its safe value" not in r.output, r.output
+    assert "dut_power was told its safe value" in r.output and "look at it" in r.output
+
+
 # ---- the wrong instrument ---------------------------------------------------------------------------------------
 def test_a_name_that_is_no_board_says_what_it_is(io, run):
     r = run("io", "status", "hantek")
@@ -238,6 +293,7 @@ def test_check_finds_out_whether_the_timer_works(make_io, run, timer, code, word
     io = make_io(timer=timer, timeout_s=0.5)                    # the file says in both cases that it has one
     r = run("io", "check", "fixture", "dut_power=on")
     assert r.exit_code == code and words in r.output, r.output
+    assert not timer or "within 1.75 s without contact (by its file: after 0.5 s)" in r.output, r.output
     assert io.board.outputs["dut_power"] == "off"
 
 

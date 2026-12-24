@@ -9,15 +9,17 @@ import time
 from decimal import Decimal
 
 import pytest
+import yaml
 
 from metrideck import open_instrument
 from metrideck.auxio.contact import steady
+
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
                               VerificationFailed)
 from metrideck.service import app
 
-from auxio.rig import TEXT
+from auxio.rig import TEXT, described
 
 from .conftest import call, connect, hello_header, wait_until
 from .io_rig import PtyBoard, TcpBoard
@@ -160,6 +162,78 @@ def test_a_board_added_while_the_service_runs(io):
     io.add_file("second", TEXT.replace("bench-fixture", "second"))
     io.register("two", "second", port="COM8")
     assert io.client(instrument="two").view().model == "second"
+
+
+# ---- a file that was changed while something was on ------------------------------------------------------------
+def without_the_relay() -> str:
+    """A valid file in which the relay is a mere input."""
+    data = described(keepalive=None, reads=[{"send": "STATUS?", "reply": "K1={spare} FAN={fan} T={t_board} LID={lid}"}])
+    del data["outputs"]["dut_power"]
+    data["inputs"]["spare"] = {"min": 0, "max": 1}
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def test_after_a_crash_the_old_file_counts_until_the_board_is_safe(make_io):
+    io = make_io(keepalive=None)
+    io.client().set("dut_power", "on")
+    io.dies()
+    io.add_file("fixture", without_the_relay())
+    REGISTRY.reload()
+    io.start()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
+    wait_until(lambda: not io.note(), timeout=5)
+    assert [o.channel for o in io.client().view().outputs] == ["fan"]              # and then the new one
+
+
+def test_a_new_file_counts_if_the_board_cannot_be_reached_with_the_old_one(make_io):
+    """It got other firmware after the crash, say."""
+    io = make_io(keepalive=None)
+    io.client().set("dut_power", "on")
+    io.dies()
+    io.board.unplug()
+    io.edit("safe: 100", "safe: 80")
+    REGISTRY.reload()
+    io.start()
+    wait_until(lambda: io.io.view().contact == "lost", timeout=5)
+    assert io.io.view().output("fan").safe == 100.0
+    assert io.client().view().output("fan").safe == 80.0
+    assert io.note()["bench-fixture@com7"]["records"][0]["outputs"] == ["dut_power"]
+    io.board.plug_in()
+    wait_until(lambda: io.board.outputs == {"dut_power": "off", "fan": 80.0}, timeout=5)
+
+
+def test_but_not_if_it_leaves_out_what_may_still_be_on(make_io):
+    io = make_io(keepalive=None, timeout_s=0.5)
+    c = io.client()
+    c.set("dut_power", "on")
+    io.board.unplug()
+    wait_until(lambda: io.io.view().contact == "lost", timeout=5)
+    c.close()
+    io.add_file("fixture", without_the_relay())
+    view = io.client().view()
+    assert [o.channel for o in view.outputs] == ["dut_power", "fan"] and "description file has changed" in view.note
+    io.board.plug_in()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
+
+
+# ---- a board that is taken out of the list ----------------------------------------------------------------------
+def test_a_board_that_was_removed_can_be_made_safe_until_it_is_gone(io):
+    owner = io.client("owner")
+    owner.set("dut_power", "on")
+    io.remove()
+    other = io.client("other")
+    assert other.refresh().output("dut_power").value == "on"
+    with pytest.raises(DsoError, match="removed"):
+        other.set("fan", 40)
+    with pytest.raises(DsoError, match="removed"):
+        other.run("move", {"steps": 1})
+    assert owner.set("fan", 40).output.value == 40.0
+    assert [r.outcome for r in other.safe_state().results] == ["confirmed"] * 2 and io.board.outputs == SAFE
+    owner.close()
+    with pytest.raises(DsoError, match="removed"):
+        other.set("fan", 40)                                    # nor when nobody is in control any more
+    other.close()
+    wait_until(lambda: "fixture" not in io.service._slots, timeout=5)
 
 
 def test_removing_it_waits_for_the_program_that_uses_it_and_makes_it_safe(io):

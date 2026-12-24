@@ -66,13 +66,14 @@ class IoController(Talk):
         self._worker.begin()
 
     # ---- programs ----------------------------------------------------------------------------------------------
-    def open_session(self, name: str, *, pid: int = 0, keep_outputs_on: bool = False,
+    def open_session(self, name: str, *, pid: int = 0, keep_outputs_on: bool = False, only_safe: str = "",
                      on_wait: Callable[[], None] = lambda: None) -> str:
-        """`on_wait` is called about every 0.1 s while a request of this program is being worked on: whoever finds that the
-        program is gone meanwhile ends its session there and then."""
+        """`only_safe`: why this program can do no more than look and make safe. `on_wait` is called about every 0.1 s while
+        a request of this program is being worked on: whoever finds that the program is gone meanwhile ends its session
+        there and then."""
         with self._lock:
             self._check_open()
-            s = self._access.open(name, pid, keep_outputs_on)
+            s = self._access.open(name, pid, keep_outputs_on, only_safe)
             s.on_wait = on_wait
         self._worker.due_now()
         return s.id
@@ -197,9 +198,14 @@ class IoController(Talk):
         with self._lock:
             return any(o.held or o.owed for o in self._outs.values())
 
-    def idle(self) -> bool:
+    def free(self) -> bool:
+        """No program uses it, and everything is safe, or it is out of reach: another description may take over."""
         with self._lock:
-            return not self._needed_locked()
+            return not self._needed_locked() or not self._access.sessions and self._contact.state == "lost"
+
+    def on_record(self) -> set[str]:
+        """The outputs that may be away from their safe values, by the note on disk."""
+        return self._note.outputs
 
     @property
     def latch(self) -> dict | None:
@@ -434,11 +440,11 @@ class IoController(Talk):
         finally:
             self.close()
 
-    def close(self, *, only_if_idle: bool = False) -> bool:
-        """Without making anything safe. Returns soon, also if the board does not answer. `only_if_idle`: False, and
-        nothing is done, if a program uses it or something is away from its safe value."""
+    def close(self, *, only_if_free: bool = False) -> bool:
+        """Without making anything safe. Returns soon, also if the board does not answer. `only_if_free`: False, and
+        nothing is done, unless it is `free`."""
         with self._lock:
-            if only_if_idle and self._needed_locked():
+            if only_if_free and not self.free():
                 return False
             self._worker.closing, link = True, self._link
         if link is not None:

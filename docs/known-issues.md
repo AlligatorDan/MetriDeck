@@ -58,6 +58,18 @@ The entries below apply to `v0.4.0`. K1 to K15 are from the review of 2026-12-19
 | K28 | A request id used for an ON and then for an OFF protects only the ON | If the OFF is sent again with that id, it goes out again, also if the output was switched on under another id since. Use a new id for each request | Reproduced. It ends off |
 | K30 | If a write is cut short by an error that is not from the connection, that connection is closed politely, and the command may still be delivered | An ON that was given up could then switch on, inside the 3 s in which MetriDeck expects that. No way to get there was found: a connection that fails throws away what it has not delivered | Found by reading the code |
 
+## I/O boards
+
+Not in any release yet: they come with `v0.5.0`.
+
+| # | Gap | What happens | Basis |
+| --- | --- | --- | --- |
+| K31 | A record of what may still be on that cannot be read is set aside, as for supplies (K17) | `io-boards.json` is renamed to `io-boards.corrupt` and logged as an error. The lock of a Safe State is lost with it, and a warning about what was left on. The first change still makes the whole board safe first | Reproduced with a damaged file. It is written in one step, so a crash alone does not damage it |
+| K32 | A board is known by the port it is on | On another COM port it is a new board: the note of what was on, and the lock of a Safe State, stay with the old one. Its first change makes everything safe first | By design, for now |
+| K33 | An answer to `identify` from before the connection is believed | Only something between MetriDeck and the board that keeps old text for the next connection could do that, such as a serial-to-network converter: a serial port is emptied when it is opened, and a new network connection starts empty | Found by reading the code |
+| K34 | Whether an output that was just set reads right is decided by one reading, if the board has accepted the command | If the board ignored the command and that one reading is wrong as well, the program hears that it worked. The next readings, about a second later, find out, and everything is made safe | By design |
+| K35 | The warning that a board nobody looks after may still have something on is only in the service | `metrideck status` shows it while the service runs. After that it is in `service.log`, and again as soon as the service runs | Found by reading the code |
+
 ## Not checked on a real instrument
 
 - Siglent trigger position with a delay: the two programming guides disagree on the sign, and MetriDeck follows the newer one.

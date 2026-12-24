@@ -318,6 +318,22 @@ def test_a_board_that_cannot_be_made_safe_fails_the_test_that_used_it(pytester, 
     result.stdout.fnmatch_lines(["*SafeStateError*dut_power*"])
 
 
+def test_an_output_that_cannot_report_itself_is_a_warning(pytester, board_files):
+    file = board_files / "bench-fixture.yaml"
+    file.write_text(file.read_text("utf-8").replace("    safe: off\n", "    safe: off\n    readback: none\n")
+                    .replace("K1={dut_power} ", ""), "utf-8")
+    pytester.makepyfile("""
+        def test_one(instrument):
+            instrument("bench-fixture").set("dut_power", "on")
+
+        def test_two(instrument):
+            instrument("bench-fixture").read("lid")
+    """)
+    result = pytester.runpytest_subprocess("--metrideck-fake")          # (warnings of its own)
+    result.assert_outcomes(passed=2, warnings=1)
+    result.stdout.fnmatch_lines(["*bench-fixture: dut_power cannot report itself*"])
+
+
 def test_a_board_that_was_taken_away_is_opened_again_for_the_next_test(pytester, board_files):
     pytester.makepyfile("""
         import pytest
