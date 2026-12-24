@@ -72,7 +72,9 @@ metrideck instruments add pi-modbus --address tcp://192.168.1.60:5021 --id pi-mo
 metrideck io check pi-module dut_power=on fan=40
 ```
 
-Then the service killed, the network interrupted and the cable pulled, as above, and two more. `io try` needs the port for itself, so run `metrideck service --stop` before them:
+Then the service killed, the network interrupted and the cable pulled, as above. After the service was killed, the first `metrideck io status mega-module` may say `NO CONTACT`: opening the port restarts the Mega, and MetriDeck waits only 2 s for it then, because the timer of a module that does not answer must be able to run out. Ask again after 5 s. Then every output has to be at its safe value. If the first one always fails, write that down too, with the time that the Mega needs to start.
+
+And two more. `io try` needs the port for itself, so run `metrideck service --stop` before them:
 
 - **An address that does not exist.** In a copy of the file, change `register: 4` to `register: 5`, and `io try` it. It has to say `the module has no register 5 (illegal data address)`, with `83 02` in the reply.
 - **Wrong settings.** `io try` a copy with `parity: none`, and one with `device_id: 2`. The Mega must not answer. (A Pi answers to any `device_id`, as devices with an address of their own do.)

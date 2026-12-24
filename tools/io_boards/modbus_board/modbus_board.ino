@@ -4,7 +4,7 @@
 #include <Arduino.h>
 
 const int LED = 7, LID = 2, SAFE_FAN = 100;     // the safe values and TIMEOUT_MS are also in the description file
-const unsigned long TIMEOUT_MS = 2000, SILENCE_MS = 5;
+const unsigned long TIMEOUT_MS = 2000, SILENCE_MS = 10;
 const byte DEVICE_ID = 1;
 const unsigned int WHO = 7101, MOST = 16;       // MOST: registers in one answer
 

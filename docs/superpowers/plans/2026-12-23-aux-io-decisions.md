@@ -166,6 +166,20 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - with a mistake in the description file `io status`, `read`, `errors`, `safe` and `rearm` still only name the mistake if no program uses the board (guide, K47) — `metrideck status` and `metrideck safe` do not need the file, and the mistake has to be corrected anyway — one more step for the user.
 - the description on record is left out if the board's options do not fit it any more — otherwise a corrected file would never count — an output that only the old file had is no longer switched; the log says so.
 
+## Neon's second review (2026-12-24)
+
+- 15 findings, all fixed or written down. Neon's verdict at `11d895c`: the check with LEDs can go ahead, no pull request yet.
+- **A test that makes up boards and faults** (`tests/auxio/test_any_board.py`) stands next to the tests for single findings: random description files, random faults, one rule — nothing stays on for longer than twice `timeout_s` once nobody is sure of it — the reviews kept finding combinations nobody had thought of — it found 180 failures in 6,000 healthy boards and 374 in 12,000 faults at first, and none in 24,000 and 56,000 at the end. The suite runs 200 of each, always the same.
+- the time without contact counts from the last answer that said what the outputs do, across connections, and `boot_delay_ms` is part of it — a connection that breaks again and again kept a board on for good — a board that takes `timeout_s` to start loses its script at each interruption.
+- one of several modules that cannot be heard is left alone, like a whole board: once, for 1.1 times `timeout_s` and 0.3 s after the last message to it, and only if an output on it was away from safe — its timer would never run out otherwise — it is made safe that much later if it only did not answer for a while.
+- a block of addresses that is refused is split by one message at a time, and what was learned stays until the board has been closed on purpose — splitting it in one go took so long with `min_poll_ms` that contact was lost, and it began anew each time — a module that was repaired meanwhile is read in more messages than it needs until then.
+- before each question of a round, what is to be safe is made safe — a round can take many seconds with `min_poll_ms` — a `set` of a program still waits for the end of the round (K50).
+- after an interruption, what is owed is sent before anything is read, and a safe value at which the connection broke goes last — one relay that resets the USB would have kept all others on — nothing.
+- description files are read without a lock; whoever opens a board waits 0.3 s at most, and gets the old description if the disk hangs — the owner's disk does — a changed file may count one program later.
+- `metrideck status` shows the boards like supplies: who controls one, what is away from safe, the note.
+- the first `io status` of a Mega with Modbus after a crash of the service may fail (K51): `patience` stays as it is — a longer one would keep the timer of a mute board going — one more command for the user at the bench check.
+- `SILENCE_MS` in the Modbus test program is 10 instead of 5 — a USB adapter may put gaps of a few ms into a message — nothing, as MetriDeck waits 100 ms between two messages anyway.
+
 ## Small findings of the reviews that were left as they are
 
 - `io status` of a board that does not answer takes up to 20 s (its attempt to connect waits 10 s).

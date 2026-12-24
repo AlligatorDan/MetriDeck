@@ -12,7 +12,7 @@ Not released yet. Still to come before the release: the check on real boards, an
 - **Modbus RTU and TCP modules** in the same way: you give the connection, the device id and the addresses, and MetriDeck does the rest and says in plain words what went wrong. Several modules on one cable are one board. `min_poll_ms` is for modules that cannot be asked often: the shortest time between two messages to one, 100 ms unless you say otherwise.
 - **The rules of supplies and loads hold for these boards, too:** only through the service, one program in control of the whole board, everything back at its safe value when a script crashes, and a Safe State that stays locked until somebody runs `metrideck io rearm`.
 - **Loss of contact:** after `timeout_s` (2 s unless you say otherwise) everything is to be safe. If the board has a timer for that, MetriDeck keeps it going and `io check` tests it. If not, MetriDeck always says "Stays on if this PC fails".
-- **`metrideck io status|set|read|run|safe|rearm|errors|check|try`,** `open_instrument("fixture")` in Python, and `instrument("fixture")` in `pytest`. Every file gives a simulated board for `--fake`.
+- **`metrideck io status|set|read|run|safe|rearm|errors|check|try`,** `open_instrument("fixture")` in Python, and `instrument("fixture")` in `pytest`. Every file gives a simulated board for `--fake`. `metrideck status` shows who controls each board and what is not at its safe value.
 - **`metrideck safe`,** and `metrideck.bench_safe_state()`: every supply, load and fan off at once, and the relays after them, 2 s later at the latest ([order and limits](guides/bench-io.md#one-safe-state-for-the-whole-bench)).
 
 ### Changed

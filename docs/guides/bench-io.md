@@ -172,7 +172,7 @@ reads:
   - { reply: "T={t_board} LID={lid}" }                    # comes once a second, unasked
 ```
 
-The board may print as often as it likes. MetriDeck looks twice a second at what has come, whatever `poll_s` says, and the last value of each channel counts. If a channel does not come for longer than `stale_s`, that is a fault. What the board prints says that it is there, but its own timer (`keepalive`) still needs to hear from MetriDeck, which sees to that.
+The board may print as often as it likes. MetriDeck looks twice a second at what has come, whatever `poll_s` says, and the last value of each channel counts. If a channel does not come for longer than `stale_s`, that is a fault. If it is an output that a script has switched on, everything is made safe then, and the script is told with an exception. What the board prints says that it is there, but its own timer (`keepalive`) still needs to hear from MetriDeck, which sees to that.
 
 ### Actions
 
@@ -267,7 +267,7 @@ What such a pause costs, here with 400 ms:
 
 - Setting an output takes two messages, the command and the question whether it worked, so up to 0.8 s.
 - In a Safe State the outputs of one module go to their safe values one after the other, 0.4 s apart. Those that are away from their safe value come first.
-- Channels without a gap between their addresses are read in one message. A module with ten separate ones takes 4 s to read, whatever `poll_s` says.
+- Channels without a gap between their addresses are read in one message. A module with ten separate ones takes 4 s to read, whatever `poll_s` says. A Safe State does not wait for that, but the next `set` does.
 
 MetriDeck also needs to hear from each module: never less than twice within `timeout_s`, and four times with `keepalive: any`, also if `poll_s` is long. That is why `min_poll_ms` can be a quarter of `timeout_s` at most. A slow line sets a limit, too: at 9600 baud one question and its answer take about 30 ms.
 
@@ -334,6 +334,7 @@ One program then controls all of them, and two programs never talk on the same c
 
 - If all of its outputs were safe, or it has only inputs, your script carries on. Its inputs become `stale`.
 - If one of its outputs was not at its safe value, nobody knows what that output does. After `timeout_s` everything is made safe, on the other modules too, and the script is told with an exception.
+- With `keepalive: any`, nothing at all is sent to such a module then for a little longer than `timeout_s`, so that its own timer switches the output off: it may hear MetriDeck although no answer arrives. `io status` says until when.
 - A Safe State goes to the modules that answer first. The dead one is tried again until it says that it is safe.
 - Until then, no program can switch anything on this cable.
 
@@ -442,9 +443,9 @@ A board without the timer may have outputs; existing firmware rarely has one. `i
 
 One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
 
-While an output may still be on, MetriDeck tries to reach a lost board at least every 2 seconds; otherwise less and less often, every 30 seconds in the end. With `keepalive: any` it first sends nothing at all for a little longer than `timeout_s`, whoever asks, a Safe State included. The board may hear MetriDeck although no answer arrives, and each question would start its timer again. So such a board goes safe after twice `timeout_s` at the latest.
+While an output may still be on, MetriDeck tries to reach a lost board at least every 2 seconds; otherwise less and less often, every 30 seconds in the end. With `keepalive: any`, and an output that is not at its safe value, it first sends nothing at all for a little longer than `timeout_s`, whoever asks, a Safe State included. The board may hear MetriDeck although no answer arrives, and each question would start its timer again. So such a board goes safe after about twice `timeout_s` at the latest.
 
-When contact comes back within `timeout_s` and every output says again that it is as it was set, your script carries on. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception. **That includes an output with `readback: none` that is not at its safe value:** nobody can say whether it still is as it was set, so even a short interruption ends the script's control. A connection that comes back but breaks again each time before the outputs could be read, or before a safe value got through, counts as none.
+When contact comes back and every output says again that it is as it was set, your script carries on. The first of them has to say so within `timeout_s` of the last answer before the interruption, and `boot_delay_ms` is part of that time: if it is as long as `timeout_s`, every interruption ends the script's control. If it took longer, or an output reads something else (the board has restarted) or cannot be read, everything is made safe and the script is told with an exception. **That includes an output with `readback: none` that is not at its safe value:** nobody can say whether it still is as it was set, so even a short interruption ends the script's control. A connection that comes back but breaks again each time before the outputs could be read, or before a safe value got through, counts as none. If it is always the same command that breaks it (a relay that resets the USB of the board, for example), the other outputs are made safe first.
 
 ---
 
@@ -464,6 +465,8 @@ When contact comes back within `timeout_s` and every output says again that it i
 
 Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe, also because it cannot report itself.
 
+`metrideck status` shows all instruments at once: who controls a board, which of its outputs are not at their safe values, and whether it is locked.
+
 `status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. If the description file has a mistake and no program uses the board, they only name the mistake: correct it first. `metrideck status` and `metrideck safe` work in any case.
 
 If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
@@ -481,7 +484,7 @@ with open_instrument("fixture") as io:          # fake=True for the simulated bo
 
 After an exception in the block every output is made safe. At its normal end the outputs stay as they are.
 
-In `pytest` every output is back at its safe value after each test that has changed something. If one is not, that test fails; one that cannot report itself is a warning. Tests that only read switch nothing, not even what `metrideck io set` has left on. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
+In `pytest` every output is back at its safe value after each test that has changed something. If one is not, that test fails; one that cannot report itself is a warning. Tests that only read, or only try what is refused, switch nothing, not even what `metrideck io set` has left on. With `--metrideck-fake` the board is simulated, and `io.sim` decides what its inputs read:
 
 ```python
 import pytest
@@ -514,7 +517,7 @@ switches everything off that MetriDeck can switch off, whoever controls it, in t
 1. **At once, side by side:** every supply and load off, and every output marked `when: now`, such as fans.
 2. **Then all other outputs of the boards,** as soon as every supply and load has given its result, but after 2 s at the latest. So a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer.
 
-You get one line for each output, with what may still be on at the top, and then the commands that enable each instrument again (`psu rearm`, `load rearm`, `io rearm`). Until then nothing can be changed on it. Exit code 2 means that something may still be on, also because it cannot report itself.
+The answer comes within 30 s, or later if the description file of a board says that its outputs take long (`settle_ms`, `min_poll_ms`). You get one line for each output, with what may still be on at the top, and then the commands that enable each instrument again (`psu rearm`, `load rearm`, `io rearm`). Until then nothing can be changed on it. Exit code 2 means that something may still be on, also because it cannot report itself.
 
 | | |
 | --- | --- |
