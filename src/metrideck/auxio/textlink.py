@@ -23,6 +23,7 @@ _OPEN_WITHIN_S = 10.0           # a board that restarts when it is connected nee
 _ASK_EVERY_S = 1.0
 _LONGEST_LINE = 4096
 _QUIET_S = 0.2
+_LINES_AT_ONCE = 1000           # that have come already; so nobody who never stops talking takes up all the time
 
 
 def excerpt(text: str, limit: int = 200) -> str:
@@ -147,12 +148,22 @@ class TextLink:
         self._exchange(self.profile.identify, {}, "", "who are you")
 
     def listen(self, timeout: float) -> dict[str, Reading]:
-        """What the board has printed by itself since the last time, waiting `timeout` for it at most."""
+        """What the board has printed by itself since the last time, waiting `timeout` for it at most. If that is a lot, the
+        last value of each channel counts: a board prints whether anybody listens or not."""
         until = self._clock() + timeout
-        while not self._heard and (line := self._line(until)) is not None:
+        self._hear_what_has_come()
+        while not self._heard and self._clock() < until and (line := self._line(until)) is not None:
             self._unexpected(line)
+            self._hear_what_has_come()
         heard, self._heard = self._heard, {}
         return heard
+
+    def _hear_what_has_come(self) -> None:
+        """Lines that nobody waits for: printed ones, a late answer, a log line."""
+        for _ in range(_LINES_AT_ONCE):
+            if (line := self._line(self._clock())) is None:
+                break
+            self._unexpected(line)
 
     def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str,
                   last_moment: Callable[[], None] | None = None) -> dict[str, str]:
@@ -174,14 +185,17 @@ class TextLink:
 
     def _reply(self, expected: Reply, timeout: float) -> dict[str, str]:
         """The answer, whatever other lines come before it."""
-        until, others = self._clock() + timeout, []
+        sent_at, others = self._clock(), []
+        until = sent_at + timeout
         while (line := self._line(until)) is not None:
             found = expected.match(line)
             if found is not None:
                 self._note("<", line)
+                self.modules[0].answered(sent_at)
                 return found
             if self.profile.error is not None and (said := self.profile.error.match(line)) is not None:
                 self._note("<", line)
+                self.modules[0].answered(sent_at)
                 raise ExchangeFailed(f"the board said: {said.get('message', line)}", kind="refused", received=line)
             if self._unexpected(line):
                 others.append(line)
@@ -194,8 +208,7 @@ class TextLink:
         if self._stream is None:
             raise ExchangeFailed("not connected", kind="lost")
         if self._in_step:
-            while (line := self._line(self._clock())) is not None:      # nobody's any more: a late answer, a log line
-                self._unexpected(line)
+            self._hear_what_has_come()
         elif self.profile.identify is None:
             self._wait_for_quiet()
         else:

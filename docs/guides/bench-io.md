@@ -172,6 +172,8 @@ reads:
   - { reply: "T={t_board} LID={lid}" }                    # comes once a second, unasked
 ```
 
+The board may print as often as it likes. MetriDeck looks twice a second at what has come, whatever `poll_s` says, and the last value of each channel counts. If a channel does not come for longer than `stale_s`, that is a fault. What the board prints says that it is there, but its own timer (`keepalive`) still needs to hear from MetriDeck, which sees to that.
+
 ### Actions
 
 Commands without a state of their own, such as "move 200 steps" or "start a measurement". Values named in the reply are returned. An action is never sent twice by itself.

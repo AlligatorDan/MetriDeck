@@ -129,9 +129,9 @@ class IoStop:
 class Module:
     """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
 
-    `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). `misses`:
-    messages without an answer since; `tried`: when the last of them was given up. `next_at`: until then it is to be sent
-    nothing at all (`min_poll_ms`)."""
+    `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). For Modbus,
+    `misses`: messages without an answer since; `tried`: when the last of them was given up; `next_at`: until then it is to
+    be sent nothing at all (`min_poll_ms`)."""
 
     device: int = 0
     one_of_several: bool = False

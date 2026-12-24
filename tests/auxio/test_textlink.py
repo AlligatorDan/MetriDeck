@@ -176,6 +176,27 @@ def test_values_that_a_board_prints_by_itself(make_link):
     assert link.listen(1.0) == {}
 
 
+def test_the_last_of_many_printed_values_counts(make_link):
+    link = make_link(outputs=None, actions=None, identify=None, keepalive=None, reads=[{"reply": "T={t_board}"}],
+                     inputs={"t_board": {"unit": "degC"}})
+    link.open()
+    for n in range(50):
+        link.scripted.prints(0.1 * n, f"T={n}\n".encode())
+    link.time.sleep(3.05)
+    assert link.listen(0.0)["t_board"].value == 30.0 and link.listen(0.0) == {}
+    assert link.listen(1.0)["t_board"].value == 31.0
+
+
+def test_a_board_that_never_stops_talking_does_not_hold_up_everything(make_link):
+    link = make_link(reads=[{"send": "S", "reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}])
+    link.open()
+    lines = []
+    link.scripted.read = lambda timeout: lines.append(1) or b"T=30 LID=1\n"
+    assert link.listen(0.0)["lid"].value == "open" and len(lines) <= 1001
+    link.scripted.read = lambda timeout: lines.append(1) or b"noise\n"
+    assert link.listen(0.0) == {} and len(lines) <= 2002
+
+
 def test_printed_values_are_not_lost_while_something_else_is_asked(make_link):
     link = make_link(reads=[{"send": "S", "reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}])
     link.open()

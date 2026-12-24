@@ -151,6 +151,9 @@ class IoController(Talk):
 
         def work() -> Reading:
             self._get_ready()
+            if channel in self._board.printed:
+                self._between()
+                self._listen(0.0)
             if channel not in self._board.printed or self._reading(channel).value is None:
                 try:
                     self._ask_for({channel})
@@ -687,7 +690,8 @@ class IoController(Talk):
             if not out.spec.readback or out.owed:
                 continue
             if out.differs == 1:
-                self._next_poll = self._clock()
+                if out.name not in self._board.printed:         # (else the next line will say it)
+                    self._next_poll = self._clock()
             elif out.differs and not out.held:                  # it was safe, and is not any more
                 with self._lock:
                     out.owed, out.held, self._safe_again_at = True, True, _NEVER
@@ -794,7 +798,8 @@ class IoController(Talk):
                 needed = self._needed_locked() or self._contact.last_good is not None
                 return max(0.0, self._contact.next_try - self._clock()) if needed else 3600.0
             due = [self._next_poll, self._due_for_a_sign()]
-
+            if self._board.printed:
+                due.append(self._listen_at)
             if not self._needed_locked():
                 due.append(self._unused_since + _UNUSED_S)
             if any(o.owed for o in self._outs.values()):
@@ -817,10 +822,14 @@ class IoController(Talk):
             return
         self._get_ready()
         self._between()
-        if self._clock() >= self._next_poll - 1e-6:
+        look = self._clock() >= self._next_poll - 1e-6
+        if look:
             self._next_poll = self._clock() + self.profile.settings.poll_s
             if not self._look_at_everything():
                 self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
+        elif look := bool(self._board.printed) and self._clock() >= self._listen_at - 1e-6:
+            self._listen(0.0)
+        if look:
             self._compare()
             if any(o.owed for o in self._outs.values()):
                 self._make_owed_safe()

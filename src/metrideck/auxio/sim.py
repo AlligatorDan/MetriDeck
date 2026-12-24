@@ -54,6 +54,7 @@ class SimBoard:
         self.faults: dict[int | str, str] = {}
         self.before: Callable[[int, str], None] | None = None
         self.delay = 0.002                      # s, to answer
+        self.prints_every = _PRINTS_EVERY_S     # what it says by itself, whether somebody reads it or not
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
         self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
         self.silent_modules: set[int] = set()   # Modbus: so do these, by their device id
@@ -83,6 +84,7 @@ class SimBoard:
         channel = self.profile.inputs.get(name)
         if channel is None:
             raise ValueError(f"{self.profile.id} has no input {name!r} (it has: {', '.join(self.profile.inputs)})")
+        self._print(self.clock())
         if str(value) in channel.faults:
             self._inputs[name] = channel.faults[str(value)]
         elif str(value) == "nan" and (channel.modbus is None or channel.modbus.type == "float32"):
@@ -92,6 +94,7 @@ class SimBoard:
 
     def restart(self, silent: float = _RESTART_S) -> None:
         with self._lock:
+            self._print(self.clock())
             self._hung = False
             self._alive_until.clear()
             self._silent_until = self.clock() + silent
@@ -118,10 +121,11 @@ class SimBoard:
 
     # ---- its firmware ----------------------------------------------------------------------------------------
     def change(self, name: str, value: Value, at: float | None = None) -> None:
-        value = self.stuck.get(name, value)
+        value, at = self.stuck.get(name, value), self.clock() if at is None else at
         if self._outputs[name] != value:
+            self._print(at)
             self._outputs[name] = value
-            self.history.append((self.clock() if at is None else at, name, value))
+            self.history.append((at, name, value))
 
     def all_safe(self, at: float | None = None, module: int | None = None) -> None:
         for name, value in self.firmware_safe.items():
@@ -132,6 +136,12 @@ class SimBoard:
         if self.timer:
             self._alive_until[module] = self.clock() + (self.profile.settings.timeout_s if seconds is None else seconds)
 
+    def go_on(self) -> None:
+        """Everything it has done until now."""
+        with self._lock:
+            self._look_at_the_pins()
+            self._print(self.clock())
+
     def _look_at_the_pins(self) -> None:
         """What has happened to them since the last time: the timer of its firmware, a fault."""
         for name in self.stuck:
@@ -140,6 +150,16 @@ class SimBoard:
             if self.clock() >= at:
                 del self._alive_until[module]
                 self.all_safe(at, module)
+
+    def _print(self, until: float) -> None:
+        """What it has said by itself until then, before something changes. Nothing while it hangs or starts."""
+        for stream in self._streams:
+            while self.prints and stream.prints_at <= until:
+                if not (self._hung or self.silent or stream.prints_at < self._silent_until):
+                    texts = self.texts()
+                    stream.says(b"".join(reply.render(texts).encode("utf-8") + b"\n" for reply in self.prints),
+                                stream.prints_at)
+                stream.prints_at += self.prints_every
 
     def texts(self) -> dict[str, str]:
         """What it would say about each channel now."""
@@ -160,6 +180,7 @@ class SimBoard:
             if fault == "restart":
                 self.restart()
             if fault == "hang":
+                self._print(self.clock())
                 self._hung = True
             module = self.language.asked(line)
             if fault == "lost_command" or self._hung or self.silent or self.clock() < self._silent_until \
@@ -194,7 +215,7 @@ class SimStream:
         self._partial = b""
         self._coming: list[tuple[float, bytes]] = []
         self._busy_until = 0.0
-        self._prints_at = board.clock() + _PRINTS_EVERY_S
+        self.prints_at = board.clock() + board.prints_every
 
     def _check(self) -> None:
         if self.broken:
@@ -202,7 +223,11 @@ class SimStream:
 
     def answer(self, data: bytes, delay: float) -> None:
         self._busy_until = max(self._busy_until, self.board.clock()) + delay
-        self._coming.append((self._busy_until, data))
+        self.says(data, self._busy_until)
+
+    def says(self, data: bytes, at: float) -> None:
+        self._coming.append((at, data))
+        self._coming.sort(key=lambda each: each[0])
 
     def write(self, data: bytes) -> None:
         self._check()
@@ -214,17 +239,17 @@ class SimStream:
         self._check()
         clock = self.board.clock
         until = clock() + max(0.0, timeout)
-        if self.board.prints and self._prints_at <= until and not self._coming:
-            clock.sleep(self._prints_at - clock())
-            self._prints_at = clock() + _PRINTS_EVERY_S
-            texts = self.board.texts()
-            return b"".join(reply.render(texts).encode("utf-8") + b"\n" for reply in self.board.prints)
-        if self._coming and self._coming[0][0] <= until:
-            clock.sleep(self._coming[0][0] - clock())
-            return self._coming.pop(0)[1]
-        clock.sleep(until - clock())
-        self._check()
-        return b""
+        while True:
+            self.board.go_on()
+            if self._coming and self._coming[0][0] <= clock():
+                there = [data for at, data in self._coming if at <= clock()]
+                del self._coming[:len(there)]
+                return b"".join(there)
+            if clock() >= until:
+                return b""
+            comes = [at for at, _data in self._coming[:1]] + ([self.prints_at] if self.board.prints else [])
+            clock.sleep(min([until, *comes]) - clock())
+            self._check()
 
     def close(self) -> None:
         self.broken = True

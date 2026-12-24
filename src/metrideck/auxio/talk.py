@@ -24,6 +24,7 @@ from .worker import Worker
 
 _NEVER = float("-inf")
 _IS_IT_BACK_S = 1.0             # a silent module is asked this often
+_LISTEN_EVERY_S = 0.5           # to a board that prints by itself: its lines must not pile up, however long `poll_s` is
 
 
 class Talk:
@@ -40,7 +41,7 @@ class Talk:
         self._unclear_since: float | None = None        # the connection broke then, and not every output has said since that
         #                                                 it still is so
         self._link: BoardLink | None = None
-        self._next_poll = self._safe_again_at = _NEVER
+        self._next_poll = self._safe_again_at = self._listen_at = _NEVER
         self._silence = False                   # on purpose: `check_timer`
         self._errors = ErrorLog(instrument_id)
         self._failures = 0                      # so many exchanges have failed until now
@@ -131,6 +132,7 @@ class Talk:
 
     def _listen(self, seconds: float) -> dict[str, Reading]:
         heard = self._exchange(self._board.listen, seconds, contact=not self._can_be_asked)
+        self._listen_at = self._clock() + _LISTEN_EVERY_S
         if heard:
             self._answered()
             self._take(heard)
@@ -309,12 +311,14 @@ class Talk:
                     if m is not besides and not (only_healthy and m.one_of_several and m.misses)), default=float("inf"))
 
     def _ask_again_at(self, module: Module) -> float:
-        """When this module has to be asked something, if nobody wants anything else of it."""
+        """When this module has to be asked something, if nobody wants anything else of it. What a board prints by itself says
+        that it is there, but does nothing for its timer: that waits for a message from here."""
         if module.silent:
             return max(module.tried + _IS_IT_BACK_S, module.next_at)
-        every = self._contact.timeout / (4 if self.profile.keepalive == "any" else 2)
-        reached = self._contact.last_good or 0.0 if module.reached is None else module.reached
-        return max(reached + every - 1e-6, module.next_at)
+        timer = self.profile.keepalive == "any"
+        only_heard = module.reached is None or self._board.printed and not timer
+        reached = self._contact.last_good or 0.0 if only_heard else module.reached
+        return max(reached + self._contact.timeout / (4 if timer else 2) - 1e-6, module.next_at)
 
     def _sign_of_life(self, besides: Module | None = None) -> None:
         try:
