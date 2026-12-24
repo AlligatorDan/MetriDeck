@@ -1150,7 +1150,8 @@ class ScopeService:
 
     def _look_at_the_file_of(self, instrument: object) -> None:
         """An I/O board is about to be opened: if its description file has changed, that counts from now on."""
-        self._look_at_unusable_boards(_FILES_WAIT_S)
+        if isinstance(instrument, str) and instrument in self._unusable:
+            self._look_at_unusable_boards(_FILES_WAIT_S)
         with self._state:
             slot = self._slots.get(instrument) if isinstance(instrument, str) else None
         if slot is None or slot.board is None:

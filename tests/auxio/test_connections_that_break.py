@@ -199,11 +199,14 @@ def test_it_says_until_when_nothing_is_sent(board):
     rig.pass_time(6)
     note, asked = rig.io.view().note, len(rig.board.received)
     assert re.search(r"No contact since .*Nothing is sent to it until (\S+), so that it goes safe by itself", note), note
+    assert rig.io.run_due() > 1                                 # its thread sleeps meanwhile
     rig.pass_time(3)
     assert len(rig.board.received) == asked
     with pytest.raises(DsoError, match="[Nn]othing is sent to it until"):
         rig.io.read(rig.session("other"), "t_board")
     assert len(rig.board.received) == asked
+    rig.pass_time(rig.io._contact.quiet_until(True) - rig.clock.now + 0.1)
+    assert len(rig.board.received) > asked                      # and then at once
 
 
 @pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])

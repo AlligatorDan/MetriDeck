@@ -99,6 +99,19 @@ def test_what_it_prints_is_no_sign_of_life_from_metrideck(timeout_s, poll_s):
     assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
 
 
+@pytest.mark.parametrize("after", [0.0, 0.3, 0.6, 0.9, 1.2, 1.5])
+def test_its_timer_does_not_run_out_while_its_next_line_is_awaited(after):
+    """After a short break. It prints seldom, and until its next line nobody knows whether everything is as it was."""
+    rig = printing(1 / 1.7, timeout_s=2)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(10 + after)
+    rig.board.unplug(0.1)
+    rig.pass_time(10)
+    assert [value for _at, name, value in rig.board.history if name == "dut_power"] == ["on"]
+    assert rig.io.view().controller == s
+
+
 def test_one_that_can_be_heard_is_not_asked_all_the_time():
     rig = printing(5, timeout_s=5, keepalive=None)
     rig.session()

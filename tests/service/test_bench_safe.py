@@ -806,12 +806,17 @@ def test_a_slow_disk_holds_up_neither_the_status_nor_a_safe_state(bench, run, mo
     bench.rig.service.reload_instruments()
     wait_until(lambda: "fixture" not in bench.rig.service._slots)
     bench.supply_on()
-    reads = threading.Event()
-    monkeypatch.setattr(Boards, "why_unusable", staticmethod(lambda config: "" if reads.wait(20) else "slow"))
+    reads, looked = threading.Event(), []
+
+    def why_unusable(config: InstrumentConfig) -> str:
+        looked.append(bench.supply.is_on("CH1"))
+        return "" if reads.wait(20) else "slow"
+    monkeypatch.setattr(Boards, "why_unusable", staticmethod(why_unusable))
     try:
         since = time.monotonic()
+        assert "psu1 CH1" in run("safe").output
+        assert looked == [False]                                # only once everything else was off
         assert "fixture cannot be used" in run("status").output
-        assert "psu1 CH1" in run("safe").output and not bench.supply.is_on("CH1")
         assert time.monotonic() - since < 5
     finally:
         reads.set()

@@ -366,6 +366,8 @@ def test_try_with_channels_that_are_read_together(make_module, run, there):
     assert r.exit_code == (0 if there else 2), r.output
     assert ("a = 0    b = 0" if there else "a = 0    b = nothing heard") in r.output
     assert ("the module has no register 5 (illegal data address)" in r.output) is not there
+    assert [line for line in module.received if line.startswith("01 03 00 0")] == [
+        "01 03 00 04 00 02", "01 03 00 04 00 01", "01 03 00 05 00 01"]              # nothing twice
 
 
 def test_try_asks_each_module_that_can_only_be_written_to(make_module, run):
