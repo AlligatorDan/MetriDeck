@@ -616,9 +616,11 @@ def test_a_clean_end_waits_for_nothing_and_switches_nothing(bench):
 def test_the_next_program_gets_the_board_only_once_it_is_safe(bench):
     program = Program(bench)
     program.board.close(clean=False)
-    threading.Timer(0.5, program.supply.close, kwargs={"clean": False}).start()
+    closing = threading.Timer(0.5, program.supply.close, kwargs={"clean": False})
+    closing.start()
     n = len(bench.log)
     bench.rig.client("the next one").set("dut_power", "on")
+    closing.join()
     after = [what for _at, what in bench.log[n:]]
     assert after.index("psu1 CH1 off") < after.index("fixture dut_power off") < after.index("fixture dut_power on")
 
