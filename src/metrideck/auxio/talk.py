@@ -100,55 +100,50 @@ class Talk:
         of several that does not answer one of them is not asked for the others. `stop_if_silent`: nor is the only one.
         `a_round`: it may take long, so what cannot wait is done meanwhile (`_first_things_first`); silent modules are left
         out, unless they come back before it is over."""
-        def all_wanted(of: Module | None = None) -> list[int]:
-            return [n for n in range(len(self._board.polls)) if wanted(n) and of in (None, self._board.module_of(n))]
-        left, known, failure = all_wanted(), len(self._board.polls), None
+        failure: ExchangeFailed | None = None
+        done: set[tuple[Module, tuple[str, ...]]] = set()       # (one that is split leaves two others in its place)
         dead = [module for module in self._board.modules if a_round and module.silent]
-        while left:
+        while True:
             if a_round:
                 self._first_things_first()
                 for module in [module for module in dead if not module.misses]:
                     dead.remove(module)
-                    left = sorted({*left, *all_wanted(module)})
-            if len(self._board.polls) != known:                 # (split by a sign of life: begin again)
-                left, known = all_wanted(), len(self._board.polls)
-            index = min(left, key=lambda n: self._pause_of(self._board.module_of(n)))
-            module, names = self._board.module_of(index), self._board.polls[index]
+                    done = {each for each in done if each[0] is not module}
+            polls = [(self._board.module_of(n), names) for n, names in enumerate(self._board.polls)]
+            left = [n for n, each in enumerate(polls) if each not in done and wanted(n)]
+            if not left:
+                return failure
+            index = min(left, key=lambda n: self._pause_of(polls[n][0]))
+            module, names = polls[index]
             if module in dead:
                 self._not_heard(names)
-                left.remove(index)
+                done.add(polls[index])
                 continue
             try:
                 self._between(module)
-                if len(self._board.polls) != known:
+                if len(self._board.polls) != len(polls):        # (split by a sign of life)
                     continue
-                left.remove(index)
+                done.add(polls[index])
                 self._poll(index)
             except ExchangeFailed as exc:
                 self._not_heard(names)
                 failure = failure or exc
+                done.add(polls[index])
                 if exc.kind == "lost":
                     raise
                 if exc.kind != "refused" and (module.one_of_several or stop_if_silent):
                     dead.append(module)
-            if more := len(self._board.polls) - known:          # there are two in its place now, still to be read
-                left = [n + more if n > index else n for n in left]
-                left += [n for n in range(index, index + more + 1) if wanted(n)]
-                known += more
-        return failure
 
     def _pause_of(self, module: Module) -> float:
         """Seconds until it may be sent something again."""
         return max(0.0, module.free_at - self._clock())
 
     def _poll(self, index: int) -> None:
-        names, known = self._board.polls[index], len(self._board.polls)
-        heard: dict[str, Reading] = {}
+        names, heard = self._board.polls[index], {}
         try:
             heard = self._exchange(self._board.poll, index)
         finally:
-            if len(self._board.polls) == known:         # (else it was only split: each half is still to be asked)
-                self._not_heard(set(names) - set(heard))
+            self._not_heard(set(names) - set(heard))
         self._take(heard)
 
     def _not_heard(self, names: Iterable[str]) -> None:

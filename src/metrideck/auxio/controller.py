@@ -172,14 +172,15 @@ class IoController(Talk):
         s = self._session(session)
 
         def work() -> IoView:
+            asked = self._clock()
             with contextlib.suppress(DsoError):
                 self._get_ready()
                 fine = self._look_at_everything()
                 if any(o.safe_streak == 1 and not o.held for o in self._outs.values()) or \
                         not fine and len(self._board.modules) > 1:
                     self._look_at_everything()          # safe only counts after the second time
-            view = self.view()
-            return replace(view, inputs=tuple(r.asked_for() for r in view.inputs))
+            view, printed = self.view(), () if self._link is None else self._link.printed
+            return replace(view, inputs=tuple(r.asked_for(_NEVER if r.channel in printed else asked) for r in view.inputs))
         return self._call(s, work)
 
     def view(self) -> IoView:
@@ -612,15 +613,13 @@ class IoController(Talk):
     def _send_safe(self, outs: Iterable[OutputState], automatic: bool) -> bool:
         """Send each its safe value; False if there was nothing to send. One at which the connection broke last time comes
         after the others. Else modules that answer come first, then those that need no pause just now, then what is away from
-        safe, and what does not read safe already. A module that does not answer gets only one of them each time, in turn: it
-        may hear, all the same."""
+        safe. A module that does not answer gets only one of them each time, in turn: it may hear, all the same."""
         left = [o for o in outs if not (automatic and o.wait_to_send(self._clock()))]
         sent, tried = bool(left), []
 
         def order(out: OutputState) -> tuple:
             module = self._board.module(out.name)
-            return (out.breaks, module.misses, self._pause_of(module), out.sent_at if module.silent else 0.0, not out.held,
-                    out.reading is not None and out.spec.same(out.reading.value, out.spec.safe))
+            return out.breaks, module.misses, self._pause_of(module), out.sent_at if module.silent else 0.0, not out.held
         while left:
             out = min(left, key=order)
             left.remove(out)
@@ -794,7 +793,7 @@ class IoController(Talk):
     def _check_modules_locked(self) -> None:
         """The same for one of several modules on a cable: if nobody knows what an output on it does, everything is made
         safe, on the others too. (With nothing on there, it is only a fault.)"""
-        if self._silence or self._contact.last_good is None or self._link is None:
+        if self._silence or not self._contact.open:
             return
         for module in self._board.modules if self.profile.keepalive == "any" else ():
             if module.cut_off(self._clock(), self._contact.timeout) and self._held_locked(module):

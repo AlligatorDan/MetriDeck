@@ -1,6 +1,7 @@
 """Several Modbus modules on one cable are one board to a program. One that is dead takes no other with it."""
 from __future__ import annotations
 
+import collections
 import itertools
 
 import pytest
@@ -665,11 +666,37 @@ def test_one_without_anything_on_is_asked_on():
     rig = cable(outputs={**outputs(), **RELAYS}, keepalive="any")
     rig.io.set(rig.session(), "heater", "on")
     rig.board.mute_modules.add(4)
-    rig.pass_time(3)
-    heard = len(rig.board.received)
-    rig.pass_time(3)
-    assert sum(line.startswith("04") for line in rig.board.received[heard:]) >= 2
+    asked = Quiet(rig)
+    rig.pass_time(6)
+    assert asked.longest[4] < 1.6                                           # (0.5 s for its answer, and 1 s)
     assert rig.board.outputs["heater"] == "on" and "Nothing is sent" not in rig.io.view().note
+
+
+def test_once_its_timer_has_run_out_it_is_asked_every_second():
+    """Whether it is back. Nothing on it can be on any more."""
+    rig = cable(outputs={**outputs(), **RELAYS}, keepalive="any")
+    rig.io.set(rig.session(), "r3", "on")
+    rig.board.mute_modules.add(4)
+    rig.pass_time(5.5)
+    assert rig.board.outputs["r3"] == "off"
+    asked = Quiet(rig)
+    rig.pass_time(5)
+    assert asked.longest[4] < 1.6
+
+
+def test_a_module_that_was_repaired_while_nobody_used_the_board():
+    rig = cable(min_poll_ms=0)
+    rig.board.silent_modules.add(3)
+    s = rig.session()
+    rig.io.refresh(s)
+    rig.pass_time(2.5)
+    assert "device id 3 does not answer" in rig.io.view().note
+    rig.io.end_session(s, clean=True)
+    rig.pass_time(35)
+    assert rig.io.view().contact == "closed"
+    rig.board.silent_modules.clear()
+    view = rig.io.refresh(rig.session("the next one"))
+    assert not view.note and all(reading.fault is None for reading in view.inputs), view
 
 
 # ---- channels that cannot be read together ---------------------------------------------------------------------------
@@ -693,6 +720,30 @@ def test_a_long_block_with_one_address_too_many(keepalive, min_poll_ms):
     assert rig.board.outputs["k1"] == rig.board.outputs["heater"] == "on"
     assert {r.channel for r in view.inputs if r.value is None} == {"t15"}
     assert max(quiet.longest.values()) < 1.1
+
+
+def test_the_first_look_at_such_a_block_finds_all_the_others():
+    rig = cable(**SENSORS)
+    rig.board.highest_register = 14
+    view = rig.io.refresh(rig.session())
+    assert {r.channel for r in view.inputs if r.value is None} == {"t15"}
+
+
+@pytest.mark.parametrize("bad", [2, 9, 14])
+def test_a_sign_of_life_splits_another_block_while_a_question_waits(bad):
+    """Its number is not the same any more then: each block is read once in a round, all the same."""
+    more = {f"u{n}": {"input_register": 2 * n, "device_id": 2} for n in range(2)}
+    rig = cable(**{**SENSORS, "inputs": {**more, **SENSORS["inputs"]}}, keepalive="any", min_poll_ms=500, poll_s=60)
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.pass_time(12)
+    rig.board.highest_register = bad
+    rig.pass_time(3)                                            # (a sign of life has found that out)
+    heard = len(rig.board.received)
+    view = rig.io.refresh(rig.session("other"))
+    questions = collections.Counter(line for line in rig.board.received[heard:] if line.startswith("02 04"))
+    assert len(questions) == 2 and len(set(questions.values())) == 1, questions
+    assert {r.channel for r in view.inputs if r.value is None} == {f"t{n}" for n in range(bad + 1, 16)}
 
 
 def test_after_a_break_it_still_knows_what_can_be_read_together():
@@ -818,3 +869,14 @@ def test_who_are_you_is_a_message_too(after):
     rig.board.mute_modules.clear()
     rig.pass_time(8)
     assert {o.state for o in rig.io.view().outputs} == {"safe"}
+
+
+def test_nothing_is_asked_a_second_time_while_something_more_urgent_waits(monkeypatch):
+    """The answer would be waited for once more, and a Safe State with it."""
+    from metrideck.auxio.worker import Worker
+
+    rig = Rig(MODULE)
+    rig.io.refresh(rig.session())
+    assert rig.io._board.may_repeat()
+    monkeypatch.setattr(Worker, "urgent", True)
+    assert not rig.io._board.may_repeat()

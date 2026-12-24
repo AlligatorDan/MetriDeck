@@ -34,9 +34,11 @@ class Reading:
     fault: str | None = None
     at: float | None = None
 
-    def asked_for(self) -> Reading:
-        """The same once somebody has asked: that nothing has come is a fault then."""
-        return self if self.value is not None or self.fault is not None else replace(self, fault="stale")
+    def asked_for(self, at: float = float("-inf")) -> Reading:
+        """The same once somebody has asked (`at`): that nothing has come since is a fault then."""
+        if self.at is not None and self.at >= at and (self.value is not None or self.fault is not None):
+            return self
+        return self if self.fault is not None else replace(self, value=None, fault="stale")
 
     def __str__(self) -> str:
         if self.fault is not None:

@@ -264,11 +264,12 @@ def test_the_next_line_of_a_board_is_not_awaited_for_ever(stale_s):
     assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
 
 
+@pytest.mark.parametrize("boot", [0, 700])
 @pytest.mark.parametrize("at", [0.3, 1.0, 1.6, 1.8])
 @pytest.mark.parametrize("board", BOARDS)
-def test_a_new_connection_does_not_start_the_time_anew(board, at):
+def test_a_new_connection_does_not_start_the_time_anew(board, at, boot):
     """Shortly before `timeout_s` has passed it is connected again, says who it is, and can then not be heard any more."""
-    rig = make(board)
+    rig = make(board, boot_delay_ms=boot)
     rig.io.set(rig.session(), "dut_power", "on")
     rig.pass_time(1.0)
     begun, broken = rig.io._contact.last_good, []
@@ -449,3 +450,90 @@ def test_what_is_to_be_safe_is_not_read_first(board):
     lines = [line for line in rig.board.received[begun:] if line not in WHO]
     assert rig.board.outputs["dut_power"] == "off"
     assert not any(re.match(r"STATUS|01 0[1-4] ", line) for line in lines[:2]), lines[:4]
+
+
+@pytest.mark.parametrize("boot", [0, 1500])
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_no_longer_than_that_is_it_asked_who_it_is(board, boot):
+    """It hears each of these questions, and answers none."""
+    rig = make(board, boot_delay_ms=boot)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    begun = rig.io._contact.last_good
+    rig.board.unplug(0.05)
+    rig.board.mute = True
+    rig.pass_time(6)
+    assert rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
+
+
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_it_says_who_it_is_too_late(board):
+    """That answer comes when the time is over. So the next thing it hears is nothing, for long enough."""
+    rig = make(board)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    begun, slow = rig.io._contact.last_good, []
+    rig.board.unplug(0.05)
+
+    def before(n: int, line: str) -> None:
+        if line not in WHO or slow:
+            rig.board.faults[n] = "lost_reply"
+        elif rig.clock.now - begun > 1.6:
+            slow.append(rig.clock.now)
+            rig.board.delay = 0.45
+        else:
+            rig.board.faults[n] = "lost_reply"
+    rig.board.before = before
+    rig.pass_time(7)
+    assert slow and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 4.3
+
+
+@pytest.mark.parametrize("keepalive", [None, "any"])
+def test_a_slow_module_has_the_time_it_needs_after_a_short_break(keepalive):
+    """To read every output again takes longer than `timeout_s`. Each of them that says how it is counts."""
+    relays = {f"r{n}": {"coil": 3 * n, "safe": "off"} for n in range(6)}
+    rig = Rig(MODULE, outputs=relays, inputs=None, actions=None, keepalive=keepalive, timer=False, min_poll_ms=500)
+    s = rig.session()
+    for name in relays:
+        rig.io.set(s, name, "on")
+    rig.pass_time(3)
+    rig.board.unplug(0.1)
+    rig.pass_time(8)
+    assert rig.io.view().controller == s and set(rig.board.outputs.values()) == {"on"}, rig.io.view().note
+
+
+@pytest.mark.parametrize("why", ["a Safe State was cut short", "one of them cannot say what it is"])
+def test_a_slow_module_has_the_time_it_needs_to_be_made_safe(why):
+    """That takes longer than `timeout_s`, too, and each command that it confirms counts."""
+    relays = {f"r{n}": {"coil": 3 * n, "safe": "off"} for n in range(7)}
+    if why.startswith("one"):
+        relays["r6"]["readback"] = "none"
+    rig = Rig(MODULE, outputs=relays, inputs=None, actions=None, min_poll_ms=500)
+    s = rig.session()
+    for name in relays:
+        rig.io.set(s, name, "on")
+        rig.io.run_due()
+    if why.startswith("a"):
+        breaks_at(rig, lambda line: line.startswith("01 05"))
+        rig.io.safe_state("somebody")
+        rig.board.before = None
+    else:
+        rig.board.unplug(0.1)
+    begun, lost = rig.clock.now, []
+    while rig.clock.now - begun < 12:
+        rig.pass_time(0.1)
+        lost.append(rig.io.view().contact == "lost")
+    assert not any(lost) and {o.state for o in rig.io.view().outputs} <= {"safe", "sent"}
+
+
+@pytest.mark.parametrize("board", BOARDS)
+def test_since_when_there_was_no_contact(board):
+    """Since the last answer of the connection before, not since it could say who it is once more."""
+    rig = make(board, timeout_s=5)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.0)
+    last = rig.io._contact.last_good
+    breaks_at(rig, lambda line: line not in WHO)
+    rig.pass_time(7)
+    view = rig.io.view()
+    assert view.contact == "lost" and view.lost_since == pytest.approx(rig.io._contact.time_of_day(last), abs=0.3)
