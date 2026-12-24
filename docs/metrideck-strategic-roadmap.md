@@ -140,7 +140,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 * **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 * **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**.
-* **I/O boards:** an Arduino Mega, an STM32 Nucleo, and a Pi Zero with `metrideck io check`, once Phase 3B has got that far.
+* **I/O boards:** an Arduino Mega, an STM32 Nucleo, and a Pi Zero, as text boards and as Modbus modules, step by step after [`tools/io_boards`](../tools/io_boards/README.md). Everything for it is ready.
 
 **Still to be decided by the owner:** whether an aborted test run uses the latched Safe State, as P4.1 says now, or an ordinary switch-off that the next run can follow at once. Needed before Phase 4 starts.
 
@@ -228,18 +228,21 @@ Every PR or feature implementation must enforce these nine rules:
 ### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — 🔨 In Progress
 **Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
 
+**Where it stands (2026-12-23):** the first part is built and passes on simulators: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). Open: the check on the three real boards, then the desktop part ([P3.5]) with a plan of its own, then the release.
+
 **Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
 
 * **[P3.4] Description File per Board:** The user writes the firmware (or the program on a Pi) and a YAML file that says what to send, how to read the reply, and which value of each output is safe. Text over serial and TCP, and Modbus RTU/TCP. Every file gets a simulated board for `--fake`.
   * **Modbus:** The user gives the connection (IP address or serial settings, port, device id). MetriDeck does the whole transaction and logs every error in plain words.
 * **A Controller of Its Own** in the background service, not the output engine for supplies and loads. One program controls a whole board; others may read it and make it safe. In general the same safety rules ([output safety](design/output-safety.md)); the design lists each difference.
 * **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
-* **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest.
+* **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest. The same order when a program fails and when the service stops.
 * **[P3.5] In the Desktop (second part, a plan of its own):** Built once the first part has been checked on the real boards, and before `v0.5.0` is released:
   * An **I/O tab** with a card for each board: a control for each output, the inputs, buttons for actions, the last error, and what happens if the PC fails.
   * A **tab for supplies and loads**, whose panels are in **Meters** today. They move there; no panel is in two tabs ([ADR 001](adr/001-meter-workspace.md), which needs an update for both tabs).
   * Its channels in the **Log**, as columns and as triggers.
   * A **Safe State** button for the whole bench.
+  * The service has to tell its listeners when something on a board changes. Today they hear only of programs that come and go; whoever wants the state of a board asks for it.
   * Taking a board over from another program, and letting go of it while staying connected. Until then the way is a Safe State, then `metrideck io rearm`.
 * **Not in this phase:** firmware from MetriDeck, a protocol of our own, a MetriDeck program for the Pi, binary protocols other than Modbus ([planned features](planned-features.md)).
 

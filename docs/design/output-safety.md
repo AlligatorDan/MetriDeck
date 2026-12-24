@@ -125,6 +125,26 @@ says, that single reply included, not what each one's own turn said.
 one that was off, and does not switch it on again. A program that asks for ON after its
 own OFF, and is told that the output is on, has taken that OFF back.
 
+## I/O boards, and the order for the whole bench
+
+Relays, fans and probes on a board of the user's own do not go through this engine. They have a controller of their own
+(`src/metrideck/auxio`, [design](../superpowers/specs/2026-12-23-aux-io-controller-design.md),
+[guide](../guides/bench-io.md)) with the same decisions in general: only through the service, one program in control,
+two replies that agree before something counts as safe, a latched Safe State. What differs: a program controls a whole
+board and not single outputs, "safe" is a value from the description file and not always "off", an output that is
+found away from its value makes the whole board safe, and only a board with a timer of its own is safe when the PC fails.
+
+Where both are used together, a relay is not to open under load. `src/metrideck/service/bench.py` sees to that for a
+bench-wide Safe State (`metrideck safe`), when the service stops, and when a program fails:
+
+1. Every supply and load is switched off by its own engine, all of them side by side. Outputs of a board marked
+   `when: now` (fans) go to their safe value at the same time.
+2. All other outputs of the boards follow once every supply and load has given its result, after 2 s at the latest: one
+   that does not answer must not keep a relay closed.
+
+When a program fails, only its own supplies and loads are waited for. An output that cannot report itself (CH3 of an
+SPD3303X) counts as off here once it was told so. The engine knows nothing of all this, and was not changed for it.
+
 ## Fault model (what the rules hold against)
 
 Decided by the user on 2026-12-21, and on 2026-12-22 for a wrong reply of any kind. The rules above have to hold for any

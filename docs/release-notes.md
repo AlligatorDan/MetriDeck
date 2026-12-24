@@ -1,5 +1,26 @@
 # MetriDeck release notes
 
+## Next: v0.5.0 — I/O boards, and one Safe State for the whole bench
+
+Not released yet. Still to come before the release: the check on real boards, and the part in the desktop app.
+
+**Tested with simulators only.** No microcontroller, Raspberry Pi or Modbus module has been on the bench yet, and neither has a supply or load (see `v0.4.0`).
+
+### New
+
+- **Relays, fans, probes and switches on your own board.** An Arduino, an STM32, a Raspberry Pi or anything else that answers lines of text over USB, serial or the network, with firmware you write yourself. A small YAML file says what to send, how to read the answer, and which value of each output is safe. The guide is [I/O boards](guides/bench-io.md).
+- **Modbus RTU and TCP modules** in the same way: you give the connection, the device id and the addresses, and MetriDeck does the rest and says in plain words what went wrong. Several modules on one cable are one board. `min_poll_hz` sets how often each module hears from MetriDeck at least, once a second unless you say otherwise.
+- **The rules of supplies and loads hold for these boards, too:** only through the service, one program in control of the whole board, everything back at its safe value when a script crashes, and a Safe State that stays locked until somebody runs `metrideck io rearm`.
+- **Loss of contact:** after `timeout_s` (2 s unless you say otherwise) everything is to be safe. If the board has a timer for that, MetriDeck keeps it going and `io check` tests it. If not, MetriDeck always says "Stays on if this PC fails".
+- **`metrideck io status|set|read|run|safe|rearm|errors|check|try`,** `open_instrument("fixture")` in Python, and `instrument("fixture")` in `pytest`. Every file gives a simulated board for `--fake`.
+- **`metrideck safe`,** and `metrideck.bench_safe_state()`: every supply, load and fan off at once, and the relays after them, 2 s later at the latest ([order and limits](guides/bench-io.md#one-safe-state-for-the-whole-bench)).
+
+### Changed
+
+- **When a script fails, or the service stops,** its supplies and loads go off before the relays on its I/O boards, so that a relay does not open under load.
+- **When the service stops, all supplies and loads are switched off side by side** instead of one after the other.
+- Serial I/O boards need `pyserial`: `pip install "metrideck[io]"`. Boards on the network need nothing extra.
+
 ## v0.4.0 — Output control for power supplies and loads, and captures that are not lost
 
 Built on `v0.3.1`. Power supplies and electronic loads now go through one output engine: it calls an output OFF only once the instrument has confirmed it, and switches off what a failed script left on. This version also fixes captures, logs and analysis results that could be lost or not shown, and imports that came in with the wrong scale or time.

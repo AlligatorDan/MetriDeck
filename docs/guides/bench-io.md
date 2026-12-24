@@ -8,6 +8,8 @@ What you get for it:
 - every output back at its **safe value** when a script crashes, and on a Safe State;
 - a simulated board (`--fake`) from the same file, so that a test can be written before the hardware exists.
 
+Not there yet: the desktop app does not show these boards, and `metrideck log` does not record them ([planned](../planned-features.md)).
+
 > [!WARNING]
 > **This is not a safety device.** MetriDeck believes what the board says, and a relay contact can stick. For anything that could cause harm, use a hardware cut-off as well.
 

@@ -1,6 +1,8 @@
 # Auxiliary bench I/O and its controller: design
 
-Date: 2026-12-23, second version. Status: approved by the owner on 2026-12-23. Roadmap: Phase 3B, `v0.5.0`.
+Date: 2026-12-23, second version. Status: approved by the owner on 2026-12-23. Steps 1 to 3 are built, and tested on
+simulators only; the checks on real boards and step 4 are open. How it is used is in the
+[guide](../../guides/bench-io.md), which is right where the two differ. Roadmap: Phase 3B, `v0.5.0`.
 Plan for steps 1 to 3: [Auxiliary bench I/O, first part](../plans/2026-12-23-aux-io.md).
 
 ## In short
@@ -438,4 +440,6 @@ Done together with the approval of this document.
 - `pymodbus` repeats requests and reconnects by itself:
   [its documentation](https://pymodbus.readthedocs.io/en/latest/source/client.html); Python versions:
   [PyPI](https://pypi.org/project/pymodbus/).
-- Not checked yet: whether connecting to a Nucleo restarts it. The first check on the bench will show.
+- Still open: whether connecting to a Nucleo restarts it. The check on the bench will show, and has a line for it in the
+  [guide](../../guides/bench-io.md#checked-on-the-bench). MetriDeck works either way: it waits for the answer to
+  `identify`.

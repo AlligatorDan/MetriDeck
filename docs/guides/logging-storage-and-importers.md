@@ -2,7 +2,7 @@
 
 ## 1. Multi-instrument logging (`metrideck log`)
 
-`metrideck log` records synchronized rows into a CSV from one or more instruments (scopes, Fluke ScopeMeters, SCPI DMMs, OpenLCR) until it reaches a duration/row limit or you press Ctrl-C.
+`metrideck log` records synchronized rows into a CSV from one or more instruments (scopes, Fluke ScopeMeters, SCPI DMMs, OpenLCR) until it reaches a duration/row limit or you press Ctrl-C. [I/O boards](bench-io.md) cannot be recorded yet.
 
 - Instruments are chosen by `--read` (not `-i`), and each instrument is held only for one row so MetriDeck, another CLI, or a script keeps sharing the bench.
 - Logs always run through the background service (`--direct` is refused). Definitions (readings, cadence `>= 0.2 s`, stop conditions) are validated before touching hardware.

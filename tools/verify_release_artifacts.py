@@ -5,8 +5,9 @@ Checks performed:
    and entry points (metrideck, metrideck-gui, pytest11).
 2. Rebuilds a wheel from the sdist in an isolated temp directory and verifies its resources too.
 3. Installs the wheel (CLI-only, no PySide6) into a clean venv outside the checkout, verifies package
-   import location, simulated CLI capture, offline find/stats/spectrum, isolated `metrideck service`
-   start/status/client/stop, and the installed pytest `scope` fixture.
+   import location, simulated CLI capture, offline find/stats/spectrum, a simulated I/O board from a
+   description file (without pyserial), isolated `metrideck service` start/status/client/stop, and the
+   installed pytest `scope` fixture.
 4. Installs the wheel with `[gui]` into a second independent clean venv outside the checkout,
    verifies `metrideck` / `metrideck-gui` launchers, packaged resources, offscreen demo workflow
    (capture, glitch sample, pulse analysis, Excel export), installed Help -> User guide dialog,
@@ -34,6 +35,20 @@ REQUIRED_RESOURCES = (
 )
 REQUIRED_SCRIPTS = ("metrideck",)
 REQUIRED_GUI_SCRIPTS = ("metrideck-gui",)
+IO_BOARD = """\
+format: 1
+id: smoke-board
+display_name: Smoke board
+archetype: io
+connection: serial
+identify: { send: "ID?", reply: "smoke-board" }
+outputs:
+  relay: { send: "K1 {value}", reply: "OK", values: { off: 0, on: 1 }, safe: off }
+inputs:
+  t_board: { unit: degC, min: -40, max: 150 }
+reads:
+  - { send: "STATUS?", reply: "K1={relay} T={t_board}" }
+"""
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -74,6 +89,7 @@ def _isolated_env(sandbox: Path) -> dict[str, str]:
     env["METRIDECK_DESK_CONFIG"] = str(roaming_app / "MetriDeck" / "metrideck.json")
     env["METRIDECK_INSTRUMENTS"] = str(roaming_app / "MetriDeck" / "instruments.json")
     env["METRIDECK_DEMO_DIR"] = str(local_app / "MetriDeck Demo")
+    env["METRIDECK_PROFILES_DIR"] = str(roaming_app / "MetriDeck" / "profiles")
     env["QT_QPA_PLATFORM"] = "offscreen"
     return env
 
@@ -193,6 +209,29 @@ def _exercise_isolated_service(scripts_dir: Path, *, workdir: Path, env: dict[st
     print(f"[ok] {label}: isolated metrideck service start, status, CLI query, and stop passed")
 
 
+def _exercise_io_board(cli: Path, py: Path, *, workdir: Path, env: dict[str, str]) -> None:
+    """A board from a description file, simulated: nothing of it may need pyserial."""
+    profiles = Path(env["METRIDECK_PROFILES_DIR"])
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / "smoke_board.yaml").write_text(IO_BOARD, encoding="utf-8")
+    help_text = _run([str(cli), "io", "--help"], cwd=workdir, env=env).stdout
+    for command in ("set", "read", "safe", "check"):
+        assert command in help_text, f"`metrideck io --help` does not name `{command}`:\n{help_text}"
+    board = """
+import importlib.util
+from metrideck import open_instrument
+assert importlib.util.find_spec("serial") is None, "the CLI-only venv must not have pyserial"
+with open_instrument("smoke-board", fake=True) as io:
+    io.set("relay", "on")
+    assert io.read("relay").value == "on"
+    assert io.read("t_board").unit == "degC"
+    assert [r.outcome for r in io.safe_state()] == ["confirmed"], io.last_stop
+    assert io.read("relay").value == "off"
+"""
+    _run([str(py), "-c", board], cwd=workdir, env=env)
+    print("[ok] cli-only: simulated I/O board from a description file passed, without pyserial")
+
+
 def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: list[str]) -> None:
     sandbox = temp_root / "cli_only"
     venv_dir = sandbox / "venv"
@@ -262,6 +301,8 @@ assert cap.ch1 is not None and len(cap.ch1.volts) > 0
         json.loads(res.stdout)
 
     print("[ok] cli-only: simulated capture, OpenLCR measure/sweep, and offline find/stats/spectrum passed")
+
+    _exercise_io_board(cli, py, workdir=workdir, env=env)
 
     # 3. Isolated service check in CLI-only environment (headless, no PySide6)
     _exercise_isolated_service(scripts, workdir=workdir, env=env, label="cli-only")

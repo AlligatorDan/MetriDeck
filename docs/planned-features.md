@@ -8,6 +8,8 @@
 | Reference-trace overlays | Align a known-good trace with a new capture at the trigger, label each trace, and toggle them independently. |
 | Shareable capture bundles | Move waveforms, notes, settings, and analysis results together. Keep existing NPZ captures readable. |
 | I/O tab in the desktop | See and switch the outputs, inputs, and actions of I/O boards in a tab of their own. Until then: the command line, Python, and `pytest`. |
+| I/O boards in the Log | Record temperatures and switch states of an I/O board as columns of a log, and use them as triggers. |
+| One Safe State button in the desktop | Do what `metrideck safe` does with one click: every supply, load, and I/O board. |
 | Supply and load tab in the desktop | See and control all power supplies and electronic loads in one tab. Until then each has its panel in **Meters**. |
 | Ready-made packages for I/O boards | Load matching firmware and a description file for common boards (Arduino, STM32, Raspberry Pi) instead of writing both yourself. |
 | Other protocols for I/O boards | Describe boards that speak a binary protocol other than Modbus. Until then: text or Modbus. |
