@@ -347,7 +347,7 @@ One program then controls all of them, and two programs never talk on the same c
 Two things to know when you write the file:
 
 - `identify` is asked first on every new connection, and **nothing else is sent before the right answer**. If that very module is dead and the connection has to be opened again, the others cannot be reached either. So let it be the module with the most important outputs, or leave `identify` out.
-- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms. But not shorter than the slowest module needs: messages on a serial cable have no number, and an answer that suddenly takes more than twice `reply_timeout_ms` can be taken for the answer to a later question ([K38](../known-issues.md#io-boards)). `modbus-tcp` has numbers.
+- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms. But not shorter than the slowest module needs: messages on a serial cable have no number, and an answer that takes more than twice `reply_timeout_ms` can be taken for the answer to a later question: an input then shows the value of another one ([K38](../known-issues.md#io-boards)). `modbus-tcp` has numbers.
 
 Two modules of the same type **on cables of their own** share one file: `metrideck instruments add relay-module COM10 --id relays-b --option device_id=2`.
 
@@ -556,7 +556,7 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **A real board is reached only through the MetriDeck service,** which is started if it is not running.
 - **One program controls the whole board.** The first one that changes something is in control until it ends. Others can read the board and make it safe, which is then always a Safe State with its lock (`all_safe()` too).
 - **A crashed program's outputs go to their safe values.** To keep them anyway, for a long test for example, open the board with `options={"keep_outputs_on": True}`.
-- **Safe means that the board has said so twice in a row.** If an output later reads something else, the safe value is sent again.
+- **Safe means that the safe value has been sent, and the board has said so twice in a row since.** An output that was to go on and still reads safe is sent its safe value too. If an output later reads something else, the safe value is sent again.
 - **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
 - **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
