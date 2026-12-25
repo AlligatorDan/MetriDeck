@@ -207,10 +207,7 @@ class IoController(Watch):
         reading = out.reading if out is not None else self._inputs.get(name)
         if reading is None or reading.at is None:
             return Reading(name, None, self.profile.channel(name).unit)
-        oldest = self.profile.settings.stale_s
-        if self._link is None or name not in self._link.printed:
-            oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took)
-        if self._contact.last_good is None or self._clock() - reading.at > oldest or \
+        if self._contact.last_good is None or self._old_since(reading) is not None or \
                 out is not None and out.unread_since is not None and self._clock() - out.unread_since >= self._contact.timeout:
             return replace(reading, value=None, fault="stale")
         return reading
@@ -296,6 +293,7 @@ class IoController(Watch):
             with self._lock:
                 self._check_last_moment_locked(s, decided, out.name)
                 out.held, out.owed, out.expected, out.by, out.told, out.accepted = True, False, value, s, False, False
+                out.moves_until = self._clock() + spec.settle_ms / 1000
                 out.returned.clear()
             sent.append(True)
         failure = self._send([out], self._board.set, out.name, value, last_moment)
@@ -310,7 +308,7 @@ class IoController(Watch):
             self._check_it_still_counts(out, value)
             return self._set_result(s, out)
         try:
-            self._pause(spec.settle_ms / 1000)
+            self._pause(spec.settle_ms / 1000, looks=True)
             reading = self._read_back(out, value, failures)
         except ExchangeFailed as exc:
             raise failure if refused else uncertain(failure or exc) from exc
@@ -419,6 +417,7 @@ class IoController(Watch):
             finally:
                 with self._lock:                # no sign of life before the outputs have been read
                     self._silence, self._contact.alive_at = False, self._clock()
+                    self._forget_the_outputs()
                     self._contact.answered()
                     for module in self._board.modules:
                         if module.reached is not None:
@@ -680,7 +679,7 @@ class IoController(Watch):
     def _confirm(self, outs: list[OutputState]) -> None:
         """Look whether they are safe now; those that are are done. One that was, and is not any more, is owed again."""
         waiting = [o for o in outs if o.owed and not self._board.module(o.name).silent]
-        self._pause(max((o.spec.settle_ms for o in waiting), default=0) / 1000)
+        self._pause(max((o.spec.settle_ms for o in waiting), default=0) / 1000, looks=True)
         with self._lock:
             for out in (o for o in waiting if not o.spec.readback):
                 out.settle()

@@ -1929,8 +1929,8 @@ class ScopeService:
     def why_not_stop(self) -> tuple[list[str], str]:
         """The other programs that are connected, except those that want to stop it too, and what `before_a_stop` says."""
         warning = self.before_a_stop()
-        for wait in (0.0, _SAYS_WHAT_IT_WANTS_S):       # (one that has only just connected may want the same)
-            time.sleep(wait)
+        for seconds in (0.0, _SAYS_WHAT_IT_WANTS_S):    # (one that has only just connected may want the same)
+            time.sleep(seconds)
             with self._state:
                 others = [c.client for c in self._conns if c.client is not None and not c.wants_a_stop]
             if not others:

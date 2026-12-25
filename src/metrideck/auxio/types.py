@@ -159,7 +159,9 @@ class Module:
         return self.next_at if self.quiet_until is None else max(self.next_at, self.quiet_until)
 
     def answered(self, sent_at: float) -> None:
-        self.reached, self.misses, self.quiet_until, self.replies = sent_at, 0, None, self.replies + 1
+        self.reached, self.replies = sent_at, self.replies + 1
+        if self.quiet_until is None or sent_at >= self.quiet_until:         # (else its answer was on its way already)
+            self.misses, self.quiet_until = 0, None
 
     def missed(self, now: float) -> None:
         self.tried, self.misses = now, self.misses + 1

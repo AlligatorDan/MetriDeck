@@ -1,6 +1,8 @@
 """Text boards: one command, one reply, and getting back in step when one was missed."""
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
 from metrideck.auxio.sim import VirtualClock
@@ -159,11 +161,25 @@ def test_a_board_that_no_longer_says_who_it_is(link):
     link.board["K1 1"] = link.board["ID?"] = []
     with pytest.raises(ExchangeFailed):
         link.set("dut_power", "on")
-    for _ in range(2):
+    for _ in range(4):
         with pytest.raises(ExchangeFailed, match="the board no longer answers") as e:
             link.set("dut_power", "on")
         assert e.value.kind == "no reply"                                       # (one late answer is no end of contact)
-    assert link.sent == ["K1 1", "ID?", "ID?"]                                  # out of step: no command any more
+    assert link.sent == ["K1 1", "ID?", "ID?"]          # no command any more, and only every second time the question again
+
+
+def test_who_it_is_said_more_than_once_is_no_value(make_link):
+    """One answer took so long that it was asked several times who it is. `{dut_power}` alone fits all of these lines."""
+    link = make_link(reply_timeout_ms=20, reads=[{"send": "K1?", "reply": "{dut_power}"}, {"send": "FAN?", "reply": "FAN={fan}"},
+                                                 {"send": "T?", "reply": "T={t_board}"}, {"send": "LID?", "reply": "LID={lid}"}])
+    link.open()
+    link.board.update({"K1?": [(0.008, b"1\n")], "ID?": [(0.008, b"bench-fixture\n")], "FAN?": [(0.128, b"FAN=4\n")],
+                       "T?": [(0.008, b"T=20\n")]})
+    said = []
+    for n in [1, *[2, 0] * 12]:
+        with contextlib.suppress(ExchangeFailed):
+            said += [reading for reading in link.poll(n).values() if reading.channel == "dut_power"]
+    assert len(said) > 5 and {(reading.value, reading.fault) for reading in said} == {("on", None)}
 
 
 def test_values_that_a_board_prints_by_itself(make_link):

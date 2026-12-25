@@ -48,6 +48,7 @@ class Talk:
         self._errors = ErrorLog(instrument_id)
         self._failures = 0                      # so many exchanges have failed until now
         self._look_took = 0.0                   # s, to read everything once
+        self._asked_at: dict[tuple[Module, tuple[str, ...]], float] = {}        # each of the `polls`
         self._answered_in: deque[float] = deque(maxlen=50)      # s, the last answers
         self._worker = Worker(instrument_id, self._periodic, clock=clock, sleep=sleep, start=start)
 
@@ -123,7 +124,6 @@ class Talk:
             index = min(left, key=lambda n: (self._pause_of(polls[n][0]), not self._matters(polls[n][1])))
             module, names = polls[index]
             if module in dead:
-                self._not_heard(names)
                 done.add(polls[index])
                 continue
             try:
@@ -147,7 +147,8 @@ class Talk:
 
     def _matters(self, names: Iterable[str]) -> bool:
         """An output among them that is on, and could not be read, or read otherwise: that comes before the others."""
-        return any(out.held and (out.differs or out.unread_since is not None) for name in names if (out := self._outs.get(name)))
+        return any(out.held and (out.differs or out.unread_since is not None or out.away_since is not None)
+                   for name in names if (out := self._outs.get(name)))
 
     def _pause_of(self, module: Module) -> float:
         """Seconds until it may be sent something again."""
@@ -155,6 +156,7 @@ class Talk:
 
     def _poll(self, index: int) -> None:
         polls = self._board.polls
+        self._asked_at[self._board.module_of(index), polls[index]] = self._clock()
         try:
             heard = self._exchange(self._board.poll, index)
         except ExchangeFailed:
@@ -189,6 +191,17 @@ class Talk:
     def _stale_s(self) -> float:
         return self.profile.settings.stale_s
 
+    def _old_since(self, reading: Reading | None, set_at: float = _NEVER) -> float | None:
+        """It no longer counts since then: nobody has looked, not since the output was set either, for longer than it takes to
+        look at everything twice. (What the board prints: `stale_s`.)"""
+        if reading is None or reading.at is None:
+            return None
+        oldest = self._stale_s
+        if self._link is None or reading.channel not in self._link.printed:
+            oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took)
+        until = max(reading.at, set_at) + oldest
+        return until if self._clock() > until else None
+
     def _look_at_everything(self) -> bool:
         """Every read once, except of silent modules. One that fails does not stop the others; False then."""
         begun = self._clock()
@@ -217,7 +230,7 @@ class Talk:
                     raise
                 failures += 1
                 for out in (self._outs[name] for name in unclear):
-                    if out.unread_since is not None:
+                    if out.unread_since is not None or self._board.module(out.name).misses:
                         out.trouble = f"cannot be read, so it is not known to be at {out.safe}: {exc.why}"
 
     def _take(self, readings: Mapping[str, Reading]) -> None:
@@ -275,6 +288,7 @@ class Talk:
             self._contact.opened()
             self._board.is_there = self._answered
             self._listening_since = self._clock()
+            self._asked_at.clear()
             for out in self._outs.values():
                 out.returned.clear()
                 out.let_go = out.let_go or self._contact.rested
@@ -318,13 +332,23 @@ class Talk:
                 if module is not None and module.left_alone(self._clock()):
                     raise ExchangeFailed(self._why_not(module))
                 ready = module is not None and not module.misses and not self._pause_of(module)
-                due = self._due_for_a_sign(besides=module, only_healthy=safe_value or ready)
+                besides = None if ready and not safe_value and self._long_unanswered(module) else module
+                due = self._due_for_a_sign(besides=besides, only_healthy=safe_value or ready)
                 if not left or self._silence or self._clock() < due:
                     break
-                self._sign_of_life(besides=module)
+                self._sign_of_life(besides=besides)
             if module is None or not (pause := self._pause_of(module)):
                 return
             self._worker.wait(min(pause, 0.05))
+
+    def _long_unanswered(self, module: Module) -> bool:
+        """The last command got no reply, or was to get none, and the board has said nothing for so long that two more of
+        them, and then a question, would use up `timeout_s`."""
+        quiet_since, timeout, s = self._contact.last_good, self._contact.timeout, self.profile.settings
+        longest = min(timeout / 2, timeout - 2 * self.profile.pause_s - s.reply_timeout_ms / 1000)
+        is_sent_at = max(self._clock(), module.sent_at + self.profile.pause_s)
+        return quiet_since is not None and is_sent_at - quiet_since >= longest - 1e-6 and \
+            module.reached is not None and module.sent_at > module.reached
 
     @property
     def _can_be_asked(self) -> bool:
@@ -371,19 +395,39 @@ class Talk:
         return 2 * (len(self._outs) + 2 * polls) * a_message + settles + 2 * s.reply_timeout_ms / 1000  # (2: signs of life)
 
     def _silent_or_back(self, module: Module) -> None:
-        """Look at everything soon, and if it is back, at once."""
+        """Look at everything soon, and if it is back, at once: it may have started anew."""
+        for out in self._outs.values():
+            if out.spec.readback and self._board.module(out.name) is module and out.away_since is None:
+                out.away_since = self._clock()
         self._next_poll = min(self._next_poll, self._clock() + (self._contact.timeout / 4 if module.silent else 0.0))
 
     def _log(self, exc: ExchangeFailed) -> None:
         self._failures += 1
         self._errors.add(exc.channel, exc.wanted, exc.why, sent=exc.sent, received=exc.received)
 
-    def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False) -> None:
-        """Wait, with the signs of life going on. A Safe State cuts it short."""
+    def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False, looks: bool = False) -> None:
+        """Wait, with the signs of life going on. A Safe State cuts it short. `looks`: an output needs that time, and meanwhile
+        everything is read as usual, but one thing after the other."""
         end = self._clock() + seconds
         while (left := end - self._clock()) > 1e-9 and not until():
             self._between()
-            self._worker.wait(min(left, 0.05))
+            if not looks or not self._look_at_one():
+                self._worker.wait(min(left, 0.05))
+
+    def _look_at_one(self) -> bool:
+        """What nobody has looked at for the longest time. False if it is too soon for that, or its module needs a pause."""
+        def asked_at(index: int) -> float:
+            return self._asked_at.get((self._board.module_of(index), self._board.polls[index]), _NEVER)
+        due = [n for n in range(len(self._board.polls)) if not self._board.module_of(n).silent
+               and not self._pause_of(self._board.module_of(n)) and self._clock() - asked_at(n) >= self.profile.settings.poll_s]
+        if not due:
+            return False
+        try:
+            self._poll(min(due, key=asked_at))
+        except ExchangeFailed as exc:
+            if exc.kind == "lost":
+                raise
+        return True
 
     # ---- the timer of its firmware -----------------------------------------------------------------------------
     def _due_for_a_sign(self, *, besides: Module | None = None, only_healthy: bool = False) -> float:
@@ -405,12 +449,17 @@ class Talk:
         message from here."""
         if module.silent:
             timeout, waits = self._contact.timeout, self.profile.settings.reply_timeout_ms / 1000
-            return max(module.tried + min(_IS_IT_BACK_S, timeout / 2, max(timeout / 4, 4 * waits)), module.free_at)
+            again = module.tried + min(_IS_IT_BACK_S, timeout / 2, max(timeout / 4, 4 * waits))
+            if module.reached is not None and module.tried < (last := module.reached + timeout - waits - self.profile.pause_s):
+                again = min(again, last)        # (once more before `timeout_s` is over)
+            return max(again, module.free_at)
         timer = self.profile.keepalive == "any"
         only_heard = module.reached is None or self._board.printed and not timer
         reached = self._contact.last_good or 0.0 if only_heard else module.reached
         soon = timer or module.reached is not None and module.sent_at > module.reached
-        return max(reached + self._contact.timeout / (4 if soon else 2) - 1e-6, module.free_at)
+        quarter = self._contact.timeout / 4         # (if one is lost, two more have to fit in, with their pauses)
+        often = quarter if soon else max(quarter, 2 * quarter - self.profile.pause_s)
+        return max(reached + often - 1e-6, module.free_at)
 
     def _sign_of_life(self, besides: Module | None = None) -> None:
         try:

@@ -26,6 +26,7 @@ class OutputState:
     safe_streak: int = 0                # so many times in a row it said safe (negative: something else)
     differs: int = 0                    # so many times in a row it was not as expected
     unread_since: float | None = None   # the board has said nothing about it since then, although it should have
+    away_since: float | None = None     # its module fell silent, or its reading is too old; not asked since then
     held: bool = False
     owed: bool = False
     accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
@@ -62,7 +63,7 @@ class OutputState:
         return "nothing" if self.reading is None else str(self.reading)
 
     def heard(self, reading: Reading) -> None:
-        value, self.reading, self.unread_since = reading.value, reading, None
+        value, self.reading, self.unread_since, self.away_since = reading.value, reading, None, None
         if reading.at is not None and reading.at < self.moves_until:
             return
         if value is None:
@@ -85,7 +86,7 @@ class OutputState:
 
     def forget_reading(self) -> None:
         """What was read before no longer says how it is now."""
-        self.reading, self.safe_streak, self.differs, self.unread_since = None, 0, 0, None
+        self.reading, self.safe_streak, self.differs, self.unread_since, self.away_since = None, 0, 0, None, None
 
     def wait_to_send(self, now: float) -> float:
         """Seconds until its safe value may be sent by itself: an output that was safe, and does not stay so, is not fought
@@ -95,7 +96,8 @@ class OutputState:
 
     def sure(self, module: Module) -> bool:
         """The board has said that it is as it was set, and nothing speaks against it since."""
-        return not (self.owed and not self.waits or self.differs or module.misses or self.unread_since is not None)
+        return not (self.owed and not self.waits or self.differs or module.misses or self.unread_since is not None
+                    or self.away_since is not None)
 
     def does_not_stay(self, sent_again: str = "") -> None:
         self.trouble = f"does not stay at {self.safe}: it reads {self.says()}"

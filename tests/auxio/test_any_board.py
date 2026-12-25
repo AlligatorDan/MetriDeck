@@ -4,8 +4,8 @@ number stands for one board and what happens to it: `Case(17)` is always the sam
 What is checked, at every command the board gets and every 0.1 s:
 
 * **It ends.** An output that nobody is sure of any more is at its safe value within `limit()`, whatever goes wrong, as
-  long as the timer of its firmware runs, or it can be reached. Nothing starts this time anew; a restarted service, which
-  cannot know since when it has been so, takes `timeout_s` more at most.
+  long as the timer of its firmware runs, or it can be reached. Nothing starts this time anew, except a restart of the
+  service: the new one cannot know since when it has been so, nor that the board was being left alone.
 * **It is true.** What the view calls safe is safe, contact is only open if the board has said something lately, what was
   confirmed is so, and `asked` is something somebody has asked for.
 * **It stays locked** after a Safe State, until somebody enables the board again.
@@ -75,9 +75,10 @@ class Case:
         """Everything is set, and asked twice, with the pauses its file wants, at the pace of the slowest answer until now. Up
         to half of the messages are signs of life."""
         self.polls = max(self.polls, len(self.io._link.polls) if self.io._link else 0)          # (some have been split)
+        answer = min(2 * self.slowest, self.board.reply_s)                  # (a question may wait behind a command)
         messages = 2 * (len(self.outputs) + 2 * self.polls)
         return messages * (self.settings.min_poll_ms / 1000 * self.modbus + self.settings.pacing_ms / 1000
-                           + min(self.slowest, self.board.reply_s) + 0.01)
+                           + answer + 0.01)
 
     @property
     def settles(self) -> float:
@@ -179,8 +180,6 @@ class Case:
     def switch_on(self) -> None:
         self.session = self.rig.session()
         self.io.refresh(self.session)
-        if self.rig.profile.identify is None:                   # (it cannot say when it has started)
-            self.rig.pass_time(self.board.restarts_on_connect)
         for name in self.on:
             self.set(name, not_safe(self.r, self.outputs[name]))
             self.io.run_due()                                   # (its thread does that after each call)
@@ -206,7 +205,7 @@ class Case:
     def restart_the_service(self) -> None:
         """It dies, and the next one knows what is on disk."""
         self.at_the_board.clear()                               # (the next one cannot know when that was)
-        self.unsure_since = {name: at + self.settings.timeout_s for name, at in self.unsure_since.items()}
+        self.unsure_since = {name: max(at + self.settings.timeout_s, self.clock.now) for name, at in self.unsure_since.items()}
         self.rig = self.rig.restart_of_the_service()
         self.session = self.rig.session()
 
@@ -281,8 +280,10 @@ class Case:
             said += f" {name}"
             if kind == "reads a fault":
                 out = self.outputs[name]                        # (one that always seems to be safe is more than one lie)
-                board.reads_as[name] = "999" if "broken" in out.faults else "4321" if out.modbus is None or \
+                board.reads_as[name] = out.faults["broken"] if out.faults else "4321" if out.modbus is None or \
                     out.modbus.type != "bit" else "0" if out.safe == "on" else "1"
+                if (value := out.heard(board.reads_as[name]).value) is not None:
+                    self.asked[name].append(value)              # (a restarted service takes that as it finds it)
             elif kind == "button":
                 self.pressed_at = self.clock.now
                 board.change(name, value := not_safe(r, self.outputs[name]))
@@ -319,6 +320,8 @@ class Case:
         r = self.r
         if what == "refused":
             what += f" {r.choice(REFUSALS)}"
+        elif what == "late_reply":
+            self.slowest = max(self.slowest, self.board.reply_s)
         which, some = r.choice(["all", "some", "safe values", "writes", "reads"]), part_of(r, r.choice([30, 60]))
         hits = {"all": lambda line: True, "some": some, "safe values": lambda line: line in self.safe_lines,
                 "writes": self._writes, "reads": lambda line: not self._writes(line)}[which]
@@ -365,16 +368,19 @@ def told(what: Callable[[Case], None]) -> Callable[[int], None]:
 def _is_in_order(case: Case) -> None:
     """A program can do everything, and nothing goes wrong meanwhile."""
     io, r, profile = case.io, case.r, case.rig.profile
-    if profile.actions and not (io._board.polls or profile.identify):
-        try:
-            case.act()
-        except DsoError:                                        # (it cannot be asked anything: an interruption since shows now)
-            case.pass_time(case.soon)
-    if io.view().controller != case.session:
-        case.session = case.rig.session()
-    io.refresh(case.session)
-    if case.printed:
-        case.pass_time(case.board.prints_every + 0.5)
+    cannot_be_asked = profile.actions and not (io._board.polls or profile.identify)
+    for _ in range(3 if cannot_be_asked else 2):                # (that the board has restarted may only show now)
+        if io.view().controller != case.session:
+            case.session = case.rig.session()
+        io.refresh(case.session)
+        case.pass_time(0.1 + case.one_round if case.mended_at > 0 else 0.0)
+        if cannot_be_asked:
+            try:
+                case.act()
+            except DsoError:                                    # (an interruption since shows at the first command)
+                case.pass_time(case.soon)
+    if case.printed:                                            # (the first line comes that long after it was connected)
+        case.pass_time(1.5 * case.board.prints_every + 0.5)
     errors = io.view().error_count
     for name in case.on:
         case.set(name, not_safe(r, case.outputs[name]))
@@ -455,7 +461,8 @@ def faulty(case: Case) -> None:
         case.is_mended()
         if not last:
             case.pass_time(r.uniform(0.05, timeout))
-    looks_again = case.pressed_at + case.settings.poll_s + case.one_round       # (nobody notices it before that)
+    looks_again = case.pressed_at + case.settings.poll_s + case.one_round + 30  # (nobody notices it before that; if no
+    #                                                                               program needs it, it is not tried more often)
     case.pass_time(case.soon + max(0.0, looks_again - case.clock.now))
     for name in case.outputs.keys() - case.unseen:
         assert case.is_safe(name) or case.sure(name), \
@@ -463,6 +470,7 @@ def faulty(case: Case) -> None:
     if case.r.random() < 0.5:
         case.restart_the_service()
         case.pass_time(case.soon)
+    case.safe_state()                                           # (that puts right what nobody can see)
     case.unseen.clear()
     case.enable()
     _is_in_order(case)

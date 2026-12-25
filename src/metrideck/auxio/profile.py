@@ -447,6 +447,11 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
         if alike(first, second) or decimals is not None and rounded(first, decimals) == rounded(second, decimals):
             raise ValueError(f"{where}: {a} and {b} are the same to the board ({first!r} and {second!r}): each needs a word "
                              "of its own")
+    for key, word in faults.items() if limits and lo is not None and hi is not None else ():
+        number = parsed(word)
+        if number is not None and lo <= (number if at is None else at.value(number)) <= hi:
+            raise ValueError(f"{where}: faults: {key}: {word!r} is also a value from {lo:g} to {hi:g}: once it is set to that, "
+                             "it would read as a fault")
     if at is not None:
         if values is not None and (at.scale, at.offset) != (1.0, 0.0):
             raise ValueError(f"{where}: values are what stands in the register, without scale and offset")
@@ -596,6 +601,9 @@ def parse_io_profile(data: object, *, source: str) -> IoProfile:
         inputs[name] = Channel(**_channel(name, spec, name, limits=False, at=at))
     actions = {name: _action(name, spec, connection) for name, spec in given["actions"].items()}
     _check_addresses(outputs, actions, settings)
+
+    if not outputs and not inputs and not actions:
+        raise ValueError(f"{ident}: there is nothing in it: no outputs, no inputs and no actions")
 
     listed = data.get("reads") or []
     if not isinstance(listed, list):

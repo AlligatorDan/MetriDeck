@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import threading
 
@@ -171,8 +172,9 @@ class Linked(ModbusLink):
 
 @pytest.fixture
 def make_link():
-    def make(text: str = MODBUS, *, min_poll_ms: float = 0, **changes) -> Linked:
+    def make(text: str = MODBUS, *, min_poll_ms: float = 0, first: bytes = READ_K1, **changes) -> Linked:
         link = Linked(profile(text, min_poll_ms=min_poll_ms, **changes))
+        link.says(first, (0.01, coils(0)))
         link.open()
         link.sent.clear()
         return link
@@ -273,9 +275,74 @@ def test_a_stray_byte_before_the_reply(link):
     assert link.poll(1)["heater"].value == 40.0 and len(link.sent) == 1
 
 
+THREE = """\
+format: 1
+id: three
+archetype: io
+connection: modbus-rtu
+inputs:
+  a: { register: 4, type: uint16 }
+  b: { register: 5, type: uint16 }
+  c: { register: 6, type: uint16 }
+"""
+
+
+@pytest.mark.parametrize("words", [(0xFFFF, 0, 100), (0x0183, 0x02C0, 0xF100), (0x0983, 0x0101, 0x3200),
+                                   (0x0101, 0x0021, 0x9000)])
+def test_a_part_of_a_reply_that_looks_like_a_message(words):
+    """`FF FF 00 00 00` has a right checksum. While the bytes come one by one, it must not be taken for the reply."""
+    link = Linked(profile(THREE))
+    link.says(rtu(1, read_registers(4, 3)), *[(0.001, bytes([byte])) for byte in registers(*words)])
+    link.open()
+    assert tuple(reading.value for reading in link.poll(0).values()) == words and len(link.sent) == 2
+
+
+def test_a_stray_byte_that_looks_like_the_start_of_a_message(link):
+    """`01 03 FA` would be the start of a long reply. The line is quiet afterwards, so it was none."""
+    link.says(READ_HEATER, (0.01, bytes([1, 3, 0xFA]) + registers(400)))
+    assert link.poll(1)["heater"].value == 40.0 and len(link.sent) == 1
+
+
+@pytest.mark.parametrize("address", [4, 0x1004])
+def test_an_adapter_that_sends_back_what_it_is_told_costs_no_time(make_link, address):
+    link = make_link(MODBUS.replace("register: 4,", f"register: {address},"))
+    question = rtu(1, read_registers(address, 1))
+    link.says(question, (0.0, question), (0.02, registers(400)))
+    begun = link.time()
+    assert link.poll(1)["heater"].value == 40.0 and link.time() - begun < 0.03
+
+
 def test_an_adapter_that_sends_back_what_it_is_told(link):
     link.says(READ_HEATER, (0.0, READ_HEATER), (0.02, registers(400)))
     assert link.poll(1)["heater"].value == 40.0 and len(link.sent) == 1
+
+
+def test_what_an_adapter_sends_back_is_no_answer(link):
+    """The reply to a command looks just like the command. The module is silent here: nothing may count as its answer."""
+    link.says(READ_HEATER, (0.0, READ_HEATER), (0.02, registers(400)))
+    link.says(K1_ON, (0.0, K1_ON), (0.02, K1_ON))
+    link.poll(1)
+    link.set("dut_power", "on")
+    there = []
+    link.is_there = lambda: there.append(link.time())
+    link.says(K1_ON, (0.0, K1_ON))
+    link.says(READ_HEATER, (0.0, READ_HEATER))
+    for ask in (lambda: link.set("dut_power", "on"), lambda: link.poll(1)):
+        with pytest.raises(ExchangeFailed, match="no reply within"):
+            ask()
+    assert not there
+
+
+def test_what_an_adapter_sends_back_can_look_like_an_answer(make_link):
+    """A question about address 0x03.. begins like a reply with three bytes."""
+    link = make_link(MODBUS.replace("coil: 0,", "coil: 0x0310,"), first=rtu(1, read_coils(0x0310, 1)))
+    there = []
+    link.is_there = lambda: there.append(link.time())
+    question = rtu(1, read_coils(0x0310, 1))
+    link.says(question, (0.0, question))
+    with pytest.raises(ExchangeFailed, match="no reply within"):
+        link.poll(0)
+    assert not there
 
 
 def test_bytes_of_a_late_reply_are_thrown_away(link):
@@ -308,6 +375,34 @@ def test_a_late_reply_is_not_taken_for_the_answer_to_another_question(make_link,
                 assert exc.kind == "no reply"
         link.time.sleep(0.05)
     assert seen["dut_power"] <= {"on"} and seen["valve"] <= {"off"}
+
+
+def test_a_module_that_is_always_too_slow_is_asked_at_its_own_pace(make_link):
+    """It works through all it is asked, one after the other. That it is behind also shows in its answers to other
+    questions; and what it says must not be older and older."""
+    link = make_link(outputs=TWO, inputs={"door": {"discrete_input": 0}, "level": {"input_register": 0}})
+    asked = {name: rtu(1, bytes([function, *at, 0, 1])) for name, function, at in (
+        ("door", 2, (0, 0)), ("level", 4, (0, 0)))}
+    for question, answer in ((READ_K1, coils(1)), (READ_VALVE, coils(0)), (asked["door"], coils(1, function=2)),
+                             (asked["level"], registers(5, function=4)), (K1_ON, K1_ON)):
+        link.says(question, (1.25, answer))
+    behind, most = 0, 0
+
+    def count(way: str, _text: str) -> None:
+        nonlocal behind, most
+        behind += 1 if way == ">" else -1
+        most = max(most, behind)
+    link.trace, seen = count, {}
+    for n in range(120):
+        with contextlib.suppress(ExchangeFailed):
+            for name, reading in link.poll(n % len(link.polls)).items():
+                seen.setdefault(name, set()).add(reading.value)
+        link.time.sleep(0.05)
+        if n % 40 == 39:
+            with contextlib.suppress(ExchangeFailed):
+                link.set("dut_power", "on")
+    right = {"dut_power": {"on"}, "valve": {"off"}, "door": {"on"}, "level": {5.0}}
+    assert all(values <= right[name] for name, values in seen.items()) and most <= 3
 
 
 def test_a_lost_message_does_not_hold_up_the_next_question_for_long(make_link):
@@ -826,16 +921,27 @@ def test_a_late_answer_does_not_make_a_module_silent():
     assert not link.module("heater").silent
 
 
+def test_a_late_message_over_tcp_that_comes_in_two_parts():
+    """The first half has come when the time is over. The rest follows, and nothing is lost by that."""
+    link = Linked(profile(MODBUS.replace("modbus-rtu", "modbus-tcp")))
+    link.board["*"] = [(0.01, bytes.fromhex("00 01 00 00 00 04 01 01 01 00"))]
+    link.open()
+    link.board["*"] = [(0.49, bytes.fromhex("00 02 00 00")), (0.02, bytes.fromhex("00 04 01 01 01 00")),
+                       (0.01, bytes.fromhex("00 03 00 00 00 04 01 01 01 01"))]
+    assert link.poll(0)["dut_power"].value == "on"
+
+
 def test_half_a_message_over_tcp_ends_the_connection():
     """Whatever came after it could not be told apart from its second half."""
     link = Linked(profile(MODBUS.replace("modbus-rtu", "modbus-tcp")))
     link.board["*"] = [(0.01, bytes.fromhex("00 01 00 00 00 04 01 01 01 00"))]
     link.open()
-    link.board["*"] = [(0.01, bytes.fromhex("00 02 00 00"))]
+    half = (0.01, bytes.fromhex("00 02 00 00"))
+    link.scripted.board = {hexed(tcp(2, read_coils(0, 1))): [half]}
     with pytest.raises(ExchangeFailed, match="only a part of a reply") as e:
         link.poll(0)
-    assert e.value.kind == "lost" and e.value.received == "00 02 00 00"
-    link.board["*"] = [(0.01, bytes.fromhex("00 03 00 00 00 04 01 01 01 00"))]
+    assert e.value.kind == "lost" and e.value.received == "00 02 00 00" and len(link.sent) == 3
+    link.board["*"] = [(0.01, bytes.fromhex("00 04 00 00 00 04 01 01 01 00"))]
     link.open()
 
 

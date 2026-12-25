@@ -45,7 +45,7 @@ def _one_output(r: random.Random, *, words: bool, blind: bool) -> dict[str, Any]
         low, high = r.choice([(0, 100), (-20, 80), (0, 1), (10, 5000)])
         data = {"min": low, "max": high, "safe": r.choice([low, high, (low + high) / 2]),
                 **_some(r, 0.4, unit=["%"], tolerance=[(high - low) / 100])}
-    return {**data, **_some(r, 0.3, when=["now", "after_power"], settle_ms=[50, 700, 2000, 4000], faults=[{"broken": 999}]),
+    return {**data, **_some(r, 0.3, when=["now", "after_power"], settle_ms=[50, 700, 2000, 4000], faults=[{"broken": 9999}, {"broken": -99}]),
             **({"readback": "none"} if blind else {})}
 
 
@@ -180,7 +180,7 @@ class HarshStream(SimStream):
 
     def answer(self, data: bytes, delay: float) -> None:
         super().answer(data, delay)
-        if self.board.intact:
+        if self.board.intact or self.board.fits(data):
             self.board.heard_from(self._busy_until)
 
     def is_behind(self) -> bool:
@@ -250,6 +250,13 @@ class HarshBoard(SimBoard):
         self.last_heard_from = 0.0
         self._moving: dict[str, tuple[float, Value]] = {}
         self._line = 0
+
+    def fits(self, garbled: bytes) -> bool:
+        """`{k1}` alone fits any line, also a garbled one: then the board has said something, if only nonsense."""
+        p = self.profile
+        said = [x.reply for x in (*p.reads, *(out.exchange for out in p.outputs.values()), *(a.exchange for a in p.actions.values()))
+                if x is not None and x.reply is not None] if not p.connection.startswith("modbus") else []
+        return any(reply.match(line.strip()) is not None for line in garbled.decode("utf-8", "replace").splitlines() for reply in said)
 
     def heard_from(self, at: float) -> None:
         self.last_heard_from = max(self.last_heard_from, at)

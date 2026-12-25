@@ -49,6 +49,7 @@ class TextLink:
         self._buffer = bytearray()
         self._in_step = False
         self._asked_who = 0                 # so often it has been asked who it is without having said it yet
+        self._who_was_last = False          # nothing has been sent since then
         self._late: Reply | None = None     # the answer to the last question, which may still come
         self._unanswered = False            # the last command gets no reply: it may still be on its way
         self._next_at = 0.0                 # `pacing_ms` after the last command
@@ -61,7 +62,7 @@ class TextLink:
         self._next_at = before._next_at
 
     def open(self, patience: Callable[[], float] = lambda: float("inf")) -> None:
-        """Connect, and wait until the board has said who it is."""
+        """Connect, and wait until the board has said who it is, or, if its file has no `identify`, answered anything."""
         self.close()
         self._stream = self._connect()
         try:
@@ -69,10 +70,10 @@ class TextLink:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
             within = time_to_ask(patience)
             if self.profile.identify is None:
-                self._wait_for_quiet()
+                self._in_step = self._wait_for_an_answer(within)
             else:
                 self._ask_who_it_is(within)
-            self._in_step = True
+                self._in_step = True
         except BaseException:
             self.close()
             raise
@@ -100,6 +101,29 @@ class TextLink:
                 f"({self.profile.display_name})")
         raise ExchangeFailed(f"the board did not say who it is within {within:.2g} s (asked: {identify.render()})",
                              kind="lost", wanted="connect", sent=identify.render())
+
+    def _wait_for_an_answer(self, within: float) -> bool:
+        """For one that says nothing about itself: its first question, until it is answered. False if another answer to it may
+        still come. (One that can be asked nothing is taken as it is.)"""
+        self._wait_for_quiet()
+        end, tries, line = self._clock() + within, 0, self._asked[0].render() if self._asked else ""
+        while line and self._clock() < end:
+            self._check_given_up()
+            again_at, tries = min(self._clock() + _ASK_EVERY_S, end), tries + 1
+            try:
+                self._exchange(self._asked[0], {}, "", "connect")
+                break
+            except ExchangeFailed as exc:
+                if exc.kind == "lost":
+                    raise
+                if exc.kind == "refused":
+                    break                                       # it is there, and says so
+            self._sleep(max(0.0, again_at - self._clock()))
+        else:
+            if line:
+                raise ExchangeFailed(f"the board does not answer within {within:.2g} s (asked: {line})", kind="lost",
+                                     wanted="connect", sent=line)
+        return tries < 2
 
     def _says_who_it_is(self, line: str) -> bool:
         identify = self.profile.identify
@@ -232,7 +256,9 @@ class TextLink:
         raise ExchangeFailed(f"no reply within {timeout:g} s", kind="no reply")
 
     def _get_in_step(self, before: Exchange) -> None:
-        """An answer is missing: whatever comes until the board has said who it is belongs to an earlier question."""
+        """An answer is missing: whatever comes until the board has said who it is belongs to an earlier question. It may need
+        longer for that too, so it is not asked again at once; and if it was asked several times, it says so as often, unless
+        nothing more comes."""
         if self._stream is None:
             raise ExchangeFailed("not connected", kind="lost")
         if self._in_step or before is self.profile.identify:
@@ -241,21 +267,26 @@ class TextLink:
         elif self.profile.identify is None:
             self._wait_for_quiet()
         else:
-            identify = self.profile.identify
-            self._write(identify.render())
-            until = self._clock() + self.profile.settings.reply_timeout_ms / 1000
-            while (line := self._line(until)) is not None:
+            waits, said = self.profile.settings.reply_timeout_ms / 1000, False
+            if not (self._asked_who and self._who_was_last) or self._clock() >= self.sent_at + 1.9 * waits:
+                self._write(self.profile.identify.render())
+            until = self._clock() + waits
+            while self._asked_who and (line := self._line(until)) is not None:
                 if self._says_who_it_is(line):
-                    break
-                self._unexpected(line)
-            else:                           # (whether that is the end of contact, `timeout_s` says)
+                    said, until = True, self._clock() + waits
+                else:
+                    self._unexpected(line)
+            if not said:                    # (whether that is the end of contact, `timeout_s` says)
                 raise ExchangeFailed("the board no longer answers", kind="no reply")
+            self._asked_who = 0
         self._in_step = True
 
     def _wait_for_quiet(self) -> None:
-        give_up_at = self._clock() + 5 * _QUIET_S
-        while self._clock() < give_up_at and (line := self._line(self._clock() + _QUIET_S)) is not None:
-            self._unexpected(line)
+        """Nothing more comes, except what the board prints by itself: that is no late answer."""
+        until, give_up_at = self._clock() + _QUIET_S, self._clock() + 5 * _QUIET_S
+        while (line := self._line(min(until, give_up_at))) is not None:
+            if self._unexpected(line):
+                until = self._clock() + _QUIET_S
 
     # ---- lines -----------------------------------------------------------------------------------------------
     def _write(self, line: str, last_moment: Callable[[], None] | None = None) -> None:
@@ -266,7 +297,8 @@ class TextLink:
             last_moment()
         self._note(">", line)
         self._unanswered = False
-        self._asked_who += isinstance(self.profile.identify, Exchange) and line == self.profile.identify.render()
+        self._who_was_last = isinstance(self.profile.identify, Exchange) and line == self.profile.identify.render()
+        self._asked_who += self._who_was_last
         try:
             self._stream.write((line + self.profile.settings.eol).encode("utf-8"))
         finally:                                # (if that failed, it may have been sent all the same)

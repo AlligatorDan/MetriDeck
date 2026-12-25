@@ -61,15 +61,19 @@ class Watch(Talk):
         now, timeout, give_up = self._clock(), self._contact.timeout, False
         for out in self._outs.values() if self._link is not None and not self._only_looks else ():
             module = self._board.module(out.name)
+            old_since = self._old_since(out.reading, out.moves_until)
+            if out.held and out.away_since is None and old_since is not None and now - old_since > self._a_round_s:
+                out.away_since = old_since              # (something else has taken up all the time)
             if not out.held or self._contact.in_order and out.sure(module):
                 out.unsure_since, out.let_go, out.found_on = None, False, False
                 continue
+            since = [out.unread_since, out.away_since, old_since]
             if out.unsure_since is None:
-                since = (out.unread_since, module.reached if module.misses and module.one_of_several else None,
-                         None if self._contact.in_order else self._contact.good_at)
-                out.unsure_since = min([now, *(at for at in since if at is not None)])
-            elif self._contact.in_order and not (out.owed or out.differs or module.misses):
-                out.unsure_since = out.unread_since or now      # (its module has answered since)
+                since += [module.reached if module.misses and module.one_of_several else None,
+                          None if self._contact.in_order else self._contact.good_at]
+            if out.unsure_since is None or self._contact.in_order and not (out.owed or out.differs or module.misses):
+                known = [at for at in since if at is not None]      # (what was before it was set is no doubt about it)
+                out.unsure_since = min(now, max(out.moves_until, min(known))) if known else now
             unsure_for, waits = now - out.unsure_since, self._stale_s if out.name in self._board.printed else timeout
             at_most = timeout if out.found_on else max(timeout, waits) + (0.0 if module.misses else self._a_round_s)
             if not out.owed and unsure_for >= (waits if out.differs or module.misses or out.unread_since is not None else at_most):

@@ -41,8 +41,12 @@ class Program:
         self._process.wait(10)
 
 
+def for_a_pi(program: str) -> tuple[str, ...]:
+    return sys.executable, "-u", str(BOARDS / program), "--simulate-pins", "--host", "127.0.0.1", "--port", "0"
+
+
 def on_a_pi(program: str):
-    running = Program(sys.executable, "-u", str(BOARDS / program), "--simulate-pins", "--host", "127.0.0.1", "--port", "0")
+    running = Program(*for_a_pi(program))
     yield running
     running.stop()
 
@@ -149,22 +153,21 @@ def test_another_board_is_noticed(pi):
 
 
 # ---- a sketch, as a program for this PC ----------------------------------------------------------------------------
-def compiled(folder: Path, sketch: str, *options: str):
+def compiled(folder: Path, sketch: str, *options: str) -> str:
     compiler = shutil.which("g++")
     if compiler is None or sys.platform == "win32":
         pytest.skip("needs g++ on Linux")
     subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{Path(__file__).parent / 'arduino'}",
                     *options, "-x", "c++", str(BOARDS / sketch / f"{sketch}.ino"), "-o", str(folder / sketch)], check=True)
-    running = Program(str(folder / sketch))
-    yield running
-    running.stop()
+    return str(folder / sketch)
 
 
 @pytest.fixture(scope="module", params=["mega-text", "nucleo-text"])
 def sketch(request, tmp_path_factory):
     options = ["-DARDUINO_ARCH_AVR"] if request.param.startswith("mega") else []
-    for running in compiled(tmp_path_factory.mktemp("sketch"), "text_board", *options):
-        yield request.param, running
+    running = Program(compiled(tmp_path_factory.mktemp("sketch"), "text_board", *options))
+    yield request.param, running
+    running.stop()
 
 
 def test_the_sketch_talks_as_its_file_says(sketch):
@@ -178,10 +181,10 @@ def test_the_sketch_goes_safe_by_itself(sketch):
 # ---- the same as Modbus modules --------------------------------------------------------------------------------------
 @pytest.fixture(scope="module", params=["pi-modbus", "mega-modbus"])
 def module(request, tmp_path_factory):
-    started = on_a_pi("modbus_board.py") if request.param == "pi-modbus" else \
-        compiled(tmp_path_factory.mktemp("sketch"), "modbus_board")
-    for running in started:
-        yield request.param, running
+    running = Program(*for_a_pi("modbus_board.py") if request.param == "pi-modbus" else
+                      [compiled(tmp_path_factory.mktemp("sketch"), "modbus_board")])
+    yield request.param, running
+    running.stop()
 
 
 def of_a_module(link: BoardLink) -> dict[str, object]:
@@ -201,7 +204,7 @@ def test_a_module_talks_as_its_file_says(module):
                          (modbus.write_register(5, 1), "no such place"), (modbus.write_register(100, 1), "no such place"),
                          (modbus.write_register(4, 101), "illegal data value"), (modbus.read_registers(4, 0), "illegal data value"),
                          (modbus.read_registers(4, 0xFFFF), "illegal data value"), (modbus.write_registers(4, [1]), "function"),
-                         (b"\x2b\x0e\x01\x00", "function"), (b"\x03\x00", "illegal data value"),
+                         (b"\x03\x00", "illegal data value"),
                          (b"\x05\x00\x00\x12\x34", "illegal data value")):
             with pytest.raises(ExchangeFailed, match=why) as e:
                 board._ask(1, pdu, b"", 0, "such place", "", "")
@@ -235,6 +238,8 @@ def test_what_is_not_for_a_module_does_nothing_and_does_not_keep_it_on(module):
                      modbus.rtu(2, modbus.write_coil(0, True))):
             board._stream.write(data)
             assert board._stream.read(0.1) == b"", data
+        board._stream.write(modbus.rtu(1, b"\x2b\x0e\x01\x00"))       # (a function that MetriDeck does not use)
+        assert board._stream.read(0.5) == modbus.rtu(1, b"\xab\x01")
         assert of_a_module(board) == SAFE
         board.set("dut_power", "on")
         end = steady() + 2.2
