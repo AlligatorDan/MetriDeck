@@ -114,6 +114,9 @@ def test_settings_can_be_given_for_one_board():
 
 @pytest.mark.parametrize("changes, words", [
     ({"keepalive": {"send": "ALIVE {timeout_ms}"}}, "keepalive: `reply` is missing.*nobody would notice"),
+    ({"safe": {"send": "SAFE"}, "outputs": {"valve": {"send": "V {value}", "values": {"off": 0, "on": 1}, "safe": "off",
+                                                      "readback": "none"}}, "reads": [], "inputs": None},
+     "safe: `reply` is missing.*valve cannot report itself.*leave `safe` out"),
     ({"pacing_ms": 260}, "pacing_ms must be at most 250 here"),
     ({"pacing_ms": 510, "keepalive": "any"}, "pacing_ms must be at most 500 here"),
     ({"stale_s": 0.9, "reads": [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]}, "stale_s must be at least 1 here"),

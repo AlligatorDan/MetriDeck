@@ -641,6 +641,9 @@ def parse_io_profile(data: object, *, source: str) -> IoProfile:
         keepalive = _exchange(keepalive, "keepalive", fields={"timeout_ms": ""}, answers=True)
     error = None if data.get("error") is None else Reply(data["error"], "error")
     safe = None if data.get("safe") is None else _exchange(data["safe"], "safe")
+    if safe is not None and safe.reply is None and (blind := [name for name, out in outputs.items() if not out.readback]):
+        raise ValueError(f"safe: `reply` is missing: {blind[0]} cannot report itself, so nobody would notice if the board did not "
+                         "take this line. Let the firmware answer it, or leave `safe` out: then each output is set by itself")
     if not modbus:
         said = [(f"reads, entry {n}", exchange) for n, exchange in enumerate(reads, 1)]
         asked = [*((where, exchange) for where, exchange in said if exchange.send is not None),

@@ -85,7 +85,7 @@ class Talk:
     def _ask_for(self, names: Collection[str]) -> None:
         """Ask the board for these channels. What fails does not stop the others, unless there is no answer at all; it is
         raised at the end. If it can be asked for none of them, wait until it has printed one, but no longer than until
-        `stale_s` after the last line about them."""
+        `stale_s` after the last line about them; meanwhile the others are asked for as usual."""
         failure = self._poll_all(lambda index: any(name in self._board.polls[index] for name in names), stop_if_silent=True)
         if failure is not None:
             raise failure
@@ -96,6 +96,7 @@ class Talk:
         until = max(until, self._listening_since) + self._stale_s
         while printed:
             self._between()
+            self._look_at_one()
             heard = self._listen(min(0.1, max(0.0, until - self._clock())))
             if any(name in heard for name in printed) or self._clock() >= until:
                 break
@@ -150,6 +151,10 @@ class Talk:
         """An output among them that is on, and could not be read, or read otherwise: that comes before the others."""
         return any(out.held and (out.differs or out.unread_since is not None or out.away_since is not None)
                    for name in names if (out := self._outs.get(name)))
+
+    def _may_be_gone(self, module: Module) -> bool:
+        """It has not answered just once, and something of it is on: whether it is still there cannot wait."""
+        return module.one_of_several and module.misses == 1 and self._held_locked(module)
 
     def _pause_of(self, module: Module) -> float:
         """Seconds until it may be sent something again."""
@@ -318,8 +323,8 @@ class Talk:
 
     def _between(self, module: Module | None = None, *, safe_value: bool = False) -> None:
         """Before each exchange, with this `module`: a Safe State comes first, then contact, then the signs of life (one for
-        each of the others), until it may be sent something again. If it may, one that may be dead does not hold it up; and
-        never a safe value. If it is to be left alone (`quiet_until`), that is a failure at once."""
+        each of the others), until it may be sent something again. If it may, a silent one does not hold it up; and none that
+        has not answered holds up a safe value. If it is to be left alone (`quiet_until`), that is a failure at once."""
         while True:
             for left in range(len(self._board.modules), -1, -1):
                 self._check_open()
@@ -335,7 +340,7 @@ class Talk:
                 ready = module is not None and not module.misses and not self._pause_of(module)
                 asks = ready and not safe_value and self._long_unanswered(module)
                 besides = None if asks else module
-                due = self._due_for_a_sign(besides=besides, only_healthy=safe_value or ready)
+                due = self._due_for_a_sign(besides=besides, ready=ready, safe_value=safe_value)
                 if not left or self._silence or due == float("inf") or self._clock() < due and not asks:
                     break
                 self._sign_of_life(besides=besides)
@@ -374,6 +379,7 @@ class Talk:
             self._log(exc)
             if exc.kind == "lost":
                 with self._lock:
+                    self._doubt_what_nobody_has_heard_locked()
                     self._contact.broke(self._needed_locked(), self.away())
                     self._check_contact_locked()
             raise
@@ -387,6 +393,15 @@ class Talk:
         if contact:
             self._answered()
         return result
+
+    def _doubt_what_nobody_has_heard_locked(self) -> None:
+        """The connection is gone, or contact is lost. A safe value that gets no reply, and that cannot be read back, may have
+        been sent into nothing, unless something that was sent after it has been answered: it is sent again."""
+        for out in self._outs.values() if self._link is not None else ():
+            reached = self._board.module(out.name).reached
+            if not out.spec.readback and out.accepted and out.spec.exchange is not None and out.spec.exchange.reply is None \
+                    and (reached is None or reached < out.sent_at):
+                out.held = out.owed = True
 
     @property
     def _a_round_s(self) -> float:
@@ -410,11 +425,13 @@ class Talk:
 
     def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False, looks: bool = False) -> None:
         """Wait, with the signs of life going on. A Safe State cuts it short. `looks`: an output needs that time, and meanwhile
-        everything is read as usual, but one thing after the other."""
+        everything is read as usual, but one thing after the other, and what the board prints is taken in."""
         end = self._clock() + seconds
         while (left := end - self._clock()) > 1e-9 and not until():
             self._between()
-            if not looks or not self._look_at_one():
+            if looks and self._board.printed and self._clock() >= self._listen_at:
+                self._listen(0.0)
+            elif not looks or not self._look_at_one():
                 self._worker.wait(min(left, 0.05))
 
     def _look_at_one(self) -> bool:
@@ -433,18 +450,18 @@ class Talk:
         return True
 
     # ---- the timer of its firmware -----------------------------------------------------------------------------
-    def _due_for_a_sign(self, *, besides: Module | None = None, only_healthy: bool = False) -> float:
+    def _due_for_a_sign(self, *, besides: Module | None = None, ready: bool = False, safe_value: bool = False) -> float:
         """Four times in `timeout_s` what the timer of its firmware waits for, but not before the board is looked after: it
         would start that timer on a board somebody only looks at; nor before it has answered something on this connection
         (unless it prints how its outputs are: its next line may take a while). Without one, often enough to notice lost
-        contact. `besides`: a module that is sent something now anyway."""
+        contact. `besides`: a module that is sent something now anyway, as soon as it is `ready`; it may be a safe value."""
         if self._signals and self._looked_after:
             may = self._contact.heard or self._contact.in_order or any(name in self._outs for name in self._board.printed)
             return self._contact.alive_at + self._contact.timeout / 4 - 1e-6 if may else float("inf")
         if not self._can_be_asked or self._contact.last_good is None:
             return float("inf")
-        return min((self._ask_again_at(m) for m in self._board.modules
-                    if m is not besides and not (only_healthy and m.one_of_several and m.misses)), default=float("inf"))
+        return min((self._ask_again_at(m) for m in self._board.modules if m is not besides and not (
+            m.one_of_several and m.misses and (safe_value or ready and not self._may_be_gone(m)))), default=float("inf"))
 
     def _ask_again_at(self, module: Module) -> float:
         """When this module has to be asked something, if nobody wants anything else of it: earlier if its last message was

@@ -262,6 +262,8 @@ class HarshBoard(SimBoard):
         self.intact = True
         self.reads_as: dict[str, str] = {}                          # what an output says of itself, whatever it does
         self.last_heard_from = 0.0
+        self.unheard: set[str] = set()                              # told in vain, and nobody can know: no reply, no reading,
+        self._in_vain: set[str] = set()                             # and the board has said something else since
         self._moving: dict[str, tuple[float, Value]] = {}
         self._line = 0
 
@@ -274,6 +276,17 @@ class HarshBoard(SimBoard):
 
     def heard_from(self, at: float) -> None:
         self.last_heard_from = max(self.last_heard_from, at)
+        self.unheard |= self._in_vain
+        self._in_vain.clear()
+
+    def _has_it_arrived(self, line: str) -> None:
+        name = line.split(" ")[0].lower()
+        if (out := self.profile.outputs.get(name)) is None or out.readback or out.exchange is None or out.exchange.reply is not None:
+            return
+        for some in (self.unheard, self._in_vain):
+            some.discard(name)
+        if out.exchange.render({"value": out.wire(self.wanted(name))}) != line:
+            self._in_vain.add(name)
 
     def catches_up(self) -> None:
         self.delay = self.own_delay
@@ -335,6 +348,7 @@ class HarshBoard(SimBoard):
         with self._lock:
             super().connect()
             stream = self._streams[-1] = HarshStream(self)
+            self._in_vain.clear()                                   # (after an interruption it has to be told once more)
             if self.noise and self.restarts_on_connect:
                 stream.says(self.noise, self.clock() + 0.5 * self.restarts_on_connect)
             return stream
@@ -353,6 +367,7 @@ class HarshBoard(SimBoard):
         elif what or isinstance(stream, HarshStream) and stream.is_behind():
             self.faults[n] = what or "lost_command"
         super().take(line, stream, number)
+        self._has_it_arrived(line)
 
 
 def part_of(r: random.Random, percent: int) -> Callable[[str], bool]:

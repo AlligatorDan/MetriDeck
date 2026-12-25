@@ -326,6 +326,38 @@ def test_a_slow_output_of_a_board_that_prints_disturbs_no_other():
     assert rig.io.view().controller == s and rig.board.outputs["dut_power"] == "on"
 
 
+@pytest.mark.parametrize("prints_every", [0.02, 0.09])
+def test_the_lines_are_read_while_another_output_takes_its_time(prints_every):
+    """Nobody has to ask for them, but somebody has to listen."""
+    slow = described(TEXT)["outputs"]
+    slow["fan"]["settle_ms"] = 2000
+    rig = Rig(TEXT, stale_s=0.1, timeout_s=0.5, poll_s=2, reply_timeout_ms=50, outputs=slow, reads=[
+        {"send": "FAN?", "reply": "FAN={fan}"}, {"send": "INP?", "reply": "T={t_board} LID={lid}"}, {"reply": "K1={dut_power}"}])
+    rig.board.prints_every = prints_every
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    for value in (40, 50, 60):
+        assert rig.io.set(s, "fan", value).output.value == value and rig.io.view().controller == s
+    rig.pass_time(3)
+    assert rig.io.view().controller == s and rig.board.outputs["dut_power"] == "on" and not rig.io.errors()
+
+
+def test_the_others_are_asked_for_while_it_waits_for_a_line():
+    """Each command waits for the next line that says how its output is. Together that takes longer than the reading of the one
+    that has to be asked for counts."""
+    names = [f"k{n}" for n in range(1, 8)]
+    rig = rig_of(described(
+        TEXT, inputs=None, actions=None, stale_s=1, timeout_s=0.5, poll_s=0.2, reply_timeout_ms=50,
+        reads=[{"send": "K1?", "reply": "K1={k1}"}, {"reply": " ".join(f"{n.upper()}={{{n}}}" for n in names[1:])}],
+        outputs={n: {"send": f"{n.upper()} {{value}}", "reply": "OK", "values": {"off": 0, "on": 1}, "safe": "off"} for n in names}))
+    rig.board.prints_every = 0.9
+    s = rig.session()
+    for name in names:
+        rig.io.set(s, name, "on")
+    rig.pass_time(3)
+    assert rig.io.view().controller == s and set(rig.board.outputs.values()) == {"on"} and not rig.io.errors()
+
+
 # ---- nor does a slow start, or a late answer, keep anybody from it ----------------------------------------------------
 @pytest.mark.parametrize("text", [TEXT, MODULE], ids=["text", "module"])
 def test_a_board_that_starts_anew_whenever_it_is_connected(text):
@@ -434,6 +466,38 @@ def test_one_lost_message_does_not_put_the_whole_module_in_doubt(nth):
     assert rig.io.view().controller and all(rig.board.outputs[name] == "on" for name in ON)
 
 
+@pytest.mark.parametrize("nth", range(16))
+def test_a_module_that_did_not_answer_once_is_asked_again_in_the_same_round(nth):
+    """Also if the question was about something else: whether it is still there matters for what is on. The others take longer
+    than `timeout_s`, without a pause for anything else."""
+    rig = rig_of({"format": 1, "id": "many", "archetype": "io", "connection": "modbus-tcp", "min_poll_ms": 0, "poll_s": 0.2,
+                  "keepalive": "any", "timeout_s": 1, "reply_timeout_ms": 250,
+                  "outputs": {"k1": {"coil": 0, "device_id": 1, "safe": "off"}},
+                  "inputs": {**{f"t1{n}": {"input_register": 10 * n, "device_id": 1} for n in range(3)},
+                             **{f"t{device}{n}": {"input_register": 10 * n, "device_id": device} for device in (2, 3) for n in range(6)}}})
+    rig.board.delay = 0.09
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.pass_time(5)
+    rig.board.faults[len(rig.board.received) + nth] = "lost_command"
+    rig.pass_time(5)
+    assert rig.io.view().controller == s and rig.board.outputs["k1"] == "on"
+
+
+def test_a_module_that_did_not_answer_once_does_not_hold_up_a_safe_value():
+    rig = rig_of({"format": 1, "id": "two", "archetype": "io", "connection": "modbus-tcp", "min_poll_ms": 0, "outputs": {
+        "k1": {"coil": 0, "device_id": 1, "safe": "off"}, "k2": {"coil": 0, "device_id": 2, "safe": "off", "when": "now"}}})
+    s = rig.session()
+    for name in ("k1", "k2"):
+        rig.io.set(s, name, "on")
+    rig.pass_time(3)
+    rig.clock.sleep(0.9)                                        # (the first of them is due, and has missed something)
+    rig.io._board.modules[0].missed(rig.clock.now)
+    begun = len(rig.board.received)
+    rig.io.safe_state("somebody")
+    assert rig.board.received[begun].startswith("02 05") and set(rig.board.outputs.values()) == {"off"}
+
+
 def test_a_module_that_was_away_for_a_moment_is_looked_at_as_long_as_that_takes():
     rig = two_slow_modules()
     is_away_for_a_second(rig)
@@ -508,6 +572,51 @@ def test_a_module_that_was_away_and_is_not_as_it_was():
     rig.board.change("k16", "off")
     rig.pass_time(12)
     assert rig.io.view().controller is None and set(rig.board.outputs.values()) == {"off"}
+
+
+# ---- an output that says nothing at all ----------------------------------------------------------------------------------
+def rig_with_a_silent_output(**changes) -> tuple[Rig, str]:
+    """It cannot be read, and the board answers nothing to its command. (Its firmware has no timer, whatever the file says:
+    that would do it, too.)"""
+    data = described(**changes)
+    data["outputs"]["valve"] = {"send": "V {value}", "values": {"off": 0, "on": 1}, "safe": "off", "readback": "none"}
+    rig = Rig.__new__(Rig)
+    rig.start(parse_io_profile(data, source="test"), timer=False)
+    s = rig.session()
+    rig.io.set(s, "valve", "on")
+    rig.pass_time(1)
+    return rig, s
+
+
+@pytest.mark.parametrize("keepalive", [KEEPALIVE, "any", None])
+@pytest.mark.parametrize("fault", ["silent", "unplugged"])
+def test_a_safe_value_nobody_has_heard_is_sent_again(fault, keepalive):
+    """Whether it has arrived, only the next answer shows: if there is none, it has to be sent again."""
+    rig, s = rig_with_a_silent_output(keepalive=keepalive)
+
+    def before(_n: int, line: str) -> None:
+        if line == "V 0":
+            rig.board.silent = True
+    rig.board.before = before
+    rig.io.set(s, "valve", "off")
+    if fault == "unplugged":
+        rig.board.unplug(0.3)
+    rig.io.end_session(s, clean=True)
+    rig.pass_time(0.5 if fault == "unplugged" else 4)
+    assert rig.board.outputs["valve"] == "on"
+    rig.board.before, rig.board.silent = None, False
+    rig.pass_time(6)
+    assert rig.board.outputs["valve"] == "off"
+
+
+def test_a_safe_value_is_sent_once_if_the_board_has_answered_since():
+    rig, s = rig_with_a_silent_output()
+    rig.io.set(s, "valve", "off")
+    rig.pass_time(1)
+    begun = len(rig.board.received)
+    rig.board.unplug(0.3)
+    rig.pass_time(5)
+    assert "V 0" not in rig.board.received[begun:] and rig.io.view().controller == s
 
 
 # ---- without `identify` ------------------------------------------------------------------------------------------------

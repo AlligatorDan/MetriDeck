@@ -61,7 +61,7 @@ class Case:
         self.pressed: set[tuple[str, Value]] = set()            # what somebody has switched on at the board itself
         self.moving: set[tuple[str, Value]] = set()             # what was on its way there when it was locked
         self.by_hand: set[str] = set()                          # and what has not been safe since: no timer runs for that
-        self.unseen: set[str] = set()                           # cannot report itself, and does not do what it was told
+        self.ignores: set[str] = set()                          # cannot report itself, and does not do what it was told
         self.board.wrong = lambda line: next(filter(None, (wrong(line) for wrong in self.wrong_now)), "")
         self.broken = False                                     # something is wrong just now
         self.watching, self.slowest, self.polls = False, self.board.own_delay, len(self.rig.io._connect().polls)
@@ -69,6 +69,11 @@ class Case:
     @property
     def io(self):
         return self.rig.io
+
+    @property
+    def unseen(self) -> set[str]:
+        """Nobody can know that these are not as they were told to be."""
+        return self.ignores | self.board.unheard
 
     # ---- how long things may take --------------------------------------------------------------------------------
     @property
@@ -105,11 +110,12 @@ class Case:
         return self.outputs[name].same(self.board.wanted(name), self.outputs[name].safe)
 
     def sure(self, name: str) -> bool:
-        """MetriDeck knows what it does, and says so."""
-        io = self.io
+        """MetriDeck knows what it does, and says so. (Told to be safe, but not so: only if nobody can know that.)"""
+        io, view = self.io, self.io.view().output(name)
         out, module = io._outs[name], io._board.module(name) if io._link else None
+        in_vain = view.state == "sent" and view.asked == view.safe and not self.is_safe(name) and name not in self.unseen
         return io._contact.open and io._contact._before is None and not out.owed and module is not None \
-            and not module.misses and io.view().output(name).state in ("away", "sent") \
+            and not module.misses and view.state in ("away", "sent") and not in_vain \
             and (out.unread_since is None or name in self.printed)
 
     def look(self) -> None:
@@ -295,12 +301,11 @@ class Case:
                 self.asked[name].append(value)                  # (what stays as it is found is expected to)
                 self.pressed.add((name, value))
                 self.by_hand.add(name)
-                self.unseen |= {name} & blind
+                self.ignores |= {name} & blind
             else:
                 self._one_lie()
         else:
-            if kind in ("ignored", "refused"):                  # (with no reply in its file, nobody waits for one)
-                self.unseen |= {name for name in blind if kind == "ignored" or not self.answers(name)}
+            self.ignores |= blind if kind == "ignored" else set()
             self._at_some_commands(kind)
             return
         self.story.append((round(self.clock.now, 2), said))
@@ -477,7 +482,7 @@ def faulty(case: Case) -> None:
         case.restart_the_service()
         case.pass_time(case.soon)
     case.safe_state()                                           # (that puts right what nobody can see)
-    case.unseen.clear()
+    case.ignores.clear()
     case.enable()
     _is_in_order(case)
 

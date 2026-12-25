@@ -43,6 +43,7 @@ class Watch(Talk):
             self._contact.answered()                    # nobody can tell
         if not self._contact.overdue() and not self._look_who_is_unsure_locked():
             return
+        self._doubt_what_nobody_has_heard_locked()
         self._from_safe = self._held_locked()
         for out in self._outs.values() if self._from_safe else ():
             out.owed, out.let_go = True, True
