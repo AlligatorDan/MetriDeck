@@ -148,6 +148,40 @@ jobs:
           METRIDECK_RANDOM_PROGRAMS: "20000"
         run: python -m pytest -n auto -p no:pytest-qt tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py tests/auxio/test_fault_list.py --timeout=600 --timeout-method=thread
 
+  random-boards:
+    # description files, boards, faults and moments that nobody has thought of: the suite above does a tenth of them. It also
+    # runs the Arduino sketches of tools/io_boards against MetriDeck, compiled for the PC
+    name: Random I/O boards
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Boards and faults in virtual time
+        env:
+          METRIDECK_RANDOM_BOARDS: "2000"
+        run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_any_board.py --timeout=900 --timeout-method=thread
+
+      - name: The programs for real boards, and stopping the service, in real time
+        env:
+          METRIDECK_RANDOM_STOPS: "400"
+          METRIDECK_RANDOM_CABLES: "10"
+        run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_programs_and_faults.py tests/service/test_stop_at_any_time.py --timeout=900 --timeout-method=thread
+
   windows-bundle:
     name: Windows standalone bundle
     runs-on: windows-latest
