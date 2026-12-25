@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 FEATURE = "bench_safe"
 WITHIN_S = 30.0                         # for all of them together, except a slow board (`_more_s`)
 _THERE_AND_BACK_S = 10.0                # and for a program that asks for it, so much more
+_LOOK_S = 1.0                           # before the service stops: so long it asks the supplies and loads what is on
 _ORDER = ("failed", "unconfirmed", "confirmed")
 _GROUPS = {"power_stimulus": "psu", "electronic_load": "load", "aux_io": "io"}     # what it is: its commands
 
@@ -135,6 +137,49 @@ def power_off_of(pid: int, engines: Iterable[OutputEngine]) -> Callable[[], bool
     def is_off(o: OutputView) -> bool:
         return o.state == "off" and not o.needs_off if o.reportable else o.last_command is not True and not o.uncertain
     return lambda: all(is_off(o) for engine in engines for o in engine.view().outputs if o.responsible_pid == pid)
+
+
+def before_a_stop(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoController], ends: Collection[str]) -> str:
+    """What whoever stops the service should know: its boards go safe, and supplies and loads that were left on on purpose
+    stay on (K46). Empty: nothing stays on, or no board is connected. `ends`: the sessions whose outputs go off then."""
+    boards = {ident: io for ident, io in boards.items() if io.away() or io.view().contact != "closed"}
+    if not boards:
+        return ""
+    _look_again(engines.values())
+    on = [f"{ident} {o.channel} {how}" for ident, engine in engines.items() for o in engine.view().outputs
+          if (how := _may_be_on(o)) and (o.needs_off or o.responsible_session not in ends)]
+    if not on:
+        return ""
+    moved = [f"{ident}: {', '.join(names)}" for ident, io in boards.items() if (names := io.what_is_away())]
+    return f"When the service stops, this stays as it is: {', '.join(on)}. " + (
+        f"Its I/O boards go safe all the same ({'; '.join(moved)}), and a relay may open under load" if moved else
+        f"Its I/O boards are at their safe values already ({', '.join(boards)})") + "."
+
+
+def _may_be_on(o: OutputView) -> str:
+    """Empty: it is off, or nothing says otherwise. (That a person still has to confirm an OFF is no reason.)"""
+    if o.state == "on":
+        return "is on"
+    maybe = o.last_command is True or o.uncertain or o.needs_off and not o.needs_word()
+    return "may be on" if maybe and o.state == "unknown" else ""
+
+
+def _look_again(engines: Iterable[OutputEngine]) -> None:
+    """Somebody may have pressed a button at the instrument since. Only over a connection that is there; what does not
+    answer in time counts as it was seen last."""
+    def look(engine: OutputEngine) -> None:
+        with contextlib.suppress(Exception):
+            session = engine.open_session("the service, before it stops", pid=os.getpid())
+            try:
+                engine.status(session, measure=False, timeout=_LOOK_S)
+            finally:
+                engine.end_session(session, clean=True, timeout=0)
+    threads = [threading.Thread(target=look, args=(engine,), daemon=True) for engine in engines if engine.view().link_open]
+    for thread in threads:
+        thread.start()
+    until = time.monotonic() + _LOOK_S
+    for thread in threads:
+        thread.join(max(0.0, until - time.monotonic()))
 
 
 # ---- for programs -----------------------------------------------------------------------------------------------

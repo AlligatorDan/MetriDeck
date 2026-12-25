@@ -32,6 +32,7 @@ Scope.open(share=True)          # hold only per call, or inside `with scope.tran
 - **I/O boards** follow the same rules, with messages of their own: see [When something does not work](bench-io.md#when-something-does-not-work). `metrideck io errors NAME` lists what went wrong lately, with what was sent and received.
 - **Everything off at once:** `metrideck safe` switches off every supply, load and I/O board, whoever controls it, and names what may still be on ([details](bench-io.md#one-safe-state-for-the-whole-bench)).
 - **LAN scopes and the service:** a script or the CLI that opened a LAN scope directly moves to the service once one is running. If the service does not answer, a LAN scope is not opened behind its back: stop it with `metrideck service --stop`, which names the process to end if it does not answer that either.
+- **"When the service stops, this stays as it is: ...":** a supply or load is on, and an I/O board is connected, whose relays would open under load. `metrideck safe` switches everything off in the right order; then stop the service ([details](bench-io.md#one-safe-state-for-the-whole-bench)).
 - **CLI flags & commands:** `metrideck --direct ...`, `metrideck --wait-scope S ...`, `metrideck status`, `metrideck service --status`, `metrideck service --stop [--force]`, `metrideck service --fake --no-tray`.
 - **Paths (override via environment variables):**
   - Service logs: Windows `%LOCALAPPDATA%\MetriDeck\service\service.log` · Linux `~/.local/share/MetriDeck/service/service.log` (`METRIDECK_SERVICE_DIR`)

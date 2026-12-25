@@ -233,8 +233,11 @@ class IoController(Talk):
 
     def away(self) -> bool:
         """An output is, or may be, away from its safe value, and MetriDeck answers for it."""
+        return bool(self.what_is_away())
+
+    def what_is_away(self) -> list[str]:
         with self._lock:
-            return any(o.held or o.owed for o in self._outs.values())
+            return [o.name for o in self._outs.values() if o.held or o.owed]
 
     def free(self) -> bool:
         """No program uses it, and everything is safe, or it is out of reach: another description may take over."""

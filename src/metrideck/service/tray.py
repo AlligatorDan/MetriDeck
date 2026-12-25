@@ -168,11 +168,14 @@ class ServiceTray(QObject):
         QMessageBox.information(None, "Scope service clients", text)
 
     def stop_service(self) -> None:
-        clients = self._service.status_v2()["clients"]
+        clients, ask = self._service.status_v2()["clients"], []
         if clients:
             names = ", ".join(f"{c['name']} (PID {c['pid']})" for c in clients)
-            answer = QMessageBox.question(None, "Stop scope service",
-                                          f"These programs are connected: {names}.\nStop the service anyway?")
+            ask.append(f"These programs are connected: {names}.")
+        if warning := self._service.before_a_stop():
+            ask.append(f"{warning} To switch everything off first, in the right order: metrideck safe.")
+        if ask:
+            answer = QMessageBox.question(None, "Stop scope service", "\n".join([*ask, "Stop the service anyway?"]))
             if answer != QMessageBox.StandardButton.Yes:
                 return
         # off the Qt thread: stop() joins connection threads and must never freeze the UI

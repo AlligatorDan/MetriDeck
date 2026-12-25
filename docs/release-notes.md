@@ -18,7 +18,7 @@ Not released yet. Still to come before the release: the check on real boards, an
 ### Changed
 
 - **When a script fails,** its supplies and loads go off before the relays on its I/O boards, so that a relay does not open under load. The same holds for programs that still run when the service stops.
-- **When the service stops, supplies and loads are switched off side by side** instead of one after the other. As before, one that a program left on on purpose stays on. I/O boards always go safe then, so run `metrideck safe` first if a relay must not open under load.
+- **When the service stops, supplies and loads are switched off side by side** instead of one after the other. As before, one that a program left on on purpose stays on. I/O boards always go safe then, and a relay may open under load. So `metrideck service --stop` refuses while a supply or load would stay on and an I/O board is connected, and the tray icon asks first: run `metrideck safe` before, or insist with `--force`.
 - **`metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]`** clears the note that a supply, load or board may still be on, once you have looked. Until now, one that was no longer in the instrument list stayed on record for good.
 - Serial I/O boards need `pyserial`: `pip install "metrideck[io]"`. Boards on the network need nothing extra.
 

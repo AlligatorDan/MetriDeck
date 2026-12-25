@@ -500,9 +500,10 @@ class RemoteTransport:
                 self._override_held = True  # the service counted one explicit acquire for us
         return revoked
 
-    def shutdown(self, force: bool = False) -> None:
-        """Ask the service to stop (refused with a DsoError while other clients are connected, unless `force`)."""
-        self._request({"op": "shutdown", "force": bool(force)})
+    def shutdown(self, force: bool = False) -> str:
+        """Ask the service to stop. Refused with a DsoError while other clients are connected, or if a supply or load would
+        stay on while I/O boards go safe, unless `force`: then it returns that warning (empty: there is none)."""
+        return str(self._request({"op": "shutdown", "force": bool(force)})[0].get("warning", ""))
 
     def reload_instruments(self) -> dict:
         """Have the service read the instrument registry again: `{"added", "removed", "replaced"}`. It needs

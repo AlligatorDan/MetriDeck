@@ -180,6 +180,17 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
 - the first `io status` of a Mega with Modbus after a crash of the service may fail (K51): `patience` stays as it is — a longer one would keep the timer of a mute board going — one more command for the user at the bench check.
 - `SILENCE_MS` in the Modbus test program is 10 instead of 5 — a USB adapter may put gaps of a few ms into a message — nothing, as MetriDeck waits 100 ms between two messages anyway.
 
+## Decisions of the owner on 2026-12-25
+
+- The check on real boards cannot be done at present. It is on the roadmap's list of open bench checks, without a date.
+- **A warning before the service stops** (K46): `metrideck service --stop` refuses, and the tray icon asks, while a supply or load would stay on and an I/O board is connected.
+  - It refuses instead of only saying so — a warning that comes together with the relay's click helps nobody, and programs that are connected are treated the same way already — a script that stops the service needs `--force`.
+  - Also if everything on the board is safe already — the owner agreed to "while a supply is on and an I/O board is connected" — one `--force` more than needed.
+  - Supplies and loads are asked again first, for 1 s at most and only over a connection that is there — the last answer may be hours old, and somebody may have pressed a button — a supply nobody has opened since the service started is not known to be on, and is not warned of.
+  - An output that only waits for a person's word (`confirm-off`) does not count — otherwise `metrideck safe` would not help, and the service could only be stopped with `--force`.
+  - What a connected program answers for does not count, as it goes off in the right order, unless it asked to be left on (`keep_outputs_on`).
+  - Stopping for being idle asks nobody: it does not happen while something on a board is away from its safe value.
+
 ## Small findings of the reviews that were left as they are
 
 - `io status` of a board that does not answer takes up to 20 s (its attempt to connect waits 10 s).

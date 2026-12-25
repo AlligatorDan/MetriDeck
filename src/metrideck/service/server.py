@@ -139,6 +139,7 @@ class _Conn:
         self.out_session: str | None = None     # its session with the slot's output engine
         self.out_urgent = False        # a second connection of that session, for a Safe State: never ends it
         self.out_ended = False         # `out_end` ended the session
+        self.out_keep = False          # what it switched on stays on, however it ends
         self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
         self.io_session: str | None = None
         self.io_ended = False          # `io_end` ended the session, or the program is gone
@@ -330,6 +331,14 @@ class ScopeService:
 
     def is_stopped(self) -> bool:
         return self._stopped.is_set()
+
+    def before_a_stop(self) -> str:
+        """What a person should know before stopping the service, or nothing. Takes a second at most."""
+        with self._state:
+            slots = dict(self._slots)
+            ends = {c.out_session for c in self._conns if c.out_session and not c.out_urgent and not c.out_keep}
+        return bench.before_a_stop({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
+                                   {ident: slot.board for ident, slot in slots.items() if slot.board is not None}, ends)
 
     def stop(self) -> None:
         with self._state:
@@ -1204,6 +1213,7 @@ class ScopeService:
             conn.out_session, conn.out_urgent = str(urgent_for), True
             return
         conn.out_session = engine.open_session(c.name, pid=c.pid, keep_outputs_on=c.keep_outputs_on)
+        conn.out_keep = c.keep_outputs_on
 
     @staticmethod
     def _check_port(instrument: str, slot: InstrumentSlot | None, expected: str) -> None:
@@ -1843,7 +1853,8 @@ class ScopeService:
         return {"ok": True, "released": released, "moved": None if moved is None else list(moved)}, b""
 
     def _op_out_keep(self, conn: _Conn, h: dict, payload: bytes):
-        self._engine_of(conn).set_keep_outputs_on(conn.out_session, h.get("keep") is True)
+        conn.out_keep = h.get("keep") is True
+        self._engine_of(conn).set_keep_outputs_on(conn.out_session, conn.out_keep)
         return _OK, b""
 
     def _op_out_acknowledge_off(self, conn: _Conn, h: dict, payload: bytes):
@@ -1909,12 +1920,20 @@ class ScopeService:
         return {"ok": True, **self.reload_instruments()}, b""
 
     def _op_shutdown(self, conn: _Conn, h: dict, payload: bytes):
-        """Stop the service (reply first). Refused while other clients are connected, unless `force`."""
+        """Stop the service (reply first). Refused while other clients are connected, or if there is something to know first
+        (`before_a_stop`), unless `force`: the reply says that then."""
+        warning = self.before_a_stop()
         if not h.get("force"):
             with self._state:
                 others = [c.client for c in self._conns if c.client is not None and c is not conn]
-            if others:
-                raise DsoError("clients connected: " + ", ".join(f"{o.name} (PID {o.pid})" for o in others))
+            why = ["clients connected: " + ", ".join(f"{o.name} (PID {o.pid})" for o in others)] if others else []
+            if warning:
+                why.append(f"{warning} To switch everything off first, in the right order: metrideck safe. To stop it all "
+                           "the same: metrideck service --stop --force")
+            if why:
+                raise DsoError(". ".join(why))
+        elif warning:
+            log.warning("%s (PID %s) stops the service all the same. %s", conn.client.name, conn.client.pid, warning)
         conn.bye = True                      # the reply goes out, then this connection ends
         conn.stop_after = True
-        return _OK, b""
+        return {"ok": True, "warning": warning}, b""

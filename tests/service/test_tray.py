@@ -295,3 +295,20 @@ def test_stop_warning_and_client_list_count_meter_clients(qtbot, metered, monkey
         qtbot.waitUntil(lambda: tray.client_count() == 3, timeout=3000)
     finally:
         tray.close()
+
+
+def test_stop_asks_if_a_supply_stays_on_while_the_boards_go_safe(qtbot, fake_service, monkeypatch):
+    service, _fake, _ep = fake_service
+    tray = ServiceTray(service, QApplication.instance())
+    asked, answers = [], [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or answers.pop(0))
+    monkeypatch.setattr(service, "before_a_stop", lambda: "When the service stops, this stays as it is: psu1 CH1 is on.")
+    try:
+        tray.stop_service()
+        assert asked == ["When the service stops, this stays as it is: psu1 CH1 is on. To switch everything off first, in "
+                         "the right order: metrideck safe.\nStop the service anyway?"]
+        assert not service.wait(0.3)
+        tray.stop_service()
+        wait_until(service.is_stopped, 5)
+    finally:
+        tray.close()

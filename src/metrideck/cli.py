@@ -1444,7 +1444,8 @@ def _live_state(config: InstrumentConfig, live: dict) -> str:
 @click.option("--no-tray", is_flag=True, help="Run headless, without the tray icon.")
 @click.option("--status", "show_status", is_flag=True, help="Print the running service's status as JSON.")
 @click.option("--stop", "stop_service", is_flag=True, help="Stop the running service.")
-@click.option("--force", is_flag=True, help="With --stop: stop even with clients connected.")
+@click.option("--force", is_flag=True, help="With --stop: stop even with clients connected, or if a supply or load would stay on while "
+                   "I/O boards go safe.")
 @click.pass_context
 def service(ctx: click.Context, fake, idle_minutes, no_tray, show_status, stop_service, force):
     """Run, query, or stop the background MetriDeck instrument service."""
