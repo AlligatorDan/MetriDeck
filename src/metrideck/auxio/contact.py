@@ -48,7 +48,7 @@ class Contact:
         self.up = False
         self.last_good: float | None = None
         self.lost_since: float | None = None
-        self.next_try = self.alive_at = _NEVER
+        self.next_try = self.alive_at = self._tried_at = _NEVER
         self.in_order = self.heard = False  # (on this connection)
         self._before: tuple[float | None, float | None] | None = None   # `last_good` and `lost_since`, while it is an attempt
         self._sent_at: float | None = None  # the last message that may have started its timer
@@ -136,12 +136,12 @@ class Contact:
         return self.last_good is not None and (self._clock() if at is None else at) - self.last_good >= self.timeout
 
     def broke(self, needed: bool, away: bool) -> None:
-        """The connection is gone. That is nothing yet, if it comes back in time. `away`: as for `failed`; then it is tried
+        """The connection is gone. That is nothing yet, if it comes back in time. `away`: as for `try_at`; then it is tried
         again soon in any case, as the next one may last long enough for a safe value."""
         self.up = self.in_order = self.heard = False
         if self._before is not None:
             (self.last_good, self.lost_since), self._before = self._before, None
-        self.failed(self._clock(), needed, away)
+        self.failed(self._clock(), needed)
         if away:
             self.next_try = self._clock() + _AGAIN_S
 
@@ -152,16 +152,21 @@ class Contact:
         self.lost_since = since if needed else None
         self._tries, self.next_try = 0, self._clock() + (0.0 if self.up else _RETRY_S[0])
 
-    def failed(self, started: float, needed: bool, away: bool) -> None:
-        """There is no connection. `away`: an output may be away from its safe value."""
+    def failed(self, started: float, needed: bool) -> None:
+        """There is no connection."""
+        self._tried_at = self._clock()
         if self.last_good is not None:
             self.next_try = self._clock() + _AGAIN_S
             return
         if self.lost_since is None and needed:
             self.lost_since = started
         self._tries += 1
-        wait = _RETRY_S[min(self._tries, len(_RETRY_S) - 1)]
-        self.next_try = self._clock() + (min(wait, _RETRY_AWAY_S) if away else wait)
+        self.next_try = self._clock() + _RETRY_S[min(self._tries, len(_RETRY_S) - 1)]
+
+    def try_at(self, away: bool) -> float:
+        """When it is tried again. `away`: an output may be away from its safe value; that may not have been so at the last
+        try."""
+        return min(self.next_try, self._tried_at + _RETRY_AWAY_S) if away and self.last_good is None else self.next_try
 
     def try_now(self) -> None:
         self.next_try = _NEVER

@@ -287,12 +287,13 @@ class IoController(Watch):
     def _set(self, s: Session, out: OutputState, value: Value, decided: float) -> SetResult:
         self._take_control(s, decided)
         self._start_its_timer(out.name)
-        spec, before, sent, failures = out.spec, out.expected, [], self._failures
+        spec, before, was_safe, sent, failures = out.spec, out.expected, out.told_safe, [], self._failures
 
         def last_moment() -> None:
             with self._lock:
                 self._check_last_moment_locked(s, decided, out.name)
-                out.held, out.owed, out.expected, out.by, out.told, out.accepted = True, False, value, s, False, False
+                out.held, out.owed, out.expected, out.by, out.told = True, False, value, s, False
+                out.accepted = out.told_safe = False
                 out.moves_until = self._clock() + spec.settle_ms / 1000
                 out.returned.clear()
             sent.append(True)
@@ -301,7 +302,7 @@ class IoController(Watch):
             raise failure
         refused = failure is not None and failure.kind == "refused"
         if refused:
-            out.expected = before
+            out.expected, out.told_safe = before, was_safe
         if not spec.readback:
             if failure is not None:
                 raise failure if refused else uncertain(failure)
@@ -319,6 +320,9 @@ class IoController(Watch):
             if reading.value is not None:       # (a fault says nothing about how it is: `_compare` sees to that)
                 out.expected, out.differs = reading.value, 0
             out.settle()
+            says_safe = out.held and reading.value is not None and spec.same(reading.value, spec.safe)
+        if says_safe:
+            self._make_safe([out])
         if refused:
             raise failure
         why = f"was set to {out.with_unit(value)}, but still reads {reading}"
@@ -656,8 +660,9 @@ class IoController(Watch):
         try:
             self._between(self._board.module(outs[0].name) if outs else None, safe_value=True)
             failure = self._send(outs, what, *args)
+            is_lost = failure is not None and failure.kind == "lost"
             for out in outs:
-                out.breaks = out.breaks + 1 if failure is not None and failure.kind == "lost" else 0
+                out.breaks, out.told_safe = out.breaks + 1 if is_lost else 0, not is_lost
         except ExchangeFailed as exc:
             failure = exc
         if failure is not None and failure.kind == "lost":
@@ -731,7 +736,7 @@ class IoController(Watch):
         return bool(self._access.sessions) or self.away()
 
     def _next_try_locked(self) -> float:
-        return max(self._contact.next_try, self._contact.quiet_until(self._held_locked()))
+        return max(self._contact.try_at(self.away()), self._contact.quiet_until(self._held_locked()))
 
     # ---- what is due -------------------------------------------------------------------------------------------
     def run_due(self) -> float:

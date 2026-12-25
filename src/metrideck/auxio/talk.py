@@ -212,7 +212,8 @@ class Talk:
         """Every read once, except of silent modules. One that fails does not stop the others; False then."""
         begun = self._clock()
         fine = self._poll_all(lambda _index: True, a_round=True) is None
-        self._look_took = self._clock() - begun
+        took = self._clock() - begun            # (one that was cut short says only that it takes no less)
+        self._look_took = took if fine else max(took, self._look_took)
         if self._board.printed:
             self._between()
             self._listen(0.0)
@@ -284,7 +285,7 @@ class Talk:
         except Exception as exc:
             with self._lock:
                 self._check_contact_locked()
-                self._contact.failed(started, self._needed_locked(), self.away())
+                self._contact.failed(started, self._needed_locked())
             why = getattr(exc, "why", None) or str(exc) or type(exc).__name__
             if not self._worker.closing:
                 self._errors.add("", "connect", why, sent=getattr(exc, "sent", ""), received=getattr(exc, "received", ""))
@@ -467,18 +468,18 @@ class Talk:
         """When this module has to be asked something, if nobody wants anything else of it: earlier if its last message was
         not answered. What a board prints by itself says that it is there, but does nothing for its timer: that waits for a
         message from here."""
+        timeout, pause, waits = self._contact.timeout, self.profile.pause_s, self.profile.settings.reply_timeout_ms / 1000
         if module.silent:
-            timeout, waits = self._contact.timeout, self.profile.settings.reply_timeout_ms / 1000
             again = module.tried + min(_IS_IT_BACK_S, timeout / 2, max(timeout / 4, 4 * waits))
-            if module.reached is not None and module.tried < (last := module.reached + timeout - waits - self.profile.pause_s):
+            if module.reached is not None and module.tried < (last := module.reached + timeout - waits - pause):
                 again = min(again, last)        # (once more before `timeout_s` is over)
             return max(again, module.free_at)
         timer = self.profile.keepalive == "any"
         only_heard = module.reached is None or self._board.printed and not timer
         reached = self._contact.last_good or 0.0 if only_heard else module.reached
         soon = timer or module.reached is not None and module.sent_at > module.reached
-        quarter = self._contact.timeout / 4         # (if one is lost, two more have to fit in, with their pauses)
-        often = quarter if soon else max(quarter, 2 * quarter - self.profile.pause_s)
+        # If one is lost, two more have to fit in, with their pauses, and the turn of another module between them.
+        often = timeout / 4 if soon else max(timeout / 4, min(timeout / 2 - pause, timeout - 3 * waits - 2 * pause))
         return max(reached + often - 1e-6, module.free_at)
 
     def _sign_of_life(self, besides: Module | None = None) -> None:

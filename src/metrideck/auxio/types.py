@@ -147,6 +147,7 @@ class Module:
     sent_at: float = float("-inf")
     next_at: float = float("-inf")
     quiet_until: float | None = None
+    quiet_for: float = 0.0
 
     @property
     def silent(self) -> bool:
@@ -157,6 +158,11 @@ class Module:
     def free_at(self) -> float:
         """It may be sent something again."""
         return self.next_at if self.quiet_until is None else max(self.next_at, self.quiet_until)
+
+    def sent(self, at: float, next_at: float) -> None:
+        self.sent_at, self.next_at = at, next_at
+        if self.left_alone(at):                                 # (it was on its way already: its timer starts anew)
+            self.quiet_until = at + self.quiet_for
 
     def answered(self, sent_at: float) -> None:
         self.reached, self.replies = sent_at, self.replies + 1
@@ -172,12 +178,12 @@ class Module:
         self.sent_at, self.next_at = before.sent_at, before.next_at
         if not after_a_rest:
             self.reached, self.tried, self.misses = before.reached, before.tried, before.misses
-            self.quiet_until = before.quiet_until
+            self.quiet_until, self.quiet_for = before.quiet_until, before.quiet_for
 
     def leave_alone(self, for_s: float) -> None:
         """Send it nothing until so long after the last message, once, as it may hear, and only not be heard."""
         if self.quiet_until is None:
-            self.quiet_until, self.misses = self.sent_at + for_s, max(self.misses, 2)
+            self.quiet_until, self.quiet_for, self.misses = self.sent_at + for_s, for_s, max(self.misses, 2)
 
     def left_alone(self, now: float) -> bool:
         return self.quiet_until is not None and now < self.quiet_until

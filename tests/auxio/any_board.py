@@ -334,8 +334,8 @@ class HarshBoard(SimBoard):
     def _print(self, until: float) -> None:
         every = self.prints_every / len(self.prints) if self.apart and self.prints else self.prints_every
         for stream in self._streams:
-            while self.prints and stream.prints_at <= until:
-                if not (self._hung or self.silent or stream.prints_at < self._silent_until):
+            while stream.prints_at <= until:
+                if self.prints and not (self._hung or self.silent or stream.prints_at < self._silent_until):
                     texts = self.texts()
                     lines = [self.prints[stream._line % len(self.prints)]] if self.apart else self.prints
                     stream._line += 1

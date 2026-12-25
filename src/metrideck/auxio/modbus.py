@@ -7,13 +7,15 @@ then on: one bad address takes no other with it.
 
 Messages over TCP have a number. On a serial line they have none, and "coil 0 is on" looks just like "coil 8 is on". A
 module works through its questions in order, so after a missing reply no other question of that kind is asked before the
-late reply has come, or something later has been answered, or twice `reply_timeout_ms` has passed. Used from one thread;
-only `give_up()` may come from another."""
+late reply has come, or something later has been answered, or twice `reply_timeout_ms` has passed. That does not do for a
+module that is slower still. So what an output reads counts only if it cannot be from before the last command to it, however
+long that takes. Used from one thread; only `give_up()` may come from another."""
 from __future__ import annotations
 
 import contextlib
 import math
 import time
+from collections import deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -29,8 +31,9 @@ from .types import Module, Reading, Value, shown
 _ASK_EVERY_S = 1.0
 _QUIET_S = 0.05                 # nothing for so long is the end of a message, whatever it was
 _LONGEST = 512                  # bytes; no message has more than 260
+_LONG_AGO = 1000                # messages; what was sent before so many others is not answered any more
+_SLOWEST = 10                   # reply times; it is not waited for longer than that
 _LATE = 100                     # an answer to one of so many questions before this one is just late
-_FORGOTTEN = 4                  # RTU: a module that has said nothing for so many reply times has nothing more to answer
 _READ = {"coil": 1, "discrete_input": 2, "register": 3, "input_register": 4}
 _WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS = 5, 6, 16
 _MOST_AT_ONCE = {1: 2000, 2: 2000, 3: 125, 4: 125}
@@ -218,24 +221,32 @@ def _some_place(profile: IoProfile, device: int) -> Address:
 @dataclass
 class _Sent:
     pdu: bytes
+    channel: str                                # what a command sets
     at: float
-    until: float                                # the answer may still come until then, as far as anybody knows
+    is_given_up: bool = False                   # thought to be lost
 
 
 @dataclass
 class _Owed:
-    """What one module on a serial line has been asked and told and has not answered yet, the oldest first. It works through
-    that in order. `takes`: so long for the last one, or the reply time if that is longer. `late_at`: when an answer came last
-    that nobody was waiting for any more."""
+    """What one module on a serial line has been asked and told, and has not answered yet, the oldest first. It works through
+    that in order. Once it has said nothing at all `until` then, everything is given up, and it is asked again. But only an
+    answer to something later proves that something was lost: so however slow a module is, what an output was before a command
+    is never taken for what it is now.
+
+    `takes`: so long for the last answer, or the reply time if that is longer."""
 
     takes: float
     heard_at: float = 0.0
-    late_at: float = float("-inf")
-    sent: list[_Sent] = field(default_factory=list)
+    until: float = 0.0
+    sent: deque[_Sent] = field(default_factory=lambda: deque(maxlen=_LONG_AGO))
 
     @property
-    def until(self) -> float:
-        return self.sent[-1].until if self.sent else 0.0
+    def expected(self) -> list[_Sent]:
+        return [sent for sent in self.sent if not sent.is_given_up]
+
+    def give_up(self) -> None:
+        for sent in self.sent:
+            sent.is_given_up = True
 
 
 # ---- the link ------------------------------------------------------------------------------------------------
@@ -268,6 +279,7 @@ class ModbusLink:
         self._echoes = False                    # it is one
         self._half = b""                        # TCP: a part of a late reply, the rest of which is still to come
         self._owed = {device: _Owed(self._timeout) for device in self._modules}
+        self._set_since: set[str] = set()       # what was read last may be from before a command to these
         self._given_up = False
 
     # ---- connecting ------------------------------------------------------------------------------------------
@@ -275,6 +287,7 @@ class ModbusLink:
         """Also with what is known of the channels that cannot be read together."""
         for device, module in self._modules.items():
             module.goes_on(before._modules[device], after_a_rest=after_a_rest)
+            self._owed[device].sent = before._owed[device].sent     # (given up with the first question: nothing has come yet)
         self._next_at = before._next_at
         if not after_a_rest:
             self._blocks = before._blocks
@@ -290,7 +303,7 @@ class ModbusLink:
             within = time_to_ask(patience)
             end = self._clock() + within
             self._wait_for_it(within)
-            while self._clock() < min(end, max(owed.until for owed in self._owed.values())):
+            while self._clock() < min(end, max((o.until for o in self._owed.values() if o.expected), default=0.0)):
                 self._check_given_up()              # (it has been asked more than once: here that costs no contact)
                 if (message := self._message(self._clock() + _QUIET_S)) is not None:
                     self._nobodys(message)
@@ -402,7 +415,7 @@ class ModbusLink:
             assert at is not None
             raw = at.unpack(words[at.address - block.start:at.end - block.start])
             readings[name] = replace(channel.heard(digits(raw) if math.isfinite(raw) else str(raw)), at=now)
-        return readings
+        return {name: reading for name, reading in readings.items() if name not in self._set_since}
 
     def set(self, output: str, value: Value, last_moment: Callable[[], None] | None = None) -> None:
         out = self.profile.outputs[output]
@@ -480,13 +493,14 @@ class ModbusLink:
                 self._stream.write(raw)
             finally:                            # (if that failed, it may have been sent all the same)
                 self.sent_at = sent_at = self._clock()
-                module.sent_at, module.next_at = sent_at, sent_at + self.profile.settings.min_poll_ms / 1000
+                module.sent(sent_at, sent_at + self.profile.settings.min_poll_ms / 1000)
             self._echo = raw if not self._numbered and (self._echoes or pdu[0] in _MOST_AT_ONCE) else b""
             self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
             owed = self._owed[device]
-            other_owed = any(sent.pdu[0] == pdu[0] for sent in owed.sent)
+            other_owed = any(sent.pdu[0] == pdu[0] for sent in owed.expected)
             if not self._numbered:
-                owed.sent.append(_Sent(pdu, sent_at, max(owed.until, sent_at + owed.takes + self._timeout)))
+                owed.sent.append(_Sent(pdu, channel, sent_at))
+                owed.until = max(owed.until, sent_at + owed.takes + self._timeout)
             reply = self._reply(device, pdu, begins, length, sent_at)
             if reply[0] & 0x80 and reply[1] in _BY_THE_GATEWAY:
                 module.missed(self._clock())
@@ -515,16 +529,19 @@ class ModbusLink:
             said, mine = message.pdu, message.number == self._number if self._numbered else message.device == device
             refused = len(said) == 2 and said[0] == pdu[0] | 0x80
             if mine and (refused or len(said) == length and said[0] == pdu[0] and said[1:].startswith(begins)):
-                if refused or not self._may_be_an_earlier_one(device, pdu):
+                doubtful = True                 # (if there is one more, that is the one)
+                if not refused and self._may_be_an_earlier_one(device, pdu):
+                    self._nobodys(message)
+                else:
+                    self._has_come(device, said)
                     self._note("<", message.raw)
                     self._last = message.raw
-                    self._has_come(device, said, late=False)
                     return said
-                doubtful = True                 # (if there is one more, that is the one)
-            self._nobodys(message)
+            else:
+                self._nobodys(message)
             if not self._numbered and not said and message.raw[:2] in (bytes([device, pdu[0]]), bytes([device, pdu[0] | 0x80])):
                 damaged = True                  # (it cannot be told to which of them)
-                self._has_come(device, bytes([pdu[0] | 0x80]), late=True)
+                self._has_come(device, bytes([pdu[0] | 0x80]))
             if mine or not self._numbered:
                 others.append(message)
             elif not self._is_late(message.number):
@@ -560,39 +577,41 @@ class ModbusLink:
         return bool(number) and 0 < self._number - number < _LATE
 
     # ---- which answer belongs to which question (RTU) -----------------------------------------------------------
-    def _has_come(self, device: int, said: bytes, *, late: bool) -> None:
-        """An answer. It is taken for that to the oldest question it fits: then the others may still come, one after the
-        other, and each may take as long as this one. What was asked before that one was lost. A `late` one can also belong
-        to a question that was thought to be lost: so the module is slower than anybody knew, and for a while the next ones
-        are taken for late, too."""
+    def _has_come(self, device: int, said: bytes) -> None:
+        """An answer: that to the oldest question it fits. What was asked before that one was lost. The others may still come,
+        one after the other, and each may take as long as this one."""
         owed, now = self._owed[device], self._clock()
-        owed.late_at = now if late else owed.late_at
-        is_behind = now < owed.late_at + _FORGOTTEN * self._timeout
-        which = next((n for n, sent in enumerate(owed.sent) if _fits(said, sent.pdu) and (is_behind or sent.until > now)), None)
-        if which is not None:
-            owed.takes = max(now - max(owed.heard_at, owed.sent[which].at), self._timeout)
-            del owed.sent[:which + 1]
-            for sent in owed.sent:
-                sent.until = max(sent.until, now + owed.takes + self._timeout)
-        owed.heard_at = now
+        fits = [sent for sent in owed.sent if _fits(said, sent.pdu)]
+        if fits:
+            expected = next((sent for sent in fits if not sent.is_given_up), None)
+            while owed.sent.popleft() is not fits[0]:
+                pass
+            self._set_since = {sent.channel for sent in owed.sent if sent.pdu[0] not in _MOST_AT_ONCE}
+            owed.takes = max(self._timeout, min(now - max(owed.heard_at, (expected or fits[0]).at), _SLOWEST * self._timeout))
+            for sent in owed.sent:              # (if those given up were lost, it was the answer to the one expected)
+                sent.is_given_up |= expected is not None and sent.at <= expected.at
+        owed.heard_at, owed.until = now, max(owed.until, now + owed.takes + self._timeout)
 
     def _may_be_an_earlier_one(self, device: int, pdu: bytes) -> bool:
         """The answer to this command, by its looks. But the one to an earlier command looks the same, and something else
         was written there with it, or since. (With several registers, the answer does not say what is in them now.)"""
-        sent = [before.pdu for before in self._owed[device].sent[:-1] if before.pdu[0] == pdu[0] not in _MOST_AT_ONCE]
-        same = next((n for n, command in enumerate(sent) if command[:5] == pdu[:5]), len(sent))
-        return any(command != pdu and command[:3] == pdu[:3] for command in sent[same:])
+        commands = [sent.pdu for sent in self._owed[device].sent if sent.pdu[0] == pdu[0] not in _MOST_AT_ONCE][:-1]
+        same = next((n for n, command in enumerate(commands) if command[:5] == pdu[:5]), len(commands))
+        return any(command != pdu and command[:3] == pdu[:3] for command in commands[same:])
 
     def _not_before(self, device: int, question: bytes) -> float:
         """Until then an answer may come that would be taken for the one to this question, and belongs to another one, or to
-        the same from before a command. And a module that is behind is not asked more and more. (A command never waits.)"""
-        owed, written, questions, now = self._owed[device], False, 0, self._clock()
-        owed.sent = [sent for sent in owed.sent if now < max(sent.until, max(sent.at, owed.heard_at) + _FORGOTTEN * self._timeout)]
-        for sent in reversed(owed.sent) if question[0] in _MOST_AT_ONCE else ():
-            if sent.pdu[0] not in _MOST_AT_ONCE:
+        the same from before a command. (A command never waits.)"""
+        owed, written, questions = self._owed[device], False, 0
+        if self._clock() >= owed.until:
+            owed.give_up()
+        if question[0] not in _MOST_AT_ONCE:
+            return 0.0
+        for before in [sent.pdu for sent in reversed(owed.expected)]:
+            if before[0] not in _MOST_AT_ONCE:
                 written = True
-            elif questions or sent.pdu[0] == question[0] and (written or sent.pdu != question):
-                return sent.until
+            elif questions or before[0] == question[0] and (written or before != question):
+                return owed.until
             else:
                 questions = 1
         return 0.0
@@ -601,7 +620,7 @@ class ModbusLink:
         self._note("?", message.raw)
         if message.device in self._modules and _is_whole(message.pdu) and (not self._numbered or self._is_late(message.number)):
             self.is_there()
-            self._has_come(message.device, message.pdu, late=True)
+            self._has_come(message.device, message.pdu)
 
     def _get_clear(self, device: int, pdu: bytes) -> None:
         """What comes from now on belongs to the next question."""

@@ -141,6 +141,22 @@ def test_a_loose_cable_is_tried_again_at_once_while_something_may_be_on():
     assert len(rig.board.received) - tried > 30
 
 
+def test_it_is_tried_again_soon_once_somebody_wants_something_to_be_off():
+    """Nothing was on, so it is tried only every 30 s. Then a program wants to switch something off. That fails, but it is not
+    forgotten."""
+    rig = make("text")
+    s = rig.session()
+    rig.board.unplug(1000)
+    rig.pass_time(25)
+    with pytest.raises(DsoError):
+        rig.io.set(s, "dut_power", "off")
+    rig.pass_time(1)
+    rig.board.plug_in()
+    rig.board.change("dut_power", "on")                         # (somebody was there)
+    rig.pass_time(2.5)
+    assert rig.board.outputs["dut_power"] == "off" and rig.io.view().output("dut_power").state == "safe"
+
+
 def test_a_board_that_can_be_asked_nothing_but_its_sign_of_life():
     """Nothing it has can be read. Its answer to that line says that it is there."""
     out = {"dut_power": {**described(TEXT)["outputs"]["dut_power"], "readback": "none"}}
@@ -269,8 +285,8 @@ def test_the_next_line_of_a_board_is_not_awaited_for_ever(stale_s):
 @pytest.mark.parametrize("at", [0.3, 1.0, 1.6, 1.8])
 @pytest.mark.parametrize("board", BOARDS)
 def test_a_new_connection_does_not_start_the_time_anew(board, at, boot):
-    """Shortly before `timeout_s` has passed it is connected again, says who it is, and can then not be heard any more. After
-    `timeout_s` and one round nothing more is sent to it, and after `timeout_s` its timer has run out."""
+    """Shortly before `timeout_s` has passed it is connected again, says who it is, and can then not be heard any more. For
+    `timeout_s` it may be asked again, and `timeout_s` after the last question its timer has run out."""
     rig = make(board, boot_delay_ms=boot)
     rig.io.set(rig.session(), "dut_power", "on")
     rig.pass_time(1.0)
@@ -286,9 +302,9 @@ def test_a_new_connection_does_not_start_the_time_anew(board, at, boot):
             raise ExchangeFailed("the connection is gone", kind="lost")
         rig.board.faults[n] = "lost_reply"
     rig.board.before = before
-    rig.pass_time(5.6)
+    rig.pass_time(6.0)
     since = rig.io.view().lost_since
-    assert broken and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 5.5
+    assert broken and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 5.9
     assert since == pytest.approx(rig.io._contact.time_of_day(begun), abs=0.3)      # (not since it could say that)
 
 

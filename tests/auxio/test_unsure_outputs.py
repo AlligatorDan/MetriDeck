@@ -5,6 +5,7 @@ firmware. And a board that works keeps what a program has switched on, however i
 from __future__ import annotations
 
 import contextlib
+import random
 from collections import Counter
 from dataclasses import replace
 from itertools import cycle
@@ -12,11 +13,12 @@ from itertools import cycle
 import pytest
 import yaml
 
+from metrideck.auxio.output import OutputState
 from metrideck.auxio.profile import parse_io_profile
-from metrideck.auxio.types import Module
+from metrideck.auxio.types import Module, Reading
 from metrideck.errors import DsoError, ExchangeFailed, UncertainExecution, VerificationFailed
 
-from .rig import KEEPALIVE, MODULE, TEXT, Rig, described
+from .rig import KEEPALIVE, MODULE, TEXT, Rig, described, profile
 
 
 def rig_of(data: dict) -> Rig:
@@ -587,8 +589,7 @@ def test_a_module_that_is_behind_with_its_answers(answers_in, identify):
 
 @pytest.mark.parametrize("answers_in, or_in, every", [(0.3, 0.7, 6), (0.335, 0.9, 10), (0.45, 0.7, 9)])
 def test_a_module_that_is_behind_and_sometimes_more_than_that(answers_in, or_in, every):
-    """Once it has answered late, an older question is not thought to be lost only because the next answer takes longer. (That
-    helps in most cases, such as these, but not in all: K38.)"""
+    """Once it has answered late, an older question is not thought to be lost only because the next answer takes longer."""
     rig = rig_of({"format": 1, "id": "slow", "archetype": "io", "connection": "modbus-rtu", "poll_s": 0.2, "reply_timeout_ms": 250,
                   "outputs": {"k2": {"coil": 3, "safe": "off"}}, "inputs": {"t1": {"coil": 0}, "t2": {"coil": 1}}})
 
@@ -599,6 +600,29 @@ def test_a_module_that_is_behind_and_sometimes_more_than_that(answers_in, or_in,
         with contextlib.suppress(DsoError):
             rig.io.set(rig.session(), "k2", "on" if n % 2 else "off")
         for _ in range(10 + n % 7):
+            assert rig.io.view().output("k2").state != "safe" or rig.board.outputs["k2"] == "off", rig.clock.now
+            rig.pass_time(0.1)
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_a_module_that_takes_as_long_as_it_likes(seed):
+    """Up to six times the longest reply time, and each time another one. Nothing can be done with it; but nothing it says is
+    taken for later than it is. (It has room for 32 messages: 256 bytes.)"""
+    r = random.Random(seed)
+    rig = rig_of({"format": 1, "id": "slow", "archetype": "io", "connection": "modbus-rtu", "poll_s": r.choice([0.2, 1]),
+                  "reply_timeout_ms": 250, "outputs": {"k2": {"coil": 3, "safe": "off"}},
+                  "inputs": {"t1": {"coil": 0}, "t2": {"coil": 1}, "t3": {"input_register": 5}}})
+    mostly = r.uniform(0.05, 1.5)
+
+    def before(n: int, _line: str) -> None:
+        rig.board.delay = mostly if r.random() < 0.9 else r.uniform(0, 1.5)
+        if len(rig.board._streams[-1]._coming) >= 32:
+            rig.board.faults[n] = "lost_command"
+    rig.board.before = before
+    for _ in range(8):
+        with contextlib.suppress(DsoError):
+            rig.io.set(rig.session(), "k2", r.choice(["on", "off"]))
+        for _ in range(r.randint(5, 60)):
             assert rig.io.view().output("k2").state != "safe" or rig.board.outputs["k2"] == "off", rig.clock.now
             rig.pass_time(0.1)
 
@@ -831,3 +855,54 @@ def test_commands_without_a_reply_do_not_use_up_the_time(keepalive):
         assert {each.outcome for each in rig.io.safe_state("somebody").results} == {"confirmed"}
         rig.io.rearm(s, rig.io.view().stop_revision)
         s = rig.session()
+
+
+# ---- safe is what has been made safe ---------------------------------------------------------------------------------
+@pytest.mark.parametrize("fault", ["ignored", "lost_command"])
+def test_an_output_that_was_to_go_on_is_made_safe_even_if_it_says_that_it_is(rig, fault):
+    """It says off, twice. On a serial cable that may be the late answer about another channel."""
+    s = rig.session()
+    rig.board.faults["K1 1"] = fault
+    with pytest.raises(VerificationFailed, match="still reads off"):
+        rig.io.set(s, "dut_power", "on")
+    assert rig.board.received[rig.board.received.index("K1 1"):].count("K1 0") == 1
+    assert rig.io.view().output("dut_power").state == "safe" and rig.io.view().controller == s and not rig.io.away()
+
+
+def test_a_refused_command_has_moved_nothing(rig):
+    """What was safe before is safe now, and what was on is made safe if it says that it is off."""
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.board.refuses["K1 1"] = "not now"
+    before = rig.board.received.count("K1 0")
+    with pytest.raises(ExchangeFailed, match="not now"):
+        rig.io.set(s, "dut_power", "on")
+    assert rig.board.received.count("K1 0") == before and rig.io.what_is_away() == ["fan"]
+    rig.board.refuses.clear()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.refuses["K1 1"], rig.board.outputs["dut_power"] = "not now", "off"
+    with pytest.raises(ExchangeFailed, match="not now"):
+        rig.io.set(s, "dut_power", "on")
+    assert rig.board.received.count("K1 0") == before + 1 and rig.io.what_is_away() == ["fan"]
+
+
+def test_a_safe_value_that_went_into_a_broken_cable_has_not_been_sent(rig):
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.board.faults["K1 0"] = "cable"
+    with pytest.raises(DsoError):
+        rig.io.set(s, "dut_power", "off")
+    assert rig.io.away() and not rig.io._outs["dut_power"].told_safe
+    rig.pass_time(5)
+    assert rig.board.outputs["dut_power"] == "off" and not rig.io.away() and rig.io._outs["dut_power"].told_safe
+
+
+def test_what_was_on_is_only_safe_once_that_has_been_sent():
+    out = OutputState(profile(TEXT).outputs["dut_power"], held=True, expected="on")
+    out.owed = True
+    for _ in range(3):
+        out.heard(Reading("dut_power", "off", at=1.0))
+    assert out.held and out.owed
+    out.told_safe = True
+    out.heard(Reading("dut_power", "off", at=1.0))
+    assert not out.held and not out.owed and out.expected == "off"

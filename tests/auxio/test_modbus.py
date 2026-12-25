@@ -383,32 +383,73 @@ def test_a_late_reply_is_not_taken_for_the_answer_to_another_question(make_link,
     assert seen["dut_power"] <= {"on"} and seen["valve"] <= {"off"}
 
 
-def test_a_module_that_is_always_too_slow_is_asked_at_its_own_pace(make_link):
+@pytest.mark.parametrize("late", [1.25, 1.7, 2.6, 4.0])
+def test_a_module_that_is_always_too_slow_is_asked_at_its_own_pace(make_link, late):
     """It works through all it is asked, one after the other. That it is behind also shows in its answers to other
-    questions; and what it says must not be older and older."""
+    questions; and what it says must not be older and older. Only the first answer can be misread: nobody knows yet."""
     link = make_link(outputs=TWO, inputs={"door": {"discrete_input": 0}, "level": {"input_register": 0}})
     asked = {name: rtu(1, bytes([function, *at, 0, 1])) for name, function, at in (
         ("door", 2, (0, 0)), ("level", 4, (0, 0)))}
     for question, answer in ((READ_K1, coils(1)), (READ_VALVE, coils(0)), (asked["door"], coils(1, function=2)),
                              (asked["level"], registers(5, function=4)), (K1_ON, K1_ON)):
-        link.says(question, (1.25, answer))
-    behind, most = 0, 0
+        link.says(question, (late, answer))
+    behind, most, wrong = 0, 0, 0
+    right = {"dut_power": "on", "valve": "off", "door": "on", "level": 5.0}
 
     def count(way: str, _text: str) -> None:
         nonlocal behind, most
         behind += 1 if way == ">" else -1
         most = max(most, behind)
-    link.trace, seen = count, {}
+    link.trace = count
     for n in range(120):
         with contextlib.suppress(ExchangeFailed):
-            for name, reading in link.poll(n % len(link.polls)).items():
-                seen.setdefault(name, set()).add(reading.value)
+            wrong += sum(reading.value != right[name] for name, reading in link.poll(n % len(link.polls)).items())
         link.time.sleep(0.05)
         if n % 40 == 39:
             with contextlib.suppress(ExchangeFailed):
                 link.set("dut_power", "on")
-    right = {"dut_power": {"on"}, "valve": {"off"}, "door": {"on"}, "level": {5.0}}
-    assert all(values <= right[name] for name, values in seen.items()) and most <= 3
+    assert wrong <= (late > 1.5) and most <= 6
+
+
+def test_a_module_that_was_too_slow_and_is_quick_again():
+    """One answer comes much too late, and the two messages after that question were lost: from then on there is always one
+    answer less than questions. (With several modules on the cable, nothing is asked twice in a row.)"""
+    link = Linked(profile(MODBUS, min_poll_ms=0, outputs={**TWO, "far": {"coil": 0, "device_id": 2, "safe": "off"}}, inputs=None))
+    link.board["*"] = [(0.01, coils(0))]
+    link.open()
+    link.board.clear()
+    for answers in ([(1.8, coils(1))], []):
+        link.says(READ_K1, *answers)
+        with pytest.raises(ExchangeFailed):
+            link.poll(0)
+    link.time.sleep(0.6)
+    with pytest.raises(ExchangeFailed):
+        link.set("valve", "off")
+    link.says(READ_K1, (0.01, coils(1)))
+    link.says(READ_VALVE, (0.01, coils(0)))
+    link.poll(0)
+    before = link.time.now
+    for _ in range(5):
+        assert link.poll(1)["valve"].value == "off" and link.poll(0)["dut_power"].value == "on"
+    assert link.time.now - before < 0.2
+
+
+def test_what_was_asked_over_the_last_connection_may_be_answered_over_this_one():
+    """A serial line is the same one after it has been opened again. What `dut_power` was before the command, which nobody has
+    confirmed, is not what it is now."""
+    of = profile(MODBUS, min_poll_ms=0, outputs=TWO, inputs=None)
+    first, link = Linked(of), Linked(of)
+    for each in (first, link):
+        each.says(READ_K1, (0.01, coils(0)))
+    first.open()
+    first.says(READ_K1)
+    with pytest.raises(ExchangeFailed):
+        first.poll(0)                                       # asked twice ...
+    with pytest.raises(ExchangeFailed):
+        first.set("dut_power", "on")                        # ... and then switched on, all without an answer
+    link.goes_on(first, after_a_rest=False)
+    link.open()                                             # (asks the same once more)
+    assert link.poll(0) == {} and link.poll(0)["dut_power"].value == "off"
 
 
 def test_a_lost_message_does_not_hold_up_the_next_question_for_long(make_link):
@@ -422,6 +463,9 @@ def test_a_lost_message_does_not_hold_up_the_next_question_for_long(make_link):
     before = link.time.now
     link.poll(1)
     assert link.time.now - before < 0.05
+    link.says(READ_K1, (0.01, coils(1)))                # and from now on there is always one answer less than questions
+    before = link.time.now
+    assert link.poll(0)["dut_power"].value == "on" and link.poll(1)["valve"].value == "off" and link.time.now - before < 0.1
 
 
 def test_the_line_is_quiet_for_a_while_after_a_missing_reply(make_link):
@@ -851,6 +895,18 @@ def test_the_late_answer_to_another_value_confirms_nothing(make_link):
     before = link.time.now
     link.set("heater", 0.0)                                 # whichever it belongs to: that value has arrived
     assert link.time.now - before < 0.3
+
+
+def test_the_very_late_answer_to_another_value_confirms_nothing(make_link):
+    """Nobody waits for it any more. But only an answer to something later would prove that it is not coming."""
+    link = make_link(outputs=WIDE, inputs=None)
+    link.says(HOT, (4.2, DONE))
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("heater", 100.0)
+    link.time.sleep(3.5)
+    link.says(COLD)
+    with pytest.raises(ExchangeFailed, match="may be the late answer to an earlier command"):
+        link.set("heater", 0.0)
 
 
 @pytest.mark.parametrize("late", [refusal(16, 3), refusal(16, 6)])

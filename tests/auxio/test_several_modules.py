@@ -527,6 +527,53 @@ def test_many_values_of_such_a_module_do_not_look_old():
         assert {r.fault for r in rig.io.view().inputs} == {None}
 
 
+def test_what_is_on_its_way_when_a_module_is_to_be_left_alone():
+    """Somebody looks at the board, and it is time for that, just while a message goes out. That starts its timer once more:
+    only from then on does the module have to be left alone."""
+    rig = cable(keepalive="any")
+    rig.io.set(rig.session(), "k1", "on")
+    module, on_its_way = rig.io._board.module("k1"), []
+
+    def before(_n: int, line: str) -> None:
+        if line.startswith("01") and not on_its_way:
+            on_its_way.append(rig.clock.now)
+            module.leave_alone(5.0)
+    rig.board.before = before
+    rig.pass_time(3)
+    assert on_its_way and module.left_alone(rig.clock.now) and module.quiet_until == pytest.approx(on_its_way[0] + 5.0)
+    assert rig.board.outputs["k1"] == "off"                     # (nothing else was sent to it)
+
+
+@pytest.mark.parametrize("fault", ["lost_reply", "lost_command", "late_reply"])
+@pytest.mark.parametrize("n", range(24))
+@pytest.mark.parametrize("connection", ["modbus-rtu", "modbus-tcp"])
+def test_one_bad_reply_with_the_longest_reply_time(connection, n, fault):
+    """Another module may have its turn in between, and need as long."""
+    rig = cable(timeout_s=0.5, reply_timeout_ms=125, connection=connection)
+    rig.board.delay = 0.026
+    s = rig.session()
+    rig.io.set(s, "k1", "on")
+    rig.pass_time(3)
+    rig.board.faults[len(rig.board.received) + n] = fault
+    rig.pass_time(3)
+    assert rig.board.outputs["k1"] == "on" and rig.io.view().controller == s, rig.io.view().note
+
+
+@pytest.mark.parametrize("lost", ["lost_reply", "lost_command"])
+@pytest.mark.parametrize("n", range(24))
+def test_a_round_that_is_cut_short_does_not_make_the_next_one_too_long(n, lost):
+    """A round takes 6 s here. If a module does not answer once, it is not asked for the rest of it, and it is over soon: that
+    says nothing about how old a reading may be."""
+    many = {f"t{n}": {"register": 20 * n, "device_id": 1} for n in range(5, 12)}
+    rig = cable(min_poll_ms=500, stale_s=0.5, inputs=many)
+    s = rig.session()
+    rig.io.set(s, "k5", 60)                                     # (read after four others of its module)
+    rig.pass_time(20)
+    rig.board.faults[len(rig.board.received) + n] = lost
+    rig.pass_time(20)
+    assert rig.board.outputs["k5"] == 60 and rig.io.view().controller == s, rig.io.view().note
+
+
 @pytest.mark.parametrize("device", [1, 9])
 def test_a_block_that_a_sign_of_life_splits_in_the_middle_of_a_round(device):
     """The round goes on with what is left to read, wherever that stands now: before the block, or behind it."""

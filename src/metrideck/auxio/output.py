@@ -30,6 +30,7 @@ class OutputState:
     held: bool = False
     owed: bool = False
     accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
+    told_safe: bool = False             # that has been sent since it was moved away: only then can it be safe
     sent_at: float = float("-inf")      # when that was sent last
     moves_until: float = float("-inf")  # it has been set, and is given time (`settle_ms`): what it says meanwhile is nothing
     breaks: int = 0                     # so many times in a row the connection broke at that
@@ -78,8 +79,9 @@ class OutputState:
         self.settle()
 
     def settle(self) -> None:
-        """Once it has said twice that it is safe, and is to be, nobody has to answer for it any more."""
-        done = self.safe_streak >= 2 if self.spec.readback else self.accepted
+        """Once it has said twice that it is safe, and is to be, nobody has to answer for it any more. But not only because
+        it says so: on a serial cable, that may be the late answer about another channel. The one to a command is not."""
+        done = self.told_safe and (self.safe_streak >= 2 if self.spec.readback else self.accepted)
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
             self.held = self.owed = False
             self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)

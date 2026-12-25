@@ -92,10 +92,12 @@ class Case:
 
     def limit(self, name: str) -> float:
         """Nobody is sure what the board does: after `timeout_s` everything is made safe, and if that has not worked after one
-        round, with a question that is not answered, it is told no more, and after `timeout_s` its timer has run out. (For one
-        that prints how it is, `stale_s` says how long its next line may take.)"""
+        round, with a question that is not answered, it is told no more (but for the message that is just waiting for its
+        pause), and after `timeout_s` its timer has run out. (For one that prints how it is, `stale_s` says how long its next
+        line may take.)"""
         waits = max(self.settings.timeout_s, self.settings.stale_s if name in self.printed else 0.0)
-        return waits + self.one_round + 2 * self.board.reply_s + 2 * self.settles + 1.05 * self.settings.timeout_s + 1.0
+        return waits + self.one_round + 2 * self.board.reply_s + 2 * self.settles + self.settings.pacing_ms / 1000 \
+            + 1.05 * self.settings.timeout_s + 1.0
 
     @property
     def soon(self) -> float:
@@ -475,8 +477,8 @@ def faulty(case: Case) -> None:
         case.is_mended()
         if not last:
             case.pass_time(r.uniform(0.05, timeout))
-    looks_again = case.pressed_at + case.settings.poll_s + case.one_round + 30  # (nobody notices it before that; if no
-    #                                                                               program needs it, it is not tried more often)
+    looks_again = (max(case.pressed_at, case.mended_at) if case.by_hand else case.pressed_at) + case.settings.poll_s \
+        + case.one_round + 31           # (nobody notices it before that: a board that is needed for nothing is tried every 30 s)
     case.pass_time(case.soon + max(0.0, looks_again - case.clock.now))
     for name in case.outputs.keys() - case.unseen:
         assert case.is_safe(name) or case.sure(name), \
