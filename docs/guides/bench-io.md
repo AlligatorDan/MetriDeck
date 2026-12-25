@@ -347,7 +347,7 @@ One program then controls all of them, and two programs never talk on the same c
 Two things to know when you write the file:
 
 - `identify` is asked first on every new connection, and **nothing else is sent before the right answer**. If that very module is dead and the connection has to be opened again, the others cannot be reached either. So let it be the module with the most important outputs, or leave `identify` out.
-- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms. But not shorter than the slowest module needs: messages on a serial cable have no number, and an answer that comes more than about three reply times late can be taken for the answer to a later question ([K38](../known-issues.md#io-boards)). `modbus-tcp` has numbers.
+- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms. But not shorter than the slowest module needs: messages on a serial cable have no number, and an answer that suddenly takes more than twice `reply_timeout_ms` can be taken for the answer to a later question ([K38](../known-issues.md#io-boards)). `modbus-tcp` has numbers.
 
 Two modules of the same type **on cables of their own** share one file: `metrideck instruments add relay-module COM10 --id relays-b --option device_id=2`.
 
