@@ -9,7 +9,7 @@ import threading
 import pytest
 import yaml
 
-from metrideck.auxio.modbus import (ModbusLink, crc16, decode, encode, frame_gap_s, read_coils, read_registers, rtu,
+from metrideck.auxio.modbus import (ModbusLink, _rtu_message, crc16, decode, encode, frame_gap_s, read_coils, read_registers, rtu,
                                     write_coil, write_register, write_registers)
 from metrideck.auxio.profile import Address
 from metrideck.auxio.sim import VirtualClock
@@ -295,6 +295,12 @@ def test_a_part_of_a_reply_that_looks_like_a_message(words):
     link.says(rtu(1, read_registers(4, 3)), *[(0.001, bytes([byte])) for byte in registers(*words)])
     link.open()
     assert tuple(reading.value for reading in link.poll(0).values()) == words and len(link.sent) == 2
+
+
+def test_not_every_right_checksum_makes_a_message():
+    """`FF FF 00 00 00` once more, as noise: there is no such device, and no such function."""
+    noise = bytearray(b"\xff\xff\0\0\0")
+    assert _rtu_message(noise, {1}) is None and len(noise) == 5
 
 
 def test_a_stray_byte_that_looks_like_the_start_of_a_message(link):

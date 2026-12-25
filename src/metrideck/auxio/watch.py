@@ -61,13 +61,12 @@ class Watch(Talk):
         now, timeout, give_up = self._clock(), self._contact.timeout, False
         for out in self._outs.values() if self._link is not None and not self._only_looks else ():
             module = self._board.module(out.name)
-            old_since = self._old_since(out.reading, out.moves_until)
-            if out.held and out.away_since is None and old_since is not None and now - old_since > self._a_round_s:
-                out.away_since = old_since              # (something else has taken up all the time)
+            if out.held and out.away_since is None:
+                out.away_since = self._old_since(out.reading)       # (something else has taken up all the time)
             if not out.held or self._contact.in_order and out.sure(module):
                 out.unsure_since, out.let_go, out.found_on = None, False, False
                 continue
-            since = [out.unread_since, out.away_since, old_since]
+            since = [out.unread_since, out.away_since]
             if out.unsure_since is None:
                 since += [module.reached if module.misses and module.one_of_several else None,
                           None if self._contact.in_order else self._contact.good_at]

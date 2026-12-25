@@ -127,13 +127,13 @@ class Contact:
         part of) `timeout_s` old."""
         return self._clock() - self._timer_from < part * self.timeout
 
-    def answered(self) -> None:
+    def answered(self, at: float | None = None) -> None:
         if self.last_good is not None:              # (not if somebody has just seen that it took too long)
-            self.last_good, self.heard = self._clock(), True
+            self.last_good, self.heard = max(self.last_good, self._clock() if at is None else at), True
             self._look_whether_it_counts()
 
-    def overdue(self) -> bool:
-        return self.last_good is not None and self._clock() - self.last_good >= self.timeout
+    def overdue(self, at: float | None = None) -> bool:
+        return self.last_good is not None and (self._clock() if at is None else at) - self.last_good >= self.timeout
 
     def broke(self, needed: bool, away: bool) -> None:
         """The connection is gone. That is nothing yet, if it comes back in time. `away`: as for `failed`; then it is tried

@@ -105,11 +105,11 @@ class Talk:
         """Each of the `polls` that is wanted, and the first failure. A module that needs no pause just now comes first. One
         of several that does not answer one of them is not asked for the others. `stop_if_silent`: nor is the only one.
         `a_round`: it may take long, so what cannot wait is done meanwhile (`_first_things_first`), and an output that
-        `_matters` is asked for again at once, twice at most; silent modules are left out, unless they come back before it is
-        over."""
+        `_matters` is asked for again at once, twice at most, also if it was a sign of life that could not read it; silent
+        modules are left out, unless they come back before it is over."""
         failure: ExchangeFailed | None = None
         done: set[tuple[Module, tuple[str, ...]]] = set()       # (one that is split leaves two others in its place)
-        failed: Counter[tuple[Module, tuple[str, ...]]] = Counter()
+        again: Counter[tuple[Module, tuple[str, ...]]] = Counter()
         dead = [module for module in self._board.modules if a_round and module.silent]
         while True:
             if a_round:
@@ -117,6 +117,9 @@ class Talk:
                 for module in [module for module in dead if not module.misses]:
                     dead.remove(module)
                     done = {each for each in done if each[0] is not module}
+                more = {each for each in done if again[each] < 2 and each[0] not in dead and self._matters(each[1])}
+                again.update(more)
+                done -= more
             polls = [(self._board.module_of(n), names) for n, names in enumerate(self._board.polls)]
             left = [n for n, each in enumerate(polls) if each not in done and wanted(n)]
             if not left:
@@ -137,11 +140,9 @@ class Talk:
                 failure = failure or exc
                 if exc.kind == "lost":
                     raise
-                failed[polls[index]] += 1               # (after a late answer, the next question only finds out about that)
-                if a_round and failed[polls[index]] <= 2 and not module.silent and self._matters(names):
-                    done.discard(polls[index])
+                done.add(polls[index])                  # (after a late answer, the next question only finds out about that)
+                if a_round and again[polls[index]] < 2 and not module.silent and self._matters(names):
                     continue
-                done.add(polls[index])
                 if exc.kind != "refused" and (module.one_of_several or stop_if_silent):
                     dead.append(module)
 
@@ -178,10 +179,11 @@ class Talk:
         """What it has printed. Only now can it be said that a line is late: it may have come, and nobody has looked."""
         heard, stale_s = self._exchange(self._board.listen, seconds, contact=not self._can_be_asked), self._stale_s
         self._listen_at = self._clock() + min(_LISTEN_EVERY_S, stale_s / 3)
-        if heard:
-            self._answered()
+        if heard:                                               # (it may have been waiting for somebody to look)
+            came = {name: self._clock() if reading.at is None else reading.at for name, reading in heard.items()}
+            self._answered(max(came.values()))
             self._take(heard)
-            self._printed_at.update(dict.fromkeys(heard, self._clock()))
+            self._printed_at.update(came)
         for name in self._board.printed:
             if self._clock() - (last := max(self._printed_at.get(name, _NEVER), self._listening_since)) >= stale_s:
                 self._not_heard([name], last)
@@ -191,16 +193,15 @@ class Talk:
     def _stale_s(self) -> float:
         return self.profile.settings.stale_s
 
-    def _old_since(self, reading: Reading | None, set_at: float = _NEVER) -> float | None:
-        """It no longer counts since then: nobody has looked, not since the output was set either, for longer than it takes to
-        look at everything twice. (What the board prints: `stale_s`.)"""
+    def _old_since(self, reading: Reading | None) -> float | None:
+        """It no longer counts since then: nobody has looked for longer than it takes to look at everything twice. (What the
+        board prints: `stale_s`.)"""
         if reading is None or reading.at is None:
             return None
         oldest = self._stale_s
         if self._link is None or reading.channel not in self._link.printed:
             oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took)
-        until = max(reading.at, set_at) + oldest
-        return until if self._clock() > until else None
+        return reading.at + oldest if self._clock() > reading.at + oldest else None
 
     def _look_at_everything(self) -> bool:
         """Every read once, except of silent modules. One that fails does not stop the others; False then."""
@@ -332,9 +333,10 @@ class Talk:
                 if module is not None and module.left_alone(self._clock()):
                     raise ExchangeFailed(self._why_not(module))
                 ready = module is not None and not module.misses and not self._pause_of(module)
-                besides = None if ready and not safe_value and self._long_unanswered(module) else module
+                asks = ready and not safe_value and self._long_unanswered(module)
+                besides = None if asks else module
                 due = self._due_for_a_sign(besides=besides, only_healthy=safe_value or ready)
-                if not left or self._silence or self._clock() < due:
+                if not left or self._silence or due == float("inf") or self._clock() < due and not asks:
                     break
                 self._sign_of_life(besides=besides)
             if module is None or not (pause := self._pause_of(module)):
@@ -355,11 +357,12 @@ class Talk:
         """Only a board without outputs may be one that can be asked nothing at all, not even who it is."""
         return bool(self._board.polls or self.profile.identify or self._signals and self._looked_after)
 
-    def _answered(self) -> None:
-        """If it took too long (this PC has slept), contact was lost all the same."""
+    def _answered(self, at: float | None = None) -> None:
+        """If it took too long (this PC has slept), contact was lost all the same. `at`: when that was, if not just now."""
         with self._lock:
-            self._check_contact_locked()
-            self._contact.answered()
+            if at is None or self._contact.overdue(at):
+                self._check_contact_locked()
+            self._contact.answered(at)
 
     def _exchange(self, what: Callable[..., Any], *args: Any, contact: bool = False) -> Any:
         """One exchange with the board. If it answers, it is there. `contact`: even without an answer."""

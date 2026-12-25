@@ -177,11 +177,20 @@ class HarshStream(SimStream):
         super().__init__(board)
         self._wire: list[tuple[float, bytes]] = []
         self._line, self._free_at = 0, 0.0
+        self._whole: list[float] = []               # when the answers that nobody has read yet are there
 
     def answer(self, data: bytes, delay: float) -> None:
         super().answer(data, delay)
         if self.board.intact or self.board.fits(data):
-            self.board.heard_from(self._busy_until)
+            self._whole.append(self._busy_until)
+
+    def write(self, data: bytes) -> None:
+        self._check()
+        if self.board.echoes:
+            self._on_the_wire()
+            self._free_at = max(self._free_at, self.board.clock())
+            self._wire.append((self._free_at, data))
+        super().write(data)
 
     def is_behind(self) -> bool:
         """It is slower than it is asked, and its buffer is full."""
@@ -208,6 +217,8 @@ class HarshStream(SimStream):
             self.board.go_on()
             self._on_the_wire()
             there = [data for at, data in self._wire if at <= clock()]
+            while self._whole and self._whole[0] <= clock():
+                self.board.heard_from(max(self._whole.pop(0), clock()))     # (nobody knows for how long it has been there)
             if there:
                 del self._wire[:len(there)]
                 return b"".join(there)
@@ -243,7 +254,10 @@ class HarshBoard(SimBoard):
         if r.random() < 0.25:                                       # as an Arduino Mega: it starts anew, and says so
             self.restarts_on_connect = r.choice([0.2, 1.0, 1.7])
             self.noise = {"modbus-tcp": b"", "modbus-rtu": b"\xff\x00~"}.get(profile.connection, b"\xffstarting...\r\n")
+            if profile.identify is None and self.fits(self.noise):  # (nobody can tell it from an answer: that is what
+                self.noise = b""                                    # `boot_delay_ms` is for)
         self.connects_in = r.choice([0.0, 0.0, 0.02, 0.3])
+        self.echoes = profile.connection == "modbus-rtu" and int(1e6 * self.runs) % 7 == 0      # (its adapter does)
         self.late_by = min(0.1, 0.1 * s.timeout_s)
         self.intact = True
         self.reads_as: dict[str, str] = {}                          # what an output says of itself, whatever it does

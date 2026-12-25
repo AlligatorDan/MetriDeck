@@ -54,11 +54,12 @@ class Case:
         self.unsure_since: dict[str, float] = {}
         self.at_the_board: dict[str, float] = {}                # when each module got something last
         self.safe_lines: set[str] = set()
-        self.pressed_at = self.lied_at = self.mended_at = float("-inf")
+        self.pressed_at = self.lied_at = self.mended_at = self.begins_at = float("-inf")    # (a new service can send nothing before)
         self.locked_since: int | None = None                    # (so long was the history then)
         self.wrong_now: list[Callable[[str], str]] = []
         self.helpless: set[str] = set()                         # outputs that nobody can switch off just now
         self.pressed: set[tuple[str, Value]] = set()            # what somebody has switched on at the board itself
+        self.moving: set[tuple[str, Value]] = set()             # what was on its way there when it was locked
         self.by_hand: set[str] = set()                          # and what has not been safe since: no timer runs for that
         self.unseen: set[str] = set()                           # cannot report itself, and does not do what it was told
         self.board.wrong = lambda line: next(filter(None, (wrong(line) for wrong in self.wrong_now)), "")
@@ -121,7 +122,7 @@ class Case:
             if self.is_safe(name) or self.sure(name) or name in self.helpless | self.unseen or self.broken and not by_itself:
                 self.unsure_since.pop(name, None)
             else:
-                since = self.unsure_since.setdefault(name, now)
+                since = self.unsure_since.setdefault(name, max(now, self.begins_at))
                 assert now - since <= (self.limit(name) if by_itself else self.soon + self.settings.poll_s), \
                     f"{name} is {self.board.wanted(name)}, and nobody has been sure of it for {now - since:.1f} s"
             lately = now - max(self.pressed_at, self.lied_at) < self.settings.timeout_s + self.one_round + self.board.takes[name] + (
@@ -136,7 +137,8 @@ class Case:
             assert silent_for <= may_be + (self.board.prints_every + 0.5) * bool(self.printed), f"contact is open, and it has said nothing for {silent_for:.1f} s"
         if self.locked_since is not None:
             after = [(at, name, value) for at, name, value in self.board.history[self.locked_since:]
-                     if not self.outputs[name].same(value, self.outputs[name].safe) and (name, value) not in self.pressed]
+                     if not self.outputs[name].same(value, self.outputs[name].safe)
+                     and (name, value) not in self.pressed | self.moving]
             assert not after, f"it was locked, and yet {after}"
 
     def _a_command(self, line: str) -> None:
@@ -188,6 +190,8 @@ class Case:
 
     def safe_state(self) -> None:
         begun, was = self.clock.now, self.locked_since
+        if was is None and self.board.outputs:
+            self.moving = {(name, value) for name, (_at, value) in self.board._moving.items()}
         stop = self.io.safe_state("somebody")
         self.locked_since = len(self.board.history) if was is None else was
         for each in stop.results:
@@ -205,7 +209,8 @@ class Case:
     def restart_the_service(self) -> None:
         """It dies, and the next one knows what is on disk."""
         self.at_the_board.clear()                               # (the next one cannot know when that was)
-        self.unsure_since = {name: max(at + self.settings.timeout_s, self.clock.now) for name, at in self.unsure_since.items()}
+        self.begins_at = self.clock.now + self.settings.boot_delay_ms / 1000
+        self.unsure_since = {name: max(at + self.settings.timeout_s, self.begins_at) for name, at in self.unsure_since.items()}
         self.rig = self.rig.restart_of_the_service()
         self.session = self.rig.session()
 
@@ -294,7 +299,8 @@ class Case:
             else:
                 self._one_lie()
         else:
-            self.unseen |= blind if kind == "ignored" else set()
+            if kind in ("ignored", "refused"):                  # (with no reply in its file, nobody waits for one)
+                self.unseen |= {name for name in blind if kind == "ignored" or not self.answers(name)}
             self._at_some_commands(kind)
             return
         self.story.append((round(self.clock.now, 2), said))
