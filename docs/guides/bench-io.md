@@ -124,7 +124,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | Key | Meaning |
 | --- | --- |
 | `send` | The command. `{value}` is where the value goes; `{value:.1f}` sends one decimal |
-| `reply` | What the board answers. Leave it out if it does not answer to this command |
+| `reply` | What the board answers. Leave it out only if it really answers nothing: then nobody hears it if the board refuses the command, and only reading the output back shows it |
 | `values` | Its names, and the board's word for each: `{ off: 0, on: 1 }` |
 | `min`, `max`, `unit` | For a number. Nothing outside the limits is ever sent |
 | `safe` | **Required.** The value it is to have when something fails |
@@ -151,7 +151,7 @@ outputs:
 
 ### Inputs
 
-Things that are only read. A bad value is a **fault and never a number**: `range` (outside `min` and `max`), `invalid` (no number at all, such as `nan`), `stale` (nothing new for `stale_s`), or one of the words you list under `faults`.
+Things that are only read. A bad value is a **fault and never a number**: `range` (outside `min` and `max`), `invalid` (no number at all, such as `nan`), `stale` (nothing new for `stale_s`), or one of the words you list under `faults`. For an output, such a word must not be a number between `min` and `max`: it could then not be told from a value.
 
 ### Reads
 
@@ -163,6 +163,8 @@ reads:
   - { send: "TEMP?", regex: 'T\s*=\s*(?P<t_board>\S+)', example: "T = 24.6" }
   - { send: "LID?", reply: "LID={lid}" }
 ```
+
+**Let each line begin with a word of its own.** A file in which a line that the board prints by itself, or its error, could also be the answer to a question is refused, with an example of such a line. A reply that is nothing but a value (`"{lid}"`) fits every line.
 
 **Without `send`, the board prints its values by itself,** and MetriDeck only listens:
 
@@ -184,11 +186,13 @@ Commands without a state of their own, such as "move 200 steps" or "start a meas
 
 `identify` is required as soon as there are outputs. COM numbers change places, and with two boards connected the wrong one would be switched. Give each board a name of its own.
 
+Without `identify`, a board that only has inputs is asked the first of its `reads` after it is connected, until it answers. A board that can only be told something (`actions` and nothing else) cannot be asked at all: that it is gone shows at the next command.
+
 ### Keepalive and error
 
 | Key | Meaning |
 | --- | --- |
-| `keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }` | The firmware goes safe by itself if this line stops coming. MetriDeck sends it several times within `timeout_s` |
+| `keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }` | The firmware goes safe by itself if this line stops coming. MetriDeck sends it several times within `timeout_s`. It needs a `reply`: without one nobody would notice that the board no longer hears it |
 | `keepalive: any` | The same, for firmware whose timer starts again with **every** line it receives. MetriDeck then keeps asking the first of the `reads` (or `identify`) if there is nothing else to say. The firmware has to know the time by itself: give the same one as `timeout_s` |
 | no `keepalive` | The firmware has no such timer. `io status` says so |
 | `error: "ERR {message}"` | How the board refuses a command. MetriDeck shows the message at once, instead of waiting for a reply that does not come |
@@ -206,11 +210,11 @@ They stand in the file, and each can be given for one board when it is added: `m
 | `default_port` | The TCP port, if the address has none | 5025 |
 | `eol` | The end of a line that is sent: `"\n"`, `"\r\n"` or `"\r"`. When reading, all are understood | `"\n"` |
 | `timeout_s` | Without contact for this long, everything is to be safe (0.5 or more) | 2 |
-| `reply_timeout_ms` | How long an answer may take, a quarter of `timeout_s` at most | 500 |
-| `pacing_ms` | A pause after each command, for slow firmware | 0 |
+| `reply_timeout_ms` | How long an answer may take, a quarter of `timeout_s` at most. Give it what the slowest answer needs, and some more | 500 |
+| `pacing_ms` | A pause after each command, for slow firmware. A quarter of `timeout_s` at most, and half of that if `keepalive` is a line of its own | 0 |
 | `boot_delay_ms` | A pause after connecting, before anything is sent | 0 |
-| `poll_s` | How often outputs and inputs are read | 1 |
-| `stale_s` | A value older than this is a fault | 5 |
+| `poll_s` | How often outputs and inputs are read. So long it can also take until MetriDeck notices that somebody has switched something at the board itself, or that the board has restarted | 1 |
+| `stale_s` | A value older than this is a fault. For what the board prints by itself, twice `reply_timeout_ms` and `pacing_ms` together at least | 5 |
 
 ### Everything safe with one command
 
@@ -219,6 +223,8 @@ If the firmware has one line that makes everything safe, MetriDeck can use it. O
 ```yaml
 safe: { send: "SAFE", reply: "OK" }
 ```
+
+With an output that cannot report itself (`readback: none`), the line needs a `reply`, or the file is refused: nobody would notice if the board did not take it.
 
 ---
 
@@ -244,7 +250,7 @@ inputs:
   t_sink: { input_register: 1, type: int16, scale: 0.1, unit: degC, min: -40, max: 150 }
 ```
 
-You give the connection and the addresses, and MetriDeck does the rest: which function to use, checksums and message numbers, the pause between messages, matching each reply to its question, and saying what a refusal means. A read that failed is asked once more. **A write is never sent twice by itself.**
+You give the connection and the addresses, and MetriDeck does the rest: which function to use, checksums and message numbers, the pause between messages, matching each reply to its question, and saying what a refusal means. An RS-485 adapter that sends back everything it is told is recognised, and its echo left out. A read that failed is asked once more. **A write is never sent twice by itself.**
 
 ```bash
 metrideck io try relay-module.yaml COM9
@@ -261,7 +267,7 @@ A module on the network has `connection: modbus-tcp`, and an address when it is 
 | `min_poll_ms` | The shortest time from one message to a module until the next one to the same module (0 for no pause, a quarter of `timeout_s` at most) | 100 |
 | `reply_timeout_ms`, `pacing_ms`, `timeout_s` and the others | As for text, see [Settings](#settings) | the same |
 
-**How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_ms` keeps MetriDeck from asking a module more often than it can take: if the manual says "at least 400 ms between polls", write `min_poll_ms: 400`. It holds for each message to that module: questions, commands, a second attempt, and a Safe State too, because a module that is overloaded might miss the command. Several modules on one cable each have a pause of their own, and the others are asked meanwhile. `pacing_ms` is a pause between any two messages on the cable, whichever module they are for.
+**How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_ms` keeps MetriDeck from asking a module more often than it can take: if the manual says "at least 400 ms between polls", write `min_poll_ms: 400`. It holds for each message to that module: questions, commands, a second attempt, and a Safe State too, because a module that is overloaded might miss the command. Several modules on one cable each have a pause of their own, and the others are asked meanwhile. `pacing_ms` is a pause between any two messages on the cable, whichever module they are for, so it counts once for each module: with three of them and a `timeout_s` of 2 s it can be 83 ms at most. MetriDeck refuses more, and says what `timeout_s` it would take.
 
 What such a pause costs, here with 400 ms:
 
@@ -341,7 +347,7 @@ One program then controls all of them, and two programs never talk on the same c
 Two things to know when you write the file:
 
 - `identify` is asked first on every new connection, and **nothing else is sent before the right answer**. If that very module is dead and the connection has to be opened again, the others cannot be reached either. So let it be the module with the most important outputs, or leave `identify` out.
-- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms.
+- Waiting for a dead module takes `reply_timeout_ms` each time. With many modules on the cable, make it shorter: most answer within 100 ms. But not shorter than the slowest module needs: messages on a serial cable have no number, and an answer that comes more than about three reply times late can be taken for the answer to a later question ([K38](../known-issues.md#io-boards)). `modbus-tcp` has numbers.
 
 Two modules of the same type **on cables of their own** share one file: `metrideck instruments add relay-module COM10 --id relays-b --option device_id=2`.
 
@@ -442,6 +448,8 @@ A board that gets its power from the same USB cable is simply off when the cable
 A board without the timer may have outputs; existing firmware rarely has one. `io status` then always says "Stays on if this PC fails". With the timer it says what the file promises, and `io check` tries it.
 
 One more use of the timer: **a relay between a supply and the board under test cuts the power when the PC has died.** The supply itself would stay on.
+
+**One rule covers everything else that may go wrong with an output that is not at its safe value** (it reads something else, it is no longer printed, its answers are garbled, its module is silent). If nobody has been sure of it for `timeout_s`, everything is made safe, and the script is told with an exception. If that is not confirmed after one more round of messages, MetriDeck stops talking to the board, so that its own timer switches off. With the timer, such an output is at its safe value after about twice `timeout_s` and one round. A round is short, unless there are many channels, long pauses (`pacing_ms`, `min_poll_ms`) or a long `settle_ms`. If the service crashes and starts again meanwhile, up to one more `timeout_s` and the `boot_delay_ms` are added: the new one cannot know since when that has been so. Without the timer, MetriDeck goes on sending the safe value until the board confirms it.
 
 While an output may still be on, MetriDeck tries to reach a lost board at least every 2 seconds; otherwise less and less often, every 30 seconds in the end. With `keepalive: any`, and an output that is not at its safe value, it first sends nothing at all for a little longer than `timeout_s`, whoever asks, a Safe State included. The board may hear MetriDeck although no answer arrives, and each question would start its timer again. So such a board goes safe after about twice `timeout_s` at the latest.
 
@@ -565,10 +573,10 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | `another board answers here, or this one has not started` | The COM numbers have changed places, `identify` does not say what the board answers, or the board prints something else for more than 10 s after it is connected |
 | `the board did not say who it is` | Wrong port, wrong `baudrate`, or a wrong end of line (`eol`). `io try` shows what does come |
 | `no reply that fits`, and a line with `?` in `io try` | The `reply` in the file does not look like that line. Spaces count as one, everything else has to be the same |
-| `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short |
+| `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short. One answer that is late or lost costs nothing; if it happens all the time, your script loses control sooner or later |
 | `fixture cannot be used: ...` | An option of this board no longer fits its description file. Correct the file, or remove the board and add it again with other options. All other instruments go on working |
 | `nobody looks after it` from `metrideck safe` | A supply, load or board that may still be on is no longer in the instrument list. Add it again, or see [the last rule](#the-rules) if it has another port now |
-| The first commands after connecting are lost | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
+| The first commands after connecting are lost, or its first line is taken for a value | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
 | `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
 | `the board does not confirm the sign of life` | The board does not answer the line under `keepalive` as its file says. Nothing but safe values is sent until it does |
 | `another module answers here` | What stands at the address of `identify` is not its `value`: another module, or the wrong address |

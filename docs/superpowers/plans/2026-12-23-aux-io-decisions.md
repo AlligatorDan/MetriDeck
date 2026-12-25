@@ -191,6 +191,19 @@ The owner has not confirmed them one by one, except where it says so. K numbers 
   - What a connected program answers for does not count, as it goes off in the right order, unless it asked to be left on (`keep_outputs_on`).
   - Stopping for being idle asks nobody: it does not happen while something on a board is away from its safe value.
 
+## Neon's third review, and the end of the rounds (2026-12-25)
+
+- 15 findings. The owner agreed to stop fixing one at a time: **tests first** that find such things by themselves, **allow less** in the description file, **fix all of them together**, and **run the board programs** against MetriDeck on a PC. The work is finished when a large random run is clean. Then a pull request labelled "tested with simulators only"; merging and releasing wait for the owner.
+- **One rule for every output nobody is sure of** (`Watch._look_who_is_unsure_locked`), whatever the reason, instead of one for each kind of fault: after `timeout_s` everything is made safe, after one more round the board is left alone until its timer has run out — each earlier rule had a gap next to it — a board that is only slow for longer than that loses its script.
+- **Refused now:** a printed line or an error that could be an answer, `keepalive` without `reply`, `pacing_ms` or a baud rate at which not all modules can be asked four times in `timeout_s`, `stale_s` shorter than two answers, a fault word of an output that is also a value, `safe` without `reply` beside an output that cannot report itself, a file with nothing in it — none of them could work reliably — a file that seemed to work may be refused, with the reason and the limit.
+- **A safe value without a `reply`, for an output that cannot report itself**, is sent again after an interruption unless the board has answered something since — it may have been sent into a dead cable — it may arrive twice.
+- **Whoever waits for one output looks at the others meanwhile**, asks for them and reads what is printed — a slow output, or a line that comes only every second, used up the time the others had — a wait can take one `reply_timeout_ms` longer.
+- **A module that has not answered once is asked again at once** if one of its outputs is on, whatever else is being read — otherwise the rest of a long round used up its `timeout_s` — nothing.
+- **Modbus RTU keeps a queue for each module** of what it has not answered yet: an answer belongs to the oldest question that it fits — with one flag for each kind of question, a slow module's answer was taken for the next one's — two questions ahead at most, and an answer after more than about four reply times can still be misread (K38).
+- **Three random tests** besides the tests for single findings: any file, any board and any fault (`test_any_board.py`), any bench at the moment when the service stops (`tests/service/test_stop_at_any_time.py`), and the programs of `tools/io_boards` on cables with random faults, in real time (`test_programs_and_faults.py`; the Arduino sketches are compiled for the PC, on Linux only). The suite runs a few hundred cases, always the same; CI runs more; `METRIDECK_RANDOM_BOARDS`, `METRIDECK_RANDOM_STOPS` and `METRIDECK_RANDOM_CABLES` set how many.
+- Each safeguard that came out of this was taken out again once, to see that a test notices. One of them did nothing, and is gone.
+- What a program leaves on in the very moment of a stop is not warned of (K46) — a window of milliseconds — nothing.
+
 ## Small findings of the reviews that were left as they are
 
 - `io status` of a board that does not answer takes up to 20 s (its attempt to connect waits 10 s).
