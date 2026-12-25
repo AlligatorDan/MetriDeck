@@ -30,7 +30,7 @@ _ASK_EVERY_S = 1.0
 _QUIET_S = 0.05                 # nothing for so long is the end of a message, whatever it was
 _LONGEST = 512                  # bytes; no message has more than 260
 _LATE = 100                     # an answer to one of so many questions before this one is just late
-_FORGOTTEN = 4                  # RTU: after so many reply times, no answer that comes is thought to belong to a question
+_FORGOTTEN = 4                  # RTU: a module that has said nothing for so many reply times has nothing more to answer
 _READ = {"coil": 1, "discrete_input": 2, "register": 3, "input_register": 4}
 _WRITE_COIL, _WRITE_REGISTER, _WRITE_REGISTERS = 5, 6, 16
 _MOST_AT_ONCE = {1: 2000, 2: 2000, 3: 125, 4: 125}
@@ -225,10 +225,12 @@ class _Sent:
 @dataclass
 class _Owed:
     """What one module on a serial line has been asked and told and has not answered yet, the oldest first. It works through
-    that in order. `takes`: so long for the last one, or the reply time if that is longer."""
+    that in order. `takes`: so long for the last one, or the reply time if that is longer. `late_at`: when an answer came last
+    that nobody was waiting for any more."""
 
     takes: float
     heard_at: float = 0.0
+    late_at: float = float("-inf")
     sent: list[_Sent] = field(default_factory=list)
 
     @property
@@ -561,14 +563,18 @@ class ModbusLink:
     def _has_come(self, device: int, said: bytes, *, late: bool) -> None:
         """An answer. It is taken for that to the oldest question it fits: then the others may still come, one after the
         other, and each may take as long as this one. What was asked before that one was lost. A `late` one can also belong
-        to a question that was thought to be lost: so the module is slower than anybody knew."""
+        to a question that was thought to be lost: so the module is slower than anybody knew, and for a while the next ones
+        are taken for late, too."""
         owed, now = self._owed[device], self._clock()
-        which = next((n for n, sent in enumerate(owed.sent) if _fits(said, sent.pdu) and (late or sent.until > now)), None)
+        owed.late_at = now if late else owed.late_at
+        is_behind = now < owed.late_at + _FORGOTTEN * self._timeout
+        which = next((n for n, sent in enumerate(owed.sent) if _fits(said, sent.pdu) and (is_behind or sent.until > now)), None)
         if which is not None:
-            owed.takes, owed.heard_at = max(now - max(owed.heard_at, owed.sent[which].at), self._timeout), now
+            owed.takes = max(now - max(owed.heard_at, owed.sent[which].at), self._timeout)
             del owed.sent[:which + 1]
             for sent in owed.sent:
                 sent.until = max(sent.until, now + owed.takes + self._timeout)
+        owed.heard_at = now
 
     def _may_be_an_earlier_one(self, device: int, pdu: bytes) -> bool:
         """The answer to this command, by its looks. But the one to an earlier command looks the same, and something else
@@ -581,7 +587,7 @@ class ModbusLink:
         """Until then an answer may come that would be taken for the one to this question, and belongs to another one, or to
         the same from before a command. And a module that is behind is not asked more and more. (A command never waits.)"""
         owed, written, questions, now = self._owed[device], False, 0, self._clock()
-        owed.sent = [sent for sent in owed.sent if now < max(sent.until, sent.at + _FORGOTTEN * self._timeout)]
+        owed.sent = [sent for sent in owed.sent if now < max(sent.until, max(sent.at, owed.heard_at) + _FORGOTTEN * self._timeout)]
         for sent in reversed(owed.sent) if question[0] in _MOST_AT_ONCE else ():
             if sent.pdu[0] not in _MOST_AT_ONCE:
                 written = True

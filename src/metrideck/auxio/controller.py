@@ -296,7 +296,7 @@ class IoController(Watch):
                 out.moves_until = self._clock() + spec.settle_ms / 1000
                 out.returned.clear()
             sent.append(True)
-        failure = self._send([out], self._board.set, out.name, value, last_moment)
+        failure = self._send([out], self._board.set, out.name, value, last_moment, sent=sent)
         if failure is not None and not sent:
             raise failure
         refused = failure is not None and failure.kind == "refused"
@@ -567,7 +567,7 @@ class IoController(Watch):
             outs = [o for o in self._outs.values() if o.owed or not self._looked_after]
         failed = [r for r in self._make_safe(outs) if r.outcome == "failed"] if outs else []
         if not self._outs:
-            self._looked_after = True
+            self._is_looked_after()
         if failed:
             with self._lock:
                 if new and self._access.controller is s:
@@ -611,13 +611,20 @@ class IoController(Watch):
                 todo = [o for o in outs if o.owed and not self._board.module(o.name).silent]
             self._from_safe = self._from_safe or everything
             if self._from_safe and not any(o.owed for o in self._outs.values()):
-                self._looked_after = True
+                self._is_looked_after()
         except Interrupted:
             why = "something more urgent came first"
         except DsoError as exc:                         # contact is gone, or it is being closed
             why = f"no contact with the board ({getattr(exc, 'why', exc)})"
         with self._lock:
             return [out.result(why) for out in outs]
+
+    def _is_looked_after(self) -> None:
+        """From now on it gets signs of life. (If it could be asked nothing before, `timeout_s` begins only now.)"""
+        with self._lock:
+            if self._contact.open and not self._can_be_asked:
+                self._contact.answered()
+            self._looked_after = True
 
     def _send_safe(self, outs: Iterable[OutputState], automatic: bool) -> bool:
         """Send each its safe value; False if there was nothing to send. One at which the connection broke last time comes
@@ -661,8 +668,9 @@ class IoController(Watch):
                 if failure is not None:
                     out.trouble = f"was not set to {out.safe}: {failure.why}"
 
-    def _send(self, outs: list[OutputState], what: Callable[..., Any], *args: Any) -> ExchangeFailed | None:
-        """A command that changes these outputs. What was read before it no longer counts."""
+    def _send(self, outs: list[OutputState], what: Callable[..., Any], *args: Any,
+              sent: Collection[bool] = (True,)) -> ExchangeFailed | None:
+        """A command that changes these outputs. What was read before it no longer counts, if it was `sent` at all."""
         failure = None
         try:
             self._exchange(what, *args)
@@ -671,7 +679,7 @@ class IoController(Watch):
         if self._contact.up and any(o.name in self._board.printed for o in outs):
             self._listen(0.0)
         with self._lock:
-            for out in outs:
+            for out in outs if sent else ():
                 out.safe_streak = out.differs = 0
                 out.moves_until = self._clock() + out.spec.settle_ms / 1000
         return failure

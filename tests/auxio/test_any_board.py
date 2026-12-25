@@ -123,9 +123,12 @@ class Case:
         for name in self.outputs:
             out = view.output(name)
             by_itself = self.timer and name not in self.by_hand
+            seldom = not by_itself and not self.io._contact.open and not self.io.away() and \
+                now < max(self.pressed_at, self.mended_at) + 31         # (nobody needs it, or knows that somebody was there)
             if self.is_safe(name):
                 self.by_hand.discard(name)
-            if self.is_safe(name) or self.sure(name) or name in self.helpless | self.unseen or self.broken and not by_itself:
+            if self.is_safe(name) or self.sure(name) or name in self.helpless | self.unseen or self.broken and not by_itself \
+                    or seldom:
                 self.unsure_since.pop(name, None)
             else:
                 since = self.unsure_since.setdefault(name, max(now, self.begins_at))

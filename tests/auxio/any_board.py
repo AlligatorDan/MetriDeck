@@ -200,6 +200,7 @@ class HarshStream(SimStream):
         """It is as fast as before, also with what it still has in its buffer."""
         now = self._busy_until = self.board.clock()
         self._coming = [(min(at, now), data) for at, data in self._coming]
+        self._whole = [min(at, now) for at in self._whole]
 
     def _on_the_wire(self) -> None:
         size, now = self.board.piece, self.board.clock()
