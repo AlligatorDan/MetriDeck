@@ -80,7 +80,7 @@ def talks_as_its_file_says(name: str, address: str) -> None:
         for wrong in ("K1 2", "FAN 101", "FAN", "K1 1 1", "ALIVE 0", "x" * 200):
             board._write(wrong)
             with pytest.raises(ExchangeFailed, match="the board said"):
-                board._reply(board.profile.outputs["fan"].exchange.reply, 1.0)
+                board._reply(board.profile.outputs["fan"].exchange, 1.0)
         assert values(board) == {**SAFE, "dut_power": "on", "fan": 40.0}
         board.set("dut_power", "off")
         board.set("fan", 100.0)

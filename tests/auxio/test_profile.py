@@ -112,6 +112,43 @@ def test_settings_can_be_given_for_one_board():
         profile().with_options({"baud_rate": 9600})
 
 
+@pytest.mark.parametrize("changes, words", [
+    ({"keepalive": {"send": "ALIVE {timeout_ms}"}}, "keepalive: `reply` is missing.*nobody would notice"),
+    ({"pacing_ms": 260}, "pacing_ms must be at most 250 here"),
+    ({"pacing_ms": 510, "keepalive": "any"}, "pacing_ms must be at most 500 here"),
+    ({"stale_s": 0.9, "reads": [{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]}, "stale_s must be at least 1 here"),
+])
+def test_settings_that_leave_no_time_or_tell_nothing(changes, words):
+    with pytest.raises(ValueError, match=words):
+        profile(**changes)
+
+
+def test_the_longest_pauses_and_the_shortest_time_for_the_next_line():
+    assert profile(pacing_ms=250).takes_its_time_s == pytest.approx(4 * 0.25)
+    assert profile(pacing_ms=500, keepalive="any").settings.pacing_ms == 500
+    assert profile(stale_s=0.1).settings.stale_s == 0.1                 # (it is asked)
+    assert profile(stale_s=1, reads=[{"reply": "K1={dut_power} FAN={fan} T={t_board} LID={lid}"}]).settings.stale_s == 1
+
+
+def test_a_pause_on_a_cable_with_several_modules():
+    relays = {f"k{n}": {"coil": 0, "safe": "off", "device_id": n} for n in range(1, 6)}
+    assert profile(rig.MODULE, identify=None, outputs=relays, inputs=None, actions=None, pacing_ms=50).settings.pacing_ms == 50
+    with pytest.raises(ValueError, match="pacing_ms must be at most 50 here .5 modules"):
+        profile(rig.MODULE, identify=None, outputs=relays, inputs=None, actions=None, pacing_ms=51)
+
+
+def test_many_modules_on_a_slow_cable():
+    """At 1200 baud a question with its answer takes 0.2 s. Eight modules, each asked four times in 2 s, would take 6.7 s."""
+    relays = {f"k{n}": {"coil": 0, "safe": "off", "device_id": n} for n in range(1, 9)}
+
+    def cable(**changes):
+        return profile(rig.MODULE, identify=None, outputs=relays, inputs=None, actions=None, **changes)
+    with pytest.raises(ValueError, match="8 modules at 1200 baud.*timeout_s has to be 13.5 or more, or the baudrate higher"):
+        cable(baudrate=1200)
+    assert cable(baudrate=1200, timeout_s=13.5).settings.timeout_s == 13.5
+    assert cable(baudrate=9600).settings.timeout_s == 2.0
+
+
 def test_a_file_from_disk_knows_where_it_came_from_and_what_it_said(tmp_path):
     path = tmp_path / "fixture.yaml"
     path.write_text(rig.TEXT, "utf-8")

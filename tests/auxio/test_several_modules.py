@@ -859,6 +859,7 @@ def test_who_are_you_is_a_message_too(after):
     rig.pass_time(after or 5.5)
     if after:
         rig.board.mute_modules.clear()
+        begun = rig.clock.now                   # (it is heard once more)
 
     def before(_n: int, line: str) -> None:
         if not line.startswith("01 03 00 64"):

@@ -19,8 +19,9 @@ from typing import Any, Literal
 import yaml
 
 from ..instruments.models import ModelDescription
-from .address import AT, Address, Identity, address_of, holds, identity_of, device_id_of, no_modbus, no_text, stands_there
+from .address import AT, Address, Identity, address_of, exchange_s, frame_gap_s, holds, identity_of, device_id_of, no_modbus, no_text, stands_there
 from .fields import REPLY, a_choice, a_number, a_table, a_word, alike, digits, on_the_wire, only, parsed, rounded
+from .lines import check_lines
 from .types import Reading, Value, shown
 
 CONNECTIONS = ("serial", "tcp", "modbus-rtu", "modbus-tcp")
@@ -361,8 +362,21 @@ class IoProfile:
     @property
     def takes_its_time_s(self) -> float:
         """What its file adds to the time in which everything is set, or read, once: the slowest output, and the pauses."""
-        pauses = (len(self.outputs) + len(self.inputs)) * self.settings.min_poll_ms / 1000 if "modbus" in self.connection else 0
+        pauses = (len(self.outputs) + len(self.inputs)) * self.pause_s
         return pauses + max((out.settle_ms / 1000 for out in self.outputs.values()), default=0.0)
+
+    @property
+    def pause_s(self) -> float:
+        """From one message until the next one, at least, to a board that is one module."""
+        s, gap = self.settings, frame_gap_s(self.settings.baudrate) if self.connection == "modbus-rtu" else 0.0
+        return max(s.pacing_ms / 1000, s.min_poll_ms / 1000 if self.connection.startswith("modbus") else 0.0, gap)
+
+    @property
+    def devices(self) -> tuple[int, ...]:
+        """Modbus: the modules on the cable, by their device ids, in the order of the file."""
+        identify = [self.identify.at] if isinstance(self.identify, Identity) else []
+        places = [x.modbus for x in (*self.outputs.values(), *self.inputs.values(), *self.actions.values())] + identify
+        return tuple(dict.fromkeys(at.device_id or self.settings.device_id for at in places if at is not None))
 
     def channel(self, name: str) -> Channel:
         return self._find("channel", name, {**self.outputs, **self.inputs})
@@ -535,7 +549,7 @@ def _settings(data: Mapping, where: str, connection: str) -> Settings:
         stopbits=a_choice(data, "stopbits", where, 1, (1, 2)), dtr=dtr, default_port=None if port is None else int(port),
         eol=eol, timeout_s=timeout,
         reply_timeout_ms=int(a_number(data, "reply_timeout_ms", where, min(500.0, longest), least=1, most=longest)),
-        pacing_ms=int(a_number(data, "pacing_ms", where, 0, least=0, most=longest)),
+        pacing_ms=int(a_number(data, "pacing_ms", where, 0, least=0)),
         boot_delay_ms=int(a_number(data, "boot_delay_ms", where, 0, least=0, most=30_000)),
         poll_s=a_number(data, "poll_s", where, 1.0, least=0.05), stale_s=a_number(data, "stale_s", where, 5.0, least=0.1),
         device_id=device_id_of(data, where, connection) or 1, min_poll_ms=pause)
@@ -613,14 +627,42 @@ def parse_io_profile(data: object, *, source: str) -> IoProfile:
         if modbus:
             raise ValueError("keepalive: with Modbus it can only be `any`: the module has a timer of its own, which any "
                              "message starts again")
-        keepalive = _exchange(keepalive, "keepalive", fields={"timeout_ms": ""})
-    error = data.get("error")
-    return IoProfile(
+        if not {"reply", "regex", "json"} & set(a_table(keepalive, "keepalive")):
+            raise ValueError("keepalive: `reply` is missing: without an answer nobody would notice that the board no longer hears "
+                             "it. Let the firmware answer that line, with OK for example")
+        keepalive = _exchange(keepalive, "keepalive", fields={"timeout_ms": ""}, answers=True)
+    error = None if data.get("error") is None else Reply(data["error"], "error")
+    safe = None if data.get("safe") is None else _exchange(data["safe"], "safe")
+    if not modbus:
+        said = [(f"reads, entry {n}", exchange) for n, exchange in enumerate(reads, 1)]
+        asked = [*((where, exchange) for where, exchange in said if exchange.send is not None),
+                 *((name, x.exchange) for name, x in (*outputs.items(), *actions.items())), ("keepalive", keepalive), ("safe", safe)]
+        check_lines([(where, x.reply) for where, x in said if x.send is None and x.reply is not None],
+                    [(where, x.reply) for where, x in asked if isinstance(x, Exchange) and x.reply is not None],
+                    identify.reply if isinstance(identify, Exchange) else None, error, {**inputs, **outputs})
+    return _with_enough_time(IoProfile(
         id=ident, display_name=str(data.get("display_name") or ident), connection=connection, settings=settings,
         outputs=outputs, inputs=inputs, reads=reads, actions=actions, identify=identify, keepalive=keepalive,
-        error=None if error is None else Reply(error, "error"),
-        safe=None if data.get("safe") is None else _exchange(data["safe"], "safe"), source=source,
-        fingerprint=hashlib.sha256(repr(data).encode()).hexdigest(), data=data)
+        error=error, safe=safe, source=source, fingerprint=hashlib.sha256(repr(data).encode()).hexdigest(), data=data))
+
+
+def _with_enough_time(profile: IoProfile) -> IoProfile:
+    """Every module has to hear something four times in `timeout_s`, and that may take up half of the line at most. And what a
+    board prints by itself has to wait while an answer is awaited."""
+    s, modules, own_line = profile.settings, len(profile.devices) or 1, isinstance(profile.keepalive, Exchange)
+    if s.pacing_ms > (most := s.timeout_s * 1000 / 4 / (2 * modules if modules > 1 or own_line else 1)):
+        why = f" ({modules} modules on one cable)" if modules > 1 else " (`keepalive` is a line of its own)" if own_line else ""
+        raise ValueError(f"{profile.id}: pacing_ms must be at most {most:g} here{why}, not {s.pacing_ms}: for that, timeout_s "
+                         f"has to be {s.pacing_ms * s.timeout_s / most:g} or more")
+    if modules > 1 and profile.connection == "modbus-rtu" and (takes := 1000 * exchange_s(s.baudrate)) > most:
+        raise ValueError(f"{profile.id}: {modules} modules at {s.baudrate} baud cannot all be asked four times in timeout_s = "
+                         f"{s.timeout_s:g} s and leave time for anything else: timeout_s has to be "
+                         f"{math.ceil(10 * takes * s.timeout_s / most) / 10:g} or more, or the baudrate higher")
+    least = 2 * (s.reply_timeout_ms + s.pacing_ms) / 1000
+    if s.stale_s < least and any(x.send is None for x in profile.reads):
+        raise ValueError(f"{profile.id}: stale_s must be at least {least:g} here, not {s.stale_s:g}: what the board prints by "
+                         "itself has to wait while an answer is awaited (twice reply_timeout_ms and pacing_ms)")
+    return profile
 
 
 class _Loader(yaml.SafeLoader):

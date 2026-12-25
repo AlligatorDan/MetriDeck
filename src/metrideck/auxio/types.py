@@ -132,15 +132,16 @@ class IoStop:
 class Module:
     """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
 
-    `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it). For Modbus,
-    `misses`: messages without an answer since; `tried`: when the last of them was given up; `sent_at`: when it was sent
-    something last; `next_at`: until then it is to be sent nothing at all (`min_poll_ms`).
+    `reached`: when the last message that it has answered was sent (None: not known, only `Contact` says it); `replies`: so
+    many answers have come. For Modbus, `misses`: messages without an answer since; `tried`: when the last of them was given
+    up; `sent_at`: when it was sent something last; `next_at`: until then it is to be sent nothing at all (`min_poll_ms`).
 
     `quiet_until`: the same, so that its own timer runs out (`leave_alone`); None: it has answered since."""
 
     device: int = 0
     one_of_several: bool = False
     reached: float | None = None
+    replies: int = 0
     tried: float = float("-inf")
     misses: int = 0
     sent_at: float = float("-inf")
@@ -158,7 +159,7 @@ class Module:
         return self.next_at if self.quiet_until is None else max(self.next_at, self.quiet_until)
 
     def answered(self, sent_at: float) -> None:
-        self.reached, self.misses, self.quiet_until = sent_at, 0, None
+        self.reached, self.misses, self.quiet_until, self.replies = sent_at, 0, None, self.replies + 1
 
     def missed(self, now: float) -> None:
         self.tried, self.misses = now, self.misses + 1
@@ -170,10 +171,6 @@ class Module:
         if not after_a_rest:
             self.reached, self.tried, self.misses = before.reached, before.tried, before.misses
             self.quiet_until = before.quiet_until
-
-    def cut_off(self, now: float, timeout: float) -> bool:
-        """For it, contact is lost."""
-        return self.one_of_several and self.reached is not None and now - self.reached >= timeout
 
     def leave_alone(self, for_s: float) -> None:
         """Send it nothing until so long after the last message, once, as it may hear, and only not be heard."""
@@ -196,7 +193,9 @@ class BoardLink(Protocol):
 
     Set by whoever uses the link: `hurry` says that something more urgent waits (waiting ends with `Interrupted` then),
     `may_repeat` whether a question may be asked a second time, and `missed` gets a failure that is not raised: it is asked
-    a second time, or these channels are read apart from now on."""
+    a second time, or these channels are read apart from now on. `is_there` is called at each answer, also one that is too
+    late for its question. (Not if it only says who it is before it is asked something else: one that
+    can do no more than that is out of reach.)"""
 
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may put two in the place of one instead
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
@@ -206,6 +205,7 @@ class BoardLink(Protocol):
     hurry: Callable[[], bool]
     may_repeat: Callable[[], bool]
     missed: Callable[[ExchangeFailed], None]
+    is_there: Callable[[], None]
 
     def goes_on(self, before: Any, *, after_a_rest: bool) -> None: ...
     def open(self, patience: Callable[[], float] = ...) -> None: ...

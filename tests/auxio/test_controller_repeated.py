@@ -47,7 +47,7 @@ def test_a_safe_value_that_never_arrived_does_not_count(make_rig):
 
 
 def test_an_output_that_was_found_safe_is_no_longer_said_to_have_its_old_value(rig):
-    """Contact is lost while something else is made safe. The fan goes safe by its own timer, so nothing is sent to it."""
+    """Contact is lost while something else is made safe. The fan goes safe by its own timer."""
     s = rig.session()
     rig.io.acknowledge(s, rig.io.set(s, "fan", 40).serial)      # (stays when the program ends)
 
@@ -57,11 +57,10 @@ def test_an_output_that_was_found_safe_is_no_longer_said_to_have_its_old_value(r
     rig.board.before = before
     with pytest.raises(DsoError):
         rig.io.set(s, "dut_power", "on")
-    sent = len(rig.board.received)
     rig.io.end_session(s, clean=True)
     rig.pass_time(6)
     fan = next(o for o in rig.io.view().outputs if o.channel == "fan")
-    assert "FAN 100" not in rig.board.received[sent:] and not rig.io.away()
+    assert not rig.io.away()
     assert (fan.state, fan.value, fan.asked) == ("safe", 100.0, 100.0)
 
 
@@ -79,18 +78,39 @@ def test_how_soon_a_cable_that_was_out_for_long_is_noticed(make_rig, away):
 
 
 def test_an_output_that_changes_by_itself_all_the_time(rig):
-    """Its safe value is not sent without end; what is said about it is true, and says when it is sent again."""
+    """It does go to its safe value each time, but does not stay there. That is not fought without end: three times in 30 s.
+    What is said about it is true, and says when it is sent again. Nobody is sure of it, so the rest does not stay on."""
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    begun = rig.clock.now
+    while rig.clock.now < begun + 28:
+        if rig.board.outputs["fan"] == 100.0:
+            rig.board.change("fan", 0.0)
+        rig.pass_time(1)
+        if rig.clock.now > begun + 7:
+            view = rig.io.view()
+            assert view.output("fan").state == "away" and view.controller is None and rig.board.outputs["dut_power"] == "off"
+            assert re.search(r"fan does not stay at 100: it reads 0 %, and that is sent again at \d\d:\d\d:\d\d\.", view.note)
+    assert rig.board.received.count("FAN 100") <= 4             # (once at the beginning)
+    rig.pass_time(5)
+    assert rig.board.outputs["fan"] == 100.0 and "does not stay" not in rig.io.view().note
+    rig.board.change("fan", 0.0)                                # it is still watched, although no program is in control
+    rig.pass_time(2)
+    assert rig.board.outputs["fan"] == 100.0
+
+
+def test_an_output_that_changes_and_cannot_be_made_safe(rig):
+    """Its safe value is sent again and again, for as long as it has never been there."""
     s = rig.session()
     rig.io.set(s, "dut_power", "on")
     rig.board.stuck["fan"] = 0.0
     rig.pass_time(10)
-    assert rig.board.received.count("FAN 100") <= 5
     view = rig.io.view()
-    assert view.output("fan").state != "safe" and view.controller == s and rig.board.outputs["dut_power"] == "on"
-    assert re.search(r"fan does not stay at 100: it reads 0 %, and that is sent again at \d\d:\d\d:\d\d\.", view.note)
+    assert view.output("fan").state == "away" and view.controller is None and rig.board.outputs["dut_power"] == "off"
+    assert "The output fan is not confirmed at 100, so everything is made safe" in view.note
     del rig.board.stuck["fan"]
-    rig.pass_time(35)
-    assert rig.board.outputs["fan"] == 100.0 and "fan" not in rig.io.view().note
+    rig.pass_time(1.5)
+    assert rig.board.outputs["fan"] == 100.0 and rig.io.view().output("fan").state == "safe"
 
 
 def test_a_program_that_sets_it_again_starts_the_count_anew(make_rig):

@@ -34,23 +34,23 @@ class Contact:
 
     A new connection is only an attempt until every output is as it should be (`in_order`) and the board has answered
     something (`heard`). If it breaks before that, it never was one: a board that can say who it is, and nothing else, is
-    out of reach. Nor does it start the time anew: `timeout_s` after the last answer before it, or since an output has said
-    how it is (`learned`), nothing may keep the timer of the firmware going any more (`unsure`). `looked`: all have been
-    looked at, or are being made safe, so from then on any answer counts again.
+    out of reach.
 
     `every_message`: the timer of its firmware starts again with each message. Then a board that hears, but cannot be
     heard, would never go safe while it is asked whether it is there. So once contact is lost with an output that was moved
-    away from its safe value (`held`), nothing is sent to it until its timer has run out (`quiet_until`)."""
+    away from its safe value (`held`), nothing is sent to it until its timer has run out (`quiet_until`). What an earlier
+    service has left on may have been waiting for that already: then it is only asked for `at_first_s` before."""
 
-    def __init__(self, timeout_s: float, clock: Callable[[], float], *, every_message: bool = False) -> None:
+    def __init__(self, timeout_s: float, clock: Callable[[], float], *, every_message: bool = False,
+                 at_first_s: float = 1.0) -> None:
         self.timeout, self._clock, self._every_message = timeout_s, clock, every_message
+        self.at_first, self._begun_at = min(at_first_s, timeout_s), clock()
         self.up = False
         self.last_good: float | None = None
         self.lost_since: float | None = None
         self.next_try = self.alive_at = _NEVER
-        self.in_order = self.heard = self.looked = False    # (on this connection)
+        self.in_order = self.heard = False  # (on this connection)
         self._before: tuple[float | None, float | None] | None = None   # `last_good` and `lost_since`, while it is an attempt
-        self._learned_at = _NEVER
         self._sent_at: float | None = None  # the last message that may have started its timer
         self._ran_out: float | None = None  # its timer has, then: it was left alone for long enough
         self._tries = 0
@@ -62,8 +62,13 @@ class Contact:
 
     @property
     def good_at(self) -> float | None:
-        """Since when nothing is sure, if nothing more comes."""
-        return self.last_good if self._before is None or self._before[0] is None else max(self._before[0], self._learned_at)
+        """The last answer, not counting an attempt."""
+        return self.last_good if self._before is None or self._before[0] is None else self._before[0]
+
+    @property
+    def rested(self) -> bool:
+        """Nothing has been sent for so long that its timer has run out, and it has not been in order since."""
+        return self._ran_out is not None
 
     @property
     def state(self) -> Literal["open", "closed", "lost"]:
@@ -72,12 +77,8 @@ class Contact:
     def opened(self) -> None:
         self._before = self.last_good, self.lost_since
         self.up, self.last_good, self.lost_since = True, self._clock(), None
-        self.in_order = self.heard = self.looked = False
-        self.alive_at = self._timer_from = self._learned_at = _NEVER        # (it may have restarted)
-
-    def learned(self) -> None:
-        """An output has said how it is."""
-        self._learned_at = self._clock()
+        self.in_order = self.heard = False
+        self.alive_at = self._timer_from = _NEVER           # (it may have restarted)
 
     def is_in_order(self) -> None:
         self.in_order = self.up
@@ -111,10 +112,10 @@ class Contact:
             return float("inf")
         if self.last_good is not None:
             return self.timeout - (self._clock() - self.last_good)
-        if self._sent_at is None:                       # (what an earlier service has left on)
-            return self.timeout
+        if self._sent_at is None and self._clock() - self._begun_at < self.long_enough:
+            return self.at_first
         if self._ran_out is None:
-            self._ran_out = self._sent_at + self.timeout
+            self._ran_out = (self._begun_at if self._sent_at is None else self._sent_at) + self.timeout
         return float("inf")
 
     def timer_started(self) -> None:
@@ -131,14 +132,8 @@ class Contact:
             self.last_good, self.heard = self._clock(), True
             self._look_whether_it_counts()
 
-    def unsure(self) -> bool:
-        """For `timeout_s` it has not been known what its outputs do, also if there was a new connection since."""
-        good = self.last_good if self.in_order or self.looked and self._every_message else self.good_at
-        return good is not None and self._clock() - good >= self.timeout
-
     def overdue(self) -> bool:
-        return self._every_message and self.unsure() or \
-            self.last_good is not None and self._clock() - self.last_good >= self.timeout
+        return self.last_good is not None and self._clock() - self.last_good >= self.timeout
 
     def broke(self, needed: bool, away: bool) -> None:
         """The connection is gone. That is nothing yet, if it comes back in time. `away`: as for `failed`; then it is tried

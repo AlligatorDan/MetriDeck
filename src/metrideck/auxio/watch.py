@@ -1,0 +1,179 @@
+"""Is every output still as it was set? And if nobody can say so any more: start again from safe.
+
+`IoController` uses what is here; `Talk` knows what the board has said. The rules:
+
+* One reply may be wrong, two in a row are not (`_compare`).
+* After an interruption, however short, everything is looked at once (`_look_whether_all_is_as_it_was`).
+* No answer for `timeout_s`: contact is lost (`_check_contact_locked`).
+* An output that nobody is sure of, for whatever reason: everything is made safe, and if that does not work from here, the
+  timer of the firmware is left to run out (`_look_who_is_unsure_locked`)."""
+from __future__ import annotations
+
+import time
+from collections.abc import Collection
+
+from ..errors import ExchangeFailed
+from .access import Access
+from .journal import hms
+from .output import OutputState
+from .talk import Talk
+from .types import Module
+
+_NEVER = float("-inf")
+
+
+class Watch(Talk):
+    _access: Access
+    _from_safe = False          # everything has been `owed` at once: when nothing is any more, the board is in order
+    _only_looks = False         # `check_timer`: nothing is changed until everything has been read
+
+    # ---- what the controller does --------------------------------------------------------------------------------
+    def _make_safe_by_itself(self, outs: Collection[OutputState]) -> None:
+        raise NotImplementedError
+
+    def _make_owed_safe(self) -> None:
+        raise NotImplementedError
+
+    # ---- contact, and the one rule -------------------------------------------------------------------------------
+    def _check_contact_locked(self) -> None:
+        """No answer for `timeout_s`: contact is lost, whoever notices it first."""
+        if self._silence:
+            return
+        if self._contact.overdue() and self._contact.up and not self._can_be_asked:
+            self._contact.answered()                    # nobody can tell
+        if not self._contact.overdue() and not self._look_who_is_unsure_locked():
+            return
+        self._from_safe = self._held_locked()
+        for out in self._outs.values() if self._from_safe else ():
+            out.owed, out.let_go = True, True
+        at = hms(self._contact.time_of_day(self._contact.good_at or 0.0))
+        self._access.end_control(f"contact with the board was lost at {at}")
+        self._looked_after = False
+        self._forget_the_outputs()
+        self._contact.lose(self._needed_locked())
+
+    def _look_who_is_unsure_locked(self) -> bool:
+        """The rule for whatever may go wrong with an output that was moved away from its safe value. If nobody has been
+        sure of it for `timeout_s` (after an interruption: and for as long as it takes to read everything), everything is
+        made safe. If it has not become safe after one more round, that cannot be done from here: nothing keeps the timer of
+        its firmware going any more, once, until it has run out. (After a restart of the service nobody knows for how long that
+        has been so: then `timeout_s` has to do.) True if contact has to be given up for that."""
+        now, timeout, give_up = self._clock(), self._contact.timeout, False
+        for out in self._outs.values() if self._link is not None and not self._only_looks else ():
+            module = self._board.module(out.name)
+            if not out.held or self._contact.in_order and out.sure(module):
+                out.unsure_since, out.let_go, out.found_on = None, False, False
+                continue
+            if out.unsure_since is None:
+                since = (out.unread_since, module.reached if module.misses and module.one_of_several else None,
+                         None if self._contact.in_order else self._contact.good_at)
+                out.unsure_since = min([now, *(at for at in since if at is not None)])
+            elif self._contact.in_order and not (out.owed or out.differs or module.misses):
+                out.unsure_since = out.unread_since or now      # (its module has answered since)
+            unsure_for, waits = now - out.unsure_since, self._stale_s if out.name in self._board.printed else timeout
+            at_most = timeout if out.found_on else max(timeout, waits) + (0.0 if module.misses else self._a_round_s)
+            if not out.owed and unsure_for >= (waits if out.differs or module.misses or out.unread_since is not None else at_most):
+                self._start_from_safe_locked(self._why_unsure(out, module))
+            if unsure_for < at_most or out.let_go or self._contact.last_good is None:
+                continue
+            self._start_from_safe_locked(f"the output {out.name} is not confirmed at {out.safe}")
+            for each in self._outs.values():
+                each.let_go = each.let_go or each.held and self._board.module(each.name) is module
+            if not self.profile.goes_safe_by_itself:
+                continue
+            if self._signals:
+                self._looked_after = False              # (no sign of life before everything is safe)
+            elif module.one_of_several:
+                module.leave_alone(self._contact.long_enough)
+            else:
+                give_up = True
+        return give_up
+
+    def _why_unsure(self, out: OutputState, module: Module) -> str:
+        if module.misses and module.one_of_several:
+            since = self._since(module)
+            return f"the output {out.name} is out of reach: {since[0].lower()}{since[1:]}"
+        if out.differs:
+            return f"the output {out.name} reads {out.says()} although it was set to {out.with_unit(out.expected)}"
+        return f"the output {out.name} cannot be read any more" if out.unread_since is not None else \
+            f"after an interruption nobody knows whether {out.name} is still {out.with_unit(out.expected)}"
+
+    def _since(self, module: Module) -> str:
+        return f"The module with device id {module.device} does not answer since " \
+               f"{hms(self._contact.time_of_day(module.reached or 0.0))}"
+
+    def _start_from_safe_locked(self, why: str) -> None:
+        self._errors.add("", "", why)
+        self._access.end_control(f"{why}, so everything is made safe ({hms(time.time())})")
+        for out in self._outs.values():
+            out.owed = True
+        self._from_safe, self._safe_again_at = True, _NEVER
+
+    # ---- is it still as it was set? --------------------------------------------------------------------------------
+    def _upset(self, why: str) -> bool:
+        """Something is not as it was set, and nobody knows what else is not: start again from safe."""
+        with self._lock:
+            self._start_from_safe_locked(why)
+        self._make_safe_by_itself(self._outs.values())
+        return True
+
+    def _compare(self) -> bool:
+        """Is every output still as it was set? One reply may be wrong, two in a row are not. True if not, and everything
+        has been made safe because of that."""
+        for out in self._outs.values() if self._looked_after else ():
+            if not out.spec.readback or out.owed:
+                continue
+            if out.differs == 1:
+                if out.name not in self._board.printed:         # (else the next line will say it)
+                    self._next_poll = self._clock()
+            elif out.differs and not out.held:                  # it was safe, and is not any more
+                with self._lock:
+                    out.owed, out.held, self._safe_again_at = True, True, _NEVER
+                    out.returned.append(self._clock())
+                    self._does_not_stay(out)
+            elif out.differs:
+                return self._upset(self._why_unsure(out, self._board.module(out.name)))
+        return False
+
+    def _does_not_stay(self, out: OutputState) -> None:
+        out.does_not_stay()
+        self._errors.add(out.name, f"{out.name} = {out.safe}", f"{out.name} {out.trouble}")
+
+    def _look_whether_all_is_as_it_was(self) -> None:
+        """After an interruption, however short: the board may have restarted. Unless every output says that it still is as
+        it was set, everything is made safe."""
+        if blind := [f"{o.name} is still {o.with_unit(o.expected)}" for o in self._outs.values()
+                     if o.held and not o.owed and not o.spec.readback]:
+            self._upset(f"after an interruption nobody knows whether {' and '.join(blind)}")
+            return
+        unclear = {o.name for o in self._outs.values() if o.spec.readback}
+        until, tries = self._clock() + self._stale_s, 0
+        while unclear and tries < 4 + len(self._outs) and self._clock() < until and not any(o.owed for o in self._outs.values()):
+            tries += 1
+            try:
+                self._ask_for({name for name in unclear if name not in self._board.printed} or unclear)
+            except ExchangeFailed as exc:
+                if exc.kind == "lost":
+                    raise
+            if self._compare():
+                return
+            unclear = {name for name in unclear if self._outs[name].differs or self._outs[name].silent}
+            if all(self._board.module(name).silent for name in unclear):
+                unclear = {name for name in unclear if self._outs[name].held}       # (the others were safe)
+                break
+        if unclear:
+            self._upset(f"after an interruption {', '.join(sorted(unclear))} cannot be read")
+
+    def _first_things_first(self) -> None:
+        """Is every output still as it was set? And what is to be safe is made so, before anything else is read."""
+        if self._only_looks:
+            return
+        if other := {o.name for o in self._outs.values() if o.differs == 1 and not o.owed and o.name not in self._board.printed}:
+            try:
+                self._ask_for(other)                    # one reply may be wrong, and the next round may be far away
+            except ExchangeFailed as exc:
+                if exc.kind == "lost":
+                    raise
+        self._compare()
+        if any(o.owed for o in self._outs.values()):
+            self._make_owed_safe()

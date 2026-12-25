@@ -157,13 +157,13 @@ def test_endless_bytes_without_a_line_end(link):
 
 def test_a_board_that_no_longer_says_who_it_is(link):
     link.board["K1 1"] = link.board["ID?"] = []
-    for _ in range(2):
-        with pytest.raises(ExchangeFailed):
-            link.set("dut_power", "on")
-    assert link.sent == ["K1 1", "ID?"]                                         # out of step: no command any more
-    with pytest.raises(ExchangeFailed, match="not connected") as e:
+    with pytest.raises(ExchangeFailed):
         link.set("dut_power", "on")
-    assert e.value.kind == "lost"
+    for _ in range(2):
+        with pytest.raises(ExchangeFailed, match="the board no longer answers") as e:
+            link.set("dut_power", "on")
+        assert e.value.kind == "no reply"                                       # (one late answer is no end of contact)
+    assert link.sent == ["K1 1", "ID?", "ID?"]                                  # out of step: no command any more
 
 
 def test_values_that_a_board_prints_by_itself(make_link):

@@ -57,6 +57,7 @@ class SimBoard:
         self.prints_every = _PRINTS_EVERY_S     # what it says by itself, whether somebody reads it or not
         self.restarts_on_connect = 0.0          # s of silence, as an Arduino Mega does
         self.silent = False                     # it hears nothing and says nothing, on a connection that is fine
+        self.late_by = 0.1                      # s, a `late_reply`
         self.mute = False                       # it hears everything and does it, but its answers do not arrive
         self.silent_modules: set[int] = set()   # Modbus: these are silent, by their device id
         self.mute_modules: set[int] = set()     # Modbus: these are mute
@@ -196,7 +197,7 @@ class SimBoard:
                 self.sign_of_life(module=module)
             if answer is None or fault == "lost_reply" or self.mute or module in self.mute_modules:
                 return
-            late = self.profile.settings.reply_timeout_ms / 1000 + 0.1 if fault == "late_reply" else 0.0
+            late = self.profile.settings.reply_timeout_ms / 1000 + self.late_by if fault == "late_reply" else 0.0
             stream.answer(self.language.spoken(answer, number, garbled=fault == "garbled_reply"), self.delay + late)
 
     def lie(self, names: tuple[str, ...]) -> dict[str, str]:

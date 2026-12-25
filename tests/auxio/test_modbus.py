@@ -526,7 +526,7 @@ def test_it_asks_who_is_there():
     link.scripted.silent_for = 2.0
     link.says(WHO, (0.01, registers(1234)))
     link.open()
-    assert set(link.sent) == {hexed(WHO)} and 2.0 <= link.time.now < 3.5
+    assert set(link.sent) == {hexed(WHO)} and 2.0 <= link.time.now < 5.5         # (late answers to the first questions)
     link.ask_who()
 
 

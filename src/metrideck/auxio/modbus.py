@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..errors import ExchangeFailed, InstrumentMismatch, Interrupted
-from .address import BITS, TABLES, Address, Identity, as_in_a_manual
+from .address import BITS, TABLES, Address, Identity, as_in_a_manual, frame_gap_s
 from .contact import steady, time_to_ask
 from .fields import digits
 from .profile import IoProfile
@@ -93,11 +93,6 @@ def write_registers(address: int, words: list[int]) -> bytes:
     return bytes([_WRITE_REGISTERS]) + _two(address) + _two(len(words)) + bytes([2 * len(words)]) + b"".join(map(_two, words))
 
 
-def frame_gap_s(baudrate: int) -> float:
-    """The silence between two messages on a serial line: three and a half characters."""
-    return 3.5 * 11 / baudrate if baudrate <= 19200 else 0.00175
-
-
 def encode(value: float, address: Address) -> list[int]:
     return address.pack(address.raw(value))
 
@@ -165,12 +160,14 @@ def _device(profile: IoProfile, at: Address) -> int:
 
 
 def _modules(profile: IoProfile) -> dict[int, Module]:
-    """In the order of the file."""
-    places = [c.modbus for c in (*profile.outputs.values(), *profile.inputs.values(), *profile.actions.values())]
-    if isinstance(profile.identify, Identity):
-        places.append(profile.identify.at)
-    devices = dict.fromkeys(_device(profile, at) for at in places if at is not None)
-    return {device: Module(device, len(devices) > 1) for device in devices}
+    return {device: Module(device, len(profile.devices) > 1) for device in profile.devices}
+
+
+def _is_whole(pdu: bytes) -> bool:
+    """An answer that has the length it says, or that all of its kind have."""
+    if not pdu or pdu[0] & 0x80:
+        return len(pdu) == 2
+    return len(pdu) == (2 + pdu[1] if pdu[0] in _MOST_AT_ONCE and len(pdu) > 1 else 5)
 
 
 def _blocks(profile: IoProfile) -> list[_Block]:
@@ -230,6 +227,7 @@ class ModbusLink:
         self.hurry: Callable[[], bool] = lambda: False
         self.may_repeat: Callable[[], bool] = lambda: True
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
+        self.is_there: Callable[[], None] = lambda: None
         self._timeout = profile.settings.reply_timeout_ms / 1000
         self._gap = 0.0 if self._numbered else frame_gap_s(profile.settings.baudrate)
         self._stream: Stream | None = None
@@ -246,6 +244,7 @@ class ModbusLink:
         """Also with what is known of the channels that cannot be read together."""
         for device, module in self._modules.items():
             module.goes_on(before._modules[device], after_a_rest=after_a_rest)
+        self._next_at = before._next_at
         if not after_a_rest:
             self._blocks = before._blocks
 
@@ -257,7 +256,13 @@ class ModbusLink:
         try:
             if self.profile.settings.boot_delay_ms:
                 self._sleep(self.profile.settings.boot_delay_ms / 1000)
-            self._wait_for_it(time_to_ask(patience))
+            within = time_to_ask(patience)
+            end = self._clock() + within
+            self._wait_for_it(within)
+            while self._clock() < min(end, max((owed.until for owed in self._owed.values()), default=0.0)):
+                self._check_given_up()              # (it has been asked more than once: here that costs no contact)
+                if (message := self._message(self._clock() + _QUIET_S)) is not None:
+                    self._nobodys(message)
             for module, reached in before.items():      # (that it says who it is does not count: see `Contact`)
                 module.reached = self._clock() if reached is None else reached
         except BaseException:
@@ -269,8 +274,7 @@ class ModbusLink:
         asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [*first_of_each][::-1]
         end, tries, other, why, sent = self._clock() + within, 0, "", "", ""
         while self._clock() < end:
-            if self._given_up:
-                raise ExchangeFailed("closed while it was being connected", kind="lost")
+            self._check_given_up()
             again_at, whom = min(self._clock() + _ASK_EVERY_S, end), asked[tries % len(asked)]
             if self._modules[whom].free_at >= end:
                 why = why or "it is not to be asked anything yet"
@@ -312,6 +316,10 @@ class ModbusLink:
     def give_up(self) -> None:
         """Stop waiting for a module that is just being opened (from another thread)."""
         self._given_up = True
+
+    def _check_given_up(self) -> None:
+        if self._given_up:
+            raise ExchangeFailed("closed while it was being connected", kind="lost")
 
     def close(self) -> None:
         stream, self._stream = self._stream, None
@@ -453,6 +461,7 @@ class ModbusLink:
                 module.missed(self._clock())
             else:
                 module.answered(sent_at)
+                self.is_there()
             if reply[0] & 0x80:
                 self._refusal = reply[1]
                 why, kind = _REFUSALS.get(reply[1], (f"the module refused with the number {reply[1]}", "refused"))
@@ -487,7 +496,7 @@ class ModbusLink:
             self._nobodys(message)
             if mine or not self._numbered:
                 others.append(message)
-            elif not (message.number and 0 < self._number - message.number < _LATE):    # (no question has the number 0)
+            elif not self._is_late(message.number):
                 misnumbered = message.raw
             if self._clock() >= until:
                 break
@@ -519,6 +528,10 @@ class ModbusLink:
             raise ExchangeFailed(f"no reply within {self._timeout:g} s, only an answer with another message number than the "
                                  "question", kind="no reply", received=_hex(misnumbered))
         raise ExchangeFailed(f"no reply within {self._timeout:g} s", kind="no reply")
+
+    def _is_late(self, number: int) -> bool:
+        """The number of an earlier question. (None has the number 0.)"""
+        return bool(number) and 0 < self._number - number < _LATE
 
     # ---- which answer belongs to which question (RTU) -----------------------------------------------------------
     def _is_missing(self, device: int, pdu: bytes, sent_at: float) -> None:
@@ -554,6 +567,8 @@ class ModbusLink:
 
     def _nobodys(self, message: _Message) -> None:
         self._note("?", message.raw)
+        if message.device in self._modules and _is_whole(message.pdu) and (not self._numbered or self._is_late(message.number)):
+            self.is_there()
         key = message.device, message.pdu[0] & 0x7F if message.pdu else 0
         if not self._numbered and (owed := self._owed.get(key)) is not None:
             written = message.pdu[:5] if message.pdu[0] not in _MOST_AT_ONCE else b""

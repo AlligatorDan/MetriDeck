@@ -7,14 +7,18 @@ from dataclasses import dataclass, field
 from ..drivers.protocols import SafeStateResult
 from .access import Session
 from .profile import Output
-from .types import OutputView, Reading, Value, shown
+from .types import Module, OutputView, Reading, Value, shown
 
-RESEND_AT_MOST, RESEND_WITHIN_S = 3, 30.0       # how often a safe value is sent by itself, on one connection
+RETURNS_AT_MOST, RETURNS_WITHIN_S = 3, 30.0     # so often one that does not stay safe is made safe again by itself
 
 
 @dataclass
 class OutputState:
-    """`held`: it was moved away from safe and has not been confirmed safe since. `owed`: it has to be made safe."""
+    """`held`: it was moved away from safe and has not been confirmed safe since. `owed`: it has to be made safe.
+
+    `unsure_since`: it is held, and since then nobody knows for certain that it is as it was set, or it should be safe and
+    is not yet. `let_go`: because of that, its timer has been left to run out. `found_on`: an earlier service has left it on,
+    and may not have been sure of it for a while."""
 
     spec: Output
     expected: Value | None = None       # what it was told last; None: whatever it says next
@@ -26,12 +30,17 @@ class OutputState:
     owed: bool = False
     accepted: bool = False              # the board took its safe value (all there is to know with `readback: none`)
     sent_at: float = float("-inf")      # when that was sent last
+    moves_until: float = float("-inf")  # it has been set, and is given time (`settle_ms`): what it says meanwhile is nothing
     breaks: int = 0                     # so many times in a row the connection broke at that
     trouble: str = ""                   # why it could not be made safe
     by: Session | None = None           # who set it last
     serial: int = 0
     told: bool = True                   # that program has acknowledged it
-    resent: deque[float] = field(default_factory=lambda: deque(maxlen=RESEND_AT_MOST))
+    unsure_since: float | None = None
+    let_go: bool = False
+    found_on: bool = False
+    waits: bool = False                 # it is still on on purpose, until the supplies are off
+    returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
     @property
     def name(self) -> str:
@@ -54,6 +63,8 @@ class OutputState:
 
     def heard(self, reading: Reading) -> None:
         value, self.reading, self.unread_since = reading.value, reading, None
+        if reading.at is not None and reading.at < self.moves_until:
+            return
         if value is None:
             self.safe_streak = 0
         elif self.spec.same(value, self.spec.safe):
@@ -77,9 +88,14 @@ class OutputState:
         self.reading, self.safe_streak, self.differs, self.unread_since = None, 0, 0, None
 
     def wait_to_send(self, now: float) -> float:
-        """Seconds until its safe value may be sent by itself: an output that does not stay there is not fought without
-        end. (A program that sets it, and a new connection, start the count anew.)"""
-        return 0.0 if len(self.resent) < RESEND_AT_MOST else max(0.0, self.resent[0] + RESEND_WITHIN_S - now)
+        """Seconds until its safe value may be sent by itself: an output that was safe, and does not stay so, is not fought
+        without end. (One that has never got there is another matter. A program that sets it, and a new connection, start
+        the count anew.)"""
+        return 0.0 if len(self.returned) < RETURNS_AT_MOST else max(0.0, self.returned[0] + RETURNS_WITHIN_S - now)
+
+    def sure(self, module: Module) -> bool:
+        """The board has said that it is as it was set, and nothing speaks against it since."""
+        return not (self.owed and not self.waits or self.differs or module.misses or self.unread_since is not None)
 
     def does_not_stay(self, sent_again: str = "") -> None:
         self.trouble = f"does not stay at {self.safe}: it reads {self.says()}"

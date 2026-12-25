@@ -146,11 +146,12 @@ def test_an_output_that_does_not_stay_safe(rig):
     s = rig.session()
     rig.io.set(s, "dut_power", "on")
     rig.io.set(s, "dut_power", "off")
-    before = rig.board.received.count("K1 0")
     rig.board.stuck["dut_power"] = "on"                          # whatever it is told
     rig.pass_time(29)
-    assert rig.board.received.count("K1 0") - before == 3
-    assert "dut_power does not stay at off" in rig.io.view().note
+    before = rig.board.received.count("K1 0")
+    rig.pass_time(10)
+    assert 10 <= rig.board.received.count("K1 0") - before <= 20
+    assert "dut_power does not stay at off: it reads on." in rig.io.view().note
 
 
 def test_errors_are_counted_not_repeated(rig, caplog):

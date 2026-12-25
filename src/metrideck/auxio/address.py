@@ -178,3 +178,13 @@ def no_modbus(data: Mapping, where: str) -> None:
     for key in (*TABLES, "device_id", "min_poll_ms"):
         if key in data:
             raise ValueError(f"{where}: {key} is only for a Modbus module (`connection: modbus-rtu` or `modbus-tcp`)")
+
+
+def frame_gap_s(baudrate: int) -> float:
+    """The silence between two messages on a serial line: three and a half characters."""
+    return 3.5 * 11 / baudrate if baudrate <= 19200 else 0.00175
+
+
+def exchange_s(baudrate: int) -> float:
+    """So long a short question and its answer take on a serial line: 8 bytes each, and the silence after them."""
+    return 2 * (8 * 11 / baudrate + frame_gap_s(baudrate))
