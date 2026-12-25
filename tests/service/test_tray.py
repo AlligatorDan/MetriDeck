@@ -2,6 +2,7 @@
 import gc
 import os
 import threading
+import time
 import weakref
 
 import pytest
@@ -91,11 +92,54 @@ def test_stop_asks_when_clients_connected(qtbot, fake_service, monkeypatch):
         with raw_client(ep, name="pytest", pid=4):
             wait_until(lambda: service.status()["clients"])
             tray.stop_service()
-            assert asked
+            qtbot.waitUntil(lambda: bool(asked), timeout=5000)
             assert not service.is_stopped()
             monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
             tray.stop_service()
-            wait_until(service.is_stopped, 5)
+            qtbot.waitUntil(service.is_stopped, timeout=5000)
+    finally:
+        tray.close()
+
+
+def test_the_question_does_not_block_the_qt_thread(qtbot, fake_service, monkeypatch):
+    """The service asks the instruments first, which may take a second."""
+    service, fake, ep = fake_service
+    tray, looks = ServiceTray(service, QApplication.instance()), threading.Event()
+    monkeypatch.setattr(service, "before_a_stop", lambda: looks.wait(5) and "psu1 CH1 is on.")
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.No)
+    try:
+        begun = time.monotonic()
+        tray.stop_service()
+        tray.stop_service()                                             # (nor is it asked twice)
+        assert time.monotonic() - begun < 0.5
+        looks.set()
+        qtbot.waitUntil(lambda: bool(asked), timeout=5000)
+        qtbot.wait(300)
+        assert len(asked) == 1 and "psu1 CH1 is on." in asked[0] and not service.is_stopped()
+    finally:
+        looks.set()
+        tray.close()
+
+
+def test_what_has_changed_while_the_question_was_open_is_asked_too(qtbot, fake_service, monkeypatch):
+    """A person may take a minute to answer. What is on then counts, not what was on before."""
+    service, fake, ep = fake_service
+    tray = ServiceTray(service, QApplication.instance())
+    stays_on = ["psu1 CH1 is on."]
+    monkeypatch.setattr(service, "before_a_stop", lambda: " ".join(stays_on))
+    asked = []
+
+    def question(*a, **k):
+        asked.append(a[2])
+        if len(asked) == 1:
+            stays_on.append("load1 input is on.")
+        return QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", question)
+    try:
+        tray.stop_service()
+        qtbot.waitUntil(service.is_stopped, timeout=5000)
+        assert len(asked) == 2 and "load1" not in asked[0] and "load1 input is on." in asked[1]
     finally:
         tray.close()
 
@@ -283,11 +327,13 @@ def test_stop_warning_and_client_list_count_meter_clients(qtbot, metered, monkey
         client("pytest", 12, instrument="fluke123")           # the only client is a meter's
         qtbot.waitUntil(lambda: tray.client_count() == 1, timeout=3000)
         tray.stop_service()
+        qtbot.waitUntil(lambda: len(asked) == 1, timeout=3000)
         assert asked == ["These programs are connected: pytest (PID 12).\nStop the service anyway?"]
         assert not service.is_stopped()
         client("scope-user", 13, instrument="hantek")
         client("logger", 14, instrument="fluke123-2")
         tray.stop_service()
+        qtbot.waitUntil(lambda: len(asked) == 2, timeout=3000)
         assert asked[1] == ("These programs are connected: pytest (PID 12), scope-user (PID 13), "
                             "logger (PID 14).\nStop the service anyway?")
         tray.show_clients()
@@ -305,10 +351,11 @@ def test_stop_asks_if_a_supply_stays_on_while_the_boards_go_safe(qtbot, fake_ser
     monkeypatch.setattr(service, "before_a_stop", lambda: "When the service stops, this stays as it is: psu1 CH1 is on.")
     try:
         tray.stop_service()
+        qtbot.waitUntil(lambda: len(asked) == 1, timeout=3000)
         assert asked == ["When the service stops, this stays as it is: psu1 CH1 is on. To switch everything off first, in "
                          "the right order: metrideck safe.\nStop the service anyway?"]
         assert not service.wait(0.3)
         tray.stop_service()
-        wait_until(service.is_stopped, 5)
+        qtbot.waitUntil(service.is_stopped, timeout=5000)
     finally:
         tray.close()

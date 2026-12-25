@@ -70,6 +70,7 @@ def _finite(value: object) -> float | None:
 _REGISTRY_LOCK_WAIT_S = 2.0
 # Whoever asks for the status waits 1 s for it, and takes no answer for no service.
 _FILES_WAIT_S = 0.3
+_SAYS_WHAT_IT_WANTS_S = 0.2
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
 # Not through fluke_exchange: a setup block, the baud rate, the commands the meter must settle after and
@@ -130,6 +131,7 @@ class _Conn:
         self.explicit = 0              # outstanding explicit `acquire`s
         self.bye = False               # clean end requested: close after the reply
         self.stop_after = False        # stop the whole service once the reply has been sent
+        self.wants_a_stop = False      # it has asked for that: no reason to refuse it to somebody else
         self.release_after_reply = False   # end the lock once the reply is out (its cleanup may take minutes)
         self.slot: InstrumentSlot | None = None     # the meter this connection is for; None: the Hantek
         self.protocol = 1
@@ -334,11 +336,13 @@ class ScopeService:
 
     def before_a_stop(self) -> str:
         """What a person should know before stopping the service, or nothing. Takes a second at most."""
-        with self._state:
-            slots = dict(self._slots)
-            ends = {c.out_session for c in self._conns if c.out_session and not c.out_urgent and not c.out_keep}
-        return bench.before_a_stop({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
-                                   {ident: slot.board for ident, slot in slots.items() if slot.board is not None}, ends)
+        def connected() -> bench.Connected:
+            with self._state:
+                return bench.Connected(
+                    {ident: slot.engine for ident, slot in self._slots.items() if slot.engine is not None},
+                    {ident: slot.board for ident, slot in self._slots.items() if slot.board is not None},
+                    {c.out_session for c in self._conns if c.out_session and not c.out_urgent and not c.out_keep})
+        return bench.before_a_stop(connected)
 
     def stop(self) -> None:
         with self._state:
@@ -416,6 +420,9 @@ class ScopeService:
 
     @staticmethod
     def _end_sessions_of(engine: OutputEngine) -> None:
+        """Whatever a program answers for goes off. If there is nothing, nobody waits for an instrument that hangs."""
+        if not any(o.responsible_session or o.needs_off for o in engine.view().outputs):
+            return
         try:
             left = engine.end_all_sessions(timeout=30.0)
         except DsoError as exc:                 # it is closed already
@@ -1919,14 +1926,24 @@ class ScopeService:
             raise DsoError(f"reload_instruments needs protocol {PROTOCOL}")
         return {"ok": True, **self.reload_instruments()}, b""
 
+    def why_not_stop(self) -> tuple[list[str], str]:
+        """The other programs that are connected, except those that want to stop it too, and what `before_a_stop` says."""
+        warning = self.before_a_stop()
+        for wait in (0.0, _SAYS_WHAT_IT_WANTS_S):       # (one that has only just connected may want the same)
+            time.sleep(wait)
+            with self._state:
+                others = [c.client for c in self._conns if c.client is not None and not c.wants_a_stop]
+            if not others:
+                break
+        return [f"{o.name} (PID {o.pid})" for o in others], warning
+
     def _op_shutdown(self, conn: _Conn, h: dict, payload: bytes):
         """Stop the service (reply first). Refused while other clients are connected, or if there is something to know first
         (`before_a_stop`), unless `force`: the reply says that then."""
-        warning = self.before_a_stop()
+        conn.wants_a_stop = True
+        others, warning = self.why_not_stop()
         if not h.get("force"):
-            with self._state:
-                others = [c.client for c in self._conns if c.client is not None and c is not conn]
-            why = ["clients connected: " + ", ".join(f"{o.name} (PID {o.pid})" for o in others)] if others else []
+            why = [f"clients connected: {', '.join(others)}"] if others else []
             if warning:
                 why.append(f"{warning} To switch everything off first, in the right order: metrideck safe. To stop it all "
                            "the same: metrideck service --stop --force")

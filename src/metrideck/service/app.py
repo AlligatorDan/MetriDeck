@@ -13,7 +13,7 @@ from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from ..errors import DsoError
+from ..errors import DsoError, ServiceGone
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
 from .endpoint import instance_lock, process_alive, read_endpoint, service_dir, try_lock_file, unlock_file
@@ -144,8 +144,10 @@ def _stop(force: bool) -> int:
         finally:
             t.close()
     except DsoError as e:
-        print(str(e), file=sys.stderr)
-        return 1
+        if not isinstance(e, ServiceGone) or (still := find_service()) is not None and still.pid == ep.pid:
+            print(str(e), file=sys.stderr)
+            return 1
+        print("the service was already being stopped", file=sys.stderr)
     if exited is not None:
         _wait_for_exit(exited, service_dir())
     return 0

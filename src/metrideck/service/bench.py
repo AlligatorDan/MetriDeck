@@ -139,17 +139,38 @@ def power_off_of(pid: int, engines: Iterable[OutputEngine]) -> Callable[[], bool
     return lambda: all(is_off(o) for engine in engines for o in engine.view().outputs if o.responsible_pid == pid)
 
 
-def before_a_stop(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoController], ends: Collection[str]) -> str:
+@dataclass(frozen=True)
+class Connected:
+    """What the service has just now. `ends`: the sessions of programs whose outputs go off when it stops."""
+
+    engines: Mapping[str, OutputEngine]
+    boards: Mapping[str, IoController]
+    ends: Collection[str] = ()
+
+    def boards_in_use(self) -> dict[str, IoController]:
+        return {ident: io for ident, io in self.boards.items() if io.away() or io.view().contact != "closed"}
+
+
+def before_a_stop(connected: Callable[[], Connected]) -> str:
     """What whoever stops the service should know: its boards go safe, and supplies and loads that were left on on purpose
-    stay on (K46). Empty: nothing stays on, or no board is connected. `ends`: the sessions whose outputs go off then."""
-    boards = {ident: io for ident, io in boards.items() if io.away() or io.view().contact != "closed"}
-    if not boards:
+    stay on (K46). Empty: nothing stays on, or no board is connected.
+
+    First everything is asked how it is, and only then is it decided. Only what says that it is off, is off; and only what
+    answers can still be switched off by the end of its program."""
+    now = connected()
+    if not now.boards_in_use():
         return ""
-    _look_again(engines.values())
-    on = [f"{ident} {o.channel} {how}" for ident, engine in engines.items() for o in engine.view().outputs
-          if (how := _may_be_on(o)) and (o.needs_off or o.responsible_session not in ends)]
+    was_on = {(ident, o.channel) for ident, engine in now.engines.items() for o in engine.view().outputs if o.state == "on"}
+    answer, now = _look_again(now.engines), connected()
+    on = []
+    for ident, engine in now.engines.items():
+        for o in engine.view().outputs:
+            how = _may_be_on(o) or ("may be on" if o.state == "unknown" and (ident, o.channel) in was_on else "")
+            if how and (o.needs_off or o.responsible_session not in now.ends or ident not in answer):
+                on.append(f"{ident} {o.channel} {how}")
     if not on:
         return ""
+    boards = now.boards_in_use()
     moved = [f"{ident}: {', '.join(names)}" for ident, io in boards.items() if (names := io.what_is_away())]
     return f"When the service stops, this stays as it is: {', '.join(on)}. " + (
         f"Its I/O boards go safe all the same ({'; '.join(moved)}), and a relay may open under load" if moved else
@@ -164,9 +185,9 @@ def _may_be_on(o: OutputView) -> str:
     return "may be on" if maybe and o.state == "unknown" else ""
 
 
-def _look_again(engines: Iterable[OutputEngine]) -> None:
+def _look_again(engines: Mapping[str, OutputEngine]) -> set[str]:
     """Somebody may have pressed a button at the instrument since. Only over a connection that is there; what does not
-    answer in time counts as it was seen last."""
+    answer in time counts as it was seen last. Returns those that have answered."""
     def look(engine: OutputEngine) -> None:
         with contextlib.suppress(Exception):
             session = engine.open_session("the service, before it stops", pid=os.getpid())
@@ -174,12 +195,14 @@ def _look_again(engines: Iterable[OutputEngine]) -> None:
                 engine.status(session, measure=False, timeout=_LOOK_S)
             finally:
                 engine.end_session(session, clean=True, timeout=0)
-    threads = [threading.Thread(target=look, args=(engine,), daemon=True) for engine in engines if engine.view().link_open]
-    for thread in threads:
+    threads = {ident: threading.Thread(target=look, args=(engine,), daemon=True) for ident, engine in engines.items()
+               if engine.view().link_open}
+    for thread in threads.values():
         thread.start()
     until = time.monotonic() + _LOOK_S
-    for thread in threads:
+    for thread in threads.values():
         thread.join(max(0.0, until - time.monotonic()))
+    return {ident for ident, thread in threads.items() if not thread.is_alive() and engines[ident].view().link_open}
 
 
 # ---- for programs -----------------------------------------------------------------------------------------------

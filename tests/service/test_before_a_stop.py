@@ -3,14 +3,16 @@ under load (K46). Whoever stops it is told first."""
 from __future__ import annotations
 
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from metrideck.errors import DsoError
+from metrideck.errors import DsoError, ServiceGone
 from metrideck.outputs.client import OutputClient
 from metrideck.outputs.engine import OutputView
 from metrideck.service import bench as bench_module
+from metrideck.service.client import RemoteTransport
 
 from . import test_bench_safe
 from .conftest import wait_until
@@ -188,6 +190,69 @@ def test_an_off_of_a_connected_program_that_did_not_get_there(bench):
     assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
 
 
+def is_unreachable(bench: Bench) -> None:
+    def gone(_cmd, conn) -> None:
+        conn.lost = True
+    bench.supply.hook = gone
+
+
+def test_a_supply_that_was_on_and_cannot_be_reached_any_more(bench):
+    """Switched on at the instrument itself, so no command says it. What was seen last counts, not that nothing is seen now."""
+    psu = bench.program("psu1")
+    psu.status()
+    bench.supply.press("CH1", True)
+    psu.status()
+    psu.close()
+    bench.relay_on()
+    is_unreachable(bench)
+    assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+
+
+def test_the_supply_of_a_connected_program_that_cannot_be_reached(bench):
+    """The end of its program would switch it off, if that got there."""
+    bench.supply_on()
+    bench.relay_on()
+    is_unreachable(bench)
+    assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+
+
+def test_a_supply_that_hangs_and_has_nothing_on_does_not_hold_up_the_relays(bench):
+    """It is asked for a second what is on, and that is all: nothing has to be switched off there first."""
+    left_on(bench, power=False)
+    bench.program("psu1").status()
+    bench.supply_hangs(6.0)
+    t, begun = RemoteTransport.connect(bench.rig.endpoint, name="stops it", kind="gui"), steady()
+    t.shutdown(True)
+    t.close()
+    wait_until(lambda: bench.board.outputs["dut_power"] == "off", timeout=10)
+    assert bench.when("fixture dut_power off") - begun < bench_module._LOOK_S + 1.0
+
+
+def test_two_who_stop_it_do_not_refuse_each_other(bench):
+    bench.relay_on()
+    bench.rig.close_all()
+    done: list[str] = []
+
+    def stop() -> None:
+        t = RemoteTransport.connect(bench.rig.endpoint, name="stops it", kind="gui")
+        both.wait(5)
+        try:
+            t.shutdown(False)
+        except ServiceGone:
+            pass                                        # the other one was first
+        except DsoError as exc:
+            done.append(str(exc))
+        t.close()
+    both = threading.Barrier(2)
+    threads = [threading.Thread(target=stop) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert done == []
+    wait_until(lambda: stopped(bench), timeout=10)
+
+
 def test_the_question_leaves_no_program_behind(bench):
     left_on(bench)
     engine = bench.rig.service._slots["psu1"].engine
@@ -221,6 +286,10 @@ def board(away: list[str], contact: str):
     return SimpleNamespace(away=lambda: bool(away), what_is_away=lambda: away, view=lambda: SimpleNamespace(contact=contact))
 
 
+def asked(engines: dict, boards: dict, ends=()) -> str:
+    return bench_module.before_a_stop(lambda: bench_module.Connected(engines, boards, ends))
+
+
 @pytest.mark.parametrize("how, output", [
     ("is on", {"state": "on"}),
     ("", {"state": "off", "last_command": True}),
@@ -232,18 +301,18 @@ def board(away: list[str], contact: str):
     ("", {"last_command": False, "needs_off": True, "contradicted": True}),
 ])
 def test_what_counts_as_on(how, output):
-    said = bench_module.before_a_stop({"psu1": Supply(**output)}, {"fixture": board(["dut_power"], "open")}, ())
+    said = asked({"psu1": Supply(**output)}, {"fixture": board(["dut_power"], "open")})
     assert said.startswith(f"When the service stops, this stays as it is: psu1 CH1 {how}. ") if how else said == ""
 
 
 @pytest.mark.parametrize("away, contact, counts", [([], "closed", False), ([], "open", True), (["dut_power"], "closed", True),
                                                    (["dut_power"], "lost", True)])
 def test_which_boards_count(away, contact, counts):
-    assert bool(bench_module.before_a_stop({"psu1": Supply(state="on")}, {"fixture": board(away, contact)}, ())) == counts
+    assert bool(asked({"psu1": Supply(state="on")}, {"fixture": board(away, contact)})) == counts
 
 
 @pytest.mark.parametrize("link_open", [True, False])
 def test_no_connection_is_opened_just_to_ask(link_open):
     supply = Supply(link_open, last_command=True)
-    assert "may be on" in bench_module.before_a_stop({"psu1": supply}, {"fixture": board([], "open")}, ())
+    assert "may be on" in asked({"psu1": supply}, {"fixture": board([], "open")})
     assert supply.asked == link_open

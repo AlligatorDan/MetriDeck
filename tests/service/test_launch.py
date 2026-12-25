@@ -11,7 +11,7 @@ import time
 import pytest
 
 from metrideck import Scope
-from metrideck.errors import DsoError, ScopeBusy
+from metrideck.errors import DsoError, ScopeBusy, ServiceGone
 from metrideck.fake import FakeTransport
 from metrideck.instruments.fluke import Fluke123
 from metrideck.instruments.registry import add_instrument, remove_instrument
@@ -116,6 +116,30 @@ def test_stop_force_with_client(spawn_env):
             time.sleep(0.1)
     finally:
         s.close()
+
+
+@pytest.mark.parametrize("at", ["connect", "shutdown"])
+def test_somebody_else_has_just_stopped_it(make_service, monkeypatch, capsys, at):
+    """What was wanted is so."""
+    svc, _ep = make_service(lambda r, ms: FakeTransport())
+    real = getattr(app.RemoteTransport, at)
+
+    def too_late(*args, **kw):
+        svc.stop()
+        return real(*args, **kw)
+    monkeypatch.setattr(app.RemoteTransport, at, too_late)
+    assert app.main(["--stop"]) == 0
+    assert "the service was already being stopped" in capsys.readouterr().err
+
+
+def test_the_connection_breaks_and_it_still_runs(make_service, monkeypatch, capsys):
+    svc, _ep = make_service(lambda r, ms: FakeTransport())
+
+    def breaks(self, _force):
+        raise ServiceGone("lost connection to the scope service")
+    monkeypatch.setattr(app.RemoteTransport, "shutdown", breaks)
+    assert app.main(["--stop"]) == 1 and not svc.is_stopped()
+    assert "lost connection" in capsys.readouterr().err
 
 
 def test_shutdown_reply_arrives_even_if_sending_is_slow(make_service, monkeypatch):
