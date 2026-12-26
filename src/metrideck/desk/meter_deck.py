@@ -1334,6 +1334,9 @@ class MeterWatchDeck(QWidget):
             self._rebuild_tiles()
 
     # ---- state queries ---------------------------------------------------------------------------
+    def instruments(self) -> list[InstrumentConfig]:
+        return list(self._configs_list)
+
     def tiles(self) -> list[MeterTileConfig]:
         return list(self._tiles)
 

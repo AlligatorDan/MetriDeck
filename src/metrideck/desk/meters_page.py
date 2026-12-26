@@ -1,7 +1,8 @@
 """The Meters workspace tab: configurable live watch deck, active meter bar, and meter panels.
 
-Holds every configured meter (`FlukePanel` for Fluke 120 / 190C / 190 ScopeMeters and
-`OpenLcrPanel` for OpenLCR bridges) with zero duplication of USB bench oscilloscopes.
+Holds every configured meter (`FlukePanel` for Fluke 120 / 190C / 190 ScopeMeters, `OpenLcrPanel` for OpenLCR
+bridges and `ScpiInstrumentPanel` for multimeters) with zero duplication of USB bench oscilloscopes. Supplies and loads
+have a tab of their own (`supplies_page.py`); the watch deck here can show what they measure.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ from .library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
 from .scpi_panel import ScpiInstrumentPanel
 from .status import StatusView, instrument_view, is_me, view as scope_status_view
+from .supplies_page import is_supply
 
 # A reading change asked of a ScopeMeter and not yet answered is not asked again (review finding 6): its settings
 # only update when it lands. Past this long the request is taken as lost (a job cancelled with no answer).
@@ -139,6 +141,8 @@ class MetersPage(QWidget):
     settings_changed = Signal()
     panel_leaving = Signal(str)
     panel_closing = Signal(str)
+    supply_selected = Signal(str)           # a tile of a supply or load was clicked
+    supplies_watched = Signal(object)       # the supplies and loads whose tiles are live now, a set of ids
 
     def __init__(
         self,
@@ -163,6 +167,7 @@ class MetersPage(QWidget):
 
         self.panels: dict[str, QWidget] = {}
         self._configs: dict[str, InstrumentConfig] = {}
+        self._supplies: dict[str, InstrumentConfig] = {}    # on the deck too, with their panels on their own page
         self._ordered: list[str] = []
         self._selected: str | None = None
         self._lent: tuple[str, bool] | None = None     # a ScopeMeter panel Waveforms is showing, and its view here
@@ -189,6 +194,7 @@ class MetersPage(QWidget):
         self._polling_fluke: set[str] = set()
         self._polling_openlcr: set[str] = set()
         self._polling_scpi: set[str] = set()
+        self._watching: set[str] = set()                    # what `supplies_watched` said last
         self._polling_scope = False
 
         self._refresh_pending = False
@@ -278,7 +284,8 @@ class MetersPage(QWidget):
 
     # ---- queries & selection ---------------------------------------------------------------------
     @staticmethod
-    def _is_meter(model: object) -> bool:
+    def _is_followed(model: object) -> bool:
+        """Something for the watch deck: a meter, or a supply or load, which have their panels on another page."""
         if not isinstance(model, str):
             return False
         if model in PROFILES or model == "openlcr":
@@ -290,6 +297,10 @@ class MetersPage(QWidget):
 
     def current(self) -> str | None:
         return self._selected
+
+    def followed(self) -> list[InstrumentConfig]:
+        """Every meter, supply and load, as the instrument list and the service last named them, in that order."""
+        return list(self.deck.instruments())
 
     def ordered_ids(self) -> list[str]:
         return list(self._ordered)
@@ -325,50 +336,11 @@ class MetersPage(QWidget):
             for panel in self.panels.values()
         )
 
-    def _scpi_panels(self) -> list[ScpiInstrumentPanel]:
-        return [panel for panel in [*self.panels.values(), *self._closing] if isinstance(panel, ScpiInstrumentPanel)]
-
-    def outputs_left_on(self, *, unconfirmed: bool = True) -> list[str]:
-        """Each supply or load with an output that is on, or may be: "Siglent SPD3303X-E: CH1 is ON". What another
-        program switched on says which program."""
-        return [f"{panel.title}: {', '.join(left)}" for panel in self._scpi_panels()
-                if (left := panel.outputs_left_on(unconfirmed=unconfirmed))]
-
-    def outputs_to_confirm(self) -> list[str]:
-        """Each output that cannot report itself and needs a person's word that it is off: "...: CH3"."""
-        return [f"{panel.title}: {ch}" for panel in self._scpi_panels() for ch in panel.outputs_to_confirm()]
-
-    # ---- closing: fence, look, ask, switch off, confirm ----------------------------------------------
-    def fence_outputs(self) -> None:
-        for panel in self._scpi_panels():
-            panel.fence()
-
-    def unfence_outputs(self) -> None:
-        for panel in self._scpi_panels():
-            panel.unfence()
-
-    def assess_outputs(self) -> None:
-        """Look again at every supply and load, once what each is doing has ended."""
-        for panel in self._scpi_panels():
-            panel.assess()
-
-    def assessing_outputs(self) -> bool:
-        return any(panel.assessing() for panel in self._scpi_panels())
-
-    def switch_outputs_off(self) -> None:
-        """An ordinary OFF for every output that is on or may be, whoever switched it on."""
-        for panel in self._scpi_panels():
-            panel.switch_off_for_closing()
-
-    def confirm_outputs_off(self) -> None:
-        for panel in self._scpi_panels():
-            panel.confirm_for_closing()
-
-    def switching_outputs_off(self) -> bool:
-        return any(panel.switching_off() for panel in self._scpi_panels())
-
     def _on_deck_instrument_selected(self, ident: str) -> None:
-        self.select(ident)
+        if ident in self._supplies:
+            self.supply_selected.emit(ident)
+        else:
+            self.select(ident)
 
     def _on_deck_tile_selected(self, tile: MeterTileConfig) -> None:
         if tile.instrument == HANTEK.id:
@@ -494,7 +466,7 @@ class MetersPage(QWidget):
                 continue
             model = slot.get("model")
             desc = get_model(model) if isinstance(model, str) else None
-            if not isinstance(model, str) or desc is None or not self._is_meter(model):
+            if not isinstance(model, str) or desc is None or not self._is_followed(model):
                 continue
             port = slot.get("port")
             if desc.connection in ("tcp", "visa"):
@@ -504,10 +476,11 @@ class MetersPage(QWidget):
         return found
 
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
-        meters = [
+        followed = [
             config for config in items
-            if config.id != HANTEK.id and get_model(config.model) is not None and self._is_meter(config.model)
+            if config.id != HANTEK.id and get_model(config.model) is not None and self._is_followed(config.model)
         ]
+        meters = [config for config in followed if not is_supply(config.model)]
         wanted = {config.id: config for config in meters}
 
         stale: set[str] = set()
@@ -528,8 +501,9 @@ class MetersPage(QWidget):
                 self._add_panel(config)
 
         self._configs = wanted
+        self._supplies = {config.id: config for config in followed if is_supply(config.model)}
         self._ordered = [config.id for config in meters]
-        self.deck.set_instruments(meters)
+        self.deck.set_instruments(followed)
         self._rebuild_meter_bar()
         self._apply_current_status()
         self._apply_deck_splitter_height()
@@ -659,8 +633,6 @@ class MetersPage(QWidget):
             self._stop_panel_polling(panel, ident)
             self._stop_worker(panel)
             QCoreApplication.sendPostedEvents()
-            if isinstance(panel, ScpiInstrumentPanel) and (left := panel.outputs_left_on()):
-                self.message.emit(f"{panel.title}: {', '.join(left)}. MetriDeck no longer controls it.")
             if hasattr(panel, "shutdown"):
                 panel.shutdown()
             QCoreApplication.sendPostedEvents()
@@ -1018,6 +990,7 @@ class MetersPage(QWidget):
         self._polling_fluke.clear()
         self._polling_openlcr.clear()
         self._polling_scpi.clear()
+        self._watch_supplies(set())
         if self._polling_scope:
             self._stop_scope_polling()
         self.hantek_panel.set_live(False)
@@ -1047,6 +1020,7 @@ class MetersPage(QWidget):
         elif not want_scope and self._polling_scope:
             self._stop_scope_polling()
         self.hantek_panel.set_live(self._polling_scope)
+        self._watch_supplies(tile_ids & set(self._supplies))
         for ident, panel in self.panels.items():
             cfg = self._configs.get(ident)
             should_poll = ident in targets and not self._held_by_other(ident)
@@ -1071,6 +1045,11 @@ class MetersPage(QWidget):
             else:
                 if ident in self._polling_fluke:
                     self._stop_panel_polling(panel, ident)
+
+    def _watch_supplies(self, idents: set[str]) -> None:
+        if idents != self._watching:
+            self._watching = idents
+            self.supplies_watched.emit(set(idents))
 
     @staticmethod
     def _start_fluke_polling(panel: QWidget, interval_s: float) -> None:
@@ -1289,7 +1268,7 @@ class MetersPage(QWidget):
             if ident == HANTEK.id or not isinstance(slot, dict):
                 continue
             model = slot.get("model")
-            if not self._is_meter(model):
+            if not self._is_followed(model):
                 continue
             port = slot.get("port")
             if isinstance(port, str):
@@ -1304,7 +1283,9 @@ class MetersPage(QWidget):
         if not isinstance(instruments, dict):
             return False
         full_status = "usb" in status
-        for ident, panel in self.panels.items():
+        followed = {**{ident: getattr(panel, "config", None) for ident, panel in self.panels.items()},
+                    **self._supplies}
+        for ident, config in followed.items():
             slot = instruments.get(ident)
             if slot is None:
                 if full_status:
@@ -1313,22 +1294,21 @@ class MetersPage(QWidget):
             if not isinstance(slot, dict) or slot.get("retiring"):
                 return True
             model = slot.get("model")
-            if not self._is_meter(model):
+            if not self._is_followed(model):
                 return True
             slot_port = slot.get("port")
             desc = get_model(model) if isinstance(model, str) else None
             if isinstance(slot_port, str) and (desc is None or desc.connection == "serial"):
                 slot_port = normalize_port(slot_port)
-            panel_cfg = getattr(panel, "config", None)
-            if panel_cfg is None or (panel_cfg.model, panel_cfg.endpoint) != (model, slot_port):
+            if config is None or (config.model, config.endpoint) != (model, slot_port):
                 return True
         for ident, slot in instruments.items():
             if (
                 ident != HANTEK.id
                 and isinstance(slot, dict)
                 and not slot.get("retiring")
-                and self._is_meter(slot.get("model"))
-                and ident not in self.panels
+                and self._is_followed(slot.get("model"))
+                and ident not in followed
             ):
                 return True
         return False

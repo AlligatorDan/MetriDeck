@@ -2,12 +2,12 @@
 
 Per ADR-001 (Option B: Data-Model Split), Waveforms owns bench oscilloscopes (starting with the Hantek
 `CaptureTab`) plus the bench-wide "All instruments" (`BenchView`) overview. Fluke ScopeMeters and OpenLCR
-meters live exclusively in `MetersPage` (`Meters` tab) with zero duplication.
+meters live exclusively in `MetersPage` (`Meters` tab), supplies and loads in `SuppliesPage`, with zero duplication.
 
 A ScopeMeter row (or its lane in "All instruments") opens that meter here, in its Waveform view: the page
 borrows the one panel `MetersPage` owns (`set_meter_lender`) and gives it back when Waveforms stops showing,
-so there is still one panel and one worker per meter. An OpenLCR has no waveform: its row emits
-`meter_selected(ident)` and the window jumps to it in the Meters tab, as every meter row did before.
+so there is still one panel and one worker per meter. An OpenLCR or a supply has no waveform: its row emits
+`meter_selected(ident)` and the window jumps to it in the tab it belongs to.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
 from .scpi_scope_panel import ScpiScopePanel
 from .status import StatusView, instrument_view, view
+from .supplies_page import is_supply
 
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
 BENCH_LABEL = "All instruments"
@@ -94,6 +95,7 @@ class InstrumentList(QFrame):
         self._views: dict[str, StatusView] = {}
         self._meter_ids: set[str] = set()
         self._scope_meter_ids: set[str] = set()
+        self._supply_ids: set[str] = set()
         self._opens_here = False
         self._dark = True
         self._ident = HANTEK.id
@@ -159,6 +161,7 @@ class InstrumentList(QFrame):
                         scope_meter_ids.add(config.id)
         self._meter_ids = meter_ids
         self._scope_meter_ids = scope_meter_ids
+        self._supply_ids = {config.id for config in items if is_supply(config.model)}
         jumping_ids = {ident for ident in meter_ids if self._jumps(ident)}
         was = self._ident
 
@@ -202,7 +205,7 @@ class InstrumentList(QFrame):
         self._repaint_rows()
 
     def _jumps(self, ident: str | None) -> bool:
-        """A chip that jumps to the Meters tab: an OpenLCR, or any meter when nothing can open it here."""
+        """A chip that jumps to another tab: an OpenLCR, a supply, or any meter when nothing can open it here."""
         return ident in self._meter_ids and not (self._opens_here and ident in self._scope_meter_ids)
 
     def set_status(self, status: dict | None, me_pid: int) -> None:
@@ -299,7 +302,8 @@ class InstrumentList(QFrame):
             shown = self._views.get(ident)
             jumps = self._jumps(ident)
             btn.setText(f"{label} ↗" if jumps else label)
-            suffix = " (Meters tab)" if jumps else ""
+            tab = "Supplies & Loads" if ident in self._supply_ids else "Meters"
+            suffix = f" ({tab} tab)" if jumps else ""
             if shown is None:
                 btn.setIcon(QIcon(_dot_pixmap("green", self._dark)))
                 btn.setToolTip(f"{label}{suffix}")
@@ -348,7 +352,7 @@ class InstrumentsPage(QWidget):
     message = Signal(str)
     trend_log_saved = Signal(str)           # kept for signal parity; meter downloads emit from MetersPage
     selected = Signal(str)
-    meter_selected = Signal(str)            # a meter that does not open here was picked: switch to Meters tab
+    meter_selected = Signal(str)            # one that does not open here was picked: show it in its own tab
     instruments_changed = Signal()          # Add/Remove dialog updated the instrument registry
     add_requested = Signal()
 

@@ -328,7 +328,7 @@ class ScpiInstrumentPanel(QWidget):
 
     readings_updated = Signal(dict)  # {reading_key: (value, unit)}
     message = Signal(str)
-    saves_finished = Signal()        # emitted when the last in-flight task finishes (used by MetersPage disposal)
+    saves_finished = Signal()        # emitted when the last in-flight task finishes (so that a page can let go of it)
 
     def __init__(
         self,
@@ -350,6 +350,7 @@ class ScpiInstrumentPanel(QWidget):
         self._in_flight_count = 0
         self._closed = False
         self._status_text = ""
+        self._no_reading = ""               # why the last reading failed, as said and shown; "" once one arrives
         self._last_summary = "idle"
         self._pending_safe_state = False   # clicked, waiting for the operation in flight
         self._safe_state_running = False   # handed to the thread pool, result not delivered yet
@@ -461,10 +462,11 @@ class ScpiInstrumentPanel(QWidget):
         self._status_label = QLabel("Ready")
         header.addWidget(self._status_label)
         root.addLayout(header)
+        self._reason_label = QLabel("")
+        self._reason_label.setWordWrap(True)
+        self._reason_label.setVisible(False)
+        root.addWidget(self._reason_label)
 
-        scroll = QScrollArea(self)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidgetResizable(True)
         body_wrap = QWidget()
         body = QVBoxLayout(body_wrap)
         body.setContentsMargins(0, 0, 0, 0)
@@ -474,14 +476,15 @@ class ScpiInstrumentPanel(QWidget):
             self._build_psu_section(body)
         if "electronic_load" in self._capabilities:
             self._build_load_section(body)
-        if (
-            "scalar_meter" in self._capabilities
-            and "power_stimulus" not in self._capabilities
-            and "electronic_load" not in self._capabilities
-        ):
+        if self._capabilities & {"power_stimulus", "electronic_load"}:
+            root.addWidget(body_wrap)           # as high as it is: the page with all supplies and loads scrolls
+            return
+        if "scalar_meter" in self._capabilities:
             self._build_meter_section(body)
-
         body.addStretch(1)
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
         scroll.setWidget(body_wrap)
         root.addWidget(scroll, 1)
 
@@ -1246,10 +1249,12 @@ class ScpiInstrumentPanel(QWidget):
 
         if error:
             self._status_label.setText("Error")
-            if not was_safe_state:
-                self.message.emit(f"{self._display_name}: {error}")
+            if not was_safe_state and not (ended.kind == "poll" and error == self._no_reading):
+                self.message.emit(f"{self._display_name}: {error}")     # not once a second
         else:
             self._status_label.setText("Connected" if not self._fake else "Simulated")
+        if ended is not None and ended.kind in ("poll", "read"):
+            self._say_no_reading(error)
 
         if was_safe_state:
             self._on_safe_state_done(result or [], error, record)    # its record error too
@@ -1260,6 +1265,12 @@ class ScpiInstrumentPanel(QWidget):
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
         self._pump_queue()
+
+    def _say_no_reading(self, why: str) -> None:
+        """What is shown may be out of date, and why, for as long as that lasts."""
+        self._no_reading = why
+        self._reason_label.setText(why)
+        self._reason_label.setVisible(bool(why))
 
     # ---- meter actions ---------------------------------------------------------------------------
     def _select_meter_field(self, field: str) -> None:
@@ -2122,6 +2133,7 @@ class ScpiInstrumentPanel(QWidget):
                 f"background: {warn_bg}; color: {warn_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
             )
         self._status_label.setStyleSheet(f"color: {colours.muted(dark)};")
+        self._reason_label.setStyleSheet(colours.style("red", dark))
 
         for btn in self._primary_buttons:
             btn.setStyleSheet(capture_style(dark))

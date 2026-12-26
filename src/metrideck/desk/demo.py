@@ -132,6 +132,8 @@ def install_controls(win) -> None:
     win.instruments_page.set_demo(True)
     if hasattr(win, "meters_page"):
         win.meters_page.set_demo(True)
+    if hasattr(win, "supplies_page"):
+        win.supplies_page.set_demo(True)
     win.setWindowTitle(win.windowTitle() + " — Demo")
     win.library_tab.folders_button.hide()
     bar = QToolBar("Demo guide", win)

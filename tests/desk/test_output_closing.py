@@ -37,7 +37,7 @@ class Window:
         self.w.show()
         monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: self._ask(a[2])))
         monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: self.warned.append(a[2])))
-        self.p = Panel(qtbot, spd, self.w.meters_page.panels[SUPPLY])
+        self.p = Panel(qtbot, spd, self.w.supplies_page.panels[SUPPLY])
         self.while_asked = lambda: None
 
     def _ask(self, question: str):
@@ -64,8 +64,7 @@ class Window:
         self.until(lambda: not self.open)
 
     def show_supply(self, spd, *, published: bool = False) -> None:
-        self.w.tabs.setCurrentWidget(self.w.meters_page)
-        self.w.meters_page.select(SUPPLY)
+        self.w.show_instrument(SUPPLY)
         if published:
             self.w._on_service_status({"instruments": {SUPPLY: spd.published()}})
 
