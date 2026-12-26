@@ -1,0 +1,333 @@
+"""What the I/O tab wants from a board, off the window's thread.
+
+Two connections to the service, each with a thread of its own:
+
+* one only looks, five times a second (`watch`), and never waits for the board;
+* one makes changes, one after the other (`ask`). It is there only while the window has control: opened with the first
+  change, and ended once every output is at its safe value, so that a script can have the board. If the window crashes, the
+  service sees that this connection is gone, and makes the board safe.
+
+"All safe" waits for neither: it has a connection and a thread of its own (`make_safe`)."""
+from __future__ import annotations
+
+import contextlib
+import itertools
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from typing import Any
+
+from PySide6.QtCore import QObject, Signal
+
+from ..auxio.client import IoClient
+from ..auxio.contact import steady
+from ..auxio.driver import IoDriver
+from ..auxio.types import OutputView
+from ..drivers.protocols import SafeStateResult
+from ..errors import ControlDenied, DsoError, ScopeTimeout, ServiceGone
+from ..instruments.registry import InstrumentConfig
+from ..service import launch
+
+log = logging.getLogger("metrideck.desk")
+
+NAME = "MetriDeck"                      # who the window is said to be
+NO_SERVICE = "The MetriDeck service is not running or cannot be reached. The board is connected again as soon as it can be."
+_EVERY_S = 0.2                          # so often it looks
+_AGAIN_S = 1.0                          # ... it tries to connect again, and sees whether it can let go of the board
+
+
+@dataclass(frozen=True)
+class Done:
+    """What became of something that was asked for. `held`: it was refused because another program controls the board."""
+
+    number: int
+    what: str
+    result: Any = None
+    error: str = ""
+    held: bool = False
+
+
+@dataclass(frozen=True)
+class _Job:
+    number: int
+    what: str
+    do: Callable[[int], Any]            # (it gets the number)
+
+
+def connect(config: InstrumentConfig, *, start: bool) -> IoClient:
+    """`start`: start the service if none runs."""
+    if start:
+        launch.ensure_service()
+    found = launch.service_entry(config.id, model=config.model, endpoint=config.endpoint)
+    if found is None:
+        raise DsoError(NO_SERVICE if launch.find_service() is None else
+                       f"the running MetriDeck service does not have {config.id!r}: it may have been added after the service "
+                       "started (metrideck service --stop, then try again)")
+    return IoClient.connect(found[0], config.id, name=NAME, kind="gui",
+                            expect={"model": config.model, "endpoint": config.endpoint})
+
+
+class BoardWorker(QObject):
+    """All calls return at once, except `shutdown`. The signals come from other threads."""
+
+    described = Signal(object)          # connected: the `IoProfile` that is in force
+    seen = Signal(object)               # `Watched`
+    failed = Signal(str)                # it cannot be looked at: why, once
+    done = Signal(object)               # `Done`
+    control = Signal(bool)              # the window controls the board now, or not any more
+
+    def __init__(self, config: InstrumentConfig, *, connect: Callable[..., IoClient] = connect) -> None:
+        super().__init__()
+        self.config = config
+        self._connect = partial(connect, config)
+        self._cond = threading.Condition()              # guards what follows; notified whenever something of it changes
+        self._watching = self._disconnected = self._stopping = False
+        self._may_start = False                         # the next attempt may start a service
+        self._jobs: deque[_Job] = deque()
+        self._has_control = False
+        self._numbers = itertools.count(1)
+        self._made_safe = 0                             # the number of the last "All safe"
+        self._let_go_at = float("-inf")                 # when control was given back last
+        self._look: IoClient | None = None
+        self._looking = threading.Lock()                # a question of that connection is under way
+        self._changes: IoClient | None = None           # only its own thread uses it
+        self._threads = [threading.Thread(target=self._keep_looking, name=f"{config.id}-looks", daemon=True),
+                         threading.Thread(target=self._keep_changing, name=f"{config.id}-changes", daemon=True)]
+
+    # ---- what the page asks for --------------------------------------------------------------------------------
+    def start(self) -> BoardWorker:
+        for thread in self._threads:
+            thread.start()
+        return self
+
+    def watch(self, on: bool) -> None:
+        """Look at the board, or not any more. While something is on, the connection that makes changes stays."""
+        with self._cond:
+            self._may_start = bool(on) and (self._may_start or not self._watching)
+            self._watching = bool(on)
+            self._cond.notify_all()
+
+    def ask(self, what: str, fn: Callable[[IoDriver], Any]) -> int:
+        """`fn` with the board, after what was asked for before. The number comes back in `done`."""
+        clicked = steady()
+        return self._add(what, lambda number: self._change(number, fn, clicked))
+
+    def let_go(self) -> int:
+        """Close the port at once, until `connect_again`. Refused while something is not at its safe value, or another
+        program uses the board."""
+        return self._add("Disconnect", self._disconnect)
+
+    def connect_again(self) -> None:
+        with self._cond:
+            self._disconnected, self._may_start = False, self._look is None
+            self._cond.notify_all()
+
+    def make_safe(self, *, lock: bool) -> int:
+        """Every output to its safe value, whatever else is going on. What was asked for before, and has not been done yet,
+        is not done any more. `lock`: a Safe State of this board. (Not a daemon: the program does not end before it is
+        through.)"""
+        with self._cond:
+            number = self._made_safe = next(self._numbers)
+            thread = threading.Thread(target=self._make_safe, args=(number, lock), name=f"{self.config.id}-all-safe")
+            self._threads = [t for t in self._threads if t.is_alive()] + [thread]
+        thread.start()
+        return number
+
+    def in_control(self) -> bool:
+        return self._has_control
+
+    def shutdown(self, timeout_s: float = 2.0) -> bool:
+        """End both connections; what is on stays on. False: a change is still under way, ask again."""
+        with self._cond:
+            self._stopping = True
+            self._cond.notify_all()
+            look, until = self._look, time.monotonic() + timeout_s
+        if look is not None:
+            look.abort()                                # (it controls nothing)
+        for thread in self._threads:
+            if thread.ident is not None:
+                thread.join(max(0.0, until - time.monotonic()))
+        return not any(thread.is_alive() for thread in self._threads)
+
+    # ---- looking -----------------------------------------------------------------------------------------------
+    def _is_to_look(self) -> bool:
+        return self._watching and not self._disconnected and not self._stopping
+
+    def _keep_looking(self) -> None:
+        said = ""
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._is_to_look() or self._stopping)
+                if self._stopping:
+                    return
+                start, self._may_start = self._may_start, False
+            try:
+                client, said = self._connect(start=start), ""
+                self._look_on(client)
+            except Exception as exc:  # noqa: BLE001 - it is said, and tried again
+                with self._cond:
+                    is_to_look, why = self._is_to_look(), _words(exc)
+                if is_to_look and why != said:
+                    said = why
+                    self._say(self.failed, why)
+                with self._cond:
+                    self._cond.wait_for(lambda: not self._is_to_look() or self._may_start, _AGAIN_S)
+
+    def _look_on(self, client: IoClient) -> None:
+        """Until nobody looks any more, or it cannot be looked at."""
+        self._look = client
+        try:
+            self._say(self.described, client.profile)
+            after = 0
+            while True:
+                with self._looking:
+                    if not self._is_to_look():
+                        return
+                    got = client.watch(after)
+                after = got.messages[-1].number if got.messages else after
+                self._say(self.seen, got)
+                with self._cond:
+                    self._cond.wait_for(lambda: not self._is_to_look(), _EVERY_S)
+        except ServiceGone as exc:
+            raise DsoError(NO_SERVICE) from exc
+        finally:
+            self._look = None
+            _close(client)
+
+    # ---- changing ----------------------------------------------------------------------------------------------
+    def _add(self, what: str, do: Callable[[int], Any]) -> int:
+        with self._cond:
+            number = next(self._numbers)
+            self._jobs.append(_Job(number, what, do))
+            self._cond.notify_all()
+        return number
+
+    def _keep_changing(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._jobs or self._stopping, None if self._changes is None else _AGAIN_S)
+                if self._stopping:
+                    break
+                job = self._jobs.popleft() if self._jobs else None
+            if job is not None:
+                self._carry_out(job)
+            self._see_whether_control_is_needed()
+        self._end_control()                             # (what is on stays on: somebody has been asked)
+
+    def _carry_out(self, job: _Job) -> None:
+        try:
+            done = Done(job.number, job.what, job.do(job.number))
+        except Exception as exc:  # noqa: BLE001 - it is said
+            done = Done(job.number, job.what, None, _words(exc),
+                        held=isinstance(exc, ControlDenied) and self._another_program_has_it())
+            if isinstance(exc, (ServiceGone, ScopeTimeout)):
+                self._drop()
+        self._say(self.done, done)
+
+    def _change(self, number: int, fn: Callable[[IoDriver], Any], clicked: float) -> Any:
+        if self._disconnected:
+            raise DsoError(f"not done: {self.config.id} is disconnected")
+        self._see_whether_control_is_needed(for_a_change=True)
+        if self._changes is None:
+            self._changes = self._connect(start=True)
+        if number < self._made_safe:                    # (from here on the service sees to that)
+            raise DsoError("not done: everything was made safe after that click")
+        client = self._changes
+        with client.decided(max(clicked, self._let_go_at)):
+            return fn(IoDriver(client.profile, client, instrument_id=self.config.id, where=self.config.endpoint))
+
+    def _see_whether_control_is_needed(self, *, for_a_change: bool = False) -> None:
+        """Let go of the board once everything is safe and nothing more is to be done; and if control was taken away, for
+        it does not come back to this connection."""
+        client, has_it = self._changes, False
+        if client is None:
+            return
+        try:
+            view = client.view()
+            has_it = view.controller == client.session
+            with self._cond:
+                more = for_a_change or bool(self._jobs)
+            if not has_it or not more and all(map(_is_safe, view.outputs)):
+                self._end_control()
+                return
+        except DsoError as exc:
+            log.info("%s: %s", self.config.id, exc)
+            self._drop()
+            return
+        self._tell_control(has_it)
+
+    def _end_control(self) -> None:
+        client, self._changes = self._changes, None
+        _close(client)
+        self._let_go_at = steady()
+        self._tell_control(False)
+
+    def _drop(self) -> None:
+        """That connection is of no use any more. (As far as it controlled anything, the board goes safe.)"""
+        client, self._changes = self._changes, None
+        if client is not None:
+            client.abort()
+        self._tell_control(False)
+
+    def _tell_control(self, has_it: bool) -> None:
+        if has_it != self._has_control:
+            self._has_control = has_it
+            self._say(self.control, has_it)
+
+    def _another_program_has_it(self) -> bool:
+        try:
+            return self._changes is not None and self._changes.view().controller not in (None, self._changes.session)
+        except DsoError:
+            return False
+
+    def _disconnect(self, _number: int) -> None:
+        if self._changes is not None and all(map(_is_safe, self._changes.view().outputs)):
+            self._end_control()
+        with self._looking:
+            look = self._look
+            if look is not None:
+                with contextlib.suppress(ServiceGone):      # (then nobody holds the port)
+                    look.let_go()
+            with self._cond:
+                self._disconnected = True
+                self._cond.notify_all()
+
+    # ---- all safe ----------------------------------------------------------------------------------------------
+    def _make_safe(self, number: int, lock: bool) -> None:
+        what = "Safe State" if lock else "All safe"
+        try:
+            client = self._connect(start=True)
+            try:
+                results: list[SafeStateResult] = list(client.safe_state().results) if lock else client.all_safe()
+            finally:
+                _close(client)
+            done = Done(number, what, results)
+        except Exception as exc:  # noqa: BLE001 - it is said
+            done = Done(number, what, None, _words(exc))
+        self._say(self.done, done)
+
+    @staticmethod
+    def _say(signal: Any, what: Any) -> None:
+        with contextlib.suppress(RuntimeError):         # (the window has gone)
+            signal.emit(what)
+
+
+def _is_safe(out: OutputView) -> bool:
+    """As far as the board can say. (One that cannot report itself has been told so.)"""
+    return out.state == "safe" or out.state == "sent" and out.asked == out.safe
+
+
+def _close(client: IoClient | None) -> None:
+    if client is not None:
+        try:
+            client.close()
+        except DsoError as exc:                         # (then the service sees that it is gone)
+            log.info("%s: %s", client.instrument_id, exc)
+
+
+def _words(exc: Exception) -> str:
+    return str(exc) or type(exc).__name__

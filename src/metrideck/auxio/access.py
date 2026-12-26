@@ -22,14 +22,19 @@ class Session:
     only_safe: str = ""                 # why it can do no more than look and make safe
     ended: str = ""                     # why its control has been taken away
     over: bool = False                  # it has ended
+    window: bool = False                # the MetriDeck window: there somebody can do something about it
+    not_before: float = float("-inf")   # what it has decided before is not done any more
     on_wait: Callable[[], None] = lambda: None      # called now and then while a request of it is being worked on
 
 
 class Access:
     """Not safe for threads by itself: the controller's lock guards it."""
 
-    def __init__(self, instrument: str, board: str, prefix: str, latch: dict | None, clock: Callable[[], float]) -> None:
+    def __init__(self, instrument: str, board: str, prefix: str, latch: dict | None, clock: Callable[[], float],
+                 is_away: Callable[[], list[str]] = lambda: []) -> None:
+        """`is_away`: what is not at its safe value, in words."""
         self._instrument, self._board, self._prefix, self._clock = instrument, board, prefix, clock
+        self._is_away = is_away
         self._ids = itertools.count(1)
         self.sessions: dict[str, Session] = {}
         self.controller: Session | None = None
@@ -40,8 +45,8 @@ class Access:
         self.over = ""                          # why nothing is changed any more, by anybody
         self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control
 
-    def open(self, name: str, pid: int, keep: bool, only_safe: str = "") -> Session:
-        s = Session(f"{self._prefix}-{next(self._ids)}", name, pid, keep, only_safe)
+    def open(self, name: str, pid: int, keep: bool, only_safe: str = "", window: bool = False) -> Session:
+        s = Session(f"{self._prefix}-{next(self._ids)}", name, pid, keep, only_safe, window=window)
         self.sessions[s.id] = s
         return s
 
@@ -68,10 +73,30 @@ class Access:
             raise ControlEnded(f"{self._board}: this program is no longer in control: {s.ended}. Open the board again to "
                                "go on.")
         if c is not None and c is not s and not (soon and c.over):
-            raise ControlDenied(f"{self._board} is controlled by {c.name}{f' (process {c.pid})' if c.pid else ''}. Others "
-                                "can read it and make it safe.")
-        if decided < self._changed_at:
+            raise ControlDenied(self._controlled_by(c))
+        if decided < max(self._changed_at, s.not_before):
             raise StaleDecision(f"{self._board}: this was decided before a Safe State or a change of control: look again")
+
+    def _controlled_by(self, c: Session) -> str:
+        if not c.window:
+            return (f"{self._board} is controlled by {c.name}{f' (process {c.pid})' if c.pid else ''}. Others can read it and "
+                    "make it safe.")
+        away = self._is_away()
+        return f"{self._instrument} is controlled by the {c.name} window" + (
+            ", which is just changing something. Try again in a moment." if not away else
+            f" ({', '.join(away)}). Set {'it to its safe value' if len(away) == 1 else 'them to their safe values'} there, or "
+            "close the window.")
+
+    def by_another(self, s: Session) -> bool:
+        """Another program is in control. (One program may have several connections, and is known by its process.)"""
+        c = self.controller
+        return c is not None and c is not s and not (c.pid and c.pid == s.pid)
+
+    def only_newer(self, s: Session) -> None:
+        """What this program has asked for until now, by its other connections, is not done any more."""
+        for other in self.sessions.values() if s.pid else ():
+            if other is not s and other.pid == s.pid:
+                other.not_before = self._clock()
 
     def grant(self, s: Session) -> bool:
         """False if it was in control already."""

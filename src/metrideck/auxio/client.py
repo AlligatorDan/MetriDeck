@@ -3,9 +3,10 @@
 There is no way around the service: a board is never opened directly from here."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -38,6 +39,7 @@ class IoClient:
         # (before its first change everything is made safe, in two attempts, and each waits for the slowest output)
         self._wait_s = _WAIT_S + 4 * (self.profile.takes_its_time_s + (self.profile.settings.stale_s if prints else 0.0))
         self._end = OneEnd(instrument_id)
+        self._decided_at: float | None = None
 
     @property
     def session(self) -> str:
@@ -78,8 +80,22 @@ class IoClient:
         return watched_from(head, json.loads(messages))
 
     # ---- changing ---------------------------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def decided(self, at: float) -> Iterator[None]:
+        """What is changed in here was decided then (`steady`): not if there has been a Safe State since, or a change of
+        control. Otherwise each change is decided when it is asked for."""
+        before, self._decided_at = self._decided_at, at
+        try:
+            yield
+        finally:
+            self._decided_at = before
+
+    def _when_decided(self) -> float:
+        return steady() if self._decided_at is None else self._decided_at
+
     def set(self, output: str, value: object) -> SetResult:
-        result = set_from(self._ask("io_set", output=output, value=_plain(value), decided_at=steady())["result"])
+        result = set_from(self._ask("io_set", output=output, value=_plain(value),
+                                    decided_at=self._when_decided())["result"])
         try:
             self._ask("io_told", serial=result.serial)
         except (ServiceGone, ScopeTimeout) as exc:
@@ -91,7 +107,7 @@ class IoClient:
 
     def run(self, action: str, params: Mapping[str, object]) -> dict[str, str]:
         return self._ask("io_run", action=action, params={name: _plain(value) for name, value in params.items()},
-                         decided_at=steady())["values"]
+                         decided_at=self._when_decided())["values"]
 
     def check_timer(self, seconds: float) -> dict[str, Reading]:
         """Silence for so long, and then what every channel reads. Everything is made safe afterwards."""

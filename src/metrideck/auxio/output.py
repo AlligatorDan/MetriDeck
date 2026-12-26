@@ -63,6 +63,12 @@ class OutputState:
     def says(self) -> str:
         return "nothing" if self.reading is None else str(self.reading)
 
+    def in_words(self) -> str:
+        """How it is, as far as anybody knows."""
+        if self.spec.readback or self.expected is None:
+            return f"{self.name} is " + ("UNKNOWN" if self.silent else self.with_unit(self.reading.value))
+        return f"{self.name} was set to {self.with_unit(self.expected)}"
+
     def heard(self, reading: Reading) -> None:
         value, self.reading, self.unread_since, self.away_since = reading.value, reading, None, None
         if reading.at is not None and reading.at < self.moves_until:

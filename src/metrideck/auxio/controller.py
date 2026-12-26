@@ -66,7 +66,8 @@ class IoController(Watch):
         self._unused_since = clock()
         self.remark = ""                        # what the service adds to the view's note
         self._note = BoardNote(instrument_id, self._to_note, on_state, inherited, clock, threads=start)
-        self._access = Access(instrument_id, profile.display_name, self._incarnation, latch or self._note.latch, clock)
+        self._access = Access(instrument_id, profile.display_name, self._incarnation, latch or self._note.latch, clock,
+                              lambda: [o.in_words() for o in self._outs.values() if o.held or o.owed])
         self._ends: OrderedDict[str, Future] = OrderedDict()    # by session, for whoever asks again
         self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
         self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
@@ -78,13 +79,13 @@ class IoController(Watch):
 
     # ---- programs ----------------------------------------------------------------------------------------------
     def open_session(self, name: str, *, pid: int = 0, keep_outputs_on: bool = False, only_safe: str = "",
-                     on_wait: Callable[[], None] = lambda: None) -> str:
+                     on_wait: Callable[[], None] = lambda: None, window: bool = False) -> str:
         """`only_safe`: why this program can do no more than look and make safe. `on_wait` is called about every 0.1 s while
         a request of this program is being worked on: whoever finds that the program is gone meanwhile ends its session
-        there and then."""
+        there and then. `window`: it is the MetriDeck window."""
         with self._lock:
             self._check_open()
-            s = self._access.open(name, pid, keep_outputs_on, only_safe)
+            s = self._access.open(name, pid, keep_outputs_on, only_safe, window)
             s.on_wait = on_wait
         self._worker.due_now()
         return s.id
@@ -179,10 +180,10 @@ class IoController(Watch):
             if failed:
                 log.error("%s: after %s: %s", self.instrument_id, name, "; ".join(failed))
 
-    def _call(self, s: Session, work: Callable[[], Any]) -> Any:
+    def _call(self, s: Session, work: Callable[[], Any], *, urgent: bool = False) -> Any:
         """`work` for this program, on the controller's thread."""
         s.on_wait()                             # (it may have died while the note was written)
-        done = self._worker.submit(work)
+        done = self._worker.submit(work, urgent=urgent)
         while not wait([done], 0.1).done:
             s.on_wait()
         return done.result()
@@ -469,22 +470,22 @@ class IoController(Watch):
         return self._call(s, work)
 
     def all_safe(self, session: str) -> list[SafeStateResult]:
-        """Every output to its safe value, without a lock. If another program is in control, that is only to be had as a
-        Safe State: otherwise it would be a way to take the board over."""
+        """Every output to its safe value, without a lock. What this program has asked for by another connection until now
+        is not done any more, and does not hold it up. If another program is in control, that is only to be had as a Safe
+        State: otherwise it would be a way to take the board over."""
         s = self._session(session)
 
         def work() -> list[SafeStateResult]:
-            if self._controlled_by_another(s):
+            if self._access.by_another(s):
                 return list(self.safe_state(s.name).results)
             return self._make_safe(self._outs.values())
-        if self._controlled_by_another(s):                      # (at once, whatever that one is doing)
+        if self._access.by_another(s):          # (at once, whatever that one is doing)
             return work()
-        with self._note.saved_afterwards():
-            return self._call(s, work)
-
-    def _controlled_by_another(self, s: Session) -> bool:
         with self._lock:
-            return self._access.controller not in (None, s)
+            self._access.only_newer(s)
+            urgent = self._access.controller not in (None, s)
+        with self._note.saved_afterwards():
+            return self._call(s, work, urgent=urgent)
 
     def check_timer(self, session: str, seconds: float) -> dict[str, Reading]:
         """Say nothing at all to the board for so long, and then what every channel reads: has its firmware gone safe by

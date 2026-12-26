@@ -205,7 +205,7 @@ class Boards:
         def on_wait() -> None:
             if _has_gone(conn):
                 self.gone(conn)
-        return io.open_session(c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on,
+        return io.open_session(c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on, window=c.kind == "gui",
                                only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
 
     def gone(self, conn: Any) -> None:
