@@ -187,22 +187,23 @@ def _may_be_on(o: OutputView) -> str:
 
 def _look_again(engines: Mapping[str, OutputEngine]) -> set[str]:
     """Somebody may have pressed a button at the instrument since. Only over a connection that is there; what does not
-    answer in time counts as it was seen last. Returns those that have answered."""
-    def look(engine: OutputEngine) -> None:
+    answer in time counts as it was seen last. Returns those that have said how they are."""
+    said: dict[str, bool] = {}
+
+    def look(ident: str, engine: OutputEngine) -> None:
         with contextlib.suppress(Exception):
             session = engine.open_session("the service, before it stops", pid=os.getpid())
             try:
-                engine.status(session, measure=False, timeout=_LOOK_S)
+                said[ident] = engine.status(session, measure=False, timeout=_LOOK_S).error is None
             finally:
                 engine.end_session(session, clean=True, timeout=0)
-    threads = {ident: threading.Thread(target=look, args=(engine,), daemon=True) for ident, engine in engines.items()
-               if engine.view().link_open}
-    for thread in threads.values():
+    threads = [threading.Thread(target=look, args=each, daemon=True) for each in engines.items() if each[1].view().link_open]
+    for thread in threads:
         thread.start()
     until = time.monotonic() + _LOOK_S
-    for thread in threads.values():
+    for thread in threads:
         thread.join(max(0.0, until - time.monotonic()))
-    return {ident for ident, thread in threads.items() if not thread.is_alive() and engines[ident].view().link_open}
+    return {ident for ident, well in said.copy().items() if well and engines[ident].view().link_open}
 
 
 # ---- for programs -----------------------------------------------------------------------------------------------

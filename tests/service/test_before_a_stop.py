@@ -264,10 +264,10 @@ def test_the_question_leaves_no_program_behind(bench):
 class Supply:
     """As far as `before_a_stop` looks at an engine."""
 
-    def __init__(self, link_open: bool = True, **output) -> None:
+    def __init__(self, link_open: bool = True, says: str | Exception | None = None, **output) -> None:
         o = OutputView(**{"channel": "CH1", "state": "unknown", "reportable": True, "settable": True, "last_command": None,
                           "responsible": None, "needs_off": False, "uncertain": False, "evidence_at": None, **output})
-        self.now, self.asked = SimpleNamespace(link_open=link_open, outputs=(o,)), 0
+        self.now, self.asked, self.says = SimpleNamespace(link_open=link_open, outputs=(o,), error=says), 0, says
 
     def view(self):
         return self.now
@@ -275,8 +275,11 @@ class Supply:
     def open_session(self, _name: str, *, pid: int) -> str:
         return "it"
 
-    def status(self, _session: str, **_kw) -> None:
+    def status(self, _session: str, **_kw) -> SimpleNamespace:
         self.asked += 1
+        if isinstance(self.says, Exception):
+            raise self.says
+        return self.now
 
     def end_session(self, _session: str, **_kw) -> None:
         pass
@@ -303,6 +306,13 @@ def asked(engines: dict, boards: dict, ends=()) -> str:
 def test_what_counts_as_on(how, output):
     said = asked({"psu1": Supply(**output)}, {"fixture": board(["dut_power"], "open")})
     assert said.startswith(f"When the service stops, this stays as it is: psu1 CH1 {how}. ") if how else said == ""
+
+
+@pytest.mark.parametrize("says, named", [(None, False), (TimeoutError(), True), ("it said 'x7'", True)])
+def test_only_what_has_said_how_it_is_can_be_left_to_the_end_of_its_program(says, named):
+    """A question that was given up is over, too, and sometimes a moment before the time to answer is."""
+    supply = Supply(says=says, state="on", responsible_session="its program")
+    assert ("psu1 CH1 is on" in asked({"psu1": supply}, {"fixture": board(["dut_power"], "open")}, {"its program"})) == named
 
 
 @pytest.mark.parametrize("away, contact, counts", [([], "closed", False), ([], "open", True), (["dut_power"], "closed", True),
