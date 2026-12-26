@@ -264,6 +264,8 @@ class ScopeService:
                               acquire=lambda conn: self._acquire(conn, conn.wait_s, notify=True),
                               ended=self._meter_lock_ended)
         slot.engine = self._new_engine(config, open_link)
+        if slot.engine is not None:
+            slot.engine.add_listener(slot.seen.note)
         slot.board = board
         return slot
 
@@ -341,7 +343,8 @@ class ScopeService:
                 return bench.Connected(
                     {ident: slot.engine for ident, slot in self._slots.items() if slot.engine is not None},
                     {ident: slot.board for ident, slot in self._slots.items() if slot.board is not None},
-                    {c.out_session for c in self._conns if c.out_session and not c.out_urgent and not c.out_keep})
+                    {c.out_session for c in self._conns if c.out_session and not c.out_urgent and not c.out_keep},
+                    {ident: slot.seen for ident, slot in self._slots.items()})
         return bench.before_a_stop(connected)
 
     def stop(self) -> None:

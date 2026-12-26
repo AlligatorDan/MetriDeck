@@ -50,6 +50,7 @@ class Case:
         self.stay: list = []
         self.said: list[tuple[str, str]] = []           # (accepted or refused, what was said)
         self.meanwhile = False
+        self.may_wait = False                           # there is something to switch off first, or to decide about it
 
     def say(self, what: str) -> None:
         self.story.append(what)
@@ -201,6 +202,7 @@ class Case:
         busy = {ident for (ident, _ch), c in self.programs.items() if not self.answers[ident]}
         force, both = r.random() < 0.5, r.random() < 0.25
         self.say(f"stopped{' by force' if force else ''}{' twice' if both else ''}")
+        self.may_wait = bool(self.programs)             # (also if one of them ends meanwhile: that takes its instrument's time)
         begun, changes, on = steady(), len(bench.log), self.on()
         threads = [threading.Thread(target=self.stop, args=(force,)) for _ in range(1 + both)]
         threads.append(threading.Thread(target=self.something_else))
@@ -232,7 +234,7 @@ class Case:
             nobody_can_know = key in self.unseen and (not self.answers[key[0]] or key in self.blind)
             assert self.named(key, said) or nobody_can_know or self.meanwhile, f"{key} is on, and nobody has said so"
         for at, what in opened:
-            limit = bench_module._LOOK_S + (2.0 if self.programs else 0.0) + (1.0 if self.answers_late else 0.0) + SPARE_S
+            limit = bench_module._LOOK_S + (2.0 if self.may_wait else 0.0) + (1.0 if self.answers_late else 0.0) + SPARE_S
             assert at - begun < limit, f"{what} after {at - begun:.1f} s"
         assert busy or not opened or min(at for at, _ in opened) - begun < bench_module._LOOK_S + 1.0 + SPARE_S
 

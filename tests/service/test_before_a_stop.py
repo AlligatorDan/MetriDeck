@@ -196,16 +196,48 @@ def is_unreachable(bench: Bench) -> None:
     bench.supply.hook = gone
 
 
-def test_a_supply_that_was_on_and_cannot_be_reached_any_more(bench):
-    """Switched on at the instrument itself, so no command says it. What was seen last counts, not that nothing is seen now."""
+def pressed(bench: Bench, *on: bool) -> None:
+    """Switched at the instrument itself, so no command says it, and a program has seen it each time."""
     psu = bench.program("psu1")
     psu.status()
-    bench.supply.press("CH1", True)
-    psu.status()
+    for each in on:
+        bench.supply.press("CH1", each)
+        psu.status()
     psu.close()
     bench.relay_on()
+
+
+def test_a_supply_that_was_on_and_cannot_be_reached_any_more(bench):
+    """What was seen last counts, not that nothing is seen now, however often it is asked."""
+    pressed(bench, True)
     is_unreachable(bench)
+    for _ in range(3):
+        assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+
+
+def test_asked_again_the_service_does_not_stop_either(bench, run):
+    pressed(bench, True)
+    bench.rig.close_all()
+    is_unreachable(bench)
+    for _ in range(2):
+        r = run(*STOP)
+        assert r.exit_code == 1 and "psu1 CH1 may be on" in r.stderr
+    assert not stopped(bench)
+
+
+def test_somebody_else_has_noticed_first_that_it_cannot_be_reached(bench):
+    pressed(bench, True)
+    is_unreachable(bench)
+    looks = bench.program("psu1")
+    assert looks.status().output("CH1").state == "unknown"
     assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+
+
+def test_a_supply_that_was_off_when_it_was_seen_last_is_not_named(bench):
+    pressed(bench, True, False)
+    is_unreachable(bench)
+    for _ in range(2):
+        assert bench.rig.service.before_a_stop() == ""
 
 
 def test_the_supply_of_a_connected_program_that_cannot_be_reached(bench):
@@ -313,6 +345,25 @@ def test_only_what_has_said_how_it_is_can_be_left_to_the_end_of_its_program(says
     """A question that was given up is over, too, and sometimes a moment before the time to answer is."""
     supply = Supply(says=says, state="on", responsible_session="its program")
     assert ("psu1 CH1 is on" in asked({"psu1": supply}, {"fixture": board(["dut_power"], "open")}, {"its program"})) == named
+
+
+def test_what_was_seen_last_counts_in_whatever_order_it_is_told():
+    seen = bench_module.LastSeen()
+
+    def note(seq: int, state: str, needs_off: bool = False) -> None:
+        seen.note(SimpleNamespace(seq=seq, outputs=[SimpleNamespace(channel="CH1", state=state, needs_off=needs_off)]))
+    assert not seen.on("CH1")
+    note(2, "on")
+    note(3, "unknown")
+    note(1, "off")
+    assert seen.on("CH1") and not seen.on("CH2")
+    note(5, "off")
+    note(4, "on")
+    assert not seen.on("CH1")
+    note(6, "on")
+    note(7, "on", needs_off=True)               # an OFF that has not been confirmed: the engine says so, until it is
+    note(8, "unknown")
+    assert not seen.on("CH1")
 
 
 @pytest.mark.parametrize("away, contact, counts", [([], "closed", False), ([], "open", True), (["dut_power"], "closed", True),

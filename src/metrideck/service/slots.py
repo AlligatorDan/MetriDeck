@@ -25,6 +25,7 @@ from typing import Literal, TypeVar
 from ..errors import DsoError
 from ..instruments.fluke.link import FlukeLink
 from ..instruments.registry import InstrumentConfig
+from .bench import LastSeen
 from .broker import Broker, ClientInfo
 
 log = logging.getLogger("metrideck.service")
@@ -86,6 +87,7 @@ class InstrumentSlot:
         # A supply or load (`metrideck.outputs`): its engine does all of its I/O and makes every decision; the
         # link above is not used. `_sessions`: connections using it.
         self.engine = None
+        self.seen = LastSeen()                  # what its engine has shown
         self.board = None                       # the same for an I/O board: its `auxio.controller.IoController`
         self._sessions = 0
 

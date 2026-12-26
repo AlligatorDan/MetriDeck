@@ -23,7 +23,7 @@ from ..instruments.registry import load_instruments
 if TYPE_CHECKING:
     from ..auxio.controller import IoController
     from ..auxio.types import IoStop
-    from ..outputs.engine import OutputEngine, OutputView, StopResult
+    from ..outputs.engine import EngineStatus, OutputEngine, OutputView, StopResult
 
 FEATURE = "bench_safe"
 WITHIN_S = 30.0                         # for all of them together, except a slow board (`_more_s`)
@@ -139,6 +139,27 @@ def power_off_of(pid: int, engines: Iterable[OutputEngine]) -> Callable[[], bool
     return lambda: all(is_off(o) for engine in engines for o in engine.view().outputs if o.responsible_pid == pid)
 
 
+class LastSeen:
+    """Which outputs of a supply or load were on when they were seen last: its engine knows only what the connection that is
+    open now has shown. One that was told to go off counts as on no longer: from then on the engine says what became of that."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last: dict[str, tuple[int, bool]] = {}        # by channel: in which view, and whether it was on
+
+    def note(self, view: EngineStatus) -> None:
+        """Each view of the engine, in any order."""
+        with self._lock:
+            for o in view.outputs:
+                if o.state != "unknown" or o.needs_off:
+                    self._last[o.channel] = max(self._last.get(o.channel, (-1, False)),
+                                                (view.seq, o.state == "on" and not o.needs_off))
+
+    def on(self, channel: str) -> bool:
+        with self._lock:
+            return self._last.get(channel, (-1, False))[1]
+
+
 @dataclass(frozen=True)
 class Connected:
     """What the service has just now. `ends`: the sessions of programs whose outputs go off when it stops."""
@@ -146,6 +167,7 @@ class Connected:
     engines: Mapping[str, OutputEngine]
     boards: Mapping[str, IoController]
     ends: Collection[str] = ()
+    seen: Mapping[str, LastSeen] = field(default_factory=dict)      # of each engine
 
     def boards_in_use(self) -> dict[str, IoController]:
         return {ident: io for ident, io in self.boards.items() if io.away() or io.view().contact != "closed"}
@@ -160,12 +182,12 @@ def before_a_stop(connected: Callable[[], Connected]) -> str:
     now = connected()
     if not now.boards_in_use():
         return ""
-    was_on = {(ident, o.channel) for ident, engine in now.engines.items() for o in engine.view().outputs if o.state == "on"}
     answer, now = _look_again(now.engines), connected()
     on = []
     for ident, engine in now.engines.items():
         for o in engine.view().outputs:
-            how = _may_be_on(o) or ("may be on" if o.state == "unknown" and (ident, o.channel) in was_on else "")
+            was_on = o.state == "unknown" and ident in now.seen and now.seen[ident].on(o.channel)
+            how = _may_be_on(o) or ("may be on" if was_on else "")
             if how and (o.needs_off or o.responsible_session not in now.ends or ident not in answer):
                 on.append(f"{ident} {o.channel} {how}")
     if not on:
