@@ -1846,9 +1846,17 @@ class ScpiInstrumentPanel(QWidget):
     def request_rearm(self) -> None:
         """Enable it again after the Safe State the panel shows (refused if there has been another since)."""
         token = self._held("rearm", self._rearm_token())
-        if token is None or token is _CHANGED:
-            return
-        revision, incarnation = token
+        if token is not None and token is not _CHANGED:
+            self.enable_again(*token)
+
+    def enable_again(self, revision: int, incarnation: str | None = None) -> None:
+        """After the Safe State with this number, which is the one that somebody has seen."""
+        def rearm(drv: Any) -> None:
+            try:
+                drv.rearm(revision, incarnation=incarnation)
+            except StaleDecision as exc:
+                raise StaleDecision(f"{self.config.id}: there has been another Safe State since, or its service was "
+                                    "restarted: look again before you enable it") from exc
 
         def done(_result: Any, error: str) -> None:
             if not error:
@@ -1857,7 +1865,7 @@ class ScpiInstrumentPanel(QWidget):
                     f"; {', '.join(waiting)} cannot report {'itself' if len(waiting) == 1 else 'themselves'}: look, "
                     "then click Confirm OFF before anything is switched on" if waiting else ""))
 
-        self._enqueue("change", lambda drv: drv.rearm(revision, incarnation=incarnation), done)
+        self._enqueue("change", rearm, done)
 
     # ---- the program that controls or holds the instrument ------------------------------------------
     def _controller_of(self, view: EngineStatus | None) -> str | None:

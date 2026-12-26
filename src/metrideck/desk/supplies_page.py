@@ -163,6 +163,11 @@ class SuppliesPage(QWidget):
             self._close_panel(ident)
         self.set_instruments(configs)
 
+    def enable(self, ident: str, revision: int) -> None:
+        """Again, after the Safe State with this number (`SafeStateWindow.enable`)."""
+        if ident in self.panels:
+            self.panels[ident].enable_again(revision)
+
     # ---- the one that is meant -------------------------------------------------------------------------------
     def select(self, ident: str) -> None:
         """Bring its card into sight."""

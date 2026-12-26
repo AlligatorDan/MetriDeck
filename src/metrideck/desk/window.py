@@ -39,6 +39,7 @@ from .log_worker import LogWorker
 from .meters_page import MetersPage
 from .report import app_version
 from .report_tab import ReportTab
+from .safe_state import SafeStateButton, SafeStateWindow, can_be_switched
 from .status import StatusView
 from .supplies_page import SuppliesPage
 
@@ -213,6 +214,7 @@ class MainWindow(QMainWindow):
         self._settings_controls: list[tuple[QWidget, str]] = []
         self._view: StatusView | None = None
         self._service_status: dict | None = None      # the service's own status, every instrument
+        self._can_be_switched = False                 # ... and the instrument list has a supply, a load or a board
         self._capturing = False
         self._cancelling = False
         self._close_asked = False               # the close question, and the scope shutdown, happen once
@@ -240,6 +242,15 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
+        self.safe_state_button = SafeStateButton()          # in sight on every tab
+        self.safe_state_window = SafeStateWindow(self)
+        corner = QWidget()
+        corner_row = QHBoxLayout(corner)
+        corner_row.setContentsMargins(0, 2, 8, 2)
+        corner_row.addWidget(self.safe_state_button)
+        self.tabs.setCornerWidget(corner, Qt.TopRightCorner)
+        self.safe_state_button.finished.connect(self.safe_state_window.show_stop)
+        self.safe_state_button.failed.connect(self.safe_state_window.show_error)
         QApplication.instance().installEventFilter(self)   # single-key shortcuts vs type-ahead, see eventFilter
         self.device_math = DeviceMath(config)       # each instrument page's math setup, kept in the desk config
         self.capture_tab = CaptureTab(worker, self.library, self.register_scope_control,
@@ -342,6 +353,7 @@ class MainWindow(QMainWindow):
         self.supplies_page.readings_updated.connect(self.meters_page.deck.update_scpi_readings)
         self.supplies_page.message.connect(self.show_message)
         self.busy.message.connect(self.show_message)
+        self.safe_state_window.enable.connect(self.supplies_page.enable)
         self.supplies_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
         self.supplies_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
         self.supplies_page.instruments_changed.connect(self.instruments_page.sync_bench)
@@ -349,6 +361,8 @@ class MainWindow(QMainWindow):
             lambda: self.log_tab.set_instruments(self._log_instruments())
         )
         self.supplies_page.instruments_changed.connect(self._paint_status_bar)
+        self.supplies_page.instruments_changed.connect(self._look_for_what_can_be_switched)
+        self._look_for_what_can_be_switched()
         self.supplies_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.meters_page.capture_all_requested.connect(self._capture_all_bench)
         self.capture_tab.message.connect(self.show_message)
@@ -760,12 +774,27 @@ class MainWindow(QMainWindow):
         The instrument list's dots and the meter panels come from this, not from the Hantek's `StatusView`."""
         self._service_status = status
         self.busy.set_status(status, self._me_pid)
+        self.safe_state_window.set_status(status)
+        self._offer_safe_state()
         self.meters_page.set_status(status, self._me_pid)
         self.supplies_page.set_status(status, self._me_pid)
         self.instruments_page.set_status(status, self._me_pid)
         self.log_tab.set_instruments(self._log_instruments())
         if not self._capturing:
             self._paint_status_bar()
+
+    def _look_for_what_can_be_switched(self) -> None:
+        """The instrument list has changed."""
+        try:
+            self._can_be_switched = any(can_be_switched(config.model) for config in load_instruments())
+        except Exception:                                 # noqa: BLE001 - an unreadable list: the button is in sight
+            self._can_be_switched = True
+        self._offer_safe_state()
+
+    def _offer_safe_state(self) -> None:
+        """Its button is there as soon as the list, or the service, has something that it could switch off."""
+        in_service = ((self._service_status or {}).get("instruments") or {}).values()
+        self.safe_state_button.setVisible(self._can_be_switched or any("outputs" in e or "io" in e for e in in_service))
 
     def _log_instruments(self) -> list[tuple[str, str]]:
         """What the Log tab offers readings for, as (id, model): every instrument the service names, or the
@@ -1067,6 +1096,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.busy.shutdown()                    # it closes, now or in a moment: no popup may stay, or come up, without it
+        self.safe_state_window.hide()
         if self._close_answers.get("log") and not self._log_stopping and self.log_worker.is_logging():
             # Stop first: the log finalizes its own files and lets go of its instruments, and nothing else
             # in the window is shut down while that is still happening.
@@ -1139,6 +1169,8 @@ class MainWindow(QMainWindow):
         for and a person's word for the outputs that cannot report themselves. False: not yet (the window asks
         again on a timer), or the close was cancelled or failed and the window stays."""
         page, Btn = self.supplies_page, QMessageBox.StandardButton
+        if self.safe_state_button.running():
+            return self._wait_for_outputs("A Safe State is under way. MetriDeck closes as soon as it is through.")
         if self._close_outputs is None:
             page.fence_outputs()
             page.assess_outputs()
