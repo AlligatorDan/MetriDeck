@@ -12,6 +12,7 @@ Protocol 1 sees the Hantek only. Protocol 2 (asked for in `hello` and `subscribe
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -28,7 +29,7 @@ from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from ..errors import DsoError, ScopeNotFound, ScopeTimeout, StaleDecision
+from ..errors import ControlEnded, DsoError, Interrupted, ScopeNotFound, ScopeTimeout, StaleDecision
 from ..instruments.fluke.codec import parse_setup
 from ..instruments.fluke.link import FlukeLink, Reply, SerialLink
 from ..instruments.fluke.profiles import PROFILE_123, PROFILES
@@ -36,10 +37,11 @@ from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, Reg
                                     registry_lock)
 from ..outputs.records import ObligationStore, record_key
 from ..transport import Transport
-from . import bench, launch
+from . import bench, launch, stopped
 from .boards import Boards, UnusableBoard
 from .broker import Broker, ClientInfo
-from .endpoint import Endpoint, InstanceLocked, instance_lock, remove_endpoint, service_dir, write_endpoint
+from .endpoint import (Endpoint, InstanceLocked, instance_lock, process_alive, remove_endpoint, service_dir,
+                       write_endpoint)
 from .events import EventHub, Subscriber
 from .guard import TransferGuard
 from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
@@ -81,9 +83,10 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 # run twice if its acknowledge were lost, or resend a query the guard did not mean to repeat.
 _SINGLE_RESEND_COMMANDS = ("QW",)
 # What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
-# command sent when its lock ends, one Safe State for all supplies, loads and I/O boards. A supply or load's hello adds
-# `protected_outputs`.
-FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE]
+# command sent when its lock ends, one Safe State for all supplies, loads and I/O boards, stopping a program from the
+# window. A supply or load's hello adds `protected_outputs`.
+FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE, stopped.FEATURE]
+_ALIVE_EVERY_S = 1.0        # how often it is looked whether a stopped program still runs
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
 # stopped answering takes about 24 s; the client gives up on a reply after 30 s.
@@ -140,13 +143,52 @@ class _Conn:
         self.prebuf = bytearray()      # bytes the close-watcher read while the client was queued
         self.out_session: str | None = None     # its session with the slot's output engine
         self.out_urgent = False        # a second connection of that session, for a Safe State: never ends it
-        self.out_ended = False         # `out_end` ended the session
         self.out_keep = False          # what it switched on stays on, however it ends
         self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
         self.io_session: str | None = None
-        self.io_ended = False          # `io_end` ended the session, or the program is gone
         self.io_urgent = False         # a connection for one Safe State
+        self.ended = False             # the program has ended its session with the engine or controller, or is gone
+        self.next_session: str | None = None    # its program was stopped: what it goes on with from its next request on
+        self._session_lock = threading.Lock()   # for these two
         self.received_at = 0.0         # time.perf_counter() when the request being served was read
+
+    @property
+    def program(self) -> int:
+        """The process it comes from. Below 0 if that does not say which one it is: then it is known by its connection."""
+        return self.client.pid or -self.client.id
+
+    @property
+    def session(self) -> str | None:
+        """With the engine or controller."""
+        return self.next_session or self.out_session or self.io_session
+
+    def gets(self, session: str) -> bool:
+        """A new session: the one it has is about to be ended. False if the program has ended that by itself."""
+        with self._session_lock:
+            if not self.ended:
+                self.next_session = session
+            return not self.ended
+
+    def goes_on(self) -> bool:
+        """With a new session, if there is one. Only for its own thread: a request goes to its end with the session it was
+        begun with."""
+        with self._session_lock:
+            if self.ended or self.next_session is None:
+                return False
+            if self.io is None:
+                self.out_session = self.next_session
+            else:
+                self.io_session = self.next_session
+            self.next_session = None
+            return True
+
+    def ends(self, *, anyway: bool = False) -> None:
+        """The program ends its session by itself. Not if that has been ended just now (unless `anyway`): then it is about
+        the next one."""
+        with self._session_lock:
+            if self.next_session is not None and not anyway:
+                raise Interrupted("this program was stopped just now")
+            self.ended = True
 
     def recv(self, n: int) -> bytes:
         """socket.recv, serving bytes the close-watcher buffered first (used by recv_msg)."""
@@ -228,6 +270,8 @@ class ScopeService:
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
         self._reads_lock = threading.Lock()
         self._reads: dict[str, Future] = {}         # what is being read from the disk: see `_from_disk`
+        self._programs = stopped.StoppedPrograms(lambda program: self._still_runs(program))
+        self._stops: dict[int, tuple[set[tuple[str, str]], Future]] = {}    # of each: which sessions it lost, the results
         self._stopping_file_lock = threading.Lock()
         self._draining = False                      # stopping, with every broker closed
         self._add_wanted_slots_locked()             # last: the engine of what was left on starts at once, and tells of it
@@ -254,6 +298,7 @@ class ScopeService:
             "out_keep": self._op_out_keep,
             "out_override": self._op_out_override, "out_end": self._op_out_end,
             "out_told": self._op_out_told, "bench_safe": self._op_bench_safe, "forget_left": self._op_forget_left,
+            "stop_program": self._op_stop_program, "allow_program": self._op_allow_program,
             **self._boards.ops,
         }
 
@@ -535,7 +580,8 @@ class ScopeService:
         reserved = {slot.config.port for slot in self._slots.values() if slot.config.port}
         reserved.update(config.port for config in self._wanted.values() if config.port)
         return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
-                "reserved_ports": sorted(reserved), "io_left": self._boards.left, "unusable": dict(self._unusable)}
+                "reserved_ports": sorted(reserved), "io_left": self._boards.left, "unusable": dict(self._unusable),
+                "stopped": [dataclasses.asdict(program) for program in self._programs.all()]}
 
     @staticmethod
     def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
@@ -840,19 +886,12 @@ class ScopeService:
                 conn.received_at = time.perf_counter()
                 if not isinstance(header, dict):
                     return
-                op = header.get("op")
-                # a malformed op (a JSON list, say) must not raise out of the dict lookup
-                handler = self._ops.get(op) if isinstance(op, str) and op != "hello" else None
                 try:
-                    if handler is None:
-                        raise DsoError(f"unknown op {op!r}")
-                    if conn.out_urgent and op not in _URGENT_OPS:
-                        raise DsoError(f"the urgent connection is for a Safe State only, not {op!r}")
-                    reply, data = handler(conn, header, payload)
+                    reply, data = self._carry_out(conn, header, payload)
                 except DsoError as e:
                     reply, data = error_header(e), b""
                 except Exception as e:  # noqa: BLE001
-                    log.exception("op %r failed", op)
+                    log.exception("op %r failed", header.get("op"))
                     reply, data = error_header(e), b""
                 conn.send(reply, data)
                 if conn.release_after_reply:
@@ -869,6 +908,29 @@ class ScopeService:
                 self._pending.discard(sock)
             self._close_sock(sock)
             self._disconnect(conn)
+
+    def _carry_out(self, conn: _Conn, header: dict, payload: bytes) -> tuple[dict, bytes]:
+        """The answer to a request. A program that a person has stopped gets only what lets it look and switch off."""
+        op = header.get("op")
+        # a malformed op (a JSON list, say) must not raise out of the dict lookup
+        handler = self._ops.get(op) if isinstance(op, str) and op != "hello" else None
+        if handler is None:
+            raise DsoError(f"unknown op {op!r}")
+        if conn.out_urgent and op not in _URGENT_OPS:
+            raise DsoError(f"the urgent connection is for a Safe State only, not {op!r}")
+        conn.goes_on()
+        if why := self._programs.refuses(conn.program, op, header):
+            raise ControlEnded(why)
+        asked, why = self._programs.only_off(conn.program, op, header)
+        try:
+            answer = handler(conn, asked, payload)
+        except DsoError:
+            if not conn.goes_on():
+                raise
+            return self._carry_out(conn, header, payload)       # its program was stopped just now, so: as such a one
+        if why:
+            raise ControlEnded(why)
+        return answer
 
     def _serve_subscriber(self, conn: _Conn, h: dict) -> None:
         """A one-way event stream: not a client (holds nothing, never keeps USB open or blocks idle stop)."""
@@ -925,6 +987,7 @@ class ScopeService:
             return
         if conn.io is not None:
             self._boards.gone(conn)
+            self._end_unused_session(conn)
             conn.slot.detach()
             with self._state:
                 if not self._conns and not self._stopping:
@@ -954,7 +1017,7 @@ class ScopeService:
         (what it answers for is switched off, unless it opted out). Its urgent connection ends nothing."""
         slot = conn.slot
         try:
-            if not conn.out_urgent and not conn.out_ended:
+            if not conn.out_urgent and not conn.ended:
                 log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid,
                          slot.config.id)
                 results = slot.engine.end_session(conn.out_session, clean=False)
@@ -964,10 +1027,18 @@ class ScopeService:
         except Exception:  # noqa: BLE001 - a closed engine: its records are what a new one acts on
             log.exception("ending the session of %s on %s failed", conn.client.name, slot.config.id)
         finally:
+            self._end_unused_session(conn)
             slot.detach()
             with self._state:
                 if not self._conns and not self._stopping:
                     self._arm_idle_locked()
+
+    @staticmethod
+    def _end_unused_session(conn: _Conn) -> None:
+        """One that it got when its program was stopped, and has never used."""
+        if conn.next_session is not None and not conn.out_urgent:       # (an urgent connection's is that of another one)
+            with contextlib.suppress(Exception):        # (closed meanwhile, or it takes very long: there is nothing to end)
+                (conn.io or conn.slot.engine).end_session(conn.next_session, clean=True)
 
     def _close_usb(self, state: str) -> None:
         with self._usb_mutex:
@@ -1129,6 +1200,7 @@ class ScopeService:
         conn.wait_s = h.get("wait_s")
         if not h.get("io_urgent"):      # (a Safe State waits for no file)
             self._look_at_the_file_of(instrument)
+        self._forget_ended_programs()   # (this may be a new one, with the number of a stopped one)
         with self._state:
             if self._stopping:
                 raise _Closed()
@@ -1589,7 +1661,7 @@ class ScopeService:
     def _engine_of(conn: _Conn):
         if conn.out_session is None or conn.slot is None or conn.slot.engine is None:
             raise DsoError("this connection is not to a protected supply or load")
-        if conn.out_ended:
+        if conn.ended:
             raise DsoError("this session has ended")
         return conn.slot.engine
 
@@ -1865,8 +1937,12 @@ class ScopeService:
         return {"ok": True, "released": released, "moved": None if moved is None else list(moved)}, b""
 
     def _op_out_keep(self, conn: _Conn, h: dict, payload: bytes):
-        conn.out_keep = h.get("keep") is True
-        self._engine_of(conn).set_keep_outputs_on(conn.out_session, conn.out_keep)
+        engine = self._engine_of(conn)
+        with self._state:               # (either before its program is stopped, or not at all)
+            if conn.next_session is not None:
+                raise Interrupted("this program was stopped just now")
+            conn.out_keep = h.get("keep") is True
+            engine.set_keep_outputs_on(conn.out_session, conn.out_keep)
         return _OK, b""
 
     def _op_out_acknowledge_off(self, conn: _Conn, h: dict, payload: bytes):
@@ -1922,9 +1998,112 @@ class ScopeService:
         engine = self._engine_of(conn)
         if conn.out_urgent:
             raise DsoError("the urgent connection ends nothing")
-        conn.out_ended = True
+        conn.ends()
         results = engine.end_session(conn.out_session, clean=h.get("clean") is not False)
         return {"ok": True, "results": to_wire(results)}, b""
+
+    # ---- stopping a program (see stopped.py) ------------------------------------------------------------
+    @staticmethod
+    def _pid_from_a_window(conn: _Conn, h: dict) -> int:
+        if conn.client.kind != "gui":
+            raise DsoError("only the MetriDeck window can stop a program, or allow it again")
+        pid = h.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise DsoError(f"which program? pid must be a whole number, not {pid!r}")
+        return pid
+
+    def _op_stop_program(self, conn: _Conn, h: dict, payload: bytes):
+        """The one that controls `instrument` just now, by the session `controller` of the process `pid`, or nothing is
+        done. Two windows may ask for it at once: both get the results."""
+        pid, instrument, controller = self._pid_from_a_window(conn, h), h.get("instrument"), h.get("controller")
+        if pid and pid == conn.client.pid:
+            raise DsoError("that is this window itself")
+        with self._state:
+            if self._stopping:
+                raise DsoError("the MetriDeck service is stopping")
+            stop = next((s for s in self._stops.values() if (instrument, controller) in s[0]), None)
+            if stop is None:
+                its = next((c for c in self._conns if c.client.pid == pid and c.session == controller
+                            and self._is_in_control(c, instrument)), None)
+                if its is None:
+                    raise StaleDecision(f"{instrument} is not controlled by that program any more: look again")
+                program = self._programs.stop(its.program, its.client.name)
+                had = self._take_sessions_locked(program.pid)
+                self._stops[program.pid] = lost, results = {(each.instrument, each.session) for each in had}, Future()
+        if stop is not None:
+            return _OK, stop[1].result()
+        log.warning("%s (PID %s) was stopped by %s", program.name, pid, conn.client.name)
+        self._changed()
+        threading.Thread(target=self._until_it_has_ended, args=(program,), name="scope-service-stopped", daemon=True).start()
+        try:
+            is_off = self._power_off_of(pid) if pid else lambda: True
+            done = stopped.Stopping(program, stopped.take_away(had, is_off))
+            for r in done.results:
+                (log.error if r.outcome == "failed" else log.info)(
+                    "%s %s after %s: %s %s", r.instrument, r.channel, program.name, r.outcome, r.detail)
+            results.set_result(done.as_json())
+        except Exception as exc:  # noqa: BLE001 - also for whoever waits for the same
+            results.set_exception(exc)
+        self._changed()
+        return _OK, results.result()
+
+    @staticmethod
+    def _is_in_control(conn: _Conn, instrument: object) -> bool:
+        if conn.slot is None or conn.slot.config.id != instrument or conn.session is None or conn.out_urgent:
+            return False
+        return (conn.io or conn.slot.engine).view().controller == conn.session
+
+    def _take_sessions_locked(self, program: int) -> list[stopped.Had]:
+        """What this program has of supplies, loads and boards, to be ended: each of its connections goes on with a new
+        session, which has nothing."""
+        had = []
+        for conn in self._conns:
+            of = conn.io or (conn.slot and conn.slot.engine)
+            if of is None or conn.program != program or conn.out_urgent or conn.io_urgent or conn.ended:
+                continue
+            old, c = conn.session, conn.client
+            try:
+                new = (self._boards.open_session(conn, of, conn.slot, c) if conn.io is not None else
+                       of.open_session(c.name, pid=c.pid, keep_outputs_on=conn.out_keep))
+            except DsoError as exc:                 # it is closed: whoever did that has seen to its outputs
+                log.info("%s: %s", conn.slot.config.id, exc)
+                continue
+            if not conn.gets(new):
+                with contextlib.suppress(Exception):
+                    of.end_session(new, clean=True, **({"timeout": 0} if conn.io is None else {}))
+                continue
+            if conn.io is None:
+                with contextlib.suppress(DsoError):
+                    of.set_keep_outputs_on(old, False)
+                for urgent in self._conns:              # (the one it has for a Safe State)
+                    if urgent.out_urgent and urgent.slot is conn.slot and urgent.session == old:
+                        urgent.gets(new)
+            had.append(stopped.Had(conn.slot.config.id, of, old, conn.io is not None))
+        return had
+
+    def _op_allow_program(self, conn: _Conn, h: dict, payload: bytes):
+        pid = self._pid_from_a_window(conn, h)
+        with self._state:
+            self._programs.allow(pid)
+            self._stops.pop(pid, None)
+        self._changed()
+        return _OK, b""
+
+    def _still_runs(self, program: int) -> bool:
+        if program > 0:
+            return process_alive(program)
+        return any(c.client.id == -program for c in list(self._conns))
+
+    def _forget_ended_programs(self) -> None:
+        if self._programs.forget_ended():
+            with self._state:
+                left = {program.pid for program in self._programs.all()}
+                self._stops = {pid: stop for pid, stop in self._stops.items() if pid in left}
+            self._changed()
+
+    def _until_it_has_ended(self, program: stopped.StoppedProgram) -> None:
+        while program in self._programs.all() and not self._stopped.wait(_ALIVE_EVERY_S):
+            self._forget_ended_programs()
 
     def _op_reload_instruments(self, conn: _Conn, h: dict, payload: bytes):
         if conn.protocol < PROTOCOL:

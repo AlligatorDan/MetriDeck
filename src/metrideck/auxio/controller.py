@@ -87,23 +87,25 @@ class IoController(Watch):
         self._worker.due_now()
         return s.id
 
-    def end_session(self, session: str, *, clean: bool,
-                    power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
+    def end_session(self, session: str, *, clean: bool, power_off: Callable[[], bool] | None = None,
+                    even_if_kept: bool = False) -> list[SafeStateResult]:
         """A program ends. What was made safe because of that: after an abnormal end the whole board, unless it was
         opened with `keep_outputs_on`; otherwise only what the program was never told of. `power_off`: as for
         `safe_state`, about this program's own supplies and loads. If they are still on, the answer comes at once: a
-        script closes them only after the board."""
+        script closes them only after the board. `even_if_kept`: a person ends it, so the whole board goes safe in any case,
+        and the answer says what has become of it."""
         with self._lock:
             s = self._access.sessions.get(session)
             if s is None or s.over:
                 return []
+            s.keep = s.keep and not even_if_kept
             self._access.end(s)
             urgent = not clean and self._access.controller is s
             held = any(o.held for o in self._outs.values())     # (from here on it cannot add to them)
         waits = urgent and held and not s.keep and power_off is not None and not is_true(power_off)
         with self._note.saved_afterwards():
             done = self._worker.submit(lambda: self._end(s, clean, power_off if waits else None), urgent=urgent)
-            if not waits:
+            if not waits or even_if_kept:
                 return done.result()
             done.add_done_callback(partial(self._say_what_failed, s.name))
             return [SafeStateResult(name, "unconfirmed", "goes safe once this program's supplies and loads are off, "

@@ -197,20 +197,22 @@ class Boards:
         if h.get("aux_io") != IO_VERSION:
             raise DsoError(f"{slot.config.id} is an I/O board, used through {CAPABILITY}, which this program does not "
                            "speak: update it to the MetriDeck version of the running service")
+        conn.io_urgent = bool(h.get("io_urgent"))
+        conn.io, conn.io_session = slot.board, self.open_session(conn, slot.board, slot, c)
+        return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
+
+    def open_session(self, conn: Any, io: IoController, slot: InstrumentSlot, c: ClientInfo) -> str:
         def on_wait() -> None:
             if _has_gone(conn):
                 self.gone(conn)
-        conn.io_urgent = bool(h.get("io_urgent"))
-        conn.io, conn.io_session = slot.board, slot.board.open_session(
-            c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on,
-            only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
-        return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
+        return io.open_session(c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on,
+                               only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
 
     def gone(self, conn: Any) -> None:
         """Its connection has ended. Without `io_end` before, the program has crashed."""
-        if conn.io_ended:
+        if conn.ended:
             return
-        conn.io_ended = True
+        conn.ends(anyway=True)
         if conn.io_urgent:                                      # it was there for one Safe State
             conn.io.end_session(conn.io_session, clean=True)
             return
@@ -226,7 +228,7 @@ class Boards:
     def _of(conn: Any) -> tuple[IoController, str]:
         if conn.io is None:
             raise DsoError("this connection is not to an I/O board")
-        if conn.io_ended:
+        if conn.ended:
             raise DsoError("this program has closed the board")
         return conn.io, conn.io_session
 
@@ -300,13 +302,13 @@ class Boards:
     def _let_go(self, conn: Any, _h: dict, _payload: bytes):
         io, session = self._of(conn)
         io.let_go(session)
-        conn.io_ended = True
+        conn.ends(anyway=True)
         return _OK, b""
 
     def _end(self, conn: Any, h: dict, _payload: bytes):
         """The program has ended by itself: well (`clean`), or because of an error."""
         io, session = self._of(conn)
-        conn.io_ended = True
+        conn.ends()
         results = io.end_session(session, clean=h.get("clean") is not False, power_off=self._power_off_of(conn.client.pid))
         return {"ok": True, "results": to_wire(results)}, b""
 
