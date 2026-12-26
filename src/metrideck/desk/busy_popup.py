@@ -235,7 +235,11 @@ class Busy(QObject):
     def note_of(self, ident: str) -> str:
         if ident in self._waiting:
             return f"Waiting for {self._waiting[ident].holder.called}"
-        return _free_again(ident) if ident in self._free else ""
+        if ident not in self._free:
+            return ""
+        if _control(_instruments(self._status).get(ident)).get("latched"):
+            return f"{ident} is free again, but locked by a Safe State: enable it again first."
+        return f"{ident} is free again. Click again to change it."
 
     def waiting(self, ident: str) -> bool:
         return ident in self._waiting
@@ -339,7 +343,7 @@ class Busy(QObject):
     def _is_free(self, ident: str) -> None:
         self._waiting.pop(ident, None)
         self._free.add(ident)
-        self.message.emit(_free_again(ident))
+        self.message.emit(self.note_of(ident))
         self._tell()
 
     def _drop(self, ident: str) -> None:
@@ -442,10 +446,6 @@ class Busy(QObject):
             self._drop(ident)
         for popup in self._popups.values():
             popup.hide()
-
-
-def _free_again(ident: str) -> str:
-    return f"{ident} is free again. Click again to change it."
 
 
 # ---- on a card, and on a tab ---------------------------------------------------------------------------------------

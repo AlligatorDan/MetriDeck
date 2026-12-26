@@ -63,6 +63,8 @@ def lock(ident: str, revision: int, *, latched: bool = True, by: str = "MetriDec
     view = {"latched": latched, "stop_revision": revision, "controller": None, "controller_name": None, "controller_pid": 0}
     if kind == "outputs":
         view |= {"pending_stops": pending, "last_stop": {"by": by, "at": 1_800_000_000.0, "results": []}}
+    else:
+        view |= {"lock": {"by": by, "at": 1_800_000_000.0} if latched else None}
     return {ident: {"id": ident, "model": SUPPLY if kind == "outputs" else "bench-fixture", "state": "open", kind: view}}
 
 
@@ -209,7 +211,7 @@ def test_each_is_enabled_by_itself_once_its_lock_is_known(window):
     assert rows(window) == {"spd3303x": ("spd3303x | locked", False), "fixture": ("fixture | locked", False)}
     window.set_status(published(lock("spd3303x", 2**47), lock("fixture", 7, kind="io")))
     assert {ident: can for ident, (_text, can) in rows(window).items()} == {"spd3303x": True, "fixture": True}
-    assert "locked by the Safe State of MetriDeck at " in rows(window)["spd3303x"][0]
+    assert all("locked by the Safe State of MetriDeck at " in text for text, _can in rows(window).values())
     again(window, "spd3303x").click()
     assert window.enabled == [("spd3303x", 2**47)]
     window.set_status(published(lock("spd3303x", 2**47, latched=False), lock("fixture", 7, kind="io")))
@@ -286,7 +288,7 @@ def test_with_a_list_that_cannot_be_read_it_is_there(desk, monkeypatch):
         raise DsoError("instruments.json is damaged")
     win = desk()
     monkeypatch.setattr(window_module, "load_instruments", broken)
-    win._look_for_what_can_be_switched()
+    win._look_at_the_list()
     assert win.safe_state_button.isVisible()
 
 

@@ -9,13 +9,16 @@ from PySide6.QtCore import QPoint
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLabel, QPushButton, QWidget
 
+from metrideck.desk.rows import OneLine
+
 
 def seen(widget: QWidget, kind: type) -> list:
     return [w for w in widget.findChildren(kind) if w.isVisibleTo(widget)]
 
 
 def says(widget: QWidget) -> str:
-    return " | ".join(label.text() for label in seen(widget, QLabel) if label.text())
+    """In full, also what is cut off for want of room (`rows.OneLine`)."""
+    return " | ".join(filter(None, (getattr(label, "full", label.text()) for label in seen(widget, QLabel))))
 
 
 def buttons(widget: QWidget) -> list[str]:
@@ -33,12 +36,13 @@ def closes(qtbot, win: QWidget) -> None:
 
 
 def cut(widget: QWidget) -> list[str]:
-    """What cannot be read in full, or does not fit in `widget`."""
+    """What cannot be read in full, not even as a tooltip, or does not fit in `widget`."""
     bad = []
     for w in (w for kind in (QLabel, QAbstractButton, QAbstractSpinBox, QComboBox) for w in seen(widget, kind)):
         if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)):
             continue
-        needs = w.minimumSizeHint() if isinstance(w, QLabel) and w.wordWrap() else w.sizeHint()
+        shrinks = isinstance(w, QLabel) and w.wordWrap() or isinstance(w, OneLine) and w.full in (w.text(), w.toolTip())
+        needs = w.minimumSizeHint() if shrinks else w.sizeHint()
         right = w.mapTo(widget, QPoint(w.width(), 0)).x()
         if w.width() < needs.width() or w.height() < needs.height() or right > widget.width():
             text = w.text() if hasattr(w, "text") else w.currentText()
@@ -58,3 +62,6 @@ def fonts(qapp):
     yield QFont("Segoe UI", 9) if loaded else QFont()
     for number in loaded:
         QFontDatabase.removeApplicationFont(number)
+    as_before = QFont()                         # a new one: the old one would go on measuring with what was just removed
+    as_before.fromString(qapp.font().toString())
+    qapp.setFont(as_before)

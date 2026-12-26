@@ -403,6 +403,22 @@ def test_waiting_until_it_is_free(desk):
     assert desk.service.asked == []
 
 
+def test_free_and_locked_is_not_click_again(desk):
+    def psu(latched: bool) -> dict:
+        entry = power("psu", by=None)
+        entry["psu"]["outputs"]["latched"] = latched
+        return entry
+    press(desk.asks(), WAIT)
+    desk.shows(psu(True))
+    desk.until(lambda: not desk.busy.waiting("psu"))
+    locked = "psu is free again, but locked by a Safe State: enable it again first."
+    assert desk.busy.note_of("psu") == locked and desk.messages == [locked]
+    told = []
+    desk.busy.changed.connect(lambda: told.append(desk.busy.note_of("psu")))
+    desk.shows(psu(False))
+    assert told == ["psu is free again. Click again to change it."]
+
+
 def test_taken_again_in_time_it_goes_on_waiting(desk):
     press(desk.asks(), WAIT)
     for _ in range(3):

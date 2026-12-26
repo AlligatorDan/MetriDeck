@@ -5,17 +5,23 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+from ..auxio.journal import hms
+from ..auxio.types import IoView
+from ..auxio.wire import view_from
+
 SERVICE_DOWN = "scope service not running"
 SCOPE_DOWN = "scope not connected"
 NOT_AVAILABLE = "Not available"
 REMOVING = "Being removed"
 FREE = "Free"
 LOCKED = "Locked by a Safe State"
+NOT_CONNECTED = "not connected"
+_RECENT_S = 60.0                    # an error of a board counts as one for so long; after that it is only in its list
 
 
 @dataclass
 class StatusView:
-    color: Literal["green", "amber", "red"]
+    color: Literal["grey", "green", "amber", "red"]
     text: str
     holder: dict | None
     can_use_scope: bool
@@ -61,6 +67,34 @@ def view(status: dict | None, me_pid: int) -> StatusView:
     return StatusView("amber", text, holder, usable, None if usable else f"waiting for {name}", locked)
 
 
+def board_of(public: dict | None) -> IoView | None:
+    """What the service publishes about an I/O board. None: nothing, or nothing that this version understands."""
+    try:
+        return view_from((public or {})["io"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def board_view(board: IoView | None, me_pid: int, unusable: str = "") -> tuple[str, str]:
+    """The dot of an I/O board, and the same in words. `unusable`: what is wrong with its description file."""
+    if unusable:
+        return "red", f"its description file cannot be used: {unusable}"
+    if board is None:
+        return "grey", NOT_CONNECTED
+    if board.contact == "lost":
+        return "red", "no contact" + (f" since {hms(board.lost_since)}" if board.lost_since else "")
+    if board.lock is not None:
+        return "amber", f"locked by the Safe State of {board.lock.by} at {hms(board.lock.at)}"
+    if board.contact == "closed":
+        return "grey", NOT_CONNECTED
+    if board.last_error is not None and abs(time.time() - board.last_error.last_at) < _RECENT_S:
+        return "amber", "has an error"
+    if board.controller is None or board.controller_pid == me_pid:
+        return "green", "connected"
+    name = "another MetriDeck window" if board.controller_name == "MetriDeck" else board.controller_name
+    return "green", f"connected, controlled by {name}"
+
+
 def instrument_view(public: dict | None, me_pid: int) -> StatusView:
     """One entry of a protocol-2 status's `instruments` dict, as the instrument list and a meter panel show
     it (None: no service, a service too old to publish it, or an instrument it does not have).
@@ -72,6 +106,8 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         return StatusView("red", NOT_AVAILABLE, None, False, NOT_AVAILABLE, None)
     if public.get("retiring"):
         return StatusView("amber", REMOVING, None, False, REMOVING, None)
+    if "io" in public:                              # (it can be read, whoever controls it)
+        return StatusView(*board_view(board_of(public), me_pid), None, True, None, None)
     if public.get("state") == "error":
         error = public.get("error") or "not connected"
         return StatusView("red", error, None, True, None, None)

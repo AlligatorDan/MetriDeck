@@ -79,6 +79,14 @@ class ErrorEntry:
 
 
 @dataclass(frozen=True)
+class Lock:
+    """The Safe State that has locked a board. `at`: time of day."""
+
+    by: str
+    at: float
+
+
+@dataclass(frozen=True)
 class IoView:
     """Everything the controller knows about a board, at one moment (`seq` puts the views in order)."""
 
@@ -101,6 +109,7 @@ class IoView:
     last_error: ErrorEntry | None
     error_count: int
     note: str
+    lock: Lock | None = None            # while it is `latched`
 
     def output(self, name: str) -> OutputView:
         for out in self.outputs:

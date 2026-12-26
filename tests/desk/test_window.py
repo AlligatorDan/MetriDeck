@@ -449,10 +449,11 @@ def test_theme_switch_saved(made):
 def test_tab_order_with_log(made):
     win, *_ = made
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ["Waveforms", "Meters", "Supplies && Loads", "Log", "Analyse", "Report", "Library"]
+    assert names == ["Waveforms", "Meters", "Supplies && Loads", "I/O", "Log", "Analyse", "Report", "Library"]
     assert win.meters_page is win.tabs.widget(1)
     assert win.supplies_page is win.tabs.widget(2)
-    assert win.log_tab is win.tabs.widget(3)
+    assert win.io_page is win.tabs.widget(3)
+    assert win.log_tab is win.tabs.widget(4)
 
 
 def test_adr_001_zero_duplication_between_waveforms_and_meters(made):

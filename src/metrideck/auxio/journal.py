@@ -22,6 +22,26 @@ def hms(at: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(at))
 
 
+def when(at: float) -> str:
+    """The time, and the date if that was not today."""
+    today = time.strftime("%Y-%m-%d") == time.strftime("%Y-%m-%d", time.localtime(at))
+    return hms(at) if today else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
+
+
+def about(e: ErrorEntry) -> str:
+    return f"{e.wanted}: {e.why}" if e.wanted and e.wanted not in e.why else e.why
+
+
+def in_full(e: ErrorEntry) -> str:
+    """One line for one error."""
+    what = about(e)
+    parts = [when(e.last_at), what if e.channel in what else f"{e.channel}: {what}"]
+    parts += [f"[sent: {e.sent}]"] if e.sent else []
+    parts += [f"[received: {e.received}]"] if e.received else []
+    parts += [f"{e.count} times since {when(e.at)}"] if e.count > 1 else []
+    return "  ".join(parts)
+
+
 class ErrorLog:
     """The last 100 errors. One that repeats is one entry with a count, and one line in the log when it begins and one
     when it is over."""

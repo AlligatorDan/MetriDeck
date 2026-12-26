@@ -15,11 +15,12 @@ from pathlib import Path
 import click
 
 from .auxio.driver import IoDriver, open_io_driver, open_running_board
+from .auxio.journal import about, in_full, when
 from .auxio.link import open_link
 from .auxio.profile import IoProfile, load_io_profile
 from .auxio.sim import SimBoard, VirtualClock
 from .auxio.stream import open_stream
-from .auxio.types import BoardLink, ErrorEntry, IoView, OutputView, Reading, Value, shown
+from .auxio.types import BoardLink, IoView, OutputView, Reading, Value, shown
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
@@ -100,11 +101,6 @@ def _pairs(given: tuple[str, ...]) -> dict[str, str]:
     return pairs
 
 
-def _when(at: float) -> str:
-    today = time.strftime("%Y-%m-%d") == time.strftime("%Y-%m-%d", time.localtime(at))
-    return time.strftime("%H:%M:%S" if today else "%Y-%m-%d %H:%M:%S", time.localtime(at))
-
-
 # ---- looking ----------------------------------------------------------------------------------------------------
 def _output_line(out: OutputView, width: int) -> str:
     if out.state == "sent":
@@ -132,14 +128,9 @@ def _status_lines(name: str, profile: IoProfile, where: str, view: IoView) -> li
         lines.append(view.note)
     if view.last_error is not None:
         many = "1 error" if view.error_count == 1 else f"{view.error_count} errors, the last"
-        lines.append(f"{many} at {_when(view.last_error.last_at)}: {_about(view.last_error)} "
+        lines.append(f"{many} at {when(view.last_error.last_at)}: {about(view.last_error)} "
                      f"(metrideck io errors {name})")
     return lines
-
-
-def _about(e: ErrorEntry) -> str:
-    return f"{e.wanted}: {e.why}" if e.wanted and e.wanted not in e.why else e.why
-
 
 
 @io.command()
@@ -181,15 +172,8 @@ def errors(ctx: click.Context, target: str, fake: bool) -> None:
     """What went wrong with the board lately: the last 100 errors, the newest at the bottom."""
     with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         entries = drv.errors()
-        lines = []
-        for e in entries:
-            about = _about(e)
-            parts = [_when(e.last_at), about if e.channel in about else f"{e.channel}: {about}"]
-            parts += [f"[sent: {e.sent}]"] if e.sent else []
-            parts += [f"[received: {e.received}]"] if e.received else []
-            parts += [f"{e.count} times since {_when(e.at)}"] if e.count > 1 else []
-            lines.append("  ".join(parts))
-        _emit(ctx, {"instrument": target, "errors": to_wire(entries)}, "\n".join(lines) or f"{target}: no errors")
+        _emit(ctx, {"instrument": target, "errors": to_wire(entries)},
+              "\n".join(map(in_full, entries)) or f"{target}: no errors")
 
 
 # ---- changing ---------------------------------------------------------------------------------------------------

@@ -543,6 +543,31 @@ def test_connecting_again_while_it_is_connected_changes_nothing(window):
     assert len(window.described) == 1 and len(window.seen) - before <= 6
 
 
+def test_whoever_comes_back_is_told_again_why_it_cannot_be_looked_at(make_window, io):  # noqa: F811
+    def refused(_config, *, start):
+        raise DsoError("no such port: COM7")
+    window = make_window(io, connect=refused)
+    for times in (1, 2):
+        window.worker.watch(True)
+        wait_until(lambda: len(window.failed) >= times, timeout=3)
+        time.sleep(1.3)
+        assert window.failed == ["no such port: COM7"] * times, "and not once a second"
+        window.worker.watch(False)
+
+
+def test_nor_does_it_start_a_service_that_ends_later(io, make_window):  # noqa: F811
+    starts = []
+
+    def connect(config, *, start):
+        starts.append(start)
+        return io_worker.connect(config, start=False)
+    w = make_window(io, connect=connect).looks()
+    w.worker.connect_again()
+    w.worker._look.abort()
+    wait_until(lambda: len(starts) == 2, timeout=5)
+    assert starts == [True, False]
+
+
 def test_it_stays_disconnected_when_the_service_comes_back(window, io):  # noqa: F811
     window.looks()
     window.what_became_of(window.worker.let_go())

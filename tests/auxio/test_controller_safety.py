@@ -214,7 +214,9 @@ def test_anybody_may_and_the_program_is_told(rig):
     stop = rig.io.safe_state("Pat")
     v = rig.io.view()
     assert (v.latched, v.stop_revision, v.controller) == (True, stop.revision, None) and "Pat" in v.note
+    assert (v.lock.by, v.lock.at) == (stop.by, stop.at)
     rig.io.rearm(rig.session("Pat"), stop.revision)             # somebody else enables it again
+    assert rig.io.view().lock is None
     with pytest.raises(ControlEnded, match="Safe State by Pat"):
         rig.io.set(s, "dut_power", "on")
 

@@ -37,7 +37,7 @@ from .contact import steady
 from .journal import BoardNote, hms
 from .output import OutputState
 from .profile import IoProfile, Output
-from .types import BoardLink, ErrorEntry, IoStop, IoView, Reading, SetResult, Value, shown, uncertain
+from .types import BoardLink, ErrorEntry, IoStop, IoView, Lock, Reading, SetResult, Value, shown, uncertain
 from .watch import Watch
 from .worker import is_true
 
@@ -253,17 +253,18 @@ class IoController(Watch):
         """What is known right now; it never waits for the board."""
         with self._lock:
             self._check_contact_locked()
-            c, lost_since = self._access.controller, self._contact.lost_since
+            c, lost_since, latch = self._access.controller, self._contact.lost_since, self._access.latch
             return IoView(
                 instrument=self.instrument_id, model=self.profile.id, incarnation=self._incarnation, seq=next(self._seq),
-                latched=self._access.latch is not None, stop_revision=self._access.revision,
+                latched=latch is not None, stop_revision=self._access.revision,
                 controller=c.id if c else None,
                 controller_name=c.name if c else None, controller_pid=c.pid if c else 0,
                 contact=self._contact.state, lost_since=lost_since and self._contact.time_of_day(lost_since),
                 goes_safe_by_itself=self.profile.goes_safe_by_itself, timeout_s=self._contact.timeout,
                 outputs=tuple(o.view(self._reading(o.name)) for o in self._outs.values()),
                 inputs=tuple(self._reading(name) for name in self.profile.inputs), actions=tuple(self.profile.actions),
-                last_error=self._errors.last, error_count=self._errors.count, note=self._words_locked())
+                last_error=self._errors.last, error_count=self._errors.count, note=self._words_locked(),
+                lock=latch and Lock(latch["by"], latch["at"]))
 
     def _reading(self, name: str) -> Reading:
         """The last reading of a channel, as long as it is not too old."""

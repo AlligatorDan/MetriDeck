@@ -9,8 +9,10 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QScrollArea, QSizePolicy, QWidget
 
 from . import colours
+from .rows import shortened
 
 HEIGHT = 42
+_NAME, _ADDRESS = 32, 34                # so many letters of each are on a chip
 
 _STRIP = {True: ("#15171c", "#282c36", "#323744"), False: ("#e6e9ef", "#cfd5df", "#c2c9d6")}
 # kind: (fill, text, border, how the border is drawn, padding, weight), then fill and text under the mouse
@@ -30,6 +32,12 @@ def chip_style(kind: str, dark: bool) -> str:
     style = (f"QPushButton {{ background: {fill}; color: {text}; border: 1px {line} {border}; border-radius: 6px; "
              f"padding: {padding}; font-weight: {weight}; }}")
     return style if over is None else style + f"QPushButton:hover {{ background: {over}; color: {over_text}; }}"
+
+
+def chip_text(name: str, address: str) -> tuple[str, str]:
+    """What stands on the chip of an instrument, and the same in full."""
+    return (" · ".join(filter(None, (shortened(name, _NAME), shortened(address, _ADDRESS)))),
+            " · ".join(filter(None, (name, address))))
 
 
 def dot(colour: str, dark: bool) -> QPixmap:
@@ -104,17 +112,23 @@ class Strip(StripFrame):
         super().__init__(parent)
         self._add_text = add
         self._chips: dict[str, QPushButton] = {}
+        self._full: dict[str, str] = {}
+        self._items: list[tuple[str, tuple[str, str]]] | None = None
         self._states: dict[str, tuple[str, str]] = {}
         self._current: str | None = None
         self.set_items({})
 
-    def set_items(self, items: Mapping[str, str]) -> None:
-        """What is in the strip, by id: what each chip says."""
+    def set_items(self, items: Mapping[str, tuple[str, str]]) -> None:
+        """What is in the strip, by id: the name and the address of each."""
+        if list(items.items()) == self._items:
+            return                                  # (the chips stay, and with them the keyboard's focus)
+        self._items = list(items.items())
         self._empty_the_row()
         self._states = {ident: state for ident, state in self._states.items() if ident in items}
         self._current = self._current if self._current in items else None
         self._chips = {}
-        for ident, text in items.items():
+        for ident, item in items.items():
+            text, self._full[ident] = chip_text(*item)
             chip = self._chips[ident] = self._chip(text)
             chip.setCheckable(True)
             chip.clicked.connect(partial(self._clicked, ident))
@@ -124,6 +138,9 @@ class Strip(StripFrame):
         self._row_layout.addWidget(self._add)
         self._row_layout.addStretch(1)
         self._paint()
+
+    def chip(self, ident: str) -> QPushButton:
+        return self._chips[ident]
 
     def _clicked(self, ident: str, _checked: bool = False) -> None:
         self._paint()                               # (Qt has marked it already)
@@ -150,5 +167,5 @@ class Strip(StripFrame):
             chip.setChecked(ident == self._current)
             chip.setStyleSheet(chip_style("active" if ident == self._current else "plain", self._dark))
             chip.setIcon(QIcon(dot(colour, self._dark)))
-            chip.setToolTip(f"{chip.text()}: {text}" if text else chip.text())
+            chip.setToolTip(": ".join(filter(None, (self._full[ident], text))))
         self._add.setStyleSheet(chip_style("add", self._dark))

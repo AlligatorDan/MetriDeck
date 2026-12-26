@@ -31,7 +31,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -60,6 +59,7 @@ from . import colours
 from .busy_popup import WaitingNote
 from .capture_tab import capture_style
 from .engine_tracker import EngineTracker
+from .rows import READOUT, Column, Side, bar_colour, row_style, side_style
 from .status import instrument_view
 
 log = logging.getLogger(__name__)
@@ -194,9 +194,6 @@ class _Op:
     what: str = ""                                                          # what a change changes, in words
 
 
-# OFF and ON, when it is so: (fill, text) in the light and in the dark theme
-_MARKED = {"on": {False: (colours.LIVE_FILL, "#ffffff"), True: (colours.LIVE_FILL, "#ffffff")},
-           "off": {False: ("#d5dbe6", "#181c24"), True: ("#414959", "#ffffff")}}
 _NOT_PRESSED = object()     # (the button was not pressed: the click came from the keyboard's focus, or from code)
 _CHANGED = object()         # what was shown changed while the button was down
 
@@ -242,23 +239,6 @@ def _show_value(spin: QDoubleSpinBox, value: float) -> None:
     spin.blockSignals(False)
 
 
-class _Column(QLabel):
-    """A text that changes in a column that does not: never narrower than the longest of `samples`."""
-
-    def __init__(self, text: str, *samples: str) -> None:
-        super().__init__(text)
-        self._samples = samples
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
-
-    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
-        size = super().sizeHint()
-        metrics = self.fontMetrics()
-        return size.expandedTo(QSize(max(metrics.horizontalAdvance(s) for s in self._samples) + 2, 0))
-
-    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt's name
-        return self.sizeHint()
-
-
 class _Readout(QWidget):
     """Volts, amps and watts, each in a column of its own."""
 
@@ -267,11 +247,10 @@ class _Readout(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
-        self.labels = tuple(_Column("–", f"-888.8 m{unit}") for unit in "VAW")
+        self.labels = tuple(Column("–", f"-888.8 m{unit}") for unit in "VAW")
         for label in self.labels:
             label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            label.setStyleSheet("font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12pt; "
-                                "font-weight: 700;")
+            label.setStyleSheet(READOUT)
             row.addWidget(label)
 
     def show_values(self, *texts: str) -> None:
@@ -282,21 +261,6 @@ class _Readout(QWidget):
         return "   ".join(label.text() for label in self.labels)
 
 
-class _Side(QPushButton):
-    """OFF or ON of one output. It is marked (checked) when the output is so, as painted: a click alone marks
-    nothing."""
-
-    def __init__(self, text: str, which: str) -> None:
-        super().__init__(text)
-        self.setObjectName("scpiSide")
-        self.setProperty("side", which)
-        self.setCheckable(True)
-        self.setCursor(Qt.PointingHandCursor)
-
-    def nextCheckState(self) -> None:  # noqa: N802 - Qt's name
-        pass
-
-
 @dataclasses.dataclass(frozen=True)
 class _Row:
     """What every output's row has, of a supply or a load."""
@@ -304,8 +268,8 @@ class _Row:
     frame: QFrame
     title: QLabel
     state: QLabel
-    off: _Side
-    on: _Side
+    off: Side
+    on: Side
     confirm: QPushButton
 
 
@@ -685,9 +649,9 @@ class ScpiInstrumentPanel(QWidget):
         line = QHBoxLayout(frame)
         line.setContentsMargins(10, 4, 0, 4)
         line.setSpacing(10)
-        title = _Column(name, "CH1", "Load")
-        state = _Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", "UNKNOWN (was OFF at 00:00:00)")
-        off, on = _Side("OFF", "off"), _Side("ON", "on")
+        title = Column(name, "CH1", "Load")
+        state = Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", "UNKNOWN (was OFF at 00:00:00)")
+        off, on = Side("OFF", "off"), Side("ON", "on")
         for button in (off, on):
             button.setAccessibleName(f"{name} {button.text()}")
         off.clicked.connect(lambda: switch(False))
@@ -2143,19 +2107,10 @@ class ScpiInstrumentPanel(QWidget):
             )
         for ch, row in self._rows.items():
             channel = ch.lower() if ch in self._psu_controls else None      # (in the colour it has on a scope)
-            bar = colours.trace(channel, dark) if channel else pill_border
-            row.frame.setStyleSheet(f"#scpiRow {{ border: none; border-left: 3px solid {bar}; }}")
+            bar = colours.trace(channel, dark) if channel else bar_colour(dark)
+            row.frame.setStyleSheet(row_style("scpiRow", bar))
             row.title.setStyleSheet(f"font-size: 11pt; font-weight: 600; {colours.style(channel, dark)}")
-            for side, corners in ((row.off, "border-top-left-radius: 5px; border-bottom-left-radius: 5px; "
-                                            "border-right: none;"),
-                                  (row.on, "border-top-right-radius: 5px; border-bottom-right-radius: 5px;")):
-                fill, text = _MARKED[side.property("side")][dark]
-                side.setStyleSheet(
-                    f"QPushButton {{ background: {pill_bg}; color: {colours.muted(dark)}; padding: 4px 0px; "
-                    f"border: 1px solid {pill_border}; border-radius: 0px; {corners} min-width: 46px; }}"
-                    f"QPushButton:hover {{ color: {pill_fg}; }}"
-                    f"QPushButton:disabled {{ color: {not_now}; }}"
-                    f"QPushButton:checked {{ background: {fill}; color: {text}; font-weight: 700; }}"
-                    f"QPushButton:focus {{ border: 1px solid {pill_checked_border}; }}")
+            row.off.setStyleSheet(side_style("off", dark, first=True, last=False))
+            row.on.setStyleSheet(side_style("on", dark, first=False, last=True))
         for btn in self._danger_buttons:
             btn.setStyleSheet(colours.danger_button())

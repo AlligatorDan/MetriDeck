@@ -271,6 +271,16 @@ def test_the_status_bar_speaks_of_the_supply_that_is_shown(bench, make_window):
     assert win.desk_status.color() == "amber"
 
 
+def test_a_click_in_the_strip_changes_what_the_status_bar_speaks_of(make_window):
+    win = make_window(config("psu"), config("load", LOAD))
+    win.show_instrument("psu")
+    win._on_service_status({"instruments": {"psu": {"state": "free", "outputs": {}},
+                                            "load": {"state": "error", "error": "no answer"}}})
+    assert win.desk_status.text() == "Free"
+    press(win.supplies_page.strip, f"Siglent SDL1020X-E (Load) · {config('load', LOAD).address}")
+    assert win.desk_status.text() == "no answer"
+
+
 # ---- when something is wrong -----------------------------------------------------------------------------
 def test_removing_a_supply_that_is_on_says_so(qtbot, bench, make_window):
     spd, _sdl = bench

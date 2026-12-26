@@ -165,7 +165,7 @@ class _Row(QWidget):
         latched = view is None or bool(view.get("latched"))
         known = view is not None and latched and not view.get("pending_stops")
         self._lock = view["stop_revision"] if known else None
-        last = (view or {}).get("last_stop") if known else None
+        last = (view.get("last_stop") or view.get("lock")) if known else None       # (of a supply, or of a board)
         self._how.setText("enabled" if not latched else "locked" if not last else
                           f"locked by the Safe State of {last['by']} at {time.strftime('%H:%M:%S', time.localtime(last['at']))}")
         self._again.setEnabled(known or self._again.isDown())       # (disabled under the mouse it would lose the click)

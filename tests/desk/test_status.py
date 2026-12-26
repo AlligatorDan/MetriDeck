@@ -1,11 +1,19 @@
 """Status model: service status dict -> what the status bar shows and what is allowed."""
 import calendar
+import dataclasses
 import time
 
-from metrideck.desk.status import StatusView, instrument_view, view
+import pytest
+
+from metrideck.auxio.types import ErrorEntry, Lock
+from metrideck.desk.status import StatusView, board_of, board_view, instrument_view, view
+from metrideck.outputs.wire import to_wire
+
+from auxio.rig import Rig
 
 ME = 999
 SINCE = calendar.timegm((2026, 11, 18, 14, 32, 5, 0, 0, 0))     # 14:32 UTC
+NOW = SINCE + 3600.0
 
 
 def _status(holder=None, clients=(), usb="open"):
@@ -145,6 +153,52 @@ def test_a_supply_that_a_safe_state_has_locked_is_not_free():
     assert (locked.color, locked.text, locked.can_use_scope) == ("amber", "Locked by a Safe State", True)
     entry["outputs"]["latched"] = False
     assert instrument_view(entry, ME).text == "Free"
+
+
+def _board(**values):
+    """A board that is connected, as its controller sees it."""
+    return dataclasses.replace(Rig().io.view(), **{"contact": "open", **values})
+
+
+def _wrong(seconds_ago: float) -> ErrorEntry:
+    at = NOW - seconds_ago
+    return ErrorEntry(at, "fan", "", "FAN 140", "ERR", "the board said: out of range", 1, at)
+
+
+@pytest.mark.parametrize("values,colour,words", [
+    ({}, "green", "connected"),
+    ({"controller": "a#1", "controller_name": "ripple_test.py", "controller_pid": 4120}, "green",
+     "connected, controlled by ripple_test.py"),
+    ({"controller": "a#1", "controller_name": "MetriDeck", "controller_pid": 4120}, "green",
+     "connected, controlled by another MetriDeck window"),
+    ({"controller": "a#1", "controller_name": "MetriDeck", "controller_pid": ME}, "green", "connected"),
+    ({"contact": "closed"}, "grey", "not connected"),
+    ({"contact": "lost", "lost_since": SINCE}, "red", "no contact since 14:32:05"),
+    ({"contact": "lost", "lost_since": SINCE, "lock": Lock("MetriDeck", SINCE)}, "red", "no contact since 14:32:05"),
+    ({"lock": Lock("ripple_test.py", SINCE)}, "amber", "locked by the Safe State of ripple_test.py at 14:32:05"),
+    ({"contact": "closed", "lock": Lock("MetriDeck", SINCE)}, "amber", "locked by the Safe State of MetriDeck at 14:32:05"),
+    ({"last_error": _wrong(5)}, "amber", "has an error"),
+    ({"last_error": _wrong(120)}, "green", "connected")])
+def test_how_a_board_is(monkeypatch, values, colour, words):
+    monkeypatch.setattr(time, "localtime", time.gmtime)
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    assert board_view(_board(**values), ME) == (colour, words)
+
+
+def test_a_board_that_nobody_knows_about_or_that_cannot_be_used():
+    assert board_view(None, ME) == ("grey", "not connected")
+    assert board_view(None, ME, "line 12: send is missing") == \
+        ("red", "its description file cannot be used: line 12: send is missing")
+
+
+def test_a_board_among_the_instruments():
+    board = _board(lock=Lock("MetriDeck", SINCE))
+    entry = {**_slot_public(state="open"), "io": to_wire(board)}
+    assert board_of(entry) == board
+    shown = instrument_view(entry, ME)
+    assert shown.color == "amber" and shown.text.startswith("locked by the Safe State of MetriDeck at ")
+    assert instrument_view({**entry, "retiring": True}, ME).text == "Being removed"
+    assert board_of(None) is None and board_of(_slot_public()) is None and board_of({"io": {"contact": "open"}}) is None
 
 
 def test_hantek_free_reads_free():

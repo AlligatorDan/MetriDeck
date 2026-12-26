@@ -1,0 +1,176 @@
+"""The I/O tab: every I/O board, one at a time.
+
+The page owns their panels and workers. Which boards there are the window tells it (`set_instruments`), in the order of
+the instrument list. Only the board that is chosen is connected, and only while the tab is open; what is on there keeps the
+connection that switched it on (`io_worker.py`)."""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+
+from PySide6.QtCore import QCoreApplication, Signal, Slot
+from PySide6.QtWidgets import QStackedWidget, QWidget
+
+from ..auxio.profile import CAPABILITY
+from ..drivers.loader import REGISTRY
+from ..instruments.models import get_model
+from ..instruments.registry import InstrumentConfig
+from .busy_popup import Busy
+from .config import DeskConfig
+from .instrument_tab import InstrumentTab
+from .io_panel import IoPanel
+from .io_worker import BoardWorker
+from .status import board_of
+
+EMPTY = "No I/O board yet."
+ADD_LABEL = "+ Add board…"
+STOPS_WITHIN_S = 2.0            # all of them together
+
+
+def is_board(model: object) -> bool:
+    desc = get_model(model) if isinstance(model, str) else None
+    return desc is not None and CAPABILITY in desc.capabilities
+
+
+def _started(config: InstrumentConfig) -> BoardWorker:
+    return BoardWorker(config).start()
+
+
+class IoPage(InstrumentTab):
+    panels: dict[str, IoPanel]
+    state_changed = Signal()                # `state()` is another one
+
+    def __init__(self, config: DeskConfig, programs: Busy | None = None,
+                 make_worker: Callable[[InstrumentConfig], BoardWorker] | None = None,
+                 parent: QWidget | None = None) -> None:
+        """`programs`: the window's one `Busy`. `make_worker`: gives a board's worker, started."""
+        super().__init__(config, programs, QStackedWidget(), empty=EMPTY, add=ADD_LABEL, parent=parent)
+        self._make_worker = make_worker or _started
+        self._closing: list[BoardWorker] = []       # of boards that were taken away: their threads have not ended yet
+        self._looked_at: str | None = None
+        self._said: tuple = ()
+        self._show_what_there_is()
+
+    # ---- which ones ------------------------------------------------------------------------------------------
+    def set_instruments(self, items: list[InstrumentConfig]) -> None:
+        """The boards among `items`, in their order. One that is new gets a panel, one that went away or has another
+        address loses its own; the others keep theirs, with the connection and what has been typed."""
+        wanted = {config.id: config for config in items if is_board(config.model)}
+        for ident, panel in list(self.panels.items()):
+            new, old = wanted.get(ident), panel.config
+            if new is None or (new.model, new.endpoint) != (old.model, old.endpoint):
+                self._close_panel(ident)
+        for ident, config in wanted.items():
+            self.panels[ident] = self.panels.pop(ident, None) or self._new_panel(config)    # (in the order of the list)
+        self._show_what_there_is()
+        self._show_the_chosen()
+
+    def _new_panel(self, config: InstrumentConfig) -> IoPanel:
+        worker = self._make_worker(config)
+        panel = IoPanel(config, worker)
+        self._adopt(config.id, panel)
+        profile = REGISTRY.get(config.model)
+        if profile is not None and profile.io is not None:
+            panel.set_profile(profile.io)               # (what the service goes by comes with the connection)
+        worker.described.connect(panel.set_profile)
+        worker.described.connect(self._is_described)
+        worker.seen.connect(panel.show_watched)
+        worker.failed.connect(panel.show_failure)
+        worker.done.connect(panel.show_done)
+        panel.state_changed.connect(self._state_has_changed)
+        self._tell(config.id, panel)
+        self._content.addWidget(panel)
+        return panel
+
+    @Slot(object)
+    def _is_described(self, _profile: object) -> None:
+        self._show_what_there_is()                      # (it may have another name now)
+
+    def _close_panel(self, ident: str) -> None:
+        """The service puts a board that is removed at its safe values, as soon as nobody is connected to it."""
+        panel = self.panels.pop(ident)
+        self.programs.forget(ident)
+        if self._looked_at == ident:
+            self._looked_at = None
+        self._closing.append(panel.worker)
+        self._let_go_of_the_closed()
+        self._content.removeWidget(panel)
+        panel.hide()
+        panel.deleteLater()
+
+    def _let_go_of_the_closed(self) -> None:
+        self._closing = [worker for worker in self._closing if not worker.shutdown(0)]
+
+    # ---- the one that is shown -------------------------------------------------------------------------------
+    def select(self, ident: str) -> None:
+        if ident in self.panels:
+            self._selected = ident
+            self.strip.select(ident)
+            self._show_the_chosen()
+
+    def on_tab_entered(self) -> None:
+        self._open = True
+        self._show_the_chosen()
+
+    def on_tab_left(self) -> None:
+        self._open = False
+        self._show_the_chosen()
+
+    def _show_the_chosen(self) -> None:
+        """Its panel is in sight; and it is connected if the tab is open, and no other one is."""
+        chosen = self.current()
+        if chosen is not None:
+            self._content.setCurrentWidget(self.panels[chosen])
+        wanted = chosen if self._open else None
+        if wanted != self._looked_at:
+            before, self._looked_at = self._looked_at, wanted
+            for ident, on in ((before, False), (wanted, True)):
+                if ident is not None:
+                    self.panels[ident].worker.watch(on)
+                    self.panels[ident].set_looking(on)
+        self._state_has_changed()
+
+    def enable(self, ident: str, revision: int) -> None:
+        """Again, after the Safe State with this number (`SafeStateWindow.enable`)."""
+        if ident in self.panels:
+            self.panels[ident].enable_again(revision)
+
+    # ---- how they are ----------------------------------------------------------------------------------------
+    def state_of(self, ident: str) -> tuple[str, str]:
+        return self.panels[ident].state()
+
+    def state(self) -> tuple[str, str] | None:
+        """Of the one that is shown: the colour of its dot, and the same in words."""
+        chosen = self.current()
+        return None if chosen is None else self.state_of(chosen)
+
+    @Slot()
+    def _state_has_changed(self) -> None:
+        self._show_states()
+        now = self.current(), self.state()
+        if now != self._said:
+            self._said = now
+            self.state_changed.emit()
+
+    def set_status(self, status: dict | None, me_pid: int) -> None:
+        self._service, self._me_pid = status, me_pid
+        for ident, panel in self.panels.items():
+            self._tell(ident, panel)
+
+    def _tell(self, ident: str, panel: IoPanel) -> None:
+        unusable = ((self._service or {}).get("unusable") or {}).get(ident, "")
+        panel.set_status(board_of(self._published(ident)), self._me_pid, unusable)
+
+    # ---- the end ---------------------------------------------------------------------------------------------
+    def stop_workers(self) -> bool:
+        """Every connection ends; what is on stays on. False: a change is still under way somewhere, ask again."""
+        workers = [*(panel.worker for panel in self.panels.values()), *self._closing]
+        until = time.monotonic() + STOPS_WITHIN_S
+        for worker in workers:
+            worker.shutdown(0)
+        ended = [worker.shutdown(max(0.0, until - time.monotonic())) for worker in workers]
+        QCoreApplication.sendPostedEvents()
+        return all(ended)
+
+    def shutdown(self) -> bool:
+        return self.stop_workers()

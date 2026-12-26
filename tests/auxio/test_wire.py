@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from metrideck.auxio.types import ErrorEntry, IoStop, IoView, OutputView, Reading, SetResult
+from metrideck.auxio.types import ErrorEntry, IoStop, IoView, Lock, OutputView, Reading, SetResult
 from metrideck.auxio.wire import errors_from, readings_from, set_from, stop_from, view_from
 from metrideck.drivers.protocols import SafeStateResult
 from metrideck.outputs.wire import to_wire
@@ -15,7 +15,8 @@ VIEW = IoView(instrument="fixture", model="bench-fixture", incarnation="ab", seq
               controller="ab-1", controller_name="script", controller_pid=7, contact="lost", lost_since=12.25,
               goes_safe_by_itself=True, timeout_s=2.0, outputs=OUTPUTS,
               inputs=(Reading("t_board", 23.5, "°C", at=9.0), Reading("lid", None, fault="stale")),
-              actions=("move",), last_error=ERROR, error_count=3, note="No contact since 12:00:00.")
+              actions=("move",), last_error=ERROR, error_count=3, note="No contact since 12:00:00.",
+              lock=Lock("Pat", 11.5))
 EMPTY = IoView(instrument="fixture", model="bench-fixture", incarnation="ab", seq=1, latched=False, stop_revision=0,
                controller=None, controller_name=None, controller_pid=0, contact="closed", lost_since=None,
                goes_safe_by_itself=False, timeout_s=2.0, outputs=(), inputs=(), actions=(), last_error=None,

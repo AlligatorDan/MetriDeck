@@ -28,7 +28,7 @@ from ..auxio.contact import steady
 from ..auxio.driver import IoDriver
 from ..auxio.types import OutputView
 from ..drivers.protocols import SafeStateResult
-from ..errors import ControlDenied, DsoError, ScopeTimeout, ServiceGone
+from ..errors import ControlDenied, DsoError, ServiceGone
 from ..instruments.registry import InstrumentConfig
 from ..service import launch
 
@@ -87,6 +87,7 @@ class BoardWorker(QObject):
         self._cond = threading.Condition()              # guards what follows; notified whenever something of it changes
         self._watching = self._disconnected = self._stopping = False
         self._may_start = False                         # the next attempt may start a service
+        self._said = ""                                 # why it cannot be looked at, as whoever looks now has been told
         self._jobs: deque[_Job] = deque()
         self._has_control = False
         self._numbers = itertools.count(1)
@@ -108,7 +109,7 @@ class BoardWorker(QObject):
         """Look at the board, or not any more. While something is on, the connection that makes changes stays."""
         with self._cond:
             self._may_start = bool(on) and (self._may_start or not self._watching)
-            self._watching = bool(on)
+            self._watching, self._said = bool(on), ""
             self._cond.notify_all()
 
     def ask(self, what: str, fn: Callable[[IoDriver], Any]) -> int:
@@ -123,7 +124,7 @@ class BoardWorker(QObject):
 
     def connect_again(self) -> None:
         with self._cond:
-            self._disconnected, self._may_start = False, self._look is None
+            self._disconnected, self._may_start, self._said = False, self._look is None, ""
             self._cond.notify_all()
 
     def make_safe(self, *, lock: bool) -> int:
@@ -158,7 +159,6 @@ class BoardWorker(QObject):
         return self._watching and not self._disconnected and not self._stopping
 
     def _keep_looking(self) -> None:
-        said = ""
         while True:
             with self._cond:
                 self._cond.wait_for(lambda: self._is_to_look() or self._stopping)
@@ -166,13 +166,15 @@ class BoardWorker(QObject):
                     return
                 start, self._may_start = self._may_start, False
             try:
-                client, said = self._connect(start=start), ""
+                client, self._said = self._connect(start=start), ""
                 self._look_on(client)
             except Exception as exc:  # noqa: BLE001 - it is said, and tried again
                 with self._cond:
-                    is_to_look, why = self._is_to_look(), _words(exc)
-                if is_to_look and why != said:
-                    said = why
+                    why = _words(exc)
+                    is_news = self._is_to_look() and why != self._said
+                    if is_news:
+                        self._said = why
+                if is_news:
                     self._say(self.failed, why)
                 with self._cond:
                     self._cond.wait_for(lambda: not self._is_to_look() or self._may_start, _AGAIN_S)
@@ -224,8 +226,6 @@ class BoardWorker(QObject):
         except Exception as exc:  # noqa: BLE001 - it is said
             done = Done(job.number, job.what, None, _words(exc),
                         held=isinstance(exc, ControlDenied) and self._another_program_has_it())
-            if isinstance(exc, (ServiceGone, ScopeTimeout)):
-                self._drop()
         self._say(self.done, done)
 
     def _change(self, number: int, fn: Callable[[IoDriver], Any], clicked: float) -> Any:

@@ -13,7 +13,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QAbstractSpinBox, QLabel, QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk import colours  # noqa: E402
-from metrideck.desk.scpi_panel import _Side  # noqa: E402
+from metrideck.desk.rows import Side  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 
 from .looks import buttons, cut, fonts, says, seen  # noqa: E402,F401
@@ -56,7 +56,7 @@ def test_the_one_that_is_true_is_marked(panel, spd):
 
 
 def test_a_click_alone_marks_nothing(qtbot):
-    side = _Side("OFF", "off")
+    side = Side("OFF", "off")
     qtbot.addWidget(side)
     qtbot.mouseClick(side, Qt.LeftButton)
     assert not side.isChecked()
@@ -225,7 +225,7 @@ def test_a_supply_fits_at_1280_x_800(qtbot, window):
     assert card.minimumSizeHint().width() <= 1240, card.minimumSizeHint()
     assert card.height() <= 200, card.height()
     assert not cut(card) and not cut(panels[LOAD].w)
-    assert win.supplies_page._scroll.horizontalScrollBar().maximum() == 0
+    assert win.supplies_page._content.horizontalScrollBar().maximum() == 0
 
 
 def test_the_longest_texts_fit_at_1280_x_800(qtbot, window):
@@ -242,7 +242,7 @@ def test_the_longest_texts_fit_at_1280_x_800(qtbot, window):
         p.box("i", ch).setValue(p.box("i", ch).maximum())
     qtbot.wait(20)
     assert not cut(p.w), cut(p.w)
-    assert win.supplies_page._scroll.horizontalScrollBar().maximum() == 0
+    assert win.supplies_page._content.horizontalScrollBar().maximum() == 0
 
 
 def test_volts_amps_and_watts_stand_in_the_same_columns_in_every_row(qtbot, window):

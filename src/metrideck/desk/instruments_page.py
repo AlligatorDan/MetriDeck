@@ -29,6 +29,7 @@ from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
 from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
+from .io_page import is_board
 from .scpi_scope_panel import ScpiScopePanel
 from .status import StatusView, instrument_view, view
 from .strip import StripFrame, chip_style, dot
@@ -76,7 +77,7 @@ class InstrumentList(StripFrame):
         self._views: dict[str, StatusView] = {}
         self._meter_ids: set[str] = set()
         self._scope_meter_ids: set[str] = set()
-        self._supply_ids: set[str] = set()
+        self._tab_of: dict[str, str] = {}               # the tab a chip jumps to, if that is not Meters
         self._opens_here = False
         self._ident = HANTEK.id
         self._entries: list[tuple[str | None, str, QPushButton, _StripItemShim]] = []
@@ -113,16 +114,15 @@ class InstrumentList(StripFrame):
         for config in items:
             if config.id != HANTEK.id:
                 desc = get_model(config.model)
-                label = desc.display_name if desc is not None else config.model
-                ep = config.endpoint
-                wanted[config.id] = f"{label} · {ep}" if ep else label
-                if InstrumentsPage._is_meter(config.model):
+                wanted[config.id] = " · ".join(filter(None, (desc.display_name if desc else config.model, config.endpoint)))
+                if InstrumentsPage._is_meter(config.model) or is_board(config.model):
                     meter_ids.add(config.id)
                     if config.model in PROFILES:
                         scope_meter_ids.add(config.id)
         self._meter_ids = meter_ids
         self._scope_meter_ids = scope_meter_ids
-        self._supply_ids = {config.id for config in items if is_supply(config.model)}
+        self._tab_of = {config.id: "Supplies & Loads" if is_supply(config.model) else "I/O" for config in items
+                        if is_supply(config.model) or is_board(config.model)}
         jumping_ids = {ident for ident in meter_ids if self._jumps(ident)}
         was = self._ident
 
@@ -160,7 +160,7 @@ class InstrumentList(StripFrame):
         self._repaint_rows()
 
     def _jumps(self, ident: str | None) -> bool:
-        """A chip that jumps to another tab: an OpenLCR, a supply, or any meter when nothing can open it here."""
+        """A chip that jumps to another tab: an OpenLCR, a supply, a board, or any meter when nothing can open it here."""
         return ident in self._meter_ids and not (self._opens_here and ident in self._scope_meter_ids)
 
     def set_status(self, status: dict | None, me_pid: int) -> None:
@@ -207,8 +207,7 @@ class InstrumentList(StripFrame):
             shown = self._views.get(ident)
             jumps = self._jumps(ident)
             btn.setText(f"{label} ↗" if jumps else label)
-            tab = "Supplies & Loads" if ident in self._supply_ids else "Meters"
-            suffix = f" ({tab} tab)" if jumps else ""
+            suffix = f" ({self._tab_of.get(ident, 'Meters')} tab)" if jumps else ""
             if shown is None:
                 btn.setIcon(QIcon(dot("green", self._dark)))
                 btn.setToolTip(f"{label}{suffix}")
@@ -398,15 +397,19 @@ class InstrumentsPage(QWidget):
 
     def sync_bench(self) -> None:
         """Synchronize the sidebar, BenchView lanes, and status dots with the latest instrument list."""
-        items = self._wanted_instruments()
+        self._list_them(self._wanted_instruments())
+        self.bench_page.refresh()
+
+    def _list_them(self, items: list[InstrumentConfig]) -> None:
+        """In the strip, and under All instruments: that has no I/O boards, for a board has no measurement to show there."""
         self._configs = {config.id: config for config in items}
-        self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
+        on_the_bench = [config for config in items if not is_board(config.model)]
+        self._bench_order = [HANTEK.id] + [config.id for config in on_the_bench if config.id != HANTEK.id]
         self.instrument_list.set_instruments(items)
         self.instrument_list.select(self._selected)
-        self.bench_page.set_instruments(items)
+        self.bench_page.set_instruments(on_the_bench)
         self.instrument_list.set_status(self._service, self._me_pid)
         self.bench_page.set_status(self._service, self._me_pid)
-        self.bench_page.refresh()
 
     def select(self, ident: str) -> None:
         page = self.bench_page if ident == BENCH else self.panels.get(ident)
@@ -591,13 +594,7 @@ class InstrumentsPage(QWidget):
                 self.panels[config.id] = panel
                 self.stack.addWidget(panel)
 
-        self._configs = {config.id: config for config in items}
-        self._bench_order = [HANTEK.id] + [c.id for c in items if c.id != HANTEK.id]
-        self.instrument_list.set_instruments(items)
-        self.instrument_list.select(self._selected)
-        self.bench_page.set_instruments(items)
-        self.instrument_list.set_status(self._service, self._me_pid)
-        self.bench_page.set_status(self._service, self._me_pid)
+        self._list_them(items)
         if self._selected in self.panels:
             self.stack.setCurrentWidget(self.panels[self._selected])
         elif self._opens_here(self._selected):
