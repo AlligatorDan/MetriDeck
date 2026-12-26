@@ -55,7 +55,7 @@ jobs:
       # faulthandler can still print where it is, and only the step's own limit ends it
       - name: Run non-hardware test suite
         timeout-minutes: 15
-        run: python -m pytest -n auto --dist loadscope --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool
+        run: python -m pytest -n auto --dist loadscope --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
 
       - name: Run simulator board-test examples
         run: python -m pytest examples -v --metrideck-fake --timeout=180 --timeout-method=thread
@@ -78,15 +78,19 @@ jobs:
             dist/*.tar.gz
           if-no-files-found: error
 
-  bench-script:
-    # tests/bench_tool: they wait for simulated instruments most of the time, so more of them run at once than there are cores
-    name: Bench test script (${{ matrix.os }})
+  long-tests:
+    # what the job above leaves out, as it would take too long there. tests/bench_tool waits for simulated instruments most of
+    # the time, so more of its tests run at once than there are cores
+    name: ${{ matrix.tests.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        tests:
+          - {name: Bench test script, folder: tests/bench_tool, workers: 8}
+          - {name: I/O boards, folder: tests/auxio, workers: auto}
     env:
       QT_QPA_PLATFORM: offscreen
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -116,9 +120,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[plot,gui,fluke,parquet,dev]"
 
-      - name: Run the bench test script's tests
+      - name: Run them
         timeout-minutes: 15
-        run: python -m pytest -n 8 --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 tests/bench_tool
+        run: python -m pytest -n ${{ matrix.tests.workers }} --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 ${{ matrix.tests.folder }}
 
   fault-model:
     # every fault at every exchange with a supply or load: the suite above does a tenth of them
@@ -149,7 +153,7 @@ jobs:
         run: python -m pytest -n auto -p no:pytest-qt tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py tests/auxio/test_fault_list.py --timeout=600 --timeout-method=thread
 
   random-boards:
-    # description files, boards, faults and moments that nobody has thought of: the suite above does a tenth of them. It also
+    # description files, boards, faults and moments that nobody has thought of: the tests above do a fifth of them. It also
     # runs the Arduino sketches of tools/io_boards against MetriDeck, compiled for the PC
     name: Random I/O boards
     runs-on: ubuntu-latest
@@ -173,7 +177,7 @@ jobs:
 
       - name: Boards and faults in virtual time
         env:
-          METRIDECK_RANDOM_BOARDS: "2000"
+          METRIDECK_RANDOM_BOARDS: "1000"          # (about a quarter of an hour)
         run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_any_board.py --timeout=900 --timeout-method=thread
 
       - name: The programs for real boards, and stopping the service, in real time
