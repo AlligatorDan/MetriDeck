@@ -58,7 +58,7 @@ class Boards:
             "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
             "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
             "io_end": self._end, "io_describe": self._describe, "io_watch": self._watch, "io_let_go": self._let_go,
-            "io_line": self._line,
+            "io_line": self._line, "io_registers": self._registers, "io_write_register": self._write_register,
         }
         self.left: list[dict] = []          # notes of boards that nobody looks after: see `look_for_what_is_left`
 
@@ -282,11 +282,30 @@ class Boards:
 
     def _line(self, conn: Any, h: dict, _payload: bytes):
         """What a person has typed. No script gets this: it would get around what the board's file allows."""
-        io, session = self._of(conn)
-        if conn.client.kind != "gui":
-            raise DsoError("lines are typed in the MetriDeck window only")
+        io, session = self._from_the_window(conn, "lines are typed")
         said = io.typed.line(session, _word(h, "text"), decided_at=_decided(h))
         return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, _what_fits(said)
+
+    def _from_the_window(self, conn: Any, what: str) -> tuple[IoController, str]:
+        of = self._of(conn)
+        if conn.client.kind != "gui":
+            raise DsoError(f"{what} in the MetriDeck window only")
+        return of
+
+    def _registers(self, conn: Any, h: dict, _payload: bytes):
+        """What stands in a Modbus module, by numbers. Anybody may look."""
+        io, session = self._of(conn)
+        words = io.typed.registers(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), _whole(h, "count"))
+        return {"ok": True}, json.dumps(words).encode("utf-8")
+
+    def _write_register(self, conn: Any, h: dict, _payload: bytes):
+        """The same goes for this as for a line: see `_line`."""
+        io, session = self._from_the_window(conn, "registers are written by hand")
+        words = h.get("words")
+        if not isinstance(words, list) or not all(isinstance(word, int) for word in words):
+            raise DsoError("what is to be written is a list of whole numbers (words)")
+        io.typed.write_register(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), words, decided_at=_decided(h))
+        return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, b""
 
     def _check_timer(self, conn: Any, h: dict, _payload: bytes):
         io, session = self._of(conn)

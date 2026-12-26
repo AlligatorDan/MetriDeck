@@ -209,7 +209,8 @@ def test_only_changes_of_supplies_loads_and_boards_are_refused(bench):
     """Of everything a program can ask for."""
     refused = {op for op in bench.rig.service._ops if still_gets(op, {"op": op, "on": True}) is None}
     assert refused == {"out_apply", "out_apply_load", "out_rearm", "out_override", "out_acknowledge_off", "out_keep", "out_told",
-                       "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line"}
+                       "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line",
+                       "io_write_register"}
     off = {"op": "out_apply", "channel": "CH1", "on": False, "volts": None}
     assert still_gets("out_apply", off) == off
     assert still_gets("out_apply", {**off, "volts": 5.0, "amps": 1.0}) == {"op": "out_apply", "channel": "CH1", "on": False}

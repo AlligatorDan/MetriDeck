@@ -241,6 +241,10 @@ def many_faults(seed: int, bench: Bench) -> None:
                 elif what == "typed":
                     if "modbus" not in bench.io.profile.connection:
                         bench.io.typed.line(s, r.choice(["K1 1", "K1 1", "K1 0", "STATUS?", "ID?", "what?"]))
+                    elif r.random() < 0.7:
+                        bench.io.typed.write_register(s, *r.choice([(1, "coil", 0, [1]), (1, "coil", 0, [0]), (7, "coil", 0, [1])]))
+                    else:
+                        bench.io.typed.registers(s, r.choice([1, 7]), "coil", 0, r.choice([1, 9]))
                 else:
                     bench.io.end_session(s, clean=r.random() < 0.5)
                     s = bench.io.open_session("script")

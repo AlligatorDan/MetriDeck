@@ -48,6 +48,8 @@ class Case:
         self.board.also = self._a_command
         self.clock, self.settings, self.outputs = self.rig.clock, profile.settings, profile.outputs
         self.modbus = profile.connection.startswith("modbus")
+        if self.modbus and r.random() < 0.5:                    # (one that the file does not know, and spare registers)
+            self.board.places = {(200, "register"): dict.fromkeys(range(8), 0), (self.rig.profile.settings.device_id, "register"): {0: 0, 1: 0}}
         self.timer, self.printed = profile.goes_safe_by_itself, set(self.rig.io._connect().printed)
         self.lines = list(self.board.prints)
         self.on = [name for name in self.outputs if r.random() < 0.7]
@@ -264,10 +266,40 @@ class Case:
                 self.act()
             elif does == "dies":
                 self.restart_the_service()
-            elif does == "types" and not self.modbus:
+            elif does == "types" and self.modbus:
+                self.by_number(only_looks=r.random() < 0.33)
+            elif does == "types":
                 self.type_a_line()
 
-    def type_a_line(self) -> list[str]:
+    def by_number(self, *, only_looks: bool) -> None:
+        """Registers of the file, others, and those of a device that the file does not know."""
+        r, p, own = self.r, self.rig.profile, self.settings.device_id
+        known = [(200, "register", 0, [r.randrange(2)], None), (own, "register", 60_000, [1], None), (own, "register", 0, [3, 4], None)]
+        for name, out in self.outputs.items():
+            known += [(out.modbus.device_id or own, out.modbus.table, out.modbus.address, out.modbus.pack(float(out.wire(value))),
+                       (name, value)) for value in (out.safe, not_safe(r, out))]
+        known += [(a.modbus.device_id or own, a.modbus.table, a.modbus.address,
+                   a.modbus.pack(float(next(iter(a.wire(dict.fromkeys(a.params, 5.0)).values()), a.value))), None) for a in p.actions.values()]
+        device, table, address, words, does = r.choice(known)
+        self.story.append((round(self.clock.now, 2), f"{device} {table} {address} {words}"))
+        if only_looks:
+            self.io.typed.registers(self.session, device, table, address, r.choice([1, 2, 8]))
+            return
+        if does is not None:
+            self.asked[does[0]].append(does[1])
+        try:
+            self.io.typed.write_register(self.session, device, table, address, words)
+        finally:
+            self._this_is_how_they_are()
+        if r.random() < 0.8:
+            self.io.acknowledge(self.session, self.io.typed.serial)
+
+    def _this_is_how_they_are(self) -> None:
+        for name in self.outputs:
+            self.asked[name].append(self.board.wanted(name))
+            self.asked[name].append(self.board._outputs[name])
+
+    def type_a_line(self) -> None:
         """A command of the file, a question, or nonsense."""
         r, p = self.r, self.rig.profile
         known = [(x.send, None) for x in p.reads if x.send is not None]
@@ -281,14 +313,11 @@ class Case:
         if does is not None:
             self.asked[does[0]].append(does[1])
         try:
-            said = self.io.typed.line(self.session, line)
+            self.io.typed.line(self.session, line)
         finally:
-            for name in self.outputs:                           # (this is how they are, then)
-                self.asked[name].append(self.board.wanted(name))
-                self.asked[name].append(self.board._outputs[name])
+            self._this_is_how_they_are()
         if r.random() < 0.8:
             self.io.acknowledge(self.session, self.io.typed.serial)
-        return said
 
     def act(self) -> None:
         name = self.r.choice([*self.io.profile.actions])
@@ -446,10 +475,18 @@ def _is_in_order(case: Case) -> None:
         assert reading.value is not None or reading.fault == "open", f"{name} cannot be read: {reading!r}"
     for _ in range(min(2, len(profile.actions))):
         case.act()
-    for _ in range(0 if case.modbus else 2):
-        case.type_a_line()
+    for _ in range(2):
+        before = io.view().error_count
+        if case.modbus:
+            with contextlib.suppress(DsoError):                 # (there is no such register, or device)
+                case.by_number(only_looks=True)
+            with contextlib.suppress(DsoError):
+                case.by_number(only_looks=False)
+        else:
+            case.type_a_line()
         case.looks_again()
         view = io.view()
+        errors += (view.error_count - before) * case.modbus
         assert view.controller == case.session, f"control is lost: {view.note}"
         for name, out in case.outputs.items():
             assert not out.readback or out.same(view.output(name).value, case.board.outputs[name]), f"{name} reads {view.output(name)}"
@@ -550,7 +587,8 @@ def noisy(case: Case) -> None:
 def _recovers(case: Case, lost: int) -> None:
     """All has been mended: after a while everything is in order, by itself. That takes one question for each message that a
     module on a serial line has not answered, and in the worst case all others are asked between two of them."""
-    catches_up_in = lost * case.polls * (case.rig.profile.pause_s + case.board.reply_s)
+    catches_up_in = 0.0 if case.rig.profile.connection == "modbus-tcp" else \
+        lost * case.polls * (case.rig.profile.pause_s + case.board.reply_s)
     looks_again = (max(case.pressed_at, case.mended_at) if case.by_hand else case.pressed_at) + case.settings.poll_s \
         + case.one_round + 31           # (nobody notices it before that: a board that is needed for nothing is tried every 30 s)
     case.pass_time(case.soon + max(0.0, looks_again - case.clock.now) + catches_up_in)

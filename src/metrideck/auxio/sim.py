@@ -64,6 +64,7 @@ class SimBoard:
         self.refuses: dict[str, str] = {}       # commands it answers with an error, and what that says (Modbus: its number)
         self.stuck: dict[str, Value] = {}       # what an output does from now on, whatever it is told
         self.highest_register: int | None = None        # Modbus: beyond this it has nothing, whatever its file says
+        self.places: dict[tuple[int, str], dict[int, int]] = {}     # Modbus: what stands there besides, by device id and table
         self.language = language_of(profile)
         self._lock = threading.RLock()
         self._outputs: dict[str, Value] = dict(self.firmware_safe)

@@ -27,7 +27,8 @@ from .worker import Worker
 
 _NEVER = float("-inf")
 _IS_IT_BACK_S = 1.0             # a silent module is asked this often (or a few times in `timeout_s`)
-_CAUSES: dict[str, Cause] = {"set": "command", "run": "command", "make_safe": "command", "say": "typed"}
+_CAUSES: dict[str, Cause] = {"set": "command", "run": "command", "make_safe": "command", "say": "typed",
+                            "read_raw": "typed", "write_raw": "typed"}
 _LISTEN_EVERY_S = 0.5           # to a board that prints by itself: its lines must not pile up, however long `poll_s` is
 
 

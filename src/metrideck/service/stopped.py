@@ -28,7 +28,8 @@ FEATURE = "stop_program"
 # What changes a supply, a load or a board. (`out_told` and `io_told`: so that a program whose last ON went well hears it.)
 _REFUSED = frozenset({
     "out_apply", "out_apply_load", "out_rearm", "out_override", "out_acknowledge_off", "out_keep", "out_told",
-    "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line"})
+    "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line",
+    "io_write_register"})
 _SETTINGS = {"out_apply": ("volts", "amps"), "out_apply_load": ("mode", "level")}       # what an OFF may change besides
 
 

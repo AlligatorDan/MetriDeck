@@ -15,6 +15,7 @@ from ..outputs.client import OneEnd
 from ..outputs.wire import results_from
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
+from .address import Table
 from .contact import steady
 from .profile import io_profile_from_text
 from .types import ErrorEntry, IoStop, IoView, Reading, SetResult, Watched
@@ -114,6 +115,17 @@ class IoClient:
         head, said = _request(self._remote, "io_line", self._wait_s, {"text": text, "decided_at": self._when_decided()})
         self._is_told(head["serial"], "a line was typed")
         return json.loads(said)
+
+    def registers(self, device: int, table: Table, address: int, count: int) -> list[int]:
+        """What stands in a Modbus module at these addresses, also in one that the board's file does not know."""
+        return json.loads(_request(self._remote, "io_registers", self._wait_s, {
+            "device": device, "table": table, "address": address, "count": count})[1])
+
+    def write_register(self, device: int, table: Table, address: int, words: list[int]) -> None:
+        """One coil, or one value in one register or two. Only for the MetriDeck window, as `type_line`."""
+        head = self._ask("io_write_register", device=device, table=table, address=address, words=words,
+                         decided_at=self._when_decided())
+        self._is_told(head["serial"], "a register was written")
 
     def run(self, action: str, params: Mapping[str, object]) -> dict[str, str]:
         return self._ask("io_run", action=action, params={name: _plain(value) for name, value in params.items()},

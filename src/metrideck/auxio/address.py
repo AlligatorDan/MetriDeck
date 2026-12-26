@@ -17,6 +17,7 @@ WRITTEN = ("coil", "register")                  # the others can only be read
 HOLDS = {"bit": (0, 1), "int16": (-0x8000, 0x7FFF), "uint16": (0, 0xFFFF), "int32": (-0x8000_0000, 0x7FFF_FFFF),
          "uint32": (0, 0xFFFF_FFFF), "float32": (-3.4028234e38, 3.4028234e38)}
 LAST = 0xFFFF
+MOST_AT_ONCE = {"coil": 2000, "discrete_input": 2000, "register": 125, "input_register": 125}      # in one question
 AT = (*TABLES, "type", "word_order", "scale", "offset", "device_id")
 _IN_A_MANUAL = {"discrete_input": (10001, 100001), "input_register": (30001, 300001), "register": (40001, 400001)}
 _FORMAT = {"int16": ">h", "uint16": ">H", "int32": ">i", "uint32": ">I", "float32": ">f"}
@@ -74,6 +75,11 @@ class Address:
             return float(words[0])
         in_order = words[::-1] if self.word_order == "little" else words
         return float(struct.unpack(_FORMAT[self.type], b"".join(word.to_bytes(2, "big") for word in in_order))[0])
+
+    def word(self, words: list[int]) -> str:
+        """What stands there, in digits, or nan or inf."""
+        raw = self.unpack(words)
+        return digits(raw) if math.isfinite(raw) else str(raw)
 
 
 @dataclass(frozen=True)

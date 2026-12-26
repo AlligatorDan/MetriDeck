@@ -359,7 +359,9 @@ class HarshBoard(SimBoard):
         self.also(line)
         what, n = self.wrong(line), len(self.received)
         self.refuses.clear()
-        self.intact = what != "garbled_reply"
+        device = int(line[:2], 16) if self.profile.connection.startswith("modbus") else 0
+        another = bool(device) and device not in self.profile.devices       # (that it answers says nothing about the board)
+        self.intact = what != "garbled_reply" and not another
         if what == "breaks":
             self.received.append(line)
             stream.broken = True
@@ -368,7 +370,8 @@ class HarshBoard(SimBoard):
             self.refuses[line] = what.split()[1] if self.profile.connection.startswith("modbus") else "not now"
         elif what or isinstance(stream, HarshStream) and stream.is_behind():
             self.faults[n] = what or "lost_command"
-        self.unanswered += n in self.faults or self.clock() < self._silent_until
+        self.unanswered += n in self.faults or self.clock() < self._silent_until \
+            or another and not any(device == there for there, _table in self.places)
         super().take(line, stream, number)
         self._has_it_arrived(line)
 

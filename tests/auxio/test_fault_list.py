@@ -5,7 +5,7 @@ a cable, contact lost for 1 or 5 s, an answer the program never gets, the progra
 fault, and one believable wrong reply soon after it. Or the same fault again and again, six times in all. The faults also
 come while nothing is going on, after the program has ended. There are two kinds of program: one stops at the first error,
 one goes on as if nothing had happened and then ends properly. And there are two of each: a script, and the MetriDeck window,
-in which somebody types lines."""
+in which somebody types lines, or writes registers by their numbers."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
@@ -39,12 +39,28 @@ PROGRAM = [("set", "dut_power", "on"), ("set", "fan", 40), ("run", "move", 200),
 WINDOW = [("set", "dut_power", "on"), ("type", "FAN 40", None), ("type", "K1 0", None), ("type", "STATUS?", None),
           ("type", "K1 1", None), ("type", "HELLO", None), ("set", "fan", 100)]
 DOES = {"FAN 40": ("fan", 40), "K1 1": ("dut_power", "on"), "K1 0": ("dut_power", "off")}
+BY_HAND = {"FAN 40": ("register", 4, [400]), "K1 0": ("coil", 0, [0]), "K1 1": ("coil", 0, [1]), "HELLO": ("register", 300, [7])}
+IN_HEX = {"FAN 40": SWITCHES["fan", 40], "K1 0": ("01 05 00 00 00 00",), "K1 1": SWITCHES["dut_power", "on"],
+          "HELLO": ("01 06 01 2C 00 07",)}
+FOR_THE_WINDOW = ("text", "text-without-timer", "printing", "printing-without-timer", "modbus-rtu", "two-modules")
 OTHER_FAULTS = ("program dies", "service dies", "answer lost", "gone for 1 s", "gone for 5 s")
 IDLE_EXCHANGES = 6              # so many more after the program has ended
 
 
 class ServiceDies(BaseException):
     pass
+
+
+def type_it(rig: Rig, s: str, line: str) -> None:
+    """The same with the registers of a Modbus module."""
+    if not rig.profile.connection.startswith("modbus"):
+        rig.io.typed.line(s, line)
+        return
+    device = 2 if line == "FAN 40" and "device_id" in rig.profile.data["outputs"]["fan"] else 1
+    if line == "STATUS?":
+        rig.io.typed.registers(s, device, "coil", 0, 1)
+    else:
+        rig.io.typed.write_register(s, device, *BY_HAND[line])
 
 
 @dataclass
@@ -67,11 +83,12 @@ class Run:
             try:
                 if what == "type":
                     self.asked += [DOES[name]] if name in DOES else []
-                    before = board.received.count(name)
+                    sent = IN_HEX.get(name, ()) if self.rig.profile.connection.startswith("modbus") else (name,)
+                    before = sum(map(board.received.count, sent))
                     try:
-                        io.typed.line(s, name)
+                        type_it(self.rig, s, name)
                     finally:
-                        if board.received.count(name) > before:
+                        if sum(map(board.received.count, sent)) > before:
                             self.untold.update(outputs)
                     if already or not self.happened or self.fault not in ("program dies", "answer lost"):
                         io.acknowledge(s, io.typed.serial)
@@ -132,6 +149,7 @@ def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, l
         steps: list[tuple] = PROGRAM) -> Run:
     """`again`: the fault comes back after so many exchanges, five times."""
     rig = make()
+    rig.board.places[1, "register"] = {300: 0}
     r = Run(rig, fault, None if lie is None else at + lie, steps)
     when = {at + again * i for i in range(6)}
 
@@ -170,6 +188,7 @@ def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, l
 
 def exchanges(make: Callable[[], Rig], steps: list[tuple]) -> int:
     r = Run(make(), None, None, steps)
+    r.rig.board.places[1, "register"] = {300: 0}
     r.program(goes_on=False)
     assert not r.ended_badly
     return len(r.rig.board.received)
@@ -178,7 +197,7 @@ def exchanges(make: Callable[[], Rig], steps: list[tuple]) -> int:
 def everything() -> Iterator[pytest.param]:
     for board, make in BOARDS.items():
         for who, steps in (("script", PROGRAM), ("window", WINDOW)):
-            if who == "script" or make().profile.connection == "serial":
+            if who == "script" or board in FOR_THE_WINDOW:
                 for at in range(exchanges(make, steps) + IDLE_EXCHANGES):
                     yield pytest.param(board, steps, at, id=f"{board}-{who}-{at}")
 

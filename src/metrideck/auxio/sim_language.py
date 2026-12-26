@@ -105,7 +105,7 @@ class ModbusLanguage:
     def do(self, board: SimBoard, command: str, *, really: bool, wrong: bool) -> str | None:
         message = bytes.fromhex(command)
         device, function, address = message[0], message[1], int.from_bytes(message[2:4], "big")
-        if device not in self._devices:
+        if device not in self._devices | {device for device, _table in board.places}:
             return None
         if function in (1, 2, 3, 4):
             count = int.from_bytes(message[4:6], "big")
@@ -137,7 +137,12 @@ class ModbusLanguage:
                 if really:
                     board.change(name, value)
             return message[:6].hex(" ").upper()
-        return self.refusal(command, "2")
+        besides = board.places.get((device, TABLES[0] if function == 5 else TABLES[1]), {})
+        if any(address + n not in besides for n in range(len(words))):
+            return self.refusal(command, "2")
+        if really:
+            besides.update({address + n: word for n, word in enumerate(words)})
+        return message[:6].hex(" ").upper()
 
     @staticmethod
     def _beyond(board: SimBoard, address: int) -> bool:
@@ -155,8 +160,8 @@ class ModbusLanguage:
         identify = self.profile.identify
         if isinstance(identify, Identity) and identify.at.table == table and self._device(identify.at) == device:
             filled.append((identify.at, identify.value))
-        return {at.address + n: word for at, raw in filled for n, word in enumerate(at.pack(raw))
-                if not self._beyond(board, at.address + n)}
+        return board.places.get((device, table), {}) | {
+            at.address + n: word for at, raw in filled for n, word in enumerate(at.pack(raw)) if not self._beyond(board, at.address + n)}
 
     def refusal(self, command: str, why: str) -> str:
         """`why`: the number of the refusal; for anything else 4, "failed while doing it"."""
