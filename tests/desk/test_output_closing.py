@@ -68,10 +68,6 @@ class Window:
         if published:
             self.w._on_service_status({"instruments": {SUPPLY: spd.published()}})
 
-    def override(self) -> None:
-        self.w._on_override()
-        self.p.settle()
-
     def said(self, text: str) -> bool:
         return any(text in m for _t, m in self.w.messages)
 
@@ -231,60 +227,3 @@ def test_a_safe_state_still_running_is_waited_for_in_sight(qtbot, spd, window):
     assert not spd.on()
     assert window.asked and "CH1" not in window.asked[0], "only CH3, which a Safe State cannot confirm"
     assert "CH3 OFF sent, not confirmed" in window.asked[0]
-
-
-# ---- the status bar's buttons ----------------------------------------------------------------------------
-def test_ask_release_reaches_the_program_in_control(spd, window):
-    spd.script().set_output("CH2", True)
-    window.show_supply(spd, published=True)
-    window.w._on_ask_release()
-    window.p.settle()
-    assert spd.on("CH2") and window.said("python (PID 4120) controls it")
-
-
-def test_override_reaches_the_program_in_control(spd, window):
-    spd.script().set_output("CH2", True)
-    window.show_supply(spd, published=True)
-    assert window.w.desk_status.override_button.isVisibleTo(window.w)
-    window.answers = [YES]
-    window.override()
-    # only seen published: it looks first, and asks nothing until the person can decide on what it then shows
-    assert window.asked == [] and spd.on("CH2") and window.said("look at it first")
-    window.override()
-    assert "python" in window.asked[0] and "4120" in window.asked[0] and not spd.on("CH2")
-
-
-def _another_takes_over(spd, script) -> None:
-    script.set_output("CH1", False)
-    script.close()
-    spd.script("other", 2222).set_output("CH1", True)
-
-
-def test_the_override_question_names_the_program_the_panel_overrides(spd, window):
-    """The window asks about the program the panel's label names, and Yes overrides exactly that one."""
-    script = spd.script()
-    script.set_output("CH1", True)
-    window.show_supply(spd, published=True)
-    _another_takes_over(spd, script)
-    window.p.read()
-    window.answers = [YES]
-    window.override()
-    assert window.asked and "2222" in window.asked[-1] and "4120" not in window.asked[-1], window.asked
-    assert not spd.on("CH1")
-
-
-def test_override_answered_after_the_controller_changed_does_nothing(spd, window):
-    """The program in control changed while the question was open: Yes is about the one asked about."""
-    script = spd.script()
-    script.set_output("CH1", True)
-    window.show_supply(spd)
-    window.p.read()
-
-    def changes() -> None:
-        _another_takes_over(spd, script)
-        window.p.read()
-    window.while_asked, window.answers = changes, [YES]
-    window.override()
-    assert "4120" in window.asked[-1]
-    assert spd.on("CH1"), "the program asked about is not the one in control now"
-    assert window.said("changed"), window.w.messages

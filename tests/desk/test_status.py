@@ -131,7 +131,6 @@ def _engine(controller: str | None, name: str = "", pid: int = 0) -> dict:
 def test_the_program_in_control_of_a_supply_is_shown_but_does_not_stop_reading():
     shown = instrument_view({**_slot_public(state="open"), **_engine("script#1", "script", 4120)}, ME)
     assert (shown.color, shown.text) == ("amber", "Controlled by script (PID 4120)")
-    assert shown.controller == {"name": "script", "pid": 4120, "session": "script#1"}
     assert shown.holder is None and shown.can_use_scope is True
 
     mine = instrument_view({**_slot_public(state="open"), **_engine("MetriDeck#2", "MetriDeck", ME)}, ME)

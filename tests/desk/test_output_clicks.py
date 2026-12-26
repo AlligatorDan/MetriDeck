@@ -1,6 +1,6 @@
 """A click on the supply or load panel is about what the panel showed when the button went down: ON goes out at exactly
-the settings shown or not at all, and a confirmation, "Enable again" or Override is for the OFF, the Safe State or the
-program that was shown, not for a newer one."""
+the settings shown or not at all, and a confirmation or "Enable again" is for the OFF or the Safe State that was shown,
+not for a newer one."""
 from __future__ import annotations
 
 import dataclasses
@@ -19,7 +19,7 @@ from metrideck.outputs.profile import compiled  # noqa: E402
 from metrideck.outputs.wire import to_wire  # noqa: E402
 
 from outputs.rig import OFF3, VOLTS, Pause, in_thread  # noqa: E402
-from .output_rig import LOAD, SCRIPT_PID, SUPPLY  # noqa: E402
+from .output_rig import LOAD, SUPPLY  # noqa: E402
 
 OUT = QPoint(-10, -10)
 
@@ -315,51 +315,6 @@ def test_confirm_off_is_about_the_engine_the_panel_showed(spd, panel, make_instr
     panel.w.request_confirm_off("CH3")
     panel.settle()
     assert other.output("CH3").needs_off
-
-
-# ---- Override is about the program shown ---------------------------------------------------------------
-def _another_takes_over(spd, script) -> None:
-    script.set_output("CH1", False)
-    script.close()
-    spd.script("other", 2222).set_output("CH1", True)
-
-
-@pytest.mark.parametrize("looked", [False, True])
-def test_override_is_not_decided_on_a_view_the_panel_only_saw_published(spd, panel, looked):
-    """The controller the panel overrides is one its own look saw."""
-    if looked:
-        panel.read()
-    spd.script().set_output("CH1", True)
-    panel.publish()
-    panel.override()
-    assert spd.on() and panel.said("look at it first"), panel.heard
-    panel.read()
-    panel.override()
-    assert not spd.on()
-
-
-def test_the_controller_shown_is_the_newest_and_override_takes_that_one(spd, panel):
-    script = spd.script()
-    script.set_output("CH1", True)
-    panel.publish()
-    _another_takes_over(spd, script)
-    panel.read()
-    assert "2222" in panel.w._control_label.text(), panel.w._control_label.text()
-    panel.override()
-    assert not spd.on()
-
-
-def test_override_is_not_decided_on_a_controller_the_panel_has_not_shown(spd, panel, monkeypatch):
-    script = spd.script()
-    script.set_output("CH1", True)
-    panel.read()
-    assert str(SCRIPT_PID) in panel.w._control_label.text()
-    _another_takes_over(spd, script)
-    seen = panel.held_view(monkeypatch, taken=True)
-    panel.w.override()
-    seen.go.set()
-    panel.settle()
-    assert spd.on()
 
 
 # ---- a press: one input's, from down to up -------------------------------------------------------------

@@ -11,7 +11,9 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollA
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
 from . import colours
+from .busy_popup import Busy, StoppedBar
 from .config import DeskConfig
+from .notice import see_through
 from .scpi_panel import ScpiInstrumentPanel
 
 READ_EVERY_S = 1.0
@@ -29,14 +31,17 @@ class SuppliesPage(QWidget):
     """One card for each supply and load. `panels` is one dictionary for good: All instruments looks into it, too."""
 
     message = Signal(str)
+    busy = Signal(str, str)                 # instrument, what somebody wanted to change: another program controls it
     readings_updated = Signal(str, dict)    # instrument, {"CH1.voltage": (5.0, "V"), ...}
     instruments_changed = Signal()
     panel_leaving = Signal(str)
     panel_closing = Signal(str)
     add_requested = Signal()
 
-    def __init__(self, config: DeskConfig, parent: QWidget | None = None) -> None:
+    def __init__(self, config: DeskConfig, programs: Busy | None = None, parent: QWidget | None = None) -> None:
+        """`programs`: the window's one `Busy`, whose notes the cards show."""
         super().__init__(parent)
+        self.programs = programs or Busy()
         self.panels: dict[str, ScpiInstrumentPanel] = {}
         self._closing: list[ScpiInstrumentPanel] = []       # taken away, with something still under way
         self._selected: str | None = None
@@ -63,6 +68,8 @@ class SuppliesPage(QWidget):
         empty_layout.addLayout(button_row)
         empty_layout.addStretch(1)
 
+        self.busy.connect(self.programs.ask)
+        self.programs.changed.connect(self._show_notes)
         self._scroll = QScrollArea()
         self._scroll.setFrameShape(QFrame.NoFrame)
         self._scroll.setWidgetResizable(True)
@@ -72,8 +79,10 @@ class SuppliesPage(QWidget):
         self._cards.setSpacing(10)
         self._cards.addStretch(1)
         self._scroll.setWidget(content)
+        see_through(self._scroll)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.addWidget(StoppedBar(self.programs))
         layout.addWidget(self.empty, 1)
         layout.addWidget(self._scroll, 1)
         self._show_what_there_is()
@@ -100,9 +109,18 @@ class SuppliesPage(QWidget):
         panel = ScpiInstrumentPanel(config, fake=self._demo)
         panel.readings_updated.connect(lambda values, ident=config.id: self.readings_updated.emit(ident, values))
         panel.message.connect(self.message)
+        panel.busy.connect(lambda what, ident=config.id: self.busy.emit(ident, what))
+        panel.changing.connect(lambda ident=config.id: self.programs.forget(ident))
+        panel.note.stop.connect(lambda ident=config.id: self.programs.stop(ident))
+        panel.note.do_not_wait.connect(lambda ident=config.id: self.programs.do_not_wait(ident))
         panel.apply_theme(self._dark)
         panel.set_status(self._published(config.id), self._me_pid)
         return panel
+
+    @Slot()
+    def _show_notes(self) -> None:
+        for ident, panel in self.panels.items():
+            self.programs.show_on(panel.note, ident)
 
     def _show_what_there_is(self) -> None:
         self.empty.setVisible(not self.panels)
@@ -113,6 +131,7 @@ class SuppliesPage(QWidget):
         The panel itself goes once nothing it started is under way."""
         panel = self.panels[ident]
         self.panel_leaving.emit(ident)
+        self.programs.forget(ident)
         panel.stop_polling()
         self._read.discard(ident)
         QCoreApplication.sendPostedEvents()

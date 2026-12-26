@@ -446,24 +446,6 @@ def test_an_off_by_another_program_inside_the_panels_own_letting_go_still_makes_
     assert not spd.on("CH1"), "a click on the view from before the other program's OFF is not carried out"
 
 
-def test_override_takes_it_from_the_other_program(spd, panel):
-    spd.script().set_output("CH2", True)
-    panel.read()
-    assert "Controlled by python (PID 4120)" in panel.w._control_label.text()
-    panel.override()
-    assert not spd.on("CH2") and panel.said("taken from python (PID 4120)", "CH2")
-
-
-def test_an_override_whose_off_is_not_confirmed_says_it_was_not_taken(spd, panel):
-    """Control follows only once what the other program left on is confirmed off."""
-    spd.script().set_output("CH1", True)
-    panel.read()
-    spd.sim.ignore(OFF1, count=4)
-    panel.override()
-    assert spd.on("CH1") and panel.said("NOT taken from python (PID 4120)", "CH1 may still be ON"), panel.heard
-    assert not panel.said("python (PID 4120)", "switched off")
-
-
 # ---- what the service publishes ----------------------------------------------------------------------
 def test_what_another_program_did_is_shown_from_what_the_service_publishes(spd, panel):
     """The panel does not keep showing the old state or settings until its own next look."""

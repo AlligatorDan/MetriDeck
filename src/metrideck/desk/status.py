@@ -20,7 +20,6 @@ class StatusView:
     can_use_scope: bool
     reason: str | None                 # why scope controls are disabled (tooltip), None when usable
     settings_locked_by: str | None     # "<name> (PID <pid>)" of a share client other than MetriDeck
-    controller: dict | None = None     # another program that a supply or load obeys; reading it goes on
 
 
 def is_me(holder: dict | None, me_pid: int) -> bool:
@@ -85,11 +84,8 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         usable = holder.get("kind") == "gui"
         return StatusView("amber", text, holder, usable, None if usable else f"waiting for {name}", None)
     outputs = public.get("outputs") if isinstance(public.get("outputs"), dict) else {}
-    controller = None
-    if outputs.get("controller") is not None:      # a supply or load: its output engine's controller
-        controller = {"name": outputs.get("controller_name") or "?", "pid": outputs.get("controller_pid") or "?",
-                      "session": outputs["controller"]}
-    if controller is not None and controller.get("pid") != me_pid:
-        return StatusView("amber", f"Controlled by {controller.get('name', '?')} (PID {controller.get('pid', '?')})",
-                          None, True, None, None, controller)
+    if outputs.get("controller") is not None and outputs.get("controller_pid") != me_pid:
+        # a supply or load that another program controls: reading it goes on
+        return StatusView("amber", f"Controlled by {outputs.get('controller_name') or '?'} "
+                                   f"(PID {outputs.get('controller_pid') or '?'})", None, True, None, None)
     return StatusView("green", FREE, None, True, None, None)

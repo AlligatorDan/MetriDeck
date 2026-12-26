@@ -8,7 +8,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from metrideck.desk import supplies_page  # noqa: E402
@@ -321,3 +321,16 @@ def test_the_demo_simulates_its_supplies(qtbot, bench, make_page):
     page.panels[SUPPLY].request_psu_read()
     qtbot.waitUntil(lambda: not page.panels[SUPPLY].saves_pending(), timeout=5000)
     assert spd.opened == 0, "the demo never opens a connection"
+
+
+def test_the_cards_stand_on_the_colour_of_the_window(make_window):
+    """Not on another grey, which the scrolled area would have by itself."""
+    apply_dark(QApplication.instance())
+    win = make_window(config(SUPPLY))
+    win.tabs.setCurrentWidget(win.supplies_page)
+    QApplication.processEvents()
+    page = win.supplies_page
+    image = win.grab(QRect(page.mapTo(win, QPoint(0, 0)), page.size())).toImage()
+    card = page.panels[SUPPLY]
+    below = card.mapTo(page, QPoint(40, card.height() + 8))
+    assert below.y() < page.height() - 20 and image.pixelColor(below) == image.pixelColor(2, 2)

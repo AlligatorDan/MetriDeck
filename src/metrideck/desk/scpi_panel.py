@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -47,7 +48,7 @@ from PySide6.QtWidgets import (
 from ..drivers.loader import REGISTRY
 from ..drivers.protocols import Measurement, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
-from ..errors import ControlEnded, SafeStateError, StaleDecision
+from ..errors import ControlDenied, ControlEnded, SafeStateError, StaleDecision
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig, normal_endpoint
 from ..outputs.driver import OutputDriver
@@ -55,6 +56,7 @@ from ..outputs.engine import Auth, EngineStatus, OutputView
 from ..outputs.wire import status_from
 from ..units import format_eng
 from . import colours
+from .busy_popup import WaitingNote
 from .capture_tab import capture_style
 from .engine_tracker import EngineTracker
 from .status import instrument_view
@@ -89,21 +91,6 @@ def _needs_word(v: OutputView) -> bool:
     somebody still answers for it or the OFF is not confirmed (as after a Safe State): a person has to look."""
     return (v.needs_word() and v.last_command is False and not v.uncertain
             and (v.responsible is not None or v.needs_off))
-
-
-def _override_text(result: Any, who: str) -> str:
-    """What an override did, output by output: control only follows once all of it is confirmed off."""
-    said = {"confirmed": "switched off", "unconfirmed": "sent OFF (look at it, then click Confirm OFF)",
-            "failed": "may still be ON"}
-    parts = [f"{r.channel} {said.get(r.outcome, r.outcome)}" for r in getattr(result, "results", ())]
-    done = "; ".join(parts)
-    if getattr(result, "granted", True):
-        return f"taken from {who}" + (f": {done}" if done else "")
-    still = ", ".join(getattr(result, "open", ()))
-    if not still:
-        return f"NOT taken from {who}: {getattr(result, 'why', '') or 'look again'}" + (f"; {done}" if done else "")
-    return (f"NOT taken from {who}: {done or 'nothing could be switched off'}. {still} must be confirmed off "
-            "first; until then nobody can change it")
 
 
 def _who(v: OutputView) -> str:
@@ -203,6 +190,7 @@ class _Op:
     on_done: Callable[[Any, str], None]
     switching: dict[str, str] = dataclasses.field(default_factory=dict)     # outputs it may switch on, and how to
                                                                             # show them until it has ended
+    what: str = ""                                                          # what a change changes, in words
 
 
 # OFF and ON, when it is so: (fill, text) in the light and in the dark theme
@@ -229,6 +217,10 @@ def _shows_as(spin: QDoubleSpinBox, value: float) -> bool:
 def _not_offered(what: str) -> str:
     return (f"{what} cannot report its settings back, so an ON cannot be checked against what is shown here: ON "
             "is not offered (OFF is)")
+
+
+def _called(ch: str) -> str:
+    return "the input" if ch == LOAD_INPUT else ch
 
 
 def _format_value(value: float | None, unit: str | None) -> str:
@@ -407,6 +399,8 @@ class ScpiInstrumentPanel(QWidget):
 
     readings_updated = Signal(dict)  # {reading_key: (value, unit)}
     message = Signal(str)
+    busy = Signal(str)               # another program controls it, so this change (`CH1`, `the input`) was not sent
+    changing = Signal()              # a person's change goes out
     saves_finished = Signal()        # emitted when the last in-flight task finishes (so that a page can let go of it)
 
     def __init__(
@@ -447,6 +441,7 @@ class ScpiInstrumentPanel(QWidget):
         self._unsure: set[str] = set()     # (GUI thread) an OFF was asked for and did not get there, as far as
                                            # anybody knows: "may be ON" until it is seen off
         self._poll_was_active = False
+        self._refused = False               # the operation that has just ended was refused: nothing was sent
         self._assessing = 0
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
         # which engine (run of the service) the panel is talking to: what it may show and decide on (under
@@ -457,7 +452,7 @@ class ScpiInstrumentPanel(QWidget):
         self._painted: EngineStatus | None = None
         self._painted_outputs: dict[str, _Output] = {}  # ... and its outputs
         self._unread: set[str] = set()      # (GUI) its last read failed: what it measured before is not now's
-        self._painted_controller: tuple[str, int, str, str] | None = None
+        self._painted_controller: str | None = None
         self._confirmable: dict[str, tuple[int, str]] = {}
         self._pressed: dict[str, Any] = {}
         self._gestures: dict[str, _Gesture] = {}
@@ -493,6 +488,7 @@ class ScpiInstrumentPanel(QWidget):
 
         # Power supply widgets: ch -> dict of widgets
         self._psu_controls: dict[str, dict[str, Any]] = {}
+        self.note: WaitingNote | None = None
         self.safe_state_button: QPushButton | None = None
         self.rearm_button: QPushButton | None = None
         self._latch_label: QLabel | None = None
@@ -552,6 +548,8 @@ class ScpiInstrumentPanel(QWidget):
         header.addWidget(self._title_label)
 
         ep_text = "Simulated" if self._fake else (self.config.endpoint or "Not configured")
+        if self._outputs:           # what popups and messages call it, and what tells two of one model apart
+            ep_text = f"{self.config.id} · {ep_text}"
         self._endpoint_badge = QLabel(ep_text)
         self._endpoint_badge.setObjectName("scpiBadge")
         header.addWidget(self._endpoint_badge)
@@ -659,6 +657,8 @@ class ScpiInstrumentPanel(QWidget):
         body.setSpacing(4)
         body.addLayout(header)
         body.addWidget(self._reason_label)
+        self.note = WaitingNote()
+        body.addWidget(self.note)
         self._build_latch_row(body)
         if load:
             self._build_load_row(body)
@@ -907,6 +907,7 @@ class ScpiInstrumentPanel(QWidget):
     def _run_with_driver(self, kind: str, op: Callable[[Any], Any]) -> Any:
         """On a worker thread. Whatever happens, the panel then shows what the engine knows now."""
         switching_off = kind in ("off", "assess")       # these still run once the panel is closed
+        self._refused = False
         with self._driver_lock:
             drv = None
             skipped = False
@@ -920,7 +921,11 @@ class ScpiInstrumentPanel(QWidget):
                 if self._pending_safe_state and not switching_off:
                     raise RuntimeError("cancelled by safe state")
                 return op(drv)
+            except ControlDenied:
+                self._refused = True
+                raise
             except (ControlEnded, StaleDecision) as exc:
+                self._refused = True
                 why = getattr(exc, "why", None) or str(exc).split(", which ended")[0].split(" (")[0]
                 raise RuntimeError(f"not done: {why}. It changed since you clicked: look at what it shows now, "
                                    "then click again") from exc
@@ -984,11 +989,6 @@ class ScpiInstrumentPanel(QWidget):
         with self._adopt_lock:
             self._tracker.look_failed()
             self._mark_stale_locked()
-
-    @property
-    def _own_view(self) -> EngineStatus | None:
-        """The panel's own newest look (publications aside)."""
-        return self._tracker.own
 
     def _adopt(self, view: EngineStatus, covered: dict[str, int]) -> bool:
         """The panel's own look saw `view`, having started when `covered` had been published: shown, unless
@@ -1073,6 +1073,16 @@ class ScpiInstrumentPanel(QWidget):
             epoch = self._rebase[(incarnation, epoch)]
         return {"auth": Auth(drv.session, epoch), "renew": True}
 
+    def _is_busy(self, ch: str) -> bool:
+        """(GUI) True, and said: another program controls it, as shown. A change is not even tried."""
+        if self._painted_controller is None:
+            return False
+        self._pressed.pop(f"on:{ch}", None)
+        self._pressed.pop(f"apply:{ch}", None)
+        self.busy.emit(_called(ch))
+        self._paint_outputs()
+        return True
+
     def _needs_look(self) -> bool:
         """True (and it reads): nothing current is shown, so there is nothing to decide on yet."""
         if (self._tracker.state == "verified" and self._status is not None
@@ -1136,8 +1146,9 @@ class ScpiInstrumentPanel(QWidget):
         on_done: Callable[[Any, str], None],
         *,
         switching: dict[str, str] | None = None,
+        what: str = "",
     ) -> None:
-        """`kind` and `switching` as in `_Op`. While closing (`fence`), only an OFF and a look go in."""
+        """`kind`, `switching` and `what` as in `_Op`. While closing (`fence`), only an OFF and a look go in."""
         if self._closed:
             return
         if self._fenced and kind not in ("off", "assess"):
@@ -1146,7 +1157,9 @@ class ScpiInstrumentPanel(QWidget):
         if kind == "poll":
             if self._pending_safe_state or self._busy or any(queued.kind == "poll" for queued in self._op_queue):
                 return
-        self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}))
+        self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}, what))
+        if what:
+            self.changing.emit()
         self._pump_queue()
         self._paint_outputs()
 
@@ -1271,7 +1284,10 @@ class ScpiInstrumentPanel(QWidget):
                 self.saves_finished.emit()
             return
 
-        if error:
+        if error and ended is not None and ended.what and self._refused and self._painted_controller is not None:
+            self._status_label.setText(self._status_text or "Connected")
+            self.busy.emit(ended.what)                  # the service said so before the status did
+        elif error:
             self._status_label.setText("Error")
             if not was_safe_state and not (ended.kind == "poll" and error == self._no_reading):
                 self.message.emit(f"{self._display_name}: {error}")     # not once a second
@@ -1441,8 +1457,8 @@ class ScpiInstrumentPanel(QWidget):
         self.rearm_button.setEnabled(bool(status) and not status.pending_stops and not self._fenced)
         other = self._painted_controller = self._controller_of(status)
         self._control_label.setText(
-            "" if other is None else f"Controlled by {other[2]}: MetriDeck can read it and switch it off, but not "
-                                     "change it until that program lets go (or Override takes it).")
+            "" if other is None else f"Controlled by {other}. You can read it and switch it off. Click to change "
+                                     "something, and you are asked whether to wait or to stop that program.")
         self._control_label.setVisible(other is not None)
 
     @property
@@ -1490,7 +1506,7 @@ class ScpiInstrumentPanel(QWidget):
     def _switch(self, ch: str, on: bool, op: Callable[[OutputDriver], Any],
                 on_done: Callable[[Any, str], None]) -> None:
         if on:
-            self._enqueue("change", op, on_done, switching={ch: "SWITCHING ON…"})
+            self._enqueue("change", op, on_done, switching={ch: "SWITCHING ON…"}, what=_called(ch))
         else:
             self._enqueue("off", op, on_done)
 
@@ -1503,7 +1519,7 @@ class ScpiInstrumentPanel(QWidget):
             self.message.emit(f"{self._display_name}: nothing to apply on {ch}: change the voltage or the current "
                               "first.")
             return
-        if self._needs_look():
+        if self._is_busy(ch) or self._needs_look():
             return
         decided = self._held(f"apply:{ch}", self._decided())
         if decided is _CHANGED:
@@ -1520,10 +1536,12 @@ class ScpiInstrumentPanel(QWidget):
                 self._paint_outputs()       # what it has now, in the boxes no longer typed over
             self._on_psu_done(ch, result, error)
 
-        self._enqueue("change", _do, done)
+        self._enqueue("change", _do, done, what=_called(ch))
 
     def request_psu_output(self, ch: str, enabled: bool) -> None:
         measured = "readout" in self._psu_controls[ch]
+        if enabled and self._is_busy(ch):
+            return
         if enabled and self._needs_look():
             self._paint_outputs()               # the button goes back: nothing was switched
             return
@@ -1666,6 +1684,8 @@ class ScpiInstrumentPanel(QWidget):
         if not self._load_edited:
             self.message.emit(f"{self._display_name}: nothing to apply: change the mode or the level first.")
             return
+        if self._is_busy(LOAD_INPUT):
+            return
         if "mode" in self._load_edited and "level" not in self._load_edited:
             self.message.emit(f"{self._display_name}: enter the level for {mode} too, then click Apply again.")
             return
@@ -1698,9 +1718,12 @@ class ScpiInstrumentPanel(QWidget):
         # a live load may go off for this and on again
         view = self._outputs.get(LOAD_INPUT, _Output()).view
         off = view is not None and view.state == "off"
-        self._enqueue("change", _do, done, switching={} if off else {LOAD_INPUT: "CHANGING…"})
+        self._enqueue("change", _do, done, switching={} if off else {LOAD_INPUT: "CHANGING…"},
+                      what=_called(LOAD_INPUT))
 
     def request_load_toggle(self, checked: bool) -> None:
+        if checked and self._is_busy(LOAD_INPUT):
+            return
         if checked and self._needs_look():
             self._paint_outputs()
             return
@@ -1837,24 +1860,17 @@ class ScpiInstrumentPanel(QWidget):
         self._enqueue("change", lambda drv: drv.rearm(revision, incarnation=incarnation), done)
 
     # ---- the program that controls or holds the instrument ------------------------------------------
-    def _controller_of(self, view: EngineStatus | None) -> tuple[str, int, str, str] | None:
-        """(session, epoch, "name (PID n)", incarnation) of another program in control in `view`; None: nobody
-        else."""
-        if view is None or view.controller is None or view.controller in self._sessions:
+    def _controller_of(self, view: EngineStatus | None) -> str | None:
+        """"name (PID n)" of another program in control in `view`; None: nobody else. (A session of this window that
+        the panel does not know: another window had stopped this one, and the service gave its connection a new
+        session.)"""
+        if view is None or view.controller is None or view.controller in self._sessions \
+                or view.controller_pid == os.getpid():
             return None
-        who = f"{view.controller_name} (PID {view.controller_pid})" if view.controller_pid else \
-            str(view.controller_name)
-        return view.controller, view.epoch, who, view.incarnation
+        return f"{view.controller_name} (PID {view.controller_pid})" if view.controller_pid else str(view.controller_name)
 
     def ask_release(self) -> None:
-        if self._profile is not None and self._outputs:
-            other = self._painted_controller
-            self.message.emit(f"{self._display_name}: " + (
-                "no other program controls it" if other is None else
-                f"{other[2]} controls it, and a script cannot be asked to let go. Override takes it over: what "
-                "it switched on is switched off first."))
-            return
-
+        """Of a meter. (A supply or load is waited for, or its program stopped: `busy_popup.py`.)"""
         def done(result: Any, error: str) -> None:
             if error:
                 self.message.emit(f"{self._display_name}: {error}")
@@ -1866,57 +1882,8 @@ class ScpiInstrumentPanel(QWidget):
 
         self._aside(self._ask_release_now, done)
 
-    @property
-    def has_outputs(self) -> bool:
-        """A supply or load: Override is about the program in control of its outputs."""
-        return self._profile is not None and bool(self._outputs)
-
-    def _override_target(self) -> tuple[str, int, str, str] | None:
-        """(GUI) The other program in control as painted, if the panel's own last look saw it too; else None,
-        and said why."""
-        other = self._painted_controller        # the one the label names
-        own = self._controller_of(self._own_view)
-        if self._own_view is None or (other is None) != (own is None) or (
-                other is not None and (other[0], other[3]) != (own[0], own[3])):
-            # the program shown in control is not the one the panel's own last look saw: look again
-            self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
-            self._read_everything()
-            return None
-        if other is None:
-            self.message.emit(f"{self._display_name}: no other program controls it")
-            return None
-        return other
-
-    def override_question(self) -> tuple[tuple[str, int, str, str], str] | None:
-        """(GUI) What to ask before an Override, and the program it is about (pass it back to `override`). None:
-        there is nothing to ask (and it said why)."""
-        other = self._override_target()
-        if other is None:
-            return None
-        return other, f"Take control from {other[2]}? The outputs it has switched on go off first."
-
-    def override(self, asked: tuple[str, int, str, str] | None = None) -> None:
-        """`asked`: the program the person was asked about (`override_question`); if the one in control is not
-        that one any more, as painted now (another program, engine or epoch), nothing is done."""
-        if self.has_outputs:
-            other = self._override_target()
-            if other is None:
-                return
-            if asked is not None and asked != other:
-                self.message.emit(f"{self._display_name}: what you were asked about changed while you answered "
-                                  f"({asked[2]} then, {other[2]} now): nothing was done. Look at it, then Override "
-                                  "again")
-                return
-            controller, epoch, who, incarnation = other
-
-            def taken(result: Any, error: str) -> None:
-                if not error:
-                    self.message.emit(f"{self._display_name}: {_override_text(result, who)}")
-
-            self._enqueue("change", lambda drv: drv.override(expected_controller=controller, expected_epoch=epoch,
-                                                             incarnation=incarnation), taken)
-            return
-
+    def override(self) -> None:
+        """Of a meter, as `ask_release`."""
         def done(ended: Any, error: str) -> None:
             if error:
                 self.message.emit(f"{self._display_name}: {error}")
@@ -2148,6 +2115,8 @@ class ScpiInstrumentPanel(QWidget):
         for label in (self._status_label, *self._muted_labels):
             label.setStyleSheet(f"color: {colours.muted(dark)};")
         self._reason_label.setStyleSheet(colours.style("red", dark))
+        if self.note is not None:
+            self.note.apply_theme(dark)
 
         for btn in self._primary_buttons:
             btn.setStyleSheet(capture_style(dark))
@@ -2173,9 +2142,4 @@ class ScpiInstrumentPanel(QWidget):
                     f"QPushButton:checked {{ background: {fill}; color: {text}; font-weight: 700; }}"
                     f"QPushButton:focus {{ border: 1px solid {pill_checked_border}; }}")
         for btn in self._danger_buttons:
-            btn.setStyleSheet(
-                "QPushButton { background: #c93b3b; color: #ffffff; border: 1px solid #a82d2d; "
-                "border-radius: 6px; padding: 6px 14px; font-weight: 600; }"
-                "QPushButton:hover { background: #dc4646; }"
-                "QPushButton:pressed { background: #a82d2d; }"
-            )
+            btn.setStyleSheet(colours.danger_button())

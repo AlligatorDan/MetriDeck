@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import pytest
 
@@ -11,56 +10,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
-from PySide6.QtGui import QFont, QFontDatabase  # noqa: E402
-from PySide6.QtWidgets import (  # noqa: E402
-    QAbstractButton,
-    QAbstractSpinBox,
-    QComboBox,
-    QLabel,
-    QPushButton,
-    QWidget,
-)
+from PySide6.QtWidgets import QAbstractSpinBox, QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk.scpi_panel import _Side  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 
+from .looks import buttons, cut, fonts, says, seen  # noqa: E402,F401
 from .output_rig import LOAD, SUPPLY, Panel  # noqa: E402
 from .test_supplies_page import bench, config, make_window  # noqa: E402,F401  (fixtures)
 
 OUTPUTS = ("CH1", "CH2", "CH3")
 
 
-def buttons(widget: QWidget) -> list[str]:
-    """What the buttons that can be seen in it say, from left to right."""
-    return [b.text() for b in sorted(seen(widget, QPushButton), key=lambda b: b.mapTo(widget, QPoint(0, 0)).x())]
-
-
-def seen(widget: QWidget, kind: type) -> list:
-    return [w for w in widget.findChildren(kind) if w.isVisibleTo(widget)]
-
-
-def says(widget: QWidget) -> str:
-    return " | ".join(label.text() for label in seen(widget, QLabel) if label.text())
-
-
 def marked(panel: Panel, ch: str = "CH1") -> list[str]:
     """Which of `OFF` and `ON` is marked as the one that is true."""
     return [b.text() for b in seen(panel.w.row_of(ch), QPushButton) if b.isChecked()]
-
-
-def cut(widget: QWidget) -> list[str]:
-    """What cannot be read in full, or does not fit in `widget`."""
-    bad = []
-    for w in (w for kind in (QLabel, QAbstractButton, QAbstractSpinBox, QComboBox) for w in seen(widget, kind)):
-        if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)):
-            continue
-        needs = w.minimumSizeHint() if isinstance(w, QLabel) and w.wordWrap() else w.sizeHint()
-        right = w.mapTo(widget, QPoint(w.width(), 0)).x()
-        if w.width() < needs.width() or w.height() < needs.height() or right > widget.width():
-            text = w.text() if hasattr(w, "text") else w.currentText()
-            bad.append(f"{type(w).__name__} {text!r}: {w.width()}x{w.height()} at {right}, needs {needs.width()}x"
-                       f"{needs.height()}")
-    return bad
 
 
 # ---- what is in a row ------------------------------------------------------------------------------------------
@@ -219,19 +183,6 @@ def test_confirm_off_is_in_the_row_it_is_about(panel):
 
 
 # ---- at 1280 x 800 ---------------------------------------------------------------------------------------------
-@pytest.fixture
-def fonts(qapp):
-    """The fonts of the desktop. The offscreen platform has none on Windows, and then takes a box for each letter."""
-    folder = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
-    files = ("segoeui.ttf", "segoeuib.ttf", "seguisb.ttf", "consola.ttf", "consolab.ttf") if os.name == "nt" else ()
-    loaded = [QFontDatabase.addApplicationFont(str(folder / name)) for name in files]
-    if not QFontDatabase.families():
-        pytest.skip("no fonts here: nothing to measure")
-    yield QFont("Segoe UI", 9) if loaded else QFont()
-    for number in loaded:
-        QFontDatabase.removeApplicationFont(number)
-
-
 @pytest.fixture
 def window(fonts, qtbot, make_window, bench):  # noqa: F811
     win = make_window(config(SUPPLY), config(LOAD, LOAD))

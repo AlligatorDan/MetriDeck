@@ -27,6 +27,7 @@ from ..service.theme import apply_dark, apply_light, desk_stylesheet
 from . import colours
 from . import status as st
 from .analyse_tab import AnalyseTab
+from .busy_popup import Busy
 from .capture_tab import CaptureTab
 from .config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
@@ -248,7 +249,8 @@ class MainWindow(QMainWindow):
         # Supplies & Loads what can be switched on, with zero duplication between tabs.
         self.meters_page = MetersPage(self.library, config, self._make_fluke_worker, self._make_openlcr_worker,
                                       logs_dir=config.logs_dir, device_math=self.device_math)
-        self.supplies_page = SuppliesPage(config)
+        self.busy = Busy(self)                  # who has what somebody wants to change here: wait, or stop it
+        self.supplies_page = SuppliesPage(config, self.busy)
         self.supplies_page.set_instruments(self.meters_page.followed())
         self._panels = ChainMap(self.meters_page.panels, self.supplies_page.panels)     # live: both pages' own
         self.instruments_page = InstrumentsPage(self.capture_tab, self.library,
@@ -339,6 +341,7 @@ class MainWindow(QMainWindow):
         self.meters_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.supplies_page.readings_updated.connect(self.meters_page.deck.update_scpi_readings)
         self.supplies_page.message.connect(self.show_message)
+        self.busy.message.connect(self.show_message)
         self.supplies_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
         self.supplies_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
         self.supplies_page.instruments_changed.connect(self.instruments_page.sync_bench)
@@ -756,6 +759,7 @@ class MainWindow(QMainWindow):
         """The service's own status, which names every instrument (None: no service, or one too old to say).
         The instrument list's dots and the meter panels come from this, not from the Hantek's `StatusView`."""
         self._service_status = status
+        self.busy.set_status(status, self._me_pid)
         self.meters_page.set_status(status, self._me_pid)
         self.supplies_page.set_status(status, self._me_pid)
         self.instruments_page.set_status(status, self._me_pid)
@@ -856,7 +860,9 @@ class MainWindow(QMainWindow):
             ident = self.instruments_page.current()
             one = ident != BENCH
             held = v.color == "amber"
-        self.desk_status.set_state(v.color, v.text, buttons=one and held and not mine)
+        # (a supply or load is waited for, or its program stopped, by clicking what one wants to change)
+        self.desk_status.set_state(v.color, v.text,
+                                   buttons=one and held and not mine and ident not in self.supplies_page.panels)
 
     def _on_instrument_changed(self) -> None:
         if not self._capturing:
@@ -1010,23 +1016,11 @@ class MainWindow(QMainWindow):
     def _on_override(self) -> None:
         panel = self._meter_panel()
         Btn = QMessageBox.StandardButton
-        if panel is not None and getattr(panel, "has_outputs", False):
-            # the question is the panel's: about the program it would take control from, passed back unchanged
-            asked = panel.override_question()
-            if asked is None:
-                return
-            target, text = asked
-            if QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No) == Btn.Yes:
-                panel.override(target)
-            return
         view = self._shown_status()
-        holder = view.holder or view.controller or {}
+        holder = view.holder or {}
         what = "meter" if panel is not None else "scope"
         text = (f"Stop {holder.get('name', '?')} (PID {holder.get('pid', '?')}) and take the {what}? "
                 "Its run will be marked interrupted.")
-        if view.controller is not None:
-            text = (f"Take control from {holder.get('name', '?')} (PID {holder.get('pid', '?')})? The outputs it has "
-                    "switched on go off first.")
         answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
         if answer == QMessageBox.StandardButton.Yes:
             if panel is not None:
@@ -1072,6 +1066,7 @@ class MainWindow(QMainWindow):
             self._end_output_close()
             event.ignore()
             return
+        self.busy.shutdown()                    # it closes, now or in a moment: no popup may stay, or come up, without it
         if self._close_answers.get("log") and not self._log_stopping and self.log_worker.is_logging():
             # Stop first: the log finalizes its own files and lets go of its instruments, and nothing else
             # in the window is shut down while that is still happening.
