@@ -10,8 +10,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
-from PySide6.QtWidgets import QAbstractSpinBox, QPushButton, QWidget  # noqa: E402
+from PySide6.QtWidgets import QAbstractSpinBox, QLabel, QPushButton, QWidget  # noqa: E402
 
+from metrideck.desk import colours  # noqa: E402
 from metrideck.desk.scpi_panel import _Side  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 
@@ -29,9 +30,9 @@ def marked(panel: Panel, ch: str = "CH1") -> list[str]:
 
 # ---- what is in a row ------------------------------------------------------------------------------------------
 def test_a_supply_is_one_card_with_a_row_for_each_output(panel):
-    assert len(panel.w._cards) == 1
+    assert panel.w.card.title() == panel.w.title == "Siglent SPD3303X-E (PSU)"
     rows = [panel.w.row_of(ch) for ch in OUTPUTS]
-    assert len({id(row) for row in rows}) == 3 and all(panel.w._cards[0].isAncestorOf(row) for row in rows)
+    assert len({id(row) for row in rows}) == 3 and all(panel.w.card.isAncestorOf(row) for row in rows)
     for ch, row in zip(OUTPUTS, rows, strict=True):
         assert says(row).startswith(ch) and "UNKNOWN" in says(row)
     assert [buttons(row) for row in rows] == [["OFF", "ON", "Apply"], ["OFF", "ON", "Apply"], ["OFF", "ON"]]
@@ -115,6 +116,22 @@ def test_a_load_has_its_mode_and_its_level(load):
 def test_row_of_an_output_it_does_not_have(panel):
     with pytest.raises(KeyError):
         panel.w.row_of("CH9")
+
+
+@pytest.mark.parametrize("dark", [True, False])
+def test_a_channel_has_the_colour_it_has_on_a_scope(panel, load, dark):
+    for p in (panel, load):
+        p.w.apply_theme(dark)
+        p.w.resize(1240, 200)
+        p.w.show()
+    for ch in OUTPUTS:
+        row = panel.w.row_of(ch)
+        name = next(label for label in seen(row, QLabel) if label.text() == ch)
+        assert colours.text(ch.lower(), dark) in name.styleSheet()
+        assert row.grab().toImage().pixelColor(1, row.height() // 2).name() == colours.trace(ch.lower(), dark)
+    row = load.w.row_of(LOAD_INPUT)
+    others = {colours.trace(f"ch{n}", dark) for n in range(1, 5)}
+    assert row.grab().toImage().pixelColor(1, row.height() // 2).name() not in others, "it is no channel"
 
 
 # ---- the head --------------------------------------------------------------------------------------------------

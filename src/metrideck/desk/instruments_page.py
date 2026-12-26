@@ -15,13 +15,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QFrame,
-    QHBoxLayout,
     QPushButton,
-    QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -30,11 +27,11 @@ from PySide6.QtWidgets import (
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
-from . import colours
 from .add_instrument import AddInstrumentDialog
 from .bench_view import BenchView
 from .scpi_scope_panel import ScpiScopePanel
 from .status import StatusView, instrument_view, view
+from .strip import StripFrame, chip_style, dot
 from .supplies_page import is_supply
 
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
@@ -44,19 +41,6 @@ LIST_WIDTH = 205                  # default width: fits "Fluke 199C · COM6" and
 LIST_MIN_WIDTH = 110              # floor when dragging the splitter so the list cannot vanish
 WORKER_WAIT_S = 2.0               # one try at stopping a meter thread before trying again
 WORKER_TRIES = 4                  # then the window closes anyway: a stuck thread is logged, not waited on
-
-
-def _dot_pixmap(colour: str, dark: bool) -> QPixmap:
-    """The list's status dot, in the same colours the status bar uses."""
-    pm = QPixmap(14, 14)
-    pm.fill(QColor(0, 0, 0, 0))
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor(colours.trace(colour, dark)))
-    p.setPen(Qt.NoPen)
-    p.drawEllipse(1, 1, 12, 12)
-    p.end()
-    return pm
 
 
 class _StripItemShim:
@@ -80,7 +64,7 @@ class _StripItemShim:
         return self._btn.icon()
 
 
-class InstrumentList(QFrame):
+class InstrumentList(StripFrame):
     """Option B horizontal top instrument switcher strip: All instruments, each configured instrument, and + Add."""
 
     add_requested = Signal()
@@ -89,37 +73,14 @@ class InstrumentList(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("instrumentStrip")
-        self.setFrameShape(QFrame.NoFrame)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._views: dict[str, StatusView] = {}
         self._meter_ids: set[str] = set()
         self._scope_meter_ids: set[str] = set()
         self._supply_ids: set[str] = set()
         self._opens_here = False
-        self._dark = True
         self._ident = HANTEK.id
         self._entries: list[tuple[str | None, str, QPushButton, _StripItemShim]] = []
         self._current_row = -1
-
-        self._scroll = QScrollArea(self)
-        self._scroll.setFrameShape(QFrame.NoFrame)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._scroll.setFixedHeight(42)
-
-        self._inner = QWidget()
-        self._row_layout = QHBoxLayout(self._inner)
-        self._row_layout.setContentsMargins(10, 5, 10, 5)
-        self._row_layout.setSpacing(6)
-        self._row_layout.addStretch(1)
-        self._scroll.setWidget(self._inner)
-
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(self._scroll)
-        self._apply_strip_style()
 
     def count(self) -> int:
         return len(self._entries)
@@ -165,11 +126,7 @@ class InstrumentList(QFrame):
         jumping_ids = {ident for ident in meter_ids if self._jumps(ident)}
         was = self._ident
 
-        while self._row_layout.count():
-            child = self._row_layout.takeAt(0)
-            w = child.widget()
-            if w is not None:
-                w.deleteLater()
+        self._empty_the_row()
         self._entries.clear()
 
         entries_spec: list[tuple[str | None, str]] = list(wanted.items()) + [(None, ADD_LABEL)]
@@ -179,10 +136,8 @@ class InstrumentList(QFrame):
                 sep.setObjectName("stripSep")
                 sep.setFixedSize(1, 20)
                 self._row_layout.addWidget(sep)
-            btn = QPushButton(label)
-            btn.setCursor(Qt.PointingHandCursor)
+            btn = self._chip(label)
             btn.setCheckable(ident is not None and not self._jumps(ident))
-            btn.setFocusPolicy(Qt.StrongFocus)
             btn.clicked.connect(lambda _=False, r=row_idx: self._activate_row(r))
             self._row_layout.addWidget(btn)
             shim = _StripItemShim(btn, ident, label)
@@ -230,65 +185,15 @@ class InstrumentList(QFrame):
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
-        self._apply_strip_style()
+        self._paint_strip()
         self._repaint_rows()
 
     # ---- internals ---------------------------------------------------------------------------------
-    def _apply_strip_style(self) -> None:
-        if self._dark:
-            strip_bg = "#15171c"
-            border = "#282c36"
-            sep_bg = "#323744"
-        else:
-            strip_bg = "#e6e9ef"
-            border = "#cfd5df"
-            sep_bg = "#c2c9d6"
-        self.setStyleSheet(
-            f"#instrumentStrip {{ background-color: {strip_bg}; border-bottom: 1px solid {border}; }}"
-            f"#instrumentStrip QScrollArea, #instrumentStrip QScrollArea > QWidget > QWidget {{ background: transparent; }}"
-            f"#stripSep {{ background-color: {sep_bg}; }}"
-        )
-
-    def _chip_style(self, ident: str | None, active: bool) -> str:
-        if self._dark:
-            if ident is None:
-                return (
-                    "QPushButton { background: transparent; color: #949cab; border: 1px dashed #3d4352; "
-                    "border-radius: 6px; padding: 4px 10px; font-weight: 500; }"
-                    "QPushButton:hover { background: #232730; color: #e6e9ef; }"
-                )
-            if active:
-                return (
-                    "QPushButton { background: #242d3e; color: #ffffff; border: 1px solid #3b82f6; "
-                    "border-radius: 6px; padding: 4px 11px; font-weight: 600; }"
-                )
-            return (
-                "QPushButton { background: #1e2128; color: #c4cad6; border: 1px solid #2e3340; "
-                "border-radius: 6px; padding: 4px 11px; font-weight: 500; }"
-                "QPushButton:hover { background: #262b35; color: #ffffff; }"
-            )
-        if ident is None:
-            return (
-                "QPushButton { background: transparent; color: #5c6474; border: 1px dashed #aeb6c4; "
-                "border-radius: 6px; padding: 4px 10px; font-weight: 500; }"
-                "QPushButton:hover { background: #ffffff; color: #181c24; }"
-            )
-        if active:
-            return (
-                "QPushButton { background: #e8f1fc; color: #0f3d7a; border: 1px solid #1f6fbf; "
-                "border-radius: 6px; padding: 4px 11px; font-weight: 600; }"
-            )
-        return (
-            "QPushButton { background: #ffffff; color: #2b3240; border: 1px solid #cfd5df; "
-            "border-radius: 6px; padding: 4px 11px; font-weight: 500; }"
-            "QPushButton:hover { background: #f4f6fa; color: #11151d; }"
-        )
-
     def _repaint_rows(self) -> None:
         for row, (ident, label, btn, _shim) in enumerate(self._entries):
             active = row == self._current_row and ident is not None and not self._jumps(ident)
             btn.setChecked(active)
-            btn.setStyleSheet(self._chip_style(ident, active))
+            btn.setStyleSheet(chip_style("add" if ident is None else "active" if active else "plain", self._dark))
             if ident is None:
                 btn.setIcon(QIcon())
                 btn.setText(label)
@@ -305,10 +210,10 @@ class InstrumentList(QFrame):
             tab = "Supplies & Loads" if ident in self._supply_ids else "Meters"
             suffix = f" ({tab} tab)" if jumps else ""
             if shown is None:
-                btn.setIcon(QIcon(_dot_pixmap("green", self._dark)))
+                btn.setIcon(QIcon(dot("green", self._dark)))
                 btn.setToolTip(f"{label}{suffix}")
                 continue
-            btn.setIcon(QIcon(_dot_pixmap(shown.color, self._dark)))
+            btn.setIcon(QIcon(dot(shown.color, self._dark)))
             btn.setToolTip(f"{label}{suffix}: {shown.text}")
 
     def _select_row(self, ident: str, *, emit: bool = False) -> None:

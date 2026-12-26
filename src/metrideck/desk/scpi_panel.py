@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -301,6 +302,7 @@ class _Row:
     """What every output's row has, of a supply or a load."""
 
     frame: QFrame
+    title: QLabel
     state: QLabel
     off: _Side
     on: _Side
@@ -541,18 +543,20 @@ class ScpiInstrumentPanel(QWidget):
         root.addWidget(scroll, 1)
 
     def _build_head(self) -> QHBoxLayout:
+        """For a supply or load without its name, which is the title of its card."""
         header = QHBoxLayout()
         header.setSpacing(8)
-        self._title_label = QLabel(self._display_name)
-        self._title_label.setStyleSheet("font-size: 13pt; font-weight: 600;")
-        header.addWidget(self._title_label)
-
         ep_text = "Simulated" if self._fake else (self.config.endpoint or "Not configured")
         if self._outputs:           # what popups and messages call it, and what tells two of one model apart
-            ep_text = f"{self.config.id} · {ep_text}"
-        self._endpoint_badge = QLabel(ep_text)
-        self._endpoint_badge.setObjectName("scpiBadge")
-        header.addWidget(self._endpoint_badge)
+            self._endpoint_label = QLabel(f"{self.config.id} · {ep_text}")
+            self._muted_labels.append(self._endpoint_label)
+        else:
+            title = QLabel(self._display_name)
+            title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+            header.addWidget(title)
+            self._endpoint_label = QLabel(ep_text)
+            self._endpoint_label.setObjectName("scpiBadge")
+        header.addWidget(self._endpoint_label)
 
         if self._untested:
             self._untested_badge = QLabel("protocol-compatible (untested)")
@@ -643,7 +647,6 @@ class ScpiInstrumentPanel(QWidget):
         load = "electronic_load" in self._capabilities
         self.read_button = QPushButton("Read")
         self.read_button.clicked.connect(lambda: self.request_load_read() if load else self.request_psu_read())
-        self._pill_buttons.append(self.read_button)
         self.safe_state_button = QPushButton("Input OFF (Safe State)" if load else "All outputs OFF (Safe State)")
         self.safe_state_button.clicked.connect(self.request_safe_state)
         self._danger_buttons.append(self.safe_state_button)
@@ -651,10 +654,10 @@ class ScpiInstrumentPanel(QWidget):
             button.setCursor(Qt.PointingHandCursor)
             header.addWidget(button)
 
-        card = self._make_card()
-        body = QVBoxLayout(card)
-        body.setContentsMargins(14, 8, 14, 4)
-        body.setSpacing(4)
+        self.card = QGroupBox(self._display_name)
+        body = QVBoxLayout(self.card)
+        body.setContentsMargins(10, 4, 10, 4)
+        body.setSpacing(6)
         body.addLayout(header)
         body.addWidget(self._reason_label)
         self.note = WaitingNote()
@@ -667,7 +670,7 @@ class ScpiInstrumentPanel(QWidget):
                 self._build_supply_row(ch, body)
             for ch in self._profile.switch_only_channels if self._profile else ():
                 self._build_switch_only_row(ch, body)
-        root.addWidget(card)
+        root.addWidget(self.card)
 
     def row_of(self, channel: str) -> QWidget:
         """The row of one output (`LOAD_INPUT` for a load)."""
@@ -680,10 +683,9 @@ class ScpiInstrumentPanel(QWidget):
         frame = QFrame()
         frame.setObjectName("scpiRow")
         line = QHBoxLayout(frame)
-        line.setContentsMargins(0, 5, 0, 5)
+        line.setContentsMargins(10, 4, 0, 4)
         line.setSpacing(10)
         title = _Column(name, "CH1", "Load")
-        title.setStyleSheet("font-size: 11pt; font-weight: 600;")
         state = _Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", "UNKNOWN (was OFF at 00:00:00)")
         off, on = _Side("OFF", "off"), _Side("ON", "on")
         for button in (off, on):
@@ -702,7 +704,7 @@ class ScpiInstrumentPanel(QWidget):
         for widget in (*middle, confirm):
             line.addWidget(widget)
         line.addStretch(1)
-        self._rows[ch] = row = _Row(frame, state, off, on, confirm)
+        self._rows[ch] = row = _Row(frame, title, state, off, on, confirm)
         parent_layout.addWidget(frame)
         return row, line
 
@@ -711,7 +713,6 @@ class ScpiInstrumentPanel(QWidget):
         button.setCursor(Qt.PointingHandCursor)
         button.clicked.connect(lambda: apply())
         self._on_press(button, f"apply:{ch}", self._decided)
-        self._pill_buttons.append(button)
         return button
 
     def _add_settings(self, line: QHBoxLayout, *widgets: QWidget) -> None:
@@ -804,7 +805,6 @@ class ScpiInstrumentPanel(QWidget):
         self.rearm_button.setToolTip("After a Safe State nothing is switched on or changed until this is clicked.")
         self.rearm_button.clicked.connect(self.request_rearm)
         self._on_press(self.rearm_button, "rearm", self._rearm_token)
-        self._pill_buttons.append(self.rearm_button)
         row.addWidget(self._latch_label, 1)
         row.addWidget(self.rearm_button)
         for widget in (self._latch_label, self.rearm_button):
@@ -819,7 +819,6 @@ class ScpiInstrumentPanel(QWidget):
         confirm.clicked.connect(lambda _=False, c=ch: self.request_confirm_off(c))
         self._on_press(confirm, f"confirm:{ch}", lambda c=ch: self._confirmable.get(c))
         confirm.setVisible(False)
-        self._pill_buttons.append(confirm)
         return confirm
 
     @Slot()
@@ -2118,9 +2117,10 @@ class ScpiInstrumentPanel(QWidget):
             card.setStyleSheet(
                 f"#scpiCard {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 7px; }}"
             )
-        self._endpoint_badge.setStyleSheet(
-            f"background: {badge_bg}; color: {badge_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
-        )
+        if self._endpoint_label not in self._muted_labels:
+            self._endpoint_label.setStyleSheet(
+                f"background: {badge_bg}; color: {badge_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
+            )
         if self._untested_badge is not None:
             self._untested_badge.setStyleSheet(
                 f"background: {warn_bg}; color: {warn_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
@@ -2141,8 +2141,11 @@ class ScpiInstrumentPanel(QWidget):
                 f"QPushButton:checked {{ background: {pill_checked_bg}; border: 1px solid {pill_checked_border}; "
                 f"font-weight: 600; }}"
             )
-        for row in self._rows.values():
-            row.frame.setStyleSheet(f"#scpiRow {{ border: none; border-top: 1px solid {card_border}; }}")
+        for ch, row in self._rows.items():
+            channel = ch.lower() if ch in self._psu_controls else None      # (in the colour it has on a scope)
+            bar = colours.trace(channel, dark) if channel else pill_border
+            row.frame.setStyleSheet(f"#scpiRow {{ border: none; border-left: 3px solid {bar}; }}")
+            row.title.setStyleSheet(f"font-size: 11pt; font-weight: 600; {colours.style(channel, dark)}")
             for side, corners in ((row.off, "border-top-left-radius: 5px; border-bottom-left-radius: 5px; "
                                             "border-right: none;"),
                                   (row.on, "border-top-right-radius: 5px; border-bottom-right-radius: 5px;")):

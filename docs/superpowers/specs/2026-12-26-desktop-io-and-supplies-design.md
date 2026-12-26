@@ -87,6 +87,10 @@ Waveforms | Meters | Supplies & Loads | I/O | Log | Analyse | Report | Library  
   Tiles in the watch deck of **Meters** may still show their readings; a click on such a tile opens the new tab. A supply
   or board chosen anywhere else in the desktop opens its tab, too.
 
+- Both new tabs look like the others (the owner, 2026-12-26, after seeing the first one): the strip of instruments with
+  status dots from **Waveforms**, titled cards, channel colours, the same background and margins.
+  [Design system 4.7](../../design-system.md) has the details.
+
 ## I/O tab
 
 ```text

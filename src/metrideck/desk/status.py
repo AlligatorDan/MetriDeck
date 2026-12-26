@@ -10,6 +10,7 @@ SCOPE_DOWN = "scope not connected"
 NOT_AVAILABLE = "Not available"
 REMOVING = "Being removed"
 FREE = "Free"
+LOCKED = "Locked by a Safe State"
 
 
 @dataclass
@@ -88,4 +89,6 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         # a supply or load that another program controls: reading it goes on
         return StatusView("amber", f"Controlled by {outputs.get('controller_name') or '?'} "
                                    f"(PID {outputs.get('controller_pid') or '?'})", None, True, None, None)
+    if outputs.get("latched"):
+        return StatusView("amber", LOCKED, None, True, None, None)
     return StatusView("green", FREE, None, True, None, None)

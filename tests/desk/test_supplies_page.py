@@ -8,8 +8,8 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint, QRect, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
+from PySide6.QtCore import QPoint, QRect, QSize, Qt  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk import supplies_page  # noqa: E402
 from metrideck.desk.config import DeskConfig  # noqa: E402
@@ -22,6 +22,7 @@ from metrideck.instruments import registry  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 from metrideck.service.theme import apply_dark  # noqa: E402
 
+from .looks import buttons, press, seen  # noqa: E402
 from .output_rig import LOAD, SUPPLY, Panel  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_window import StubWorker  # noqa: E402
@@ -310,18 +311,70 @@ def test_the_theme_reaches_the_cards(make_window):
     win.set_theme("light")
     late = config("late")
     win.supplies_page.set_instruments([config("psu"), late])
-    assert "#ffffff" in win.supplies_page.panels["psu"]._cards[0].styleSheet()
-    assert "#ffffff" in win.supplies_page.panels["late"]._cards[0].styleSheet()
+    assert win.supplies_page.strip.styleSheet() == win.instruments_page.instrument_list.styleSheet()
+    for ident in ("psu", "late"):
+        card = win.supplies_page.panels[ident].card
+        assert card.grab().toImage().pixelColor(card.width() - 6, card.height() // 2).name() == "#ffffff"
 
 
-def test_the_cards_stand_on_the_colour_of_the_window(make_window):
-    """Not on another grey, which the scrolled area would have by itself."""
-    apply_dark(QApplication.instance())
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_the_page_has_the_colour_of_the_other_tabs(make_window, theme):
     win = make_window(config(SUPPLY))
-    win.tabs.setCurrentWidget(win.supplies_page)
+    win.set_theme(theme)
+
+    def colour(page: QWidget, at: QPoint) -> str:
+        win.tabs.setCurrentWidget(page)
+        QApplication.processEvents()
+        return win.grab(QRect(page.mapTo(win, at), QSize(1, 1))).toImage().pixelColor(0, 0).name()
+    page, card = win.supplies_page, win.supplies_page.panels[SUPPLY]
+    win.tabs.setCurrentWidget(page)
     QApplication.processEvents()
+    below, beside = card.mapTo(page, QPoint(40, card.height() + 8)), card.mapTo(page, QPoint(-4, 40))
+    assert below.y() < page.height() - 20
+    log = win.log_tab
+    assert {colour(page, below), colour(page, beside)} == {colour(log, QPoint(3, log.height() - 3))}
+
+
+# ---- the strip of instruments ----------------------------------------------------------------------------
+def test_the_strip_has_a_chip_for_each_that_leads_to_its_card(qtbot, make_window):
+    win = make_window(*[config(f"psu{n}") for n in range(6)])
     page = win.supplies_page
-    image = win.grab(QRect(page.mapTo(win, QPoint(0, 0)), page.size())).toImage()
-    card = page.panels[SUPPLY]
-    below = card.mapTo(page, QPoint(40, card.height() + 8))
-    assert below.y() < page.height() - 20 and image.pixelColor(below) == image.pixelColor(2, 2)
+    win.tabs.setCurrentWidget(page)
+    assert buttons(page.strip) == [*(f"Siglent SPD3303X-E (PSU) · tcp://psu{n}.bench:5025" for n in range(6)), "+ Add instrument…"]
+    assert not in_sight(page, "psu4") and page.current() == "psu0"
+    chips = [b for b in page.strip.findChildren(QPushButton) if b.isCheckable()]
+    assert [b.isChecked() for b in chips] == [True, *[False] * 5]
+    chips[4].click()
+    qtbot.waitUntil(lambda: in_sight(page, "psu4"), timeout=2000)
+    assert page.current() == "psu4" and [b.isChecked() for b in chips].index(True) == 4
+
+
+def test_its_dots_say_the_same_as_those_in_waveforms(make_window):
+    win = make_window(config("psu"), config("load", LOAD))
+    win.tabs.setCurrentWidget(win.supplies_page)
+    script = {"controller": "s-1", "controller_name": "ripple_test.py", "controller_pid": 4120}
+    status = {"instruments": {"psu": {"state": "free", "outputs": script}, "load": {"state": "error", "error": "no answer"}}}
+    win.supplies_page.set_status(status, 1)
+    win.supplies_page.set_instruments([config("psu"), config("load", LOAD), config("late")])
+    QApplication.processEvents()                            # (the chips from before are gone then)
+    psu, load, late = (b for b in seen(win.supplies_page.strip, QPushButton) if b.isCheckable())
+    assert "Controlled by ripple_test.py (PID 4120)" in psu.toolTip() and "no answer" in load.toolTip()
+    assert "not available" in late.toolTip().lower()
+    assert len({b.icon().pixmap(14, 14).toImage().pixelColor(7, 7).name() for b in (psu, load)}) == 2
+    win.supplies_page.set_status({"instruments": {"psu": {"state": "free", "outputs": {}}}}, 1)
+    assert psu.toolTip().endswith(": Free")
+
+
+def test_the_strip_adds_an_instrument_too_and_is_not_there_without_one(make_window):
+    win = make_window(config("psu"))
+    page = win.supplies_page
+    win.tabs.setCurrentWidget(page)
+    assert page.strip.isVisible()
+    press(page.strip, "+ Add instrument…")
+    assert win.instruments_page.add_dialog is not None and win.instruments_page.add_dialog.isVisible()
+    win.instruments_page.add_dialog.close()
+    page.set_instruments([])
+    assert not page.strip.isVisible() and page.empty.isVisible()
+
+
+# ---- the theme -------------------------------------------------------------------------------------------

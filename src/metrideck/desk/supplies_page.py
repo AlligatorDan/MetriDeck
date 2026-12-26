@@ -15,6 +15,8 @@ from .busy_popup import Busy, StoppedBar
 from .config import DeskConfig
 from .notice import see_through
 from .scpi_panel import ScpiInstrumentPanel
+from .status import instrument_view
+from .strip import Strip
 
 READ_EVERY_S = 1.0
 EMPTY = "No power supply or electronic load yet."
@@ -52,6 +54,9 @@ class SuppliesPage(QWidget):
         self._watched: set[str] = set()         # the watch deck in Meters shows them, and is live
         self._read: set[str] = set()            # what is read every `READ_EVERY_S` now
 
+        self.strip = Strip(ADD_LABEL)
+        self.strip.selected.connect(self.select)
+        self.strip.add_requested.connect(self.add_requested)
         self.empty = QWidget()
         self._empty_label = QLabel(EMPTY)
         self._empty_label.setAlignment(Qt.AlignCenter)
@@ -74,16 +79,22 @@ class SuppliesPage(QWidget):
         self._scroll.setWidgetResizable(True)
         content = QWidget()
         self._cards = QVBoxLayout(content)
-        self._cards.setContentsMargins(0, 0, 4, 0)
+        self._cards.setContentsMargins(0, 0, 0, 0)
         self._cards.setSpacing(10)
         self._cards.addStretch(1)
         self._scroll.setWidget(content)
         see_through(self._scroll)
+        below = QVBoxLayout()
+        below.setContentsMargins(10, 6, 10, 10)
+        below.addWidget(StoppedBar(self.programs))
+        below.addWidget(self.empty, 1)
+        below.addWidget(self._scroll, 1)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.addWidget(StoppedBar(self.programs))
-        layout.addWidget(self.empty, 1)
-        layout.addWidget(self._scroll, 1)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.strip)
+        layout.addLayout(below, 1)
+        self.setAutoFillBackground(True)            # the colour of the other tabs, not that of the bars around them
         self._show_what_there_is()
 
     # ---- which ones ------------------------------------------------------------------------------------------
@@ -124,6 +135,15 @@ class SuppliesPage(QWidget):
     def _show_what_there_is(self) -> None:
         self.empty.setVisible(not self.panels)
         self._scroll.setVisible(bool(self.panels))
+        self.strip.setVisible(bool(self.panels))
+        self.strip.set_items({ident: f"{panel.title} · {panel.config.endpoint}" for ident, panel in self.panels.items()})
+        self.strip.select(self.current())
+        self._show_states()
+
+    def _show_states(self) -> None:
+        for ident in self.panels:
+            state = instrument_view(self._published(ident), self._me_pid)
+            self.strip.show_state(ident, state.color, state.text)
 
     def _close_panel(self, ident: str) -> None:
         """What its panel has already answered still counts; what is on is said, as nobody here watches it any more.
@@ -163,6 +183,7 @@ class SuppliesPage(QWidget):
         if ident not in self.panels:
             return
         self._selected = ident
+        self.strip.select(ident)
         QTimer.singleShot(0, self, self._scroll_to_selected)    # once the page has been laid out
 
     def _scroll_to_selected(self) -> None:
@@ -252,9 +273,11 @@ class SuppliesPage(QWidget):
         self._service, self._me_pid = status, me_pid
         for ident, panel in self.panels.items():
             panel.set_status(self._published(ident), me_pid)
+        self._show_states()
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
+        self.strip.apply_theme(self._dark)
         self._empty_label.setStyleSheet(colours.style("muted", self._dark))
         for panel in self.panels.values():
             panel.apply_theme(self._dark)

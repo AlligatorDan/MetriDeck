@@ -139,5 +139,13 @@ def test_the_program_in_control_of_a_supply_is_shown_but_does_not_stop_reading()
     assert (free.color, free.text) == ("green", "Free")
 
 
+def test_a_supply_that_a_safe_state_has_locked_is_not_free():
+    entry = {**_slot_public(state="open"), "outputs": {**_engine(None)["outputs"], "latched": True}}
+    locked = instrument_view(entry, ME)
+    assert (locked.color, locked.text, locked.can_use_scope) == ("amber", "Locked by a Safe State", True)
+    entry["outputs"]["latched"] = False
+    assert instrument_view(entry, ME).text == "Free"
+
+
 def test_hantek_free_reads_free():
     assert view({"holder": None, "usb": "ok", "clients": []}, 1).text == "Free"

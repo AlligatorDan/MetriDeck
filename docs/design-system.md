@@ -132,6 +132,13 @@ Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py)
 - Globally styled via `desk_stylesheet(dark)`: `6 px` rounded `recessed` container, `1 px` border, subtle bottom row dividers (`border_subtle`), muted `surface` headers (`8.5 pt` semibold), and `setShowGrid(False)` to eliminate harsh vertical gridlines.
 - Always stretch the last column (`horizontalHeader().setStretchLastSection(True)`) so tables never leave awkward empty right-hand voids.
 
+### 4.7 Tabs for What Is Switched (`Supplies & Loads`, `I/O`)
+- **Strip:** `desk/strip.py` is the one strip of instruments. `Strip` has a chip for each instrument (`name · address`), a dot with its state, and a dashed chip that adds another. **Waveforms** draws its own chips with the same functions (`chip_style`, `dot`), so all tabs look alike. It stands directly under the tab bar, without a margin.
+- **Page:** below the strip, margins of `10 px`, on the same background as the other tabs (`setAutoFillBackground(True)`), not on that of the bars.
+- **Cards:** a `QGroupBox` with the instrument (or `Outputs`, `Inputs`, `Commands`, `Terminal`) as its title. Its first line has the name and address in `muted`, badges, the state in words, then the buttons.
+- **Rows:** one for each output: name, state in words, one button for each value (what is true is marked, not what was clicked), readouts in bold monospace, then the fields with **Set** or **Apply** at the right edge. A `3 px` bar at the left has the channel colour (`CH1` to `CH3` as on a scope), and so has the channel's name. What is no channel has a neutral bar.
+- **Colours:** green is only what is on, red only what switches off or has failed. **Apply**, **Set** and **Read** are ordinary buttons; there is no blue primary button on these tabs.
+
 ---
 
 ## 5. Extending the UI in Phase 3A–4
