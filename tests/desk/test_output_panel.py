@@ -49,6 +49,22 @@ def test_switching_on_needs_something_to_decide_on(spd, panel):
     assert spd.on()
 
 
+def test_the_status_stays_as_it_is_while_the_panel_reads_by_itself(spd, panel, monkeypatch):
+    """That happens once a second."""
+    panel.read()
+    panel.publish()
+    shown, label = [], panel.w._status_label
+    before, sets = label.text(), label.setText
+    monkeypatch.setattr(label, "setText", lambda text: (shown.append(text), sets(text)))
+    for _ in range(2):
+        panel.w._on_poll_tick()
+        panel.settle()
+    assert before not in ("Working…", "Ready") and set(shown) <= {before}
+    panel.w.request_psu_read()
+    panel.settle()
+    assert "Working…" in shown and label.text() == before
+
+
 def test_switching_on_is_shown_from_the_click(spd, panel):
     panel.read()
     on = spd.hold(ON1)

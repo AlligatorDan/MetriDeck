@@ -115,6 +115,8 @@ EXCLUDED_MODULES = (
 HIDDEN_IMPORTS = (
     "metrideck.cli",
     "metrideck.desk",
+    "metrideck.desk.demo",
+    "metrideck.desk.demo_script",
     "metrideck.desk.launch",
     "metrideck.desk.window",
     "metrideck.service.app",
@@ -532,6 +534,10 @@ def _verify_bundle(zip_path: Path, version: str) -> None:
             inst_ids = {entry["id"] for entry in json.loads(demo_inst.stdout)}
             if not {"hantek", "fluke123"}.issubset(inst_ids):
                 raise AssertionError(f"Expected hantek + fluke123 in frozen demo instruments, got: {inst_ids}")
+
+            script = _run([str(cli_exe), "demo-script", "--seconds", "1"], cwd=workdir, env=query_env)
+            if "CH1 is on at 5 V" not in script.stdout:
+                raise AssertionError(f"Unexpected output of the frozen demo script: {script.stdout!r}")
         finally:
             if demo_proc.poll() is None:
                 demo_proc.terminate()

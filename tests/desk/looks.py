@@ -27,6 +27,11 @@ def press(widget: QWidget, text: str) -> None:
     next(b for b in seen(widget, QPushButton) if b.text() == text).click()
 
 
+def closes(qtbot, win: QWidget) -> None:
+    """MetriDeck's window, really: it looks at the supplies first, and waits for its threads."""
+    qtbot.waitUntil(win.close, timeout=20000)
+
+
 def cut(widget: QWidget) -> list[str]:
     """What cannot be read in full, or does not fit in `widget`."""
     bad = []

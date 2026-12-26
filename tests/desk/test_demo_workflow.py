@@ -1,5 +1,7 @@
 import pytest
 
+from .looks import closes
+
 
 def test_demo_launcher_does_not_reuse_an_existing_service(tmp_path, monkeypatch, make_service):
     import os
@@ -38,7 +40,16 @@ def test_demo_launcher_does_not_reuse_an_existing_service(tmp_path, monkeypatch,
     assert not demo_dirs[0].exists()
 
 
-def test_demo_capture_glitch_and_report(tmp_path, monkeypatch, make_service, request):
+@pytest.fixture
+def demo_config(tmp_path, monkeypatch):
+    from metrideck.desk import demo
+
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    with demo.session() as cfg:
+        yield cfg
+
+
+def test_demo_capture_glitch_and_report(demo_config, request):
     pytest.importorskip("PySide6")
     pytest.importorskip("pytestqt")
     openpyxl = pytest.importorskip("openpyxl")
@@ -46,14 +57,10 @@ def test_demo_capture_glitch_and_report(tmp_path, monkeypatch, make_service, req
 
     from metrideck.desk import demo
     from metrideck.desk.window import MainWindow
-    from metrideck.fake import FakeTransport
 
     qtbot = request.getfixturevalue("qtbot")
-    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "")
-    cfg = demo.configure(tmp_path / "demo")
-    make_service(lambda resource, timeout: FakeTransport(), endpoint_dir=tmp_path / "demo" / "service")
-    win = MainWindow(cfg)
-    qtbot.addWidget(win)
+    win = MainWindow(demo_config)
+    qtbot.addWidget(win, before_close_func=lambda win: closes(qtbot, win))
     demo.install_controls(win)
     win.show()
     assert win.library_tab.folders_button.isHidden()

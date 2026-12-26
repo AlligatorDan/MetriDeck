@@ -1193,7 +1193,8 @@ class ScpiInstrumentPanel(QWidget):
             return
 
         self._busy = True
-        self._status_label.setText("Working…")
+        if self._running is None or self._running.kind != "poll":       # (it reads by itself all the time)
+            self._status_label.setText("Working…")
         self._start_task(fn, on_done, self._on_task_finished, pool=urgent_pool() if self._safe_state_running else None)
 
     def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any, *,
@@ -1285,14 +1286,14 @@ class ScpiInstrumentPanel(QWidget):
             return
 
         if error and ended is not None and ended.what and self._refused and self._painted_controller is not None:
-            self._status_label.setText(self._status_text or "Connected")
+            self._show_status()
             self.busy.emit(ended.what)                  # the service said so before the status did
         elif error:
             self._status_label.setText("Error")
             if not was_safe_state and not (ended.kind == "poll" and error == self._no_reading):
                 self.message.emit(f"{self._display_name}: {error}")     # not once a second
         else:
-            self._status_label.setText("Connected" if not self._fake else "Simulated")
+            self._show_status()
         if ended is not None and ended.kind in ("poll", "read"):
             self._say_no_reading(error)
 
@@ -2015,6 +2016,10 @@ class ScpiInstrumentPanel(QWidget):
             self.request_load_read(kind="poll")
         else:
             self.request_read(kind="poll")
+
+    def _show_status(self) -> None:
+        """What the service says about it, once nothing is under way."""
+        self._status_label.setText(self._status_text or ("Simulated" if self._fake else "Connected"))
 
     def capture_in_progress(self) -> bool:
         return False

@@ -46,7 +46,6 @@ class SuppliesPage(QWidget):
         self._closing: list[ScpiInstrumentPanel] = []       # taken away, with something still under way
         self._selected: str | None = None
         self._dark = config.theme != "light"
-        self._demo = False
         self._service: dict | None = None
         self._me_pid = 0
         self._open = False                      # the tab is showing
@@ -106,7 +105,7 @@ class SuppliesPage(QWidget):
         self.instruments_changed.emit()
 
     def _new_panel(self, config: InstrumentConfig) -> ScpiInstrumentPanel:
-        panel = ScpiInstrumentPanel(config, fake=self._demo)
+        panel = ScpiInstrumentPanel(config)
         panel.readings_updated.connect(lambda values, ident=config.id: self.readings_updated.emit(ident, values))
         panel.message.connect(self.message)
         panel.busy.connect(lambda what, ident=config.id: self.busy.emit(ident, what))
@@ -152,16 +151,6 @@ class SuppliesPage(QWidget):
         for panel in [panel for panel in self._closing if not panel.saves_pending()]:
             self._closing.remove(panel)
             panel.deleteLater()
-
-    def set_demo(self, demo: bool) -> None:
-        """In the demo every supply is simulated in this program."""
-        if self._demo == bool(demo):
-            return
-        self._demo = bool(demo)
-        configs = [panel.config for panel in self.panels.values()]
-        for ident in list(self.panels):
-            self._close_panel(ident)
-        self.set_instruments(configs)
 
     def enable(self, ident: str, revision: int) -> None:
         """Again, after the Safe State with this number (`SafeStateWindow.enable`)."""

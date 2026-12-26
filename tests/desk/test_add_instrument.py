@@ -702,7 +702,7 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session():
-        assert registry.load_instruments() == [HANTEK, *demo.DEMO_METERS]
+        assert registry.load_instruments() == [HANTEK, *demo.DEMO_INSTRUMENTS]
         dialog = build_dialog(qtbot, demo=True, list_ports=lambda: ["COM6"])
         told: list[str] = []
         dialog.change_finished.connect(told.append)

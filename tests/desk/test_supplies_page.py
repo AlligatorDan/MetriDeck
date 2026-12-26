@@ -314,15 +314,6 @@ def test_the_theme_reaches_the_cards(make_window):
     assert "#ffffff" in win.supplies_page.panels["late"]._cards[0].styleSheet()
 
 
-def test_the_demo_simulates_its_supplies(qtbot, bench, make_page):
-    spd, _sdl = bench
-    page = make_page(config())
-    page.set_demo(True)
-    page.panels[SUPPLY].request_psu_read()
-    qtbot.waitUntil(lambda: not page.panels[SUPPLY].saves_pending(), timeout=5000)
-    assert spd.opened == 0, "the demo never opens a connection"
-
-
 def test_the_cards_stand_on_the_colour_of_the_window(make_window):
     """Not on another grey, which the scrolled area would have by itself."""
     apply_dark(QApplication.instance())

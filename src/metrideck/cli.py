@@ -1467,6 +1467,16 @@ def service(ctx: click.Context, fake, idle_minutes, no_tray, show_status, stop_s
         ctx.exit(rc)
 
 
+@main.command("demo-script", hidden=True, context_settings={"ignore_unknown_options": True})
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+@click.pass_context
+def demo_script_command(ctx: click.Context, args: tuple[str, ...]):
+    """What the demo of the packaged program starts (`desk/demo_script.py`)."""
+    from .desk import demo_script
+
+    ctx.exit(demo_script.main(list(args)))
+
+
 @main.group()
 def instruments():
     """The instruments MetriDeck knows: the Hantek, and the meters added here."""
