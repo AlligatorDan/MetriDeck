@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication,
                                QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QScrollArea, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
+from ..auxio.files import left_out
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to metrideck.qt_gc)
@@ -388,6 +389,7 @@ class MainWindow(QMainWindow):
         self._apply_theme(config.theme)
 
         self.io_page.state_changed.connect(self._on_instrument_changed)
+        self.io_page.look_again.connect(self.instruments_page.read_files_again)
         self.desk_status.ask_release.connect(self._on_ask_release)
         self.desk_status.override.connect(self._on_override)
         self._ask_release.connect(worker.ask_release)       # queued onto the worker thread
@@ -799,6 +801,7 @@ class MainWindow(QMainWindow):
         else:
             self._can_be_switched = any(can_be_switched(config.model) for config in items)
             self.io_page.set_instruments(items)
+            self.io_page.set_left_out(left_out())
         self._offer_safe_state()
 
     def _offer_safe_state(self) -> None:

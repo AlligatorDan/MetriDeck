@@ -7,7 +7,8 @@ Two connections to the service, each with a thread of its own:
   change, and ended once every output is at its safe value, so that a script can have the board. If the window crashes, the
   service sees that this connection is gone, and makes the board safe.
 
-"All safe" waits for neither: it has a connection and a thread of its own (`make_safe`)."""
+"All safe" waits for neither: it has a connection and a thread of its own (`make_safe`). And one more thread looks at the
+board's description file: a disk that hangs must not hold up what the window shows of the board."""
 from __future__ import annotations
 
 import contextlib
@@ -26,6 +27,8 @@ from PySide6.QtCore import QObject, Signal
 from ..auxio.client import IoClient
 from ..auxio.contact import steady
 from ..auxio.driver import IoDriver
+from ..auxio.files import as_it_is_now, file_has_changed
+from ..auxio.profile import IoProfile
 from ..auxio.types import OutputView
 from ..drivers.protocols import SafeStateResult
 from ..errors import ControlDenied, DsoError, ServiceGone
@@ -38,6 +41,7 @@ NAME = "MetriDeck"                      # who the window is said to be
 NO_SERVICE = "The MetriDeck service is not running or cannot be reached. The board is connected again as soon as it can be."
 _EVERY_S = 0.2                          # so often it looks
 _AGAIN_S = 1.0                          # ... it tries to connect again, and sees whether it can let go of the board
+_FILE_S = 1.0                           # ... it looks at the description file
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,7 @@ class BoardWorker(QObject):
     failed = Signal(str)                # it cannot be looked at: why, once
     done = Signal(object)               # `Done`
     control = Signal(bool)              # the window controls the board now, or not any more
+    file_changed = Signal(bool)         # its description file says something else than what is in force, or not any more
 
     def __init__(self, config: InstrumentConfig, *, connect: Callable[..., IoClient] = connect) -> None:
         super().__init__()
@@ -93,11 +98,13 @@ class BoardWorker(QObject):
         self._numbers = itertools.count(1)
         self._made_safe = 0                             # the number of the last "All safe"
         self._let_go_at = float("-inf")                 # when control was given back last
+        self._profile: IoProfile | None = None          # what is in force
         self._look: IoClient | None = None
         self._looking = threading.Lock()                # a question of that connection is under way
         self._changes: IoClient | None = None           # only its own thread uses it
         self._threads = [threading.Thread(target=self._keep_looking, name=f"{config.id}-looks", daemon=True),
-                         threading.Thread(target=self._keep_changing, name=f"{config.id}-changes", daemon=True)]
+                         threading.Thread(target=self._keep_changing, name=f"{config.id}-changes", daemon=True),
+                         threading.Thread(target=self._keep_an_eye_on_the_file, name=f"{config.id}-file", daemon=True)]
 
     # ---- what the page asks for --------------------------------------------------------------------------------
     def start(self) -> BoardWorker:
@@ -121,6 +128,11 @@ class BoardWorker(QObject):
         """Close the port at once, until `connect_again`. Refused while something is not at its safe value, or another
         program uses the board."""
         return self._add("Disconnect", self._disconnect)
+
+    def use_new_file(self) -> int:
+        """Check its description file as it is now, and connect anew with it. Refused, and nothing has changed, if there is a
+        mistake in it, while something is not at its safe value, and while another program uses the board."""
+        return self._add("the new file", self._use_new_file)
 
     def connect_again(self) -> None:
         with self._cond:
@@ -181,24 +193,53 @@ class BoardWorker(QObject):
 
     def _look_on(self, client: IoClient) -> None:
         """Until nobody looks any more, or it cannot be looked at."""
-        self._look = client
+        with self._cond:
+            self._look, self._profile = client, client.profile
+            self._cond.notify_all()
         try:
             self._say(self.described, client.profile)
             after = 0
             while True:
                 with self._looking:
-                    if not self._is_to_look():
+                    if not self._is_to_look() or self._look is not client:      # (or it is to be connected anew)
                         return
                     got = client.watch(after)
                 after = got.messages[-1].number if got.messages else after
                 self._say(self.seen, got)
                 with self._cond:
-                    self._cond.wait_for(lambda: not self._is_to_look(), _EVERY_S)
+                    self._cond.wait_for(lambda: not self._is_to_look() or self._look is not client, _EVERY_S)
         except ServiceGone as exc:
             raise DsoError(NO_SERVICE) from exc
         finally:
             self._look = None
             _close(client)
+
+    # ---- its description file ----------------------------------------------------------------------------------
+    def _keep_an_eye_on_the_file(self) -> None:
+        said = False
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._is_to_look() and self._profile is not None or self._stopping)
+                if self._stopping:
+                    return
+                profile = self._profile
+            now = file_has_changed(profile)
+            with self._cond:
+                is_news = now != said and profile is self._profile
+            if is_news:
+                said = now
+                self._say(self.file_changed, now)
+            with self._cond:
+                self._cond.wait_for(lambda p=profile: self._stopping or self._profile is not p, _FILE_S)
+
+    def _use_new_file(self, _number: int) -> None:
+        if self._look is None or self._profile is None:
+            raise DsoError(f"{self.config.id} is not connected: its file is read once it is")
+        as_it_is_now(self._profile).with_options(self.config.options_dict)
+        try:
+            self._leave_the_board()
+        except DsoError as exc:
+            raise DsoError(f"The old file still counts: {str(exc).partition(': ')[2] or exc}") from exc
 
     # ---- changing ----------------------------------------------------------------------------------------------
     def _add(self, what: str, do: Callable[[int], Any]) -> int:
@@ -285,6 +326,11 @@ class BoardWorker(QObject):
             return False
 
     def _disconnect(self, _number: int) -> None:
+        self._leave_the_board(for_good=True)
+
+    def _leave_the_board(self, *, for_good: bool = False) -> None:
+        """End both connections and close the port, now. Unless `for_good`, it is connected again at once. Refused, and
+        nothing has ended, while something is not at its safe value or another program uses the board."""
         if self._changes is not None and all(map(_is_safe, self._changes.view().outputs)):
             self._end_control()
         with self._looking:
@@ -293,7 +339,7 @@ class BoardWorker(QObject):
                 with contextlib.suppress(ServiceGone):      # (then nobody holds the port)
                     look.let_go()
             with self._cond:
-                self._disconnected = True
+                self._disconnected, self._look = for_good, None
                 self._cond.notify_all()
 
     # ---- all safe ----------------------------------------------------------------------------------------------

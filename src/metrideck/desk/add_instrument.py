@@ -21,11 +21,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
-from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget,
+from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QVBoxLayout, QWidget)
 
+from ..auxio.files import left_out, take_in
+from ..auxio.profile import IoProfile
+from ..drivers.loader import REGISTRY
 from ..errors import DsoError
 from ..instruments import registry
 from ..instruments.models import all_models, get_model
@@ -55,6 +59,22 @@ DEMO_SCAN_TIP = "The demo has its own simulated meters, so there is nothing here
 # with it, so the result reaches that dialog when it is still there; when its C++ side has gone, Qt drops the
 # queued call and the change the job already saved stands.
 _IN_FLIGHT: set[QRunnable] = set()
+
+
+def start_task(task: QRunnable) -> None:
+    """On the global thread pool; whoever started it may be gone when it reports (`_IN_FLIGHT`)."""
+    _IN_FLIGHT.add(task)
+    task.reports.done.connect(lambda *_: _IN_FLIGHT.discard(task))
+    QThreadPool.globalInstance().start(task)
+
+
+def read_files_again() -> str:
+    """The description files may have been corrected: this program reads them again, and then the running service. What to
+    say to the person."""
+    before = len(registry.entries_of_unknown_models())
+    REGISTRY.reload()
+    still = len(left_out())
+    return "" if still and still == before else tell_service()
 
 
 def tell_service() -> str:
@@ -102,16 +122,23 @@ class AddInstrumentDialog(QDialog):
         # one here (or a machine without pyserial) never stops a change being made.
         self._list_ports = list_ports if list_ports is not None else registry._computer_ports
         self._demo = False
+        self._configured: list[InstrumentConfig] = []       # the instrument list as it was read last
         self._busy = False                      # one job at a time: a scan holds the list's lock
-        self._change: _ChangeTask | None = None
+        self._change: ChangeTask | None = None
         self._scan_task: _ScanTask | None = None
+        self._file_task: _FileTask | None = None
+        self._file = Path()                     # the description file that was chosen last
         # and deliberately no pool of its own: `QThreadPool` waits for its tasks when it is destroyed, and
         # that wait (a job can hold the list's lock for a minute) would be the GUI freezing. See the top.
 
         self.model_combo = QComboBox()
-        for model in all_models().values():
-            if model.addable:
-                self.model_combo.addItem(model.display_name, model.id)
+        self._fill_models(None)
+        self.file_button = QPushButton("From a file…")
+        self.file_button.setToolTip("An I/O board by its description file, which is checked and copied into the profile folder")
+        self.file_button.clicked.connect(self._on_file)
+        self.question = self._build_question()
+        self.name_edit = QLineEdit()
+        self.name_edit.setToolTip("What scripts and commands call it: up to 32 of a-z, 0-9 and -. Empty: the name shown here.")
         self._port_label = QLabel("Port")
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)
@@ -140,8 +167,12 @@ class AddInstrumentDialog(QDialog):
         form = QGridLayout()
         form.addWidget(QLabel("Model"), 0, 0)
         form.addWidget(self.model_combo, 0, 1)
+        form.addWidget(self.file_button, 0, 2)
         form.addWidget(self._port_label, 1, 0)
-        form.addWidget(self.port_combo, 1, 1)
+        form.addWidget(self.port_combo, 1, 1, 1, 2)
+        form.addWidget(QLabel("Name"), 2, 0)
+        form.addWidget(self.name_edit, 2, 1, 1, 2)
+        form.setColumnStretch(1, 1)
         buttons = QHBoxLayout()
         buttons.addWidget(self.add_button)
         buttons.addStretch(1)
@@ -152,6 +183,7 @@ class AddInstrumentDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(self.question)
         layout.addLayout(scan_row)
         layout.addWidget(self.results)
         layout.addWidget(QLabel("Configured instruments"))
@@ -175,8 +207,10 @@ class AddInstrumentDialog(QDialog):
     def refresh(self) -> None:
         """Reread the ports and the instrument list: another MetriDeck program may have changed either."""
         configured = load_instruments()
+        self._configured = configured
         self._fill_ports(configured)
         self._fill_configured(configured)
+        self._suggest_a_name()
         self._paint_buttons()
 
     def configured_ids(self) -> list[str]:
@@ -195,6 +229,8 @@ class AddInstrumentDialog(QDialog):
     def _paint_buttons(self) -> None:
         ident = self._current_configured()
         self.add_button.setEnabled(not self._busy)
+        self.file_button.setEnabled(not self._busy)
+        self.question.setEnabled(not self._busy)
         self.scan_button.setEnabled(not self._busy and not self._demo)
         self.remove_button.setEnabled(not self._busy and ident is not None and ident != HANTEK.id)
         if ident is None:
@@ -209,6 +245,18 @@ class AddInstrumentDialog(QDialog):
         return None if item is None else item.data(Qt.UserRole)
 
     # ---- filling the form ------------------------------------------------------------------------------
+    def _fill_models(self, chosen: str | None) -> None:
+        self.model_combo.clear()
+        for model in all_models().values():
+            if model.addable:
+                self.model_combo.addItem(model.display_name, model.id)
+        if chosen is not None:
+            self.model_combo.setCurrentIndex(self.model_combo.findData(chosen))
+
+    def _suggest_a_name(self) -> None:
+        model = self.model_combo.currentData()
+        self.name_edit.setPlaceholderText(registry.free_id(model, self._configured) if isinstance(model, str) else "")
+
     @Slot()
     def _on_model_changed(self) -> None:
         model_id = self.model_combo.currentData()
@@ -230,6 +278,7 @@ class AddInstrumentDialog(QDialog):
             self.port_combo.setToolTip("A COM port that no other instrument is using")
             if le is not None:
                 le.setPlaceholderText("COM6")
+        self._suggest_a_name()
 
     def _fill_ports(self, configured: list[InstrumentConfig]) -> None:
         taken = {registry.normalize_port(c.port) for c in configured if c.port}
@@ -258,7 +307,8 @@ class AddInstrumentDialog(QDialog):
             desc = get_model(config.model)
             name = desc.display_name if desc is not None else config.model
             ep = config.endpoint
-            item = QListWidgetItem(f"{name} (built in)" if config.id == HANTEK.id else f"{name} · {ep}")
+            called = "" if config.id == config.model else f" · {config.id}"
+            item = QListWidgetItem(f"{name} (built in)" if config.id == HANTEK.id else f"{name} · {ep}{called}")
             item.setData(Qt.UserRole, config.id)
             self.configured_list.addItem(item)
         self.configured_list.blockSignals(False)
@@ -277,6 +327,59 @@ class AddInstrumentDialog(QDialog):
         desc = get_model(found.model)
         name = desc.display_name if desc is not None else found.model
         self.result_label.setText(f"{name} on {found.port}: press Add to use it, or Scan again")
+
+    # ---- a board from its description file ----------------------------------------------------------------
+    def _build_question(self) -> QWidget:
+        """Below the form, only while there is something to be asked: may the file that is there be replaced?"""
+        question = QWidget()
+        self._question_label = QLabel()
+        self._question_label.setWordWrap(True)
+        replace, keep = QPushButton("Replace it"), QPushButton("Keep the old one")
+        replace.clicked.connect(lambda: self._take_in(replace=True))
+        keep.clicked.connect(question.hide)
+        row = QHBoxLayout()
+        for button in (replace, keep):
+            button.setAutoDefault(False)
+            row.addWidget(button)
+        row.addStretch(1)
+        layout = QVBoxLayout(question)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._question_label)
+        layout.addLayout(row)
+        question.hide()
+        return question
+
+    @Slot()
+    def _on_file(self) -> None:
+        name, _kind = QFileDialog.getOpenFileName(self, "The description file of an I/O board", "",
+                                                  "Description files (*.yaml *.yml);;All files (*)")
+        if name and not self._busy:
+            self._file = Path(name)
+            self._take_in(replace=False)
+
+    def _take_in(self, *, replace: bool) -> None:
+        self.question.hide()
+        file = self._file
+        task = _FileTask(lambda: take_in(file, replace=replace))
+        task.reports.done.connect(self._on_file_done)
+        self._file_task = task
+        self._start(task)
+
+    @Slot(object, object)
+    def _on_file_done(self, profile: object, error: object) -> None:
+        self._file_task = None
+        self._finish()
+        if isinstance(error, FileExistsError):
+            self.result_label.setText("")
+            self._question_label.setText(f"{error.filename} is there already, and says something else. Replace it with "
+                                         f"{self._file}?")
+            self.question.show()
+        elif error is not None:
+            self._refuse(f"Not used: {error}")
+        else:
+            self._fill_models(profile.id)
+            self.result_label.setText(f"{profile.display_name} is in the list of models now: choose where it is connected, and "
+                                      "press Add")
 
     # ---- the jobs, off the GUI thread -------------------------------------------------------------------
     @Slot()
@@ -320,18 +423,19 @@ class AddInstrumentDialog(QDialog):
             else:
                 self._refuse("Not added: choose or type the COM port the meter is on.")
             return
-        task = _ChangeTask(lambda: AddInstrumentDialog._added(model, target))   # pins no dialog in _IN_FLIGHT
+        name = self.name_edit.text().strip() or None
+        task = ChangeTask(lambda: AddInstrumentDialog._added(model, target, name))   # pins no dialog in _IN_FLIGHT
         task.reports.done.connect(self._on_change_done)
         self._change = task
         self._start(task)
 
     @staticmethod
-    def _added(model: str, target: str) -> str:
+    def _added(model: str, target: str, ident: str | None) -> str:
         desc = get_model(model)
         if desc is not None and desc.connection in ("tcp", "visa"):
-            config = registry.add_instrument(model, address=target)
+            config = registry.add_instrument(model, address=target, id=ident)
         else:
-            config = registry.add_instrument(model, target)   # waits for the list's lock, which a scan holds
+            config = registry.add_instrument(model, target, id=ident)   # waits for the list's lock, which a scan holds
         name = desc.display_name if desc is not None else config.model
         return f"Added {name} on {config.endpoint}. {tell_service()}"
 
@@ -340,7 +444,7 @@ class AddInstrumentDialog(QDialog):
         ident = self._current_configured()
         if self._busy or ident is None or ident == HANTEK.id:
             return
-        task = _ChangeTask(lambda: AddInstrumentDialog._removed(ident))
+        task = ChangeTask(lambda: AddInstrumentDialog._removed(ident))
         task.reports.done.connect(self._on_change_done)
         self._change = task
         self._start(task)
@@ -356,9 +460,7 @@ class AddInstrumentDialog(QDialog):
     def _start(self, task: QRunnable) -> None:
         self._busy = True
         self._paint_buttons()
-        _IN_FLIGHT.add(task)                        # the job may outlive this dialog: see `_IN_FLIGHT`
-        task.reports.done.connect(lambda *_: _IN_FLIGHT.discard(task))
-        QThreadPool.globalInstance().start(task)
+        start_task(task)
 
     def _finish(self) -> None:
         self._busy = False
@@ -374,6 +476,8 @@ class AddInstrumentDialog(QDialog):
             self.refresh()                          # whatever the list says now, including this change
             return
         self.refresh()
+        if self.name_edit.text().strip() in self.configured_ids():
+            self.name_edit.clear()
         self.result_label.setText(note)
         self.change_finished.emit(note)
 
@@ -382,7 +486,7 @@ class AddInstrumentDialog(QDialog):
         self.message.emit(text)
 
 
-class _ChangeTask(QRunnable):
+class ChangeTask(QRunnable):
     """One change to the instrument list: the list itself, then the running service. Both may wait; neither
     waits on the GUI thread, and the change is saved even when the service cannot be told."""
 
@@ -402,6 +506,27 @@ class _ChangeTask(QRunnable):
             log.warning("the instrument list was not changed: %s", e)
             note, error = "", str(e)
         self.reports.done.emit(note, error)
+
+
+class _FileTask(QRunnable):
+    """A description file is checked and copied: the disk may take its time."""
+
+    class Reports(QObject):
+        done = Signal(object, object)   # what it describes, or the exception
+
+    def __init__(self, take: Callable[[], IoProfile]) -> None:
+        super().__init__()
+        self.take = take
+        self.reports = self.Reports()
+        self.setAutoDelete(False)               # Python keeps it (the dialog, and `_IN_FLIGHT`) until it reports
+
+    def run(self) -> None:
+        profile, error = None, None
+        try:
+            profile = self.take()
+        except Exception as e:  # noqa: BLE001 - the dialog says what is wrong with the file
+            error = e
+        self.reports.done.emit(profile, error)
 
 
 class _ScanTask(QRunnable):

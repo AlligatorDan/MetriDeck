@@ -8,17 +8,19 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import QCoreApplication, Signal, Slot
-from PySide6.QtWidgets import QStackedWidget, QWidget
+from PySide6.QtCore import QCoreApplication, Qt, Signal, Slot
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
+from ..auxio.files import LeftOut
 from ..auxio.profile import CAPABILITY
 from ..drivers.loader import REGISTRY
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
+from . import colours
 from .busy_popup import Busy
 from .config import DeskConfig
 from .instrument_tab import InstrumentTab
-from .io_panel import IoPanel
+from .io_panel import IoPanel, open_file
 from .io_worker import BoardWorker
 from .status import board_of
 
@@ -32,6 +34,59 @@ def is_board(model: object) -> bool:
     return desc is not None and CAPABILITY in desc.capabilities
 
 
+class LeftOutBar(QWidget):
+    """At the top of the tab: which boards of the instrument list cannot be used, and why."""
+
+    look_again = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._boards: list[LeftOut] = []
+        self._dark = True
+        self._rows = QVBoxLayout(self)
+        self._rows.setContentsMargins(0, 0, 0, 6)
+        self._rows.setSpacing(4)
+        self.hide()
+
+    def show_boards(self, boards: list[LeftOut]) -> None:
+        self._boards = boards
+        while (item := self._rows.takeAt(0)) is not None:
+            item.widget().hide()
+            item.widget().deleteLater()
+        for board in boards:
+            self._rows.addWidget(self._row(board, last=board is boards[-1]))
+        self.setVisible(bool(boards))
+
+    def _row(self, board: LeftOut, *, last: bool) -> QWidget:
+        line, label = QWidget(), QLabel(f"{board.ident} cannot be used: {board.why}")
+        label.setTextFormat(Qt.PlainText)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setStyleSheet(colours.style("amber", self._dark))
+        row = QHBoxLayout(line)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(label, 1)
+        if board.file is not None:
+            edit = QPushButton("Edit file")
+            edit.clicked.connect(lambda: self._edit(board, label))
+            row.addWidget(edit)
+        if last:
+            again = QPushButton("Look again")
+            again.setToolTip("Read the description files again.")
+            again.clicked.connect(lambda: self.look_again.emit())
+            row.addWidget(again)
+        return line
+
+    @staticmethod
+    def _edit(board: LeftOut, label: QLabel) -> None:
+        if (why_not := open_file(board.file)):
+            label.setText(f"{board.ident} cannot be used: {board.why}\n{why_not}")
+
+    def apply_theme(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        self.show_boards(self._boards)
+
+
 def _started(config: InstrumentConfig) -> BoardWorker:
     return BoardWorker(config).start()
 
@@ -39,6 +94,7 @@ def _started(config: InstrumentConfig) -> BoardWorker:
 class IoPage(InstrumentTab):
     panels: dict[str, IoPanel]
     state_changed = Signal()                # `state()` is another one
+    look_again = Signal()                   # somebody has corrected the file of a board that is left out
 
     def __init__(self, config: DeskConfig, programs: Busy | None = None,
                  make_worker: Callable[[InstrumentConfig], BoardWorker] | None = None,
@@ -49,6 +105,9 @@ class IoPage(InstrumentTab):
         self._closing: list[BoardWorker] = []       # of boards that were taken away: their threads have not ended yet
         self._looked_at: str | None = None
         self._said: tuple = ()
+        self.left_out = LeftOutBar()
+        self.left_out.look_again.connect(self.look_again)
+        self._below.insertWidget(1, self.left_out)
         self._show_what_there_is()
 
     # ---- which ones ------------------------------------------------------------------------------------------
@@ -77,6 +136,7 @@ class IoPage(InstrumentTab):
         worker.seen.connect(panel.show_watched)
         worker.failed.connect(panel.show_failure)
         worker.done.connect(panel.show_done)
+        worker.file_changed.connect(panel.show_file_changed)
         panel.state_changed.connect(self._state_has_changed)
         self._tell(config.id, panel)
         self._content.addWidget(panel)
@@ -136,6 +196,10 @@ class IoPage(InstrumentTab):
         if ident in self.panels:
             self.panels[ident].enable_again(revision)
 
+    def set_left_out(self, boards: list[LeftOut]) -> None:
+        """Those of the instrument list that nobody can use, because their description files are gone or have a mistake."""
+        self.left_out.show_boards(boards)
+
     # ---- how they are ----------------------------------------------------------------------------------------
     def state_of(self, ident: str) -> tuple[str, str]:
         return self.panels[ident].state()
@@ -161,6 +225,10 @@ class IoPage(InstrumentTab):
     def _tell(self, ident: str, panel: IoPanel) -> None:
         unusable = ((self._service or {}).get("unusable") or {}).get(ident, "")
         panel.set_status(board_of(self._published(ident)), self._me_pid, unusable)
+
+    def apply_theme(self, dark: bool) -> None:
+        super().apply_theme(dark)
+        self.left_out.apply_theme(dark)
 
     # ---- the end ---------------------------------------------------------------------------------------------
     def stop_workers(self) -> bool:

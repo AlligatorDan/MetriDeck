@@ -2,6 +2,7 @@
 window has control, and one of its own for each "All safe". Against a real service with a simulated board."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
 import time
@@ -33,8 +34,8 @@ class Window:
     def __init__(self, rig, **kw) -> None:
         self.rig = rig
         self.worker = BoardWorker(next(c for c in rig.configs if c.id == "fixture"), **kw)
-        self.described, self.seen, self.failed, self.done, self.control = [], [], [], [], []
-        for name in ("described", "seen", "failed", "done", "control"):
+        self.described, self.seen, self.failed, self.done, self.control, self.file_changed = [], [], [], [], [], []
+        for name in ("described", "seen", "failed", "done", "control", "file_changed"):
             getattr(self.worker, name).connect(getattr(self, name).append, Qt.DirectConnection)
         self.worker.start()
 
@@ -591,3 +592,109 @@ def test_letting_go_while_there_is_no_contact_with_the_service(window, io):  # n
     io.start()
     time.sleep(1.5)
     assert len(window.described) == 1
+
+
+# ---- its description file ------------------------------------------------------------------------------------------
+NEW_NAME = "Bench fixture (Mega)", "Fixture, new"
+
+
+def test_it_says_within_two_seconds_that_the_file_has_changed(window, io):  # noqa: F811
+    window.looks()
+    time.sleep(1.2)
+    assert window.file_changed == []
+    io.edit(*NEW_NAME)
+    wait_until(lambda: window.file_changed == [True], timeout=2)
+    io.edit(*reversed(NEW_NAME))
+    wait_until(lambda: window.file_changed == [True, False], timeout=2)
+
+
+def test_the_new_file_counts_once_somebody_says_so(window, io):  # noqa: F811
+    window.looks()
+    io.edit(*NEW_NAME)
+    wait_until(lambda: window.file_changed == [True], timeout=2)
+    assert window.view.contact == "open" and window.described[-1].display_name == NEW_NAME[0]
+    began = time.monotonic()
+    assert window.what_became_of(window.worker.use_new_file()).error == ""
+    wait_until(lambda: window.described[-1].display_name == NEW_NAME[1], timeout=3)
+    wait_until(lambda: window.file_changed == [True, False], timeout=2)
+    assert time.monotonic() - began < 2.5 and window.failed == [] and sessions(io) == 1
+    window.switches_on()
+
+
+def test_a_mistake_in_it_is_said_and_the_old_one_goes_on(window, io):  # noqa: F811
+    window.looks()
+    window.switches_on()
+    window.does("dut_power", OFF)
+    connected = len(io.board._streams)
+    io.edit("safe: off", "safe: maybe")
+    assert "maybe" in window.what_became_of(window.worker.use_new_file()).error
+    seen = len(window.seen)
+    wait_until(lambda: len(window.seen) > seen + 2, timeout=3)
+    assert len(window.described) == 1 and len(io.board._streams) == connected and window.view.contact == "open"
+
+
+def test_a_file_that_describes_another_board_by_now(window, io):  # noqa: F811
+    window.looks()
+    io.edit("id: bench-fixture", "id: other")
+    assert "'other'" in window.what_became_of(window.worker.use_new_file()).error
+
+
+def test_options_of_the_list_have_to_fit_the_new_file(make_io, make_window):  # noqa: F811
+    rig = make_io()
+    w = make_window(rig)
+    w.worker.config = dataclasses.replace(w.worker.config, options=(("timeout_s", 0.1),))
+    w.looks()
+    rig.edit(*NEW_NAME)
+    assert "timeout_s" in w.what_became_of(w.worker.use_new_file()).error
+
+
+def test_not_while_something_is_on(window, io):  # noqa: F811
+    window.looks()
+    window.switches_on()
+    io.edit(*NEW_NAME)
+    done = window.what_became_of(window.worker.use_new_file())
+    assert done.error == "The old file still counts: dut_power is not at its safe value"
+    assert io.board.outputs["dut_power"] == "on" and window.worker.in_control()
+    window.does("dut_power", OFF)
+    assert window.what_became_of(window.worker.use_new_file()).error == ""
+
+
+def test_nor_while_a_script_uses_the_board(window, io, script):  # noqa: F811
+    window.looks()
+    other = script()
+    io.edit(*NEW_NAME)
+    assert window.what_became_of(window.worker.use_new_file()).error == "The old file still counts: ripple_test.py uses it"
+    other.set("dut_power", "on")
+    assert window.view.contact == "open"
+
+
+def test_a_slow_disk_holds_up_no_readout(window, io, monkeypatch):  # noqa: F811
+    pause = Pause()
+
+    def slow(profile):
+        pause()
+        return True
+    monkeypatch.setattr(io_worker, "file_has_changed", slow)
+    window.looks()
+    assert pause.inside.wait(3)
+    seen = len(window.seen)
+    time.sleep(1.0)
+    assert len(window.seen) - seen >= 3 and window.file_changed == []
+    pause.go.set()
+    wait_until(lambda: window.file_changed == [True], timeout=2)
+
+
+def test_nobody_looks_at_the_file_while_the_tab_is_closed(window, io, monkeypatch):  # noqa: F811
+    asked = []
+    monkeypatch.setattr(io_worker, "file_has_changed", lambda profile: asked.append(profile.id) or False)
+    window.looks()
+    wait_until(lambda: asked, timeout=3)
+    window.worker.watch(False)
+    time.sleep(0.3)
+    before = len(asked)
+    time.sleep(1.5)
+    assert len(asked) == before
+
+
+def test_no_new_file_for_a_board_that_was_never_reached(io, make_window):  # noqa: F811
+    assert "is not connected" in (w := make_window(io)).what_became_of(w.worker.use_new_file()).error

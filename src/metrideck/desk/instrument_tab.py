@@ -56,7 +56,7 @@ class InstrumentTab(QWidget):
 
         self.busy.connect(self.programs.ask)
         self.programs.changed.connect(self._show_notes)
-        below = QVBoxLayout()
+        self._below = below = QVBoxLayout()
         below.setContentsMargins(10, 6, 10, 10)
         below.addWidget(StoppedBar(self.programs))
         below.addWidget(self.empty, 1)

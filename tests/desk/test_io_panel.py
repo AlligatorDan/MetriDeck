@@ -5,6 +5,7 @@ import dataclasses
 import itertools
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPlainTextEdit, QPushButton  # noqa: E402
 
+from metrideck.auxio.profile import load_io_profile  # noqa: E402
 from metrideck.auxio.types import ErrorEntry, IoView, Lock, OutputView, Reading, Watched  # noqa: E402
 from metrideck.desk import colours  # noqa: E402
 from metrideck.desk.io_panel import IoPanel  # noqa: E402
@@ -21,7 +23,7 @@ from metrideck.desk.io_worker import Done  # noqa: E402
 from metrideck.drivers.protocols import SafeStateResult  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 
-from auxio.rig import described, profile  # noqa: E402
+from auxio.rig import TEXT, described, profile  # noqa: E402
 
 from .looks import buttons, cut, fonts, press, says, seen  # noqa: E402,F401
 
@@ -66,6 +68,9 @@ class Asked:
 
     def rearm(self, revision) -> None:
         self.asked.append(("rearm", revision))
+
+    def use_new_file(self) -> int:
+        return self._asks("the new file")
 
     def errors(self) -> None:
         self.asked.append(("errors",))
@@ -623,3 +628,56 @@ def test_a_long_name_of_a_board_is_shortened_and_can_be_read_in_full(make_panel)
     panel = make_panel(display_name=name)
     title = next(label for label in seen(panel, QLabel) if label.toolTip() == name)
     assert title.text().startswith("Climate chamber fixture") and title.text().endswith("…") and len(title.text()) <= 40
+
+
+# ---- its description file ------------------------------------------------------------------------------------------
+@pytest.fixture
+def opened(monkeypatch):
+    """The files that were opened in whatever program there is for them; `opened.works`: there is one."""
+    class Opened(list):
+        works = True
+    files = Opened()
+    monkeypatch.setattr("metrideck.desk.io_panel.QDesktopServices.openUrl",
+                        lambda url: files.append(url.toLocalFile()) or files.works)
+    return files
+
+
+def choose(panel: IoPanel, entry: str) -> None:
+    next(a for a in panel.more_button.menu().actions() if a.text() == entry).trigger()
+
+
+def test_edit_file_opens_it(qtbot, opened, tmp_path):
+    (tmp_path / "fixture.yaml").write_text(TEXT, "utf-8")
+    panel = IoPanel(CONFIG, Asked())
+    qtbot.addWidget(panel)
+    assert not panel.more_button.isEnabled(), "(nobody knows its file yet)"
+    panel.set_profile(load_io_profile(tmp_path / "fixture.yaml"))
+    choose(panel, "Edit file")
+    assert [Path(f) for f in opened] == [tmp_path / "fixture.yaml"]
+
+
+def test_no_program_opens_it(io_panel, opened):
+    opened.works = False
+    choose(io_panel, "Edit file")
+    assert io_panel.profile.source in io_panel.reason.text()
+
+
+def test_it_says_that_the_file_has_changed_and_asks_for_the_new_one(io_panel):
+    assert "Its description file has changed." not in says(io_panel) and "Use the new file" not in buttons(io_panel)
+    io_panel.show_file_changed(True)
+    assert "Its description file has changed." in says(io_panel)
+    press(io_panel, "Use the new file")
+    assert io_panel.worker.what == ["the new file"]
+    answers(io_panel, error="fixture.yaml: dut_power: safe must be one of off, on")
+    assert "safe must be one of off, on" in io_panel.reason.text() and "Use the new file" in buttons(io_panel)
+    io_panel.show_file_changed(False)
+    assert "Its description file has changed." not in says(io_panel) and "Use the new file" not in buttons(io_panel)
+
+
+def test_a_board_that_is_disconnected_takes_the_new_file_by_itself_later(io_panel):
+    io_panel.show_file_changed(True)
+    press(io_panel, "Disconnect")
+    answers(io_panel)
+    assert "Use the new file" not in buttons(io_panel)
+    press(io_panel, "Connect")
+    assert "Use the new file" in buttons(io_panel)

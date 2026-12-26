@@ -9,13 +9,15 @@ import threading
 from collections.abc import Callable
 from functools import partial
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -44,6 +46,12 @@ _NOTHING_KNOWN = "SOME OUTPUTS MAY NOT BE AT THEIR SAFE VALUES"
 _TITLE = 40                 # so many letters of the board's name
 
 
+def open_file(path: object) -> str:
+    """In whatever program the person uses for such files. What to say if there is none."""
+    opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+    return "" if opened else f"No program opens {path} by itself: open it in a text editor."
+
+
 class IoPanel(QWidget):
     """`config`: the board as the instrument list has it. Its description is there once `set_profile` was called."""
 
@@ -70,6 +78,7 @@ class IoPanel(QWidget):
         self._failed = ""                           # why it cannot be looked at
         self._said = ("", "red")                    # what became of the last click that belongs to no row, and its colour
         self._looking = self._disconnected = False  # the tab is open; somebody has clicked Disconnect
+        self._file_has_changed = False
         self._meant: int | None = None              # the lock that was shown when Enable again went down
         self._answers: dict[int, Callable[[Done], None]] = {}
         self._newest: dict[str, int] = {}           # the last click on each output
@@ -97,12 +106,20 @@ class IoPanel(QWidget):
         self.safe_button.clicked.connect(self._make_safe)
         self.connection_button = QPushButton()
         self.connection_button.clicked.connect(self._connect_or_disconnect)
+        self.more_button = QPushButton("⋯")
+        self.more_button.setAccessibleName("More")
+        self.more_button.setStyleSheet("QPushButton::menu-indicator { image: none; width: 0; }")
+        self.more_button.setEnabled(False)
+        menu = QMenu(self.more_button)
+        menu.addAction("Edit file").triggered.connect(lambda: self._edit_file())
+        self.more_button.setMenu(menu)
         head = QHBoxLayout()
         head.setSpacing(8)
         head.addWidget(self._title)
         head.addWidget(self._address)
         head.addStretch(1)
-        for button in (self.enable_button, self.check_button, self.safe_button, self.connection_button):
+        for button in (self.enable_button, self.check_button, self.safe_button, self.connection_button,
+                       self.more_button):
             button.setCursor(Qt.PointingHandCursor)
             head.addWidget(button)
         below = QHBoxLayout()
@@ -114,6 +131,16 @@ class IoPanel(QWidget):
         self.reason = QLabel()
         self.reason.setTextFormat(Qt.PlainText)
         self.reason.setWordWrap(True)
+        self._changed_label = QLabel("Its description file has changed.")
+        self.new_file_button = QPushButton("Use the new file")
+        self.new_file_button.setToolTip("Check it, and connect anew with it. The outputs have to be at their safe values.")
+        self.new_file_button.clicked.connect(self._use_new_file)
+        self._changed = QWidget()
+        changed = QHBoxLayout(self._changed)
+        changed.setContentsMargins(0, 0, 0, 0)
+        changed.addWidget(self._changed_label)
+        changed.addWidget(self.new_file_button)
+        changed.addStretch(1)
         self.note = WaitingNote()
         content = QWidget()
         self._cards = QVBoxLayout(content)
@@ -139,6 +166,7 @@ class IoPanel(QWidget):
         whole.setSpacing(8)
         whole.addLayout(head)
         whole.addLayout(below)
+        whole.addWidget(self._changed)
         whole.addWidget(self.reason)
         whole.addWidget(self.note)
         whole.addWidget(self.scroll, 1)
@@ -154,6 +182,7 @@ class IoPanel(QWidget):
         if self.profile is not None and (profile.text, profile.data) == (self.profile.text, self.profile.data):
             return
         self.profile = profile
+        self.more_button.setEnabled(True)
         self._title.setText(shortened(self.title, _TITLE))
         self._title.setToolTip(self.title if len(self.title) > _TITLE else "")
         self.timer.say("" if not profile.outputs else
@@ -257,7 +286,7 @@ class IoPanel(QWidget):
         reason = " ".join(filter(None, (self._said[0], self._unusable or self._failed or (view.note if view else ""))))
         colour = self._said[1] if self._said[0] else "red" if self._unusable or self._failed or state[0] == "red" else "amber"
         shown = (state, why_not, reason, colour, self._disconnected, view is not None and view.latched,
-                 view and view.last_error, self._dark, id(self.profile))
+                 view and view.last_error, self._dark, id(self.profile), self._file_has_changed)
         if shown == self._shown:
             return
         before, self._shown = self._shown, shown
@@ -271,6 +300,8 @@ class IoPanel(QWidget):
         self.check_button.setEnabled(not why_not)
         if self.check_window is not None:
             self.check_window.allow(why_not)
+        self._changed.setVisible(self._file_has_changed and not self._disconnected)
+        self.new_file_button.setEnabled(self.check_window is None or not self.check_window.running)
         self.enable_button.setVisible(bool(view and view.latched) or self.enable_button.isDown())
         self.connection_button.setText("Connect" if self._disconnected else "Disconnect")
         self.connection_button.setToolTip("" if self._disconnected else
@@ -399,6 +430,20 @@ class IoPanel(QWidget):
         if self.check_window is not None:
             self.check_window.reject()
 
+    # ---- its description file ------------------------------------------------------------------------------------
+    @Slot(bool)
+    def show_file_changed(self, changed: bool) -> None:
+        """It says something else now than what is in force."""
+        self._file_has_changed = changed
+        self._show_state()
+
+    def _use_new_file(self) -> None:
+        self._ask(self.worker.use_new_file(), lambda done: self._say(done.error, "amber"))
+
+    def _edit_file(self) -> None:
+        if self.profile is not None:
+            self._say(open_file(self.profile.source), "amber")
+
     # ---- what went wrong lately ----------------------------------------------------------------------------------
     def _ask_for_the_errors(self) -> None:
         self._ask(self.worker.ask("the errors", lambda board: board.errors()), self._show_errors)
@@ -420,6 +465,7 @@ class IoPanel(QWidget):
         self.timer.setStyleSheet(colours.style("muted", self._dark))
         self.last_error.setStyleSheet(colours.style("muted", self._dark))
         self.safe_button.setStyleSheet(colours.danger_button())
+        self._changed_label.setStyleSheet(colours.style("amber", self._dark) + " font-weight: 600;")
         self.note.apply_theme(self._dark)
         for row in (*self.outputs.values(), *self.inputs.values(), *self.commands.values()):
             row.apply_theme(self._dark)

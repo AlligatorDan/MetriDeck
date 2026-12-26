@@ -18,6 +18,7 @@ from ..auxio.contact import steady
 from ..auxio.controller import BOARDS_FILE, IoController
 from ..auxio.link import open_link
 from ..auxio.messages import Message
+from ..auxio.files import as_it_is_now, text_now
 from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
 from ..auxio.stream import Stream, open_stream
 from ..auxio.types import BoardLink
@@ -72,7 +73,7 @@ class Boards:
             return None
         profile = registration.io
         try:
-            profile = _as_it_is_now(profile)
+            profile = as_it_is_now(profile)
         except ValueError as exc:
             log.error("%s: its description file cannot be used any more, so what it said before counts: %s", config.id, exc)
         left = self.notes().load(record_key(config.model, config.endpoint)) or {}
@@ -102,7 +103,7 @@ class Boards:
         if registration is None or registration.io is None:
             return "its description file cannot be read"
         try:
-            _as_it_is_now(registration.io).with_options(config.options_dict)
+            as_it_is_now(registration.io).with_options(config.options_dict)
         except ValueError as exc:
             return str(exc)
         return ""
@@ -144,7 +145,7 @@ class Boards:
     @staticmethod
     def what_its_file_says(slot: InstrumentSlot) -> str:
         """Now. Empty if it is gone."""
-        return _text_of(slot.board.profile) or ""
+        return text_now(slot.board.profile) or ""
 
     def after_a_change_of_its_file(self, slot: InstrumentSlot, text: str) -> IoController | None:
         """The description file is looked at whenever a program opens the board. If `text`, what it says now, is something
@@ -372,25 +373,6 @@ def _has_gone(conn: Any) -> bool:
         return False
     except (OSError, ValueError):
         return True
-
-
-def _as_it_is_now(profile: IoProfile) -> IoProfile:
-    """By its file, which may have been changed since this process has read it. `ValueError`: it cannot be used."""
-    text = _text_of(profile)
-    if text is None or text == profile.text:
-        return profile
-    now = io_profile_from_text(text, source=profile.source)
-    if now.id != profile.id:
-        raise ValueError(f"{profile.source} describes {now.id!r} now, and no longer {profile.id!r}")
-    return now
-
-
-def _text_of(profile: IoProfile) -> str | None:
-    """What its description file says now. None: it is gone, or there never was one."""
-    try:
-        return Path(profile.source).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
 
 
 def _number(h: dict, key: str) -> float | None:

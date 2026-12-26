@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
-from .add_instrument import AddInstrumentDialog
+from .add_instrument import AddInstrumentDialog, ChangeTask, read_files_again, start_task
 from .bench_view import BenchView
 from .io_page import is_board
 from .scpi_scope_panel import ScpiScopePanel
@@ -544,6 +544,16 @@ class InstrumentsPage(QWidget):
             return
         self.add_dialog = None
         dialog.deleteLater()
+
+    def read_files_again(self) -> None:
+        """Somebody has corrected a description file: what it describes can be used from now on, by the running service, too."""
+        task = ChangeTask(read_files_again)
+        task.reports.done.connect(self._on_files_read)
+        start_task(task)
+
+    @Slot(str, str)
+    def _on_files_read(self, note: str, error: str) -> None:
+        self._on_instruments_changed(error or note)
 
     def _on_instruments_changed(self, note: str) -> None:
         if note:

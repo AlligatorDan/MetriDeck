@@ -216,6 +216,22 @@ def load_instruments(path: Path | None = None, *, strict: bool = False) -> list[
     return [HANTEK, *configured]
 
 
+def entries_of_unknown_models(path: Path | None = None) -> list[tuple[str, str, str]]:
+    """`(id, model, port or address)` of the entries that `load_instruments` leaves out because nobody knows their model: the
+    file that describes it is gone or has a mistake."""
+    path = Path(path) if path is not None else instruments_path()
+    try:
+        entries = json.loads(_retry_sharing(path.read_bytes).decode("utf-8-sig"))["instruments"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    known, found = all_models(), []
+    for entry in entries if isinstance(entries, list) else ():
+        ident, model = (entry.get("id"), entry.get("model")) if isinstance(entry, dict) else (None, None)
+        if isinstance(ident, str) and isinstance(model, str) and model not in known:
+            found.append((ident, model, str(entry.get("port") or entry.get("address") or "")))
+    return found
+
+
 def service_reported(*, configured: Iterable[InstrumentConfig] | None = None) -> dict[str, InstrumentConfig]:
     """Every instrument the running v2 service has that the instrument list does not name, keyed by id.
 
@@ -303,6 +319,14 @@ def _save(path: Path, configured: list[InstrumentConfig]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def free_id(model: str, configs: Iterable[InstrumentConfig]) -> str:
+    """The id of one more instrument of this model, if nobody gives it another: `<model>`, `<model>-2`, `<model>-3`, ..."""
+    taken, ident, number = {c.id for c in configs}, model, 2
+    while ident in taken:
+        ident, number = f"{model}-{number}", number + 1
+    return ident
+
+
 def add_instrument(model: str, port: str | None = None, *, id: str | None = None,  # noqa: A002
                    address: str | None = None, options: dict[str, Any] | None = None,
                    path: Path | None = None) -> InstrumentConfig:
@@ -312,10 +336,7 @@ def add_instrument(model: str, port: str | None = None, *, id: str | None = None
     with _locked(path, _CHANGE_WAIT_S):
         configs = load_instruments(path, strict=True)
         if id is None:
-            taken = {c.id for c in configs}
-            id, number = model, 2  # noqa: A001
-            while id in taken:
-                id, number = f"{model}-{number}", number + 1  # noqa: A001
+            id = free_id(model, configs)  # noqa: A001
         raw: dict[str, Any] = {"id": id, "model": model}
         if port is not None:
             raw["port"] = port

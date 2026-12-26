@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -12,15 +13,18 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QObject, QPoint, QRect, QSize, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
+from metrideck.auxio.profile import load_io_profile  # noqa: E402
+from metrideck.auxio.sim import SimBoard  # noqa: E402
 from metrideck.desk.config import DeskConfig  # noqa: E402
 from metrideck.desk.io_page import IoPage, is_board  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
-from metrideck.instruments.registry import load_instruments  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig, load_instruments  # noqa: E402
 from metrideck.service import launch  # noqa: E402
 from metrideck.service.theme import apply_dark  # noqa: E402
 
-from auxio.rig import MODBUS, profile  # noqa: E402
+from auxio.rig import MODBUS, RealClock, profile  # noqa: E402
 from outputs.rig import Pause  # noqa: E402
 from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
@@ -58,6 +62,7 @@ class Says(QObject):
     """A worker that reaches nothing: the test says what comes from the board."""
 
     described, seen, failed, done, control = Signal(object), Signal(object), Signal(str), Signal(object), Signal(bool)
+    file_changed = Signal(bool)
 
     def __init__(self, _config) -> None:
         super().__init__()
@@ -574,3 +579,50 @@ def test_it_has_the_colours_of_the_other_tabs(make_window, io, theme):  # noqa: 
     log = win.log_tab
     assert colour(win.io_page, QPoint(3, win.io_page.height() - 3)) == colour(log, QPoint(3, log.height() - 3))
     assert win.io_page.strip.styleSheet() == win.supplies_page.strip.styleSheet()
+
+
+# ---- description files ---------------------------------------------------------------------------------------------
+def test_a_changed_file_is_used_after_a_click(page, io, qtbot):  # noqa: F811
+    panel = page.panels["fixture"]
+    io.edit("lid", "cover")
+    qtbot.waitUntil(lambda: "Use the new file" in buttons(panel), timeout=2500)
+    assert list(panel.inputs) == ["t_board", "lid"]
+    press(panel, "Use the new file")
+    qtbot.waitUntil(lambda: list(panel.inputs) == ["t_board", "cover"], timeout=4000)
+    qtbot.waitUntil(lambda: "Use the new file" not in buttons(panel) and panel.state() == ("green", "connected"), timeout=4000)
+    qtbot.waitUntil(lambda: panel.inputs["cover"].reading.text() == "closed", timeout=3000)
+    assert page.panels["fixture"] is panel
+
+
+def test_a_board_whose_file_has_a_mistake_is_not_simply_missing(make_window, io, qtbot, monkeypatch):  # noqa: F811
+    io.add_file("relays", MODBUS.replace("safe: off", "safe: maybe"))
+    io.configs.append(InstrumentConfig("relays", "relay-module", "COM8"))
+    io.save()
+    REGISTRY.reload()
+    win = make_window()
+    win.tabs.setCurrentWidget(win.io_page)
+    assert list(win.io_page.panels) == ["fixture"]
+    assert "relays cannot be used: " in says(win.io_page) and "maybe" in says(win.io_page)
+    opened = []
+    monkeypatch.setattr("metrideck.desk.io_panel.QDesktopServices.openUrl", lambda url: opened.append(url.toLocalFile()) or True)
+    press(win.io_page.left_out, "Edit file")
+    assert [Path(f) for f in opened] == [io.folder / "relays.yaml"]
+    press(win.io_page.left_out, "Look again")
+    qtbot.waitUntil(lambda: "Look again" in buttons(win.io_page.left_out), timeout=5000)
+    assert "relays cannot be used: " in says(win.io_page)
+
+    io.add_file("relays", MODBUS)
+    io.boards["relays"] = SimBoard(load_io_profile(io.folder / "relays.yaml"), clock=RealClock())
+    press(win.io_page.left_out, "Look again")
+    qtbot.waitUntil(lambda: list(win.io_page.panels) == ["fixture", "relays"], timeout=5000)
+    assert not win.io_page.left_out.isVisible() and "relays" in status_of(io)["instruments"]
+    win.io_page.select("relays")
+    qtbot.waitUntil(lambda: win.io_page.panels["relays"].state() == ("green", "connected"), timeout=5000)
+
+
+def test_a_board_whose_file_is_gone(make_window, io, qtbot):  # noqa: F811
+    io.configs.append(InstrumentConfig("relays", "relay-module", "COM8"))
+    io.save()
+    win = make_window()
+    assert "relays cannot be used: there is no description file for 'relay-module'" in says(win.io_page)
+    assert buttons(win.io_page.left_out) == ["Look again"]
