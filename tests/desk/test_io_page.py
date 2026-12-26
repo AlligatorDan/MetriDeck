@@ -554,13 +554,14 @@ def test_closing_the_window_ends_the_connections(make_window, io, connected, qtb
     wait_until(lambda: sessions(io) == 0, timeout=3)
 
 
-def test_the_window_waits_for_a_change_that_is_under_way(make_window, io, connected, qtbot):  # noqa: F811
+def test_the_window_waits_for_a_change_at_a_board_that_was_just_removed(make_window, io, connected, qtbot):  # noqa: F811
     win = make_window()
     win.tabs.setCurrentWidget(win.io_page)
     panel = connected(win.io_page)
     pause = holds_up(io, "FAN 40")
     panel.worker.ask("fan", lambda board: board.set("fan", 40))
     assert pause.inside.wait(5)
+    win.io_page.set_instruments([])
     assert win.close() is False
     assert any("still answering" in text for _at, text in win.messages)
     pause.go.set()

@@ -100,7 +100,7 @@ def run_script(*args: str, **kw) -> subprocess.CompletedProcess:
 def test_the_demo_has_a_supply_and_a_load_at_addresses_that_belong_to_nobody(owner):
     with demo.session():
         assert registry.load_instruments() == [HANTEK, *demo.DEMO_INSTRUMENTS]
-        assert demo.DEMO_INSTRUMENTS[-2:] == (
+        assert demo.DEMO_INSTRUMENTS[3:5] == (
             InstrumentConfig("spd3303x", "siglent-spd3303x", address="tcp://192.0.2.10:5025"),
             InstrumentConfig("sdl1020x", "siglent-sdl1020x", address="tcp://192.0.2.11:5025"))
         assert [o["channel"] for o in control(SUPPLY)["outputs"]] == ["CH1", "CH2", "CH3"]
@@ -147,7 +147,7 @@ def test_the_guide_can_be_read_and_leaves_the_room_to_the_pages(fonts, qtbot, wi
     guide.setFont(fonts)
     window.resize(max(width, window.minimumSizeHint().width()), 800)
     qtbot.waitUntil(lambda: guide.heightForWidth(guide.width()) <= guide.height(), timeout=2000)
-    assert bar.height() <= 50 and "simulated" in guide.text() and "Supplies & Loads" in guide.text()
+    assert bar.height() <= 50 and "simulated" in guide.text() and "Supplies & Loads and I/O" in guide.text()
 
 
 def test_a_supply_stays_as_it_is_while_nobody_is_connected_to_it(owner, monkeypatch):
@@ -172,7 +172,7 @@ def test_the_script_switches_ch1_on_and_everything_off_at_the_end(owner):
         done = run_script("--seconds", "2.5")
         assert done.returncode == 0, done.stderr
         lines = done.stdout.splitlines()
-        assert re.fullmatch(r"CH1 is on at 5 V, 0\.5 A at most", lines[0])
+        assert lines[0] == "dut_power is on, and CH1 at 5 V, 0.5 A at most"
         assert 2 <= len([line for line in lines if re.fullmatch(r"CH1: \d\.\d{3} V, \d\.\d{3} A", line)]) <= 4
         assert not any(is_on(SUPPLY, ch) for ch in ("CH1", "CH2", "CH3")) and control(SUPPLY)["controller"] is None
 

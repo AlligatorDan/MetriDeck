@@ -164,6 +164,8 @@ class _Sends(_Row):
 
     def _show_whether_it_may_be(self) -> None:
         for button in self.senders:
+            if self.why_not and button.isDown():            # (from here on that is no click any more)
+                self.fail(f"not sent: {self.why_not}")
             button.setEnabled(not self.why_not)
             button.setToolTip(self.why_not)
 

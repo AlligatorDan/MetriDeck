@@ -94,6 +94,7 @@ class BoardWorker(QObject):
         self._may_start = False                         # the next attempt may start a service
         self._said = ""                                 # why it cannot be looked at, as whoever looks now has been told
         self._jobs: deque[_Job] = deque()
+        self._busy = self._fenced = False               # with one of them; MetriDeck is closing
         self._has_control = False
         self._numbers = itertools.count(1)
         self._made_safe = 0                             # the number of the last "All safe"
@@ -152,6 +153,31 @@ class BoardWorker(QObject):
 
     def in_control(self) -> bool:
         return self._has_control
+
+    # ---- when the window closes --------------------------------------------------------------------------------
+    def fence(self, on: bool) -> None:
+        """MetriDeck is closing: what was asked for and has not begun is not done, and neither is anything new. (Or it is
+        not closing after all.)"""
+        with self._cond:
+            self._fenced = bool(on)
+
+    def wait_until_idle(self) -> None:
+        """Until nothing is under way any more. (For a thread of its own.)"""
+        with self._cond:
+            self._cond.wait_for(lambda: not self._jobs and not self._busy or self._stopping)
+            all_safe = [t for t in self._threads if not t.daemon]
+        for thread in all_safe:
+            thread.join()
+
+    def everything_safe(self, me_pid: int) -> list[SafeStateResult]:
+        """Every output to its safe value, now, on the caller's thread. Nothing if another program controls the board by
+        now: then "All safe" would be a Safe State, which takes it away from that one."""
+        client = self._connect(start=True)
+        try:
+            view = client.view()
+            return [] if view.controller is not None and view.controller_pid != me_pid else client.all_safe()
+        finally:
+            _close(client)
 
     def shutdown(self, timeout_s: float = 2.0) -> bool:
         """End both connections; what is on stays on. False: a change is still under way, ask again."""
@@ -256,13 +282,19 @@ class BoardWorker(QObject):
                 if self._stopping:
                     break
                 job = self._jobs.popleft() if self._jobs else None
+                self._busy = job is not None
             if job is not None:
                 self._carry_out(job)
             self._see_whether_control_is_needed()
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
         self._end_control()                             # (what is on stays on: somebody has been asked)
 
     def _carry_out(self, job: _Job) -> None:
         try:
+            if self._fenced:
+                raise DsoError("not done: MetriDeck is closing")
             done = Done(job.number, job.what, job.do(job.number))
         except Exception as exc:  # noqa: BLE001 - it is said
             done = Done(job.number, job.what, None, _words(exc),

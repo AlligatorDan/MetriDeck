@@ -20,8 +20,8 @@ class ScriptButton(QPushButton):
         self._process.setStandardOutputFile(QProcess.nullDevice())
         self._process.finished.connect(self._has_ended)
         self._process.errorOccurred.connect(self._has_failed)
-        self.setToolTip("Starts a small Python script that uses the simulated supply for a minute: try to switch the supply "
-                        "yourself meanwhile, and wait for the script or stop it.")
+        self.setToolTip("Starts a small Python script that uses the simulated supply and a relay of the fixture for a "
+                        "minute: try to switch them yourself meanwhile, and wait for the script or stop it.")
         self.clicked.connect(self._start)
         win.installEventFilter(self)
 

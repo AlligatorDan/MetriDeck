@@ -24,12 +24,11 @@ from .test_window import StubWorker  # noqa: E402
 YES, NO, CANCEL = (getattr(QMessageBox.StandardButton, name) for name in ("Yes", "No", "Cancel"))
 
 
-class Window:
-    """The desktop's window (`w`) with the supply's panel (`p`), and what its questions are answered with (`answers`:
-    one after another, the last one from then on). `while_asked`: what happens while the next question is open."""
+class Desk:
+    """The desktop's window (`w`), and what its questions are answered with (`answers`: one after another, the last one
+    from then on). `while_asked`: what happens while the next question is open."""
 
-    def __init__(self, qtbot, spd, tmp_path, monkeypatch) -> None:
-        registry.add_instrument(SUPPLY, address="tcp://192.168.1.50:5025")
+    def __init__(self, qtbot, tmp_path, monkeypatch) -> None:
         self.qtbot, self.asked, self.warned, self.answers = qtbot, [], [], [CANCEL]
         self.w = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"), StubWorker(),
                             make_fluke_worker=StubFlukeWorker)
@@ -37,7 +36,6 @@ class Window:
         self.w.show()
         monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: self._ask(a[2])))
         monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: self.warned.append(a[2])))
-        self.p = Panel(qtbot, spd, self.w.supplies_page.panels[SUPPLY])
         self.while_asked = lambda: None
 
     def _ask(self, question: str):
@@ -63,13 +61,22 @@ class Window:
         self.close(*answers)
         self.until(lambda: not self.open)
 
+    def said(self, text: str) -> bool:
+        return any(text in m for _t, m in self.w.messages)
+
+
+class Window(Desk):
+    """... with the supply's panel (`p`)."""
+
+    def __init__(self, qtbot, spd, tmp_path, monkeypatch) -> None:
+        registry.add_instrument(SUPPLY, address="tcp://192.168.1.50:5025")
+        super().__init__(qtbot, tmp_path, monkeypatch)
+        self.p = Panel(qtbot, spd, self.w.supplies_page.panels[SUPPLY])
+
     def show_supply(self, spd, *, published: bool = False) -> None:
         self.w.show_instrument(SUPPLY)
         if published:
             self.w._on_service_status({"instruments": {SUPPLY: spd.published()}})
-
-    def said(self, text: str) -> bool:
-        return any(text in m for _t, m in self.w.messages)
 
 
 @pytest.fixture

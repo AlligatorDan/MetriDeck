@@ -33,7 +33,7 @@ from ..errors import DsoError
 from ..instruments.registry import InstrumentConfig
 from ..service.bench import BenchResult
 from . import colours
-from .busy_popup import WaitingNote, result_text
+from .busy_popup import COMMAND, WaitingNote, result_text
 from .io_check import CheckDialog
 from .io_rows import CommandRow, InputRow, OutputRow
 from .io_worker import BoardWorker, Done
@@ -78,7 +78,7 @@ class IoPanel(QWidget):
         self._failed = ""                           # why it cannot be looked at
         self._said = ("", "red")                    # what became of the last click that belongs to no row, and its colour
         self._looking = self._disconnected = False  # the tab is open; somebody has clicked Disconnect
-        self._file_has_changed = False
+        self._file_has_changed = self._fenced = False
         self._meant: int | None = None              # the lock that was shown when Enable again went down
         self._answers: dict[int, Callable[[Done], None]] = {}
         self._newest: dict[str, int] = {}           # the last click on each output
@@ -233,6 +233,8 @@ class IoPanel(QWidget):
 
     def why_not(self) -> str:
         """Why nothing can be changed just now; "" if it can."""
+        if self._fenced:
+            return "MetriDeck is closing"
         if self._unusable:
             return "the board cannot be used"
         if self._view is None or self._view.contact == "closed":
@@ -247,6 +249,14 @@ class IoPanel(QWidget):
         """The tab is open with this board in it, or not any more: then what was seen last is no longer what is so."""
         self._looking, self._view, self._failed = bool(on), None, ""
         self._show_everything()
+
+    def fence(self, on: bool) -> None:
+        """MetriDeck is closing, or not after all: no change is begun any more, and a check ends now."""
+        if on:
+            self.stop_the_check()
+        self._fenced = bool(on)
+        self.worker.fence(on)
+        self._show_state()
 
     def set_status(self, published: IoView | None, me_pid: int, unusable: str = "") -> None:
         """What the service says about it."""
@@ -341,7 +351,7 @@ class IoPanel(QWidget):
 
     def _run(self, name: str, params: dict[str, Value]) -> None:
         self.changing.emit()
-        self._ask(self.worker.ask(name, lambda board: board.run(name, **params)), partial(self._has_run, name))
+        self._ask(self.worker.ask(COMMAND + name, lambda board: board.run(name, **params)), partial(self._has_run, name))
 
     def _has_run(self, name: str, done: Done) -> None:
         if name in self.commands:

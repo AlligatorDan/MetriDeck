@@ -15,6 +15,7 @@ from ..instruments.registry import HANTEK, InstrumentConfig, instruments_path
 from ..waveform import Capture, Trace
 from . import demo_script
 from .config import DeskConfig
+from .demo_boards import SimulatedBoards, write_files
 from .library import Library
 
 # The demo's instrument list: its own service simulates all of them. The ports and addresses are labels only (192.0.2.x
@@ -25,7 +26,10 @@ SIMULATED_199C = InstrumentConfig("fluke199c", "fluke199c", "COM10")
 SIMULATED_LCR = InstrumentConfig("openlcr", "openlcr", "COM11")
 SIMULATED_SUPPLY = demo_script.SUPPLY
 SIMULATED_LOAD = InstrumentConfig("sdl1020x", "siglent-sdl1020x", address="tcp://192.0.2.11:5025")
-DEMO_INSTRUMENTS = (SIMULATED_METER, SIMULATED_199C, SIMULATED_LCR, SIMULATED_SUPPLY, SIMULATED_LOAD)
+SIMULATED_FIXTURE = demo_script.FIXTURE
+SIMULATED_RELAYS = InstrumentConfig("relays", "demo-relays", "COM13")
+DEMO_INSTRUMENTS = (SIMULATED_METER, SIMULATED_199C, SIMULATED_LCR, SIMULATED_SUPPLY, SIMULATED_LOAD, SIMULATED_FIXTURE,
+                    SIMULATED_RELAYS)
 ENV_KEYS = ("METRIDECK_SERVICE_DIR", "METRIDECK_SERVICE_EXTRA_ARGS", "METRIDECK_DESK_CONFIG",
             "METRIDECK_INSTRUMENTS", "METRIDECK_PROFILES_DIR")
 
@@ -52,6 +56,7 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     os.environ["METRIDECK_DESK_CONFIG"] = str(root / "desk.json")
     os.environ["METRIDECK_INSTRUMENTS"] = str(root / "instruments.json")
     (root / "profiles").mkdir(exist_ok=True)
+    write_files(root / "profiles")
     os.environ["METRIDECK_PROFILES_DIR"] = str(root / "profiles")
     REGISTRY.reload()
     registry_path().write_text(json.dumps(
@@ -89,6 +94,7 @@ def session():
         root = demo_root()            # the demo's own folder, settled here: see `load_registry` below
         fake = FakeTransport()
         supplies: dict[str, SimInstrument] = {}         # by id: one stays as it is while nobody is connected to it
+        boards = SimulatedBoards()
 
         def open_fake(resource, timeout):
             fake.closed = False
@@ -96,6 +102,8 @@ def session():
 
         def open_simulated(config: InstrumentConfig):
             described = REGISTRY.get(config.model)
+            if described is not None and described.io is not None:
+                return boards.connect(config)
             if described is not None and described.model.capabilities & {"power_stimulus", "electronic_load"}:
                 if config.id not in supplies:
                     supplies[config.id] = SimInstrument(described.profile)
@@ -157,8 +165,8 @@ def install_controls(win) -> None:
     bar = QToolBar("Demo guide", win)
     bar.setMovable(False)
     win.addToolBar(bar)
-    guide = QLabel("Everything here is simulated. Try Waveforms, Meters and Supplies & Loads, alone or beside the demo "
-                   "script, or export the glitch sample from Report.")
+    guide = QLabel("Everything here is simulated. Try Waveforms, Meters, Supplies & Loads and I/O, alone or beside the "
+                   "demo script, or export the glitch sample from Report.")
     guide.setWordWrap(True)
     guide.setFixedHeight(2 * guide.fontMetrics().lineSpacing() + 4)     # (a tool bar would take six lines for it)
     guide.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)

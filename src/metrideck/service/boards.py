@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..auxio.contact import steady
 from ..auxio.controller import BOARDS_FILE, IoController
+from ..auxio.files import as_it_is_now, text_now
 from ..auxio.link import open_link
 from ..auxio.messages import Message
-from ..auxio.files import as_it_is_now, text_now
 from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
 from ..auxio.stream import Stream, open_stream
 from ..auxio.types import BoardLink

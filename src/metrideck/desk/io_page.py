@@ -5,6 +5,7 @@ the instrument list. Only the board that is chosen is connected, and only while 
 connection that switched it on (`io_worker.py`)."""
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
 
@@ -20,6 +21,7 @@ from . import colours
 from .busy_popup import Busy
 from .config import DeskConfig
 from .instrument_tab import InstrumentTab
+from .io_closing import LeftOn
 from .io_panel import IoPanel, open_file
 from .io_worker import BoardWorker
 from .status import board_of
@@ -104,6 +106,7 @@ class IoPage(InstrumentTab):
         self._make_worker = make_worker or _started
         self._closing: list[BoardWorker] = []       # of boards that were taken away: their threads have not ended yet
         self._looked_at: str | None = None
+        self._left_on = LeftOn()
         self._said: tuple = ()
         self.left_out = LeftOutBar()
         self.left_out.look_again.connect(self.look_again)
@@ -229,6 +232,44 @@ class IoPage(InstrumentTab):
     def apply_theme(self, dark: bool) -> None:
         super().apply_theme(dark)
         self.left_out.apply_theme(dark)
+
+    # ---- closing: as for the supplies and loads, whose page has the same nine ---------------------------------
+    def _workers(self) -> dict[str, BoardWorker]:
+        return {ident: panel.worker for ident, panel in self.panels.items()}
+
+    def fence_outputs(self) -> None:
+        for panel in self.panels.values():
+            panel.fence(True)
+
+    def unfence_outputs(self) -> None:
+        for panel in self.panels.values():
+            panel.fence(False)
+
+    def assess_outputs(self) -> None:
+        """See how every board is, once what is under way there has ended."""
+        self._left_on.look(self._workers(), self._me_pid or os.getpid())
+
+    def assessing_outputs(self) -> bool:
+        return self._left_on.busy()
+
+    def outputs_left_on(self, *, unconfirmed: bool = True) -> list[str]:
+        """What this window, or a program that has ended, has left away from its safe value. Not `unconfirmed`: what
+        `switch_outputs_off` could not make safe."""
+        return self._left_on.left_on() if unconfirmed else self._left_on.not_safe()
+
+    def switch_outputs_off(self) -> None:
+        """Every output of these boards to its safe value."""
+        self._left_on.make_safe(self._workers(), self._me_pid or os.getpid())
+
+    def switching_outputs_off(self) -> bool:
+        return self._left_on.busy()
+
+    def outputs_to_confirm(self) -> list[str]:
+        """What was told to go to its safe value and cannot report itself: somebody has to look at it."""
+        return self._left_on.to_look_at()
+
+    def confirm_outputs_off(self) -> None:
+        self._left_on.looked_at()
 
     # ---- the end ---------------------------------------------------------------------------------------------
     def stop_workers(self) -> bool:

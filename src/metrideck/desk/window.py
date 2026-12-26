@@ -51,10 +51,15 @@ CLOSE_DURING_CAPTURE = "A capture or a recording download is in progress — clo
 CLOSE_WITH_OUTPUTS_ON = ("{outputs}\n\nSwitch them off before closing?\n\nYes switches them off and closes once "
                          "the instrument has confirmed it. No closes and leaves them as they are. Cancel keeps "
                          "MetriDeck open.")
+CLOSE_WITH_BOARDS_ON = ("{outputs}\n\nMake everything safe before closing?\n\nYes switches supplies and loads off, then "
+                        "puts the I/O boards at their safe values, and closes once they have confirmed it. No closes and "
+                        "leaves everything as it is. Cancel keeps MetriDeck open.")
 OUTPUTS_NOT_OFF = ("{outputs}\n\nMetriDeck could not confirm that everything was switched off, so it stays open. "
                    "Check the instrument itself.")
 OUTPUTS_ONLY_SENT_OFF = ("{outputs}\n\nOFF was sent, but this instrument cannot confirm it for these outputs. Look at "
                          "the instrument.\n\nAre they off? Yes closes MetriDeck. Cancel keeps it open.")
+BOARDS_ONLY_TOLD = ("{outputs}\n\nNobody but you can see whether they are. Look at the instruments.\n\nIs everything off, or "
+                    "at its safe value? Yes closes MetriDeck. Cancel keeps it open.")
 SWITCHING_OFF_RETRY_MS = 100
 CLOSE_DURING_LOG = ("A log is running. Close anyway? Yes stops the log and closes once its files are "
                     "written; No keeps this window open and the log running.")
@@ -223,7 +228,7 @@ class MainWindow(QMainWindow):
         self._close_answers = None              # what was said about a running log and a running capture
         self._close_waiting = False             # a meter thread has not stopped: the window waits for it
         self._log_stopping = False              # ... and so does a log the person asked to stop by closing
-        self._close_outputs: str | None = None  # closing over supplies and loads, in sight: "looking", "off",
+        self._close_outputs: str | None = None  # closing over what is on, in sight: "looking", "off", "boards",
                                                 # "confirming", "settled" (see `_outputs_settled`)
         self._close_said = ""                   # the last waiting message, said once
         self._close_timer = QTimer(self)        # ... and asks it again on this timer
@@ -1185,52 +1190,65 @@ class MainWindow(QMainWindow):
             self._quit_if_last_window()
 
     def _outputs_settled(self) -> bool:
-        """Before anything else is stopped, and with the window in sight: no new change to a supply or load,
-        a fresh look at every one once what each was doing has ended, then the question, then the OFFs it asked
-        for and a person's word for the outputs that cannot report themselves. False: not yet (the window asks
-        again on a timer), or the close was cancelled or failed and the window stays."""
-        page, Btn = self.supplies_page, QMessageBox.StandardButton
+        """Before anything else is stopped, and with the window in sight: no new change to a supply, a load or a
+        board, a fresh look at every one once what each was doing has ended, then the question, then the OFFs it
+        asked for, then the boards (a relay does not open under load if that can be avoided), and a person's word
+        for the outputs that cannot report themselves. False: not yet (the window asks again on a timer), or the
+        close was cancelled or failed and the window stays."""
+        power, boards, Btn = self.supplies_page, self.io_page, QMessageBox.StandardButton
         if self.safe_state_button.running():
             return self._wait_for_outputs("A Safe State is under way. MetriDeck closes as soon as it is through.")
         if self._close_outputs is None:
-            page.fence_outputs()
-            page.assess_outputs()
+            for page in (power, boards):
+                page.fence_outputs()
+                page.assess_outputs()
             self._close_outputs = "looking"
         if self._close_outputs == "looking":
-            if page.assessing_outputs():
-                return self._wait_for_outputs("Looking at the supplies and loads before closing.")
-            left = page.outputs_left_on()
-            if not left:
+            if power.assessing_outputs() or boards.assessing_outputs():
+                return self._wait_for_outputs("Looking at what is on before closing.")
+            left, at_boards = power.outputs_left_on(), boards.outputs_left_on()
+            if not left and not at_boards:
                 self._close_outputs = "settled"
             else:
+                question = CLOSE_WITH_BOARDS_ON if at_boards else CLOSE_WITH_OUTPUTS_ON
                 answer = QMessageBox.question(self, "Close MetriDeck",
-                                              CLOSE_WITH_OUTPUTS_ON.format(outputs="\n".join(left)),
+                                              question.format(outputs="\n".join([*left, *at_boards])),
                                               Btn.Yes | Btn.No | Btn.Cancel, Btn.Yes)
                 if answer == Btn.Cancel:
                     return self._end_output_close()
                 if answer == Btn.No:
                     self._close_outputs = "settled"
                 else:
-                    page.switch_outputs_off()
+                    power.switch_outputs_off()
                     self._close_outputs = "off"
         if self._close_outputs == "off":
-            if page.switching_outputs_off():
+            if power.switching_outputs_off():
                 return self._wait_for_outputs("Switching the outputs off. MetriDeck closes once that is confirmed.")
-            if left := page.outputs_left_on(unconfirmed=False):
+            boards.switch_outputs_off()             # also if a supply could not be switched off: as at a Safe State
+            self._close_outputs = "boards"
+        if self._close_outputs == "boards":
+            if boards.switching_outputs_off():
+                return self._wait_for_outputs("Putting the boards at their safe values. MetriDeck closes once that is "
+                                              "confirmed.")
+            if left := [line for page in (power, boards) for line in page.outputs_left_on(unconfirmed=False)]:
                 QMessageBox.warning(self, "Close MetriDeck", OUTPUTS_NOT_OFF.format(outputs="\n".join(left)))
                 return self._end_output_close()
-            if sent := page.outputs_to_confirm():
-                if QMessageBox.question(self, "Close MetriDeck", OUTPUTS_ONLY_SENT_OFF.format(outputs="\n".join(sent)),
+            sent, told = power.outputs_to_confirm(), boards.outputs_to_confirm()
+            if sent or told:
+                question = BOARDS_ONLY_TOLD if told else OUTPUTS_ONLY_SENT_OFF
+                if QMessageBox.question(self, "Close MetriDeck", question.format(outputs="\n".join(
+                                            [*(f"{line}: OFF was sent" for line in sent), *told] if told else sent)),
                                         Btn.Yes | Btn.Cancel, Btn.Cancel) != Btn.Yes:
                     return self._end_output_close()
-                page.confirm_outputs_off()
+                power.confirm_outputs_off()
+                boards.confirm_outputs_off()
                 self._close_outputs = "confirming"
             else:
                 self._close_outputs = "settled"
         if self._close_outputs == "confirming":
-            if page.switching_outputs_off():
+            if power.switching_outputs_off():
                 return self._wait_for_outputs("Recording that the outputs are off.")
-            if sent := page.outputs_to_confirm():
+            if sent := power.outputs_to_confirm():
                 QMessageBox.warning(self, "Close MetriDeck", OUTPUTS_NOT_OFF.format(outputs="\n".join(sent)))
                 return self._end_output_close()
             self._close_outputs = "settled"
@@ -1244,10 +1262,11 @@ class MainWindow(QMainWindow):
         return False
 
     def _end_output_close(self) -> bool:
-        """The close is off: supplies and loads may be changed again, and the next close starts afresh."""
+        """The close is off: supplies, loads and boards may be changed again, and the next close starts afresh."""
         self._close_outputs, self._close_said = None, ""
         self._close_answers = None
         self.supplies_page.unfence_outputs()
+        self.io_page.unfence_outputs()
         return False
 
     def _quit_if_last_window(self) -> None:

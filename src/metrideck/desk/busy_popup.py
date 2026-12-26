@@ -31,9 +31,12 @@ _WHAT_IS_HAPPENING = ("Its supplies and loads go off first, then its boards go t
 _TOO_OLD = ("The MetriDeck service that is running is older than this window and cannot stop a program. It ends by itself "
             "once no program uses it.")
 _NOT_DONE = {"a check": "The check was not started"}         # (what else would be called a change to something)
+COMMAND = "the command "                                    # ... and its name
 
 
 def _not_done(what: str) -> str:
+    if what.startswith(COMMAND):
+        return f"T{what[1:]} was not sent"
     return _NOT_DONE.get(what, f"Your change to {what} was not sent")
 
 

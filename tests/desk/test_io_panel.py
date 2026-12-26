@@ -413,7 +413,7 @@ def test_a_command_has_a_field_for_each_parameter_and_run(io_panel):
     row = io_panel.commands["move"]
     row.fields["steps"].setText("200")
     press(row, "Run")
-    assert io_panel.asked == [("move", {"steps": 200.0})] and io_panel.worker.what == ["move"]
+    assert io_panel.asked == [("move", {"steps": 200.0})] and io_panel.worker.what == ["the command move"]
 
 
 @pytest.mark.parametrize("typed", ["", "9000", "far"])
