@@ -87,6 +87,11 @@ class Case:
                            + answer + 0.01)
 
     @property
+    def owed(self) -> int:
+        """So many messages one module on a serial line has not answered, as far as MetriDeck knows."""
+        return max((len(each.sent) for each in getattr(self.io._link, "_owed", {}).values()), default=0)
+
+    @property
     def settles(self) -> float:
         return max((out.settle_ms / 1000 for out in self.outputs.values()), default=0.0)
 
@@ -477,7 +482,7 @@ def faulty(case: Case) -> None:
         case.is_mended()
         if not last:
             case.pass_time(r.uniform(0.05, timeout))
-    _recovers(case)
+    _recovers(case, case.owed)
 
 
 @told
@@ -502,11 +507,14 @@ def noisy(case: Case) -> None:
         case.pass_time(r.uniform(0.5, 15))
         case.somebody()
     case.is_mended()
-    _recovers(case, lost * case.polls * (case.rig.profile.pause_s + case.board.reply_s))
+    assert case.owed <= lost, f"{case.owed} messages are said to have no answer yet, but {lost} were lost"
+    _recovers(case, lost)
 
 
-def _recovers(case: Case, catches_up_in: float = 0.0) -> None:
-    """All has been mended: after a while everything is in order, by itself."""
+def _recovers(case: Case, lost: int) -> None:
+    """All has been mended: after a while everything is in order, by itself. That takes one question for each message that a
+    module on a serial line has not answered, and in the worst case all others are asked between two of them."""
+    catches_up_in = lost * case.polls * (case.rig.profile.pause_s + case.board.reply_s)
     looks_again = (max(case.pressed_at, case.mended_at) if case.by_hand else case.pressed_at) + case.settings.poll_s \
         + case.one_round + 31           # (nobody notices it before that: a board that is needed for nothing is tried every 30 s)
     case.pass_time(case.soon + max(0.0, looks_again - case.clock.now) + catches_up_in)

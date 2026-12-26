@@ -269,7 +269,7 @@ A module on the network has `connection: modbus-tcp`, and an address when it is 
 
 **How often is a module asked?** `poll_s` says how often *everything* is read, once a second by default. `min_poll_ms` keeps MetriDeck from asking a module more often than it can take: if the manual says "at least 400 ms between polls", write `min_poll_ms: 400`. It holds for each message to that module: questions, commands, a second attempt, and a Safe State too, because a module that is overloaded might miss the command. Several modules on one cable each have a pause of their own, and the others are asked meanwhile. `pacing_ms` is a pause between any two messages on the cable, whichever module they are for, so it counts once for each module: with three of them and a `timeout_s` of 2 s it can be 83 ms at most. MetriDeck refuses more, and says what `timeout_s` it would take.
 
-After a serial cable has lost many messages, a module is asked as often as `min_poll_ms` allows, not only every `poll_s`, until it has answered as many questions as were lost. That takes some seconds. Before that, a late answer could be mistaken for a new one, and a `set` can end as uncertain.
+After a serial cable has lost many messages, a module is asked as often as `min_poll_ms` allows, not only every `poll_s`, until it has answered as many questions as were lost. That takes some seconds, or minutes with several modules and long pauses. Before that, a late answer could be mistaken for a new one, and a `set` can end as uncertain.
 
 What such a pause costs, here with 400 ms:
 

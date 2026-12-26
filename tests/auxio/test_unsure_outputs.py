@@ -663,6 +663,15 @@ def test_soon_after_a_bad_cable_was_mended_no_command_is_in_doubt(poll_s, kind, 
         assert rig.board.outputs["k1"] == value
 
 
+def test_a_restart_of_the_service_puts_an_end_to_that_at_once():
+    rig = after_a_bad_cable(5, "lost_reply").restart_of_the_service()
+    rig.pass_time(1)
+    s = rig.session()
+    for value in (60, 80, 0, 100):
+        rig.io.set(s, "k1", value)
+        assert rig.board.outputs["k1"] == value
+
+
 RELAYS_OF_TWO = {"format": 1, "id": "two", "archetype": "io", "connection": "modbus-rtu", "poll_s": 1, "min_poll_ms": 0,
                  "reply_timeout_ms": 250, "timeout_s": 4,
                  "outputs": {"k1": {"coil": 0, "safe": "off"}, "k2": {"coil": 0, "safe": "off", "device_id": 2}}}
