@@ -5,6 +5,7 @@ clicked. What somebody clicks goes to the board's worker (`io_worker.py`), whose
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable
 from functools import partial
 
@@ -22,13 +23,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..auxio.check import check_board
 from ..auxio.journal import about, in_full, when
 from ..auxio.profile import IoProfile
 from ..auxio.types import ErrorEntry, IoView, Value, Watched
+from ..errors import DsoError
 from ..instruments.registry import InstrumentConfig
 from ..service.bench import BenchResult
 from . import colours
 from .busy_popup import WaitingNote, result_text
+from .io_check import CheckDialog
 from .io_rows import CommandRow, InputRow, OutputRow
 from .io_worker import BoardWorker, Done
 from .notice import Notice, see_through
@@ -47,6 +51,7 @@ class IoPanel(QWidget):
     busy = Signal(str)              # another program controls the board, so this change was not sent
     changing = Signal()             # a person's change goes out
     state_changed = Signal()        # `state()` is another one
+    _checks = Signal(str)           # a step of a check, from the thread that does it
 
     def __init__(self, config: InstrumentConfig, worker: BoardWorker, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -56,6 +61,8 @@ class IoPanel(QWidget):
         self.inputs: dict[str, InputRow] = {}
         self.commands: dict[str, CommandRow] = {}
         self.errors_window: ErrorsWindow | None = None
+        self.check_window: CheckDialog | None = None
+        self._check_is_over = threading.Event()     # somebody has stopped it
         self._me_pid = os.getpid()
         self._view: IoView | None = None            # what this panel sees itself
         self._published: IoView | None = None       # what the service says about the board to everybody
@@ -82,6 +89,9 @@ class IoPanel(QWidget):
         self.enable_button = QPushButton("Enable again")
         self.enable_button.pressed.connect(self._enable_goes_down)
         self.enable_button.clicked.connect(self._enable)
+        self.check_button = QPushButton("Check board…")
+        self.check_button.setToolTip("Set the outputs you choose, read them back, and see whether the board goes safe by itself.")
+        self.check_button.clicked.connect(self._open_check)
         self.safe_button = QPushButton("All safe")
         self.safe_button.setToolTip("Every output to its safe value, at once, whatever else is going on.")
         self.safe_button.clicked.connect(self._make_safe)
@@ -92,7 +102,7 @@ class IoPanel(QWidget):
         head.addWidget(self._title)
         head.addWidget(self._address)
         head.addStretch(1)
-        for button in (self.enable_button, self.safe_button, self.connection_button):
+        for button in (self.enable_button, self.check_button, self.safe_button, self.connection_button):
             button.setCursor(Qt.PointingHandCursor)
             head.addWidget(button)
         below = QHBoxLayout()
@@ -149,7 +159,9 @@ class IoPanel(QWidget):
         self.timer.say("" if not profile.outputs else
                         f"goes safe by itself after {profile.settings.timeout_s:g} s" if profile.goes_safe_by_itself else
                         "stays on if this PC fails")
-        self.safe_button.setVisible(bool(profile.outputs))
+        for button in (self.check_button, self.safe_button):
+            button.setVisible(bool(profile.outputs))
+        self._drop_the_check_window()                           # (it asks for the outputs of the old one)
         self._build_cards(profile)
         self.apply_theme(self._dark)
         self._show_everything()
@@ -198,6 +210,8 @@ class IoPanel(QWidget):
             return "the board is not connected"
         if self._view.contact == "lost":
             return "there is no contact with the board"
+        if self.check_window is not None and self.check_window.running:
+            return "the board is being checked"
         return "the board is locked: enable it again first" if self._view.latched else ""
 
     def set_looking(self, on: bool) -> None:
@@ -254,6 +268,9 @@ class IoPanel(QWidget):
         self.reason.setVisible(bool(reason))
         for row in (*self.outputs.values(), *self.commands.values()):
             row.allow(why_not)
+        self.check_button.setEnabled(not why_not)
+        if self.check_window is not None:
+            self.check_window.allow(why_not)
         self.enable_button.setVisible(bool(view and view.latched) or self.enable_button.isDown())
         self.connection_button.setText("Connect" if self._disconnected else "Disconnect")
         self.connection_button.setToolTip("" if self._disconnected else
@@ -339,6 +356,50 @@ class IoPanel(QWidget):
         self._disconnected, self._view, self._failed = True, None, ""
         self._show_everything()
 
+    # ---- testing a finished board --------------------------------------------------------------------------------
+    def _open_check(self) -> None:
+        if self.check_window is None and self.profile is not None:
+            self.check_window = CheckDialog(self.profile, self.config, self)
+            self.check_window.start.connect(self._check)
+            self.check_window.stop.connect(self._stop_checking)
+            self._checks.connect(self.check_window.say)
+        self.check_window.allow(self.why_not())
+        self.check_window.bring_up()
+
+    def _drop_the_check_window(self) -> None:
+        if self.check_window is not None:
+            self.stop_the_check()
+            self.check_window.deleteLater()
+            self.check_window = None
+
+    def _check(self, wanted: dict[str, Value]) -> None:
+        stopped = self._check_is_over = threading.Event()
+
+        def say(text: str) -> None:
+            if stopped.is_set():                            # (before "All safe" has reached the board)
+                raise DsoError("the check was stopped")
+            self._checks.emit(text)
+        self.changing.emit()
+        self._ask(self.worker.ask("a check", lambda board: check_board(board, wanted, say)), self._is_checked)
+
+    def _stop_checking(self) -> None:
+        self._check_is_over.set()
+        self._make_safe()
+
+    def _is_checked(self, done: Done) -> None:
+        if self.check_window is not None:
+            if done.result is not None:
+                self.check_window.show_result(done.result)
+            else:
+                self.check_window.show_error("" if done.held else done.error)
+        self._show_state()
+
+    def stop_the_check(self) -> None:
+        """If one is under way: it ends now, with everything safe."""
+        if self.check_window is not None:
+            self.check_window.reject()
+
+    # ---- what went wrong lately ----------------------------------------------------------------------------------
     def _ask_for_the_errors(self) -> None:
         self._ask(self.worker.ask("the errors", lambda board: board.errors()), self._show_errors)
 
@@ -351,6 +412,8 @@ class IoPanel(QWidget):
 
     # ---- its colours -------------------------------------------------------------------------------------------
     def apply_theme(self, dark: bool) -> None:
+        if bool(dark) != self._dark and self.check_window is not None and not self.check_window.running:
+            self._drop_the_check_window()                       # (it is made with the colours of the theme)
         self._dark = bool(dark)
         self._title.setStyleSheet("font-size: 13pt; font-weight: 600;")
         self._address.setStyleSheet(colours.style("muted", self._dark))

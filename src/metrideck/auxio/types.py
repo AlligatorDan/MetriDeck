@@ -19,6 +19,10 @@ def shown(value: Value | None) -> str:
     return value if isinstance(value, str) else f"{value:g}"
 
 
+def with_unit(value: Value | None, unit: str) -> str:
+    return f"{shown(value)} {unit}".rstrip()
+
+
 def uncertain(exc: ExchangeFailed) -> UncertainExecution:
     """A command went out, and nobody knows what became of it."""
     return UncertainExecution(f"{exc}. It may have been done all the same; it is not sent again.")

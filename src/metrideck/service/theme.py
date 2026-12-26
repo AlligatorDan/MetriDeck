@@ -102,7 +102,19 @@ def desk_stylesheet(dark: bool) -> str:
         scroll_hover = "#9ea8ba"
         ch1, ch2, ch3, ch4, gen = "#b8860b", "#0077aa", "#1d8a4c", "#c2502b", "#a0309a"
 
-    return f"""
+    # Fusion draws the frame of a box darker than the window: on a dark one it cannot be seen
+    ticks = f"""
+QCheckBox::indicator:unchecked {{
+    width: 12px;
+    height: 12px;
+    border: 1px solid {muted};
+    border-radius: 2px;
+}}
+QCheckBox::indicator:unchecked:disabled {{
+    border-color: {border};
+}}
+""" if dark else ""
+    return ticks + f"""
 QMainWindow, QDialog {{
     background-color: {bg};
 }}
@@ -176,6 +188,10 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
     border-color: {accent};
+}}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    background-color: {bg};
+    color: {muted};
 }}
 QComboBox::drop-down {{
     border: none;

@@ -92,6 +92,7 @@ class IoPage(InstrumentTab):
         self.programs.forget(ident)
         if self._looked_at == ident:
             self._looked_at = None
+        panel.stop_the_check()
         self._closing.append(panel.worker)
         self._let_go_of_the_closed()
         self._content.removeWidget(panel)
@@ -164,6 +165,8 @@ class IoPage(InstrumentTab):
     # ---- the end ---------------------------------------------------------------------------------------------
     def stop_workers(self) -> bool:
         """Every connection ends; what is on stays on. False: a change is still under way somewhere, ask again."""
+        for panel in self.panels.values():
+            panel.stop_the_check()
         workers = [*(panel.worker for panel in self.panels.values()), *self._closing]
         until = time.monotonic() + STOPS_WITHIN_S
         for worker in workers:

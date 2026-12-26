@@ -87,6 +87,14 @@ def test_another_window_is_not_called_a_script(qtbot):
     assert "Stop the other window" in offered(popup)
 
 
+def test_a_check_is_not_a_change_to_something(qtbot):
+    popup = BusyPopup(RIPPLE, [], "a check")
+    qtbot.addWidget(popup)
+    assert popup.text().splitlines()[1] == "The check was not started."
+    popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), ()))
+    assert popup.text().endswith("until you allow it again. The check was not started: click again.")
+
+
 def test_what_may_still_be_on_stands_first(popup):
     popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), (
         BenchResult("spd3303x", "CH1", "failed", "no answer"), BenchResult("spd3303x", "CH3", "unconfirmed"),
@@ -490,6 +498,13 @@ def test_asked_before_the_status_shows_who_has_it(desk):
     assert desk.popup() is None
     desk.shows(power("psu"))
     assert desk.popup() is not None and "Your change to CH1 was not sent." in desk.popup().text()
+
+
+def test_a_check_met_a_script_only_for_a_moment(desk):
+    desk.shows(power("psu", by=None))
+    desk.busy.ask("psu", "a check")
+    desk.until(lambda: bool(desk.messages))
+    assert desk.messages == ["psu: another program was using it just then. The check was not started. Click again."]
 
 
 def test_it_was_only_for_a_moment(desk):

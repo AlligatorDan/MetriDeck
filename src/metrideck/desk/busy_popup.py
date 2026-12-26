@@ -30,6 +30,11 @@ _WHAT_IS_HAPPENING = ("Its supplies and loads go off first, then its boards go t
                       "If an instrument does not answer, this takes about half a minute.")
 _TOO_OLD = ("The MetriDeck service that is running is older than this window and cannot stop a program. It ends by itself "
             "once no program uses it.")
+_NOT_DONE = {"a check": "The check was not started"}         # (what else would be called a change to something)
+
+
+def _not_done(what: str) -> str:
+    return _NOT_DONE.get(what, f"Your change to {what} was not sent")
 
 
 # ---- who has it ------------------------------------------------------------------------------------------------
@@ -150,7 +155,7 @@ class BusyPopup(Notice):
         h = self.holder
         self.setWindowTitle(f"{h.title} is in use")
         what = [f"It also controls {_listed(also)}."] if also else []
-        what += [f"Your change to {self.what} was not sent."] if self.what else []
+        what += [f"{_not_done(self.what)}."] if self.what else []
         self._show([f"{h.called_first} is using {h.title}", first, " ".join(what), _WHAT_STOPPING_DOES,
                     "After that it cannot change anything until you allow it again." if h.is_window else
                     "The script ends with an error."],
@@ -169,7 +174,7 @@ class BusyPopup(Notice):
             lines.append(GOES_ON_TRYING)
         self._show([f"{stopping.program.name} is stopped", *lines,
                     "Nothing it sends is carried out until you allow it again."
-                    + (f" Your change to {self.what} was not sent: click again." if self.what else "")],
+                    + (f" {_not_done(self.what)}: click again." if self.what else "")],
                    cancel="Close", keys=[None, *map(result_colour, results)])
 
     def show_free(self) -> None:
@@ -309,7 +314,7 @@ class Busy(QObject):
             return True
         if not ask(holder_of(self._status, ident, self._me_pid)):
             self._expect(ident, ask, lambda: self.message.emit(
-                f"{ident}: another program was using it just then, so your change to {what} was not sent. Click again."))
+                f"{ident}: another program was using it just then. {_not_done(what)}. Click again."))
 
     def _popup(self, holder: Holder, what: str = "") -> BusyPopup:
         ident = holder.instrument
