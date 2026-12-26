@@ -325,6 +325,9 @@ class RemoteTransport:
                         else:                           # in the queue: the service takes us out of it
                             self._drop_socket()         # interrupted: nothing the connection itself ended on
                         raise
+            for key in ("session", "urgent_key"):   # it has another one: somebody had stopped this program, and allowed it again
+                if key in reply:
+                    self.hello_reply[key] = reply[key]
             try:
                 raise_for(reply)
             except Preempted as e:

@@ -177,6 +177,8 @@ class SimBoard:
             if self.before is not None:
                 self.before(n, line)
             fault = self.faults.pop(n, None) or self.faults.pop(line, None)
+            if fault is not None and fault not in FAULTS:
+                raise ValueError(f"a simulated board has no fault {fault!r}: {', '.join(FAULTS)}")
             if fault == "cable":
                 stream.broken = True
                 raise ExchangeFailed("the connection is gone", kind="lost")

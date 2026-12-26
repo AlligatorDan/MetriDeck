@@ -10,6 +10,7 @@ import pytest
 from metrideck.errors import DsoError
 
 from auxio.rig import MODULE, TEXT
+from outputs.rig import Pause, in_thread
 
 from .conftest import wait_until
 
@@ -170,6 +171,34 @@ def test_letting_go_is_refused_while_another_program_uses_it(io):
     with pytest.raises(DsoError, match="ripple_test.py uses it"):
         c.let_go()
     assert open_streams(io) and script.refresh().contact == "open"
+    script.close()
+    c.let_go()
+    assert not open_streams(io)
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_letting_go_is_refused_if_another_program_opens_it_just_then(make_io, monkeypatch, silent):
+    """...and nothing has changed for whoever wanted to."""
+    io = make_io()
+    io.board.silent = silent
+    c = io.client("window")
+    wait_until(lambda: "ID?" in io.board.received, timeout=5) if silent else c.refresh()
+    pause, submit = Pause(), io.io._worker.submit
+
+    def just_then(work, **kw):
+        if work.__name__ == "work":
+            pause()
+        return submit(work, **kw)
+    monkeypatch.setattr(io.io._worker, "submit", just_then)
+    t, out = in_thread(c.let_go)
+    assert pause.inside.wait(5)
+    script = io.client("ripple_test.py")
+    pause.go.set()
+    t.join(10)
+    assert isinstance(out[0], DsoError) and "ripple_test.py uses it" in str(out[0]), out
+    io.board.silent = False
+    wait_until(lambda: io.io.view().contact == "open", timeout=5)
+    assert c.refresh().contact == script.refresh().contact == "open"
     script.close()
     c.let_go()
     assert not open_streams(io)

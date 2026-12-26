@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -22,7 +23,9 @@ from .types import Module, Reading, Value, shown
 _ASK_EVERY_S = 1.0
 _LONGEST_LINE = 4096
 _QUIET_S = 0.2
-_LINES_AT_ONCE = 1000           # that have come already; so nobody who never stops talking takes up all the time
+_LINES_AT_ONCE = 1000           # that have come already, and
+_READS_THEM_WITHIN_S = 0.05     # ...how long that may take: so nobody who never stops talking takes up all the time
+_OTHERS_KEPT = 5                # of the lines that came instead of an answer, the last ones: to say what they were
 
 
 def excerpt(text: str, limit: int = 200) -> str:
@@ -50,6 +53,8 @@ class TextLink:
         self.is_there: Callable[[], None] = lambda: None
         self._stream: Stream | None = None
         self._buffer = bytearray()
+        self._overdue = 0                   # so many lines have been taken after the time for that was over,
+        self._overdue_since = 0.0           # ...the first of them then
         self._in_step = False
         self._asked_who = 0                 # so often it has been asked who it is without having said it yet
         self._who_was_last = False          # nothing has been sent since then
@@ -91,6 +96,7 @@ class TextLink:
             self._write(identify.render())
             until = min(self._clock() + _ASK_EVERY_S, end)
             while (line := self._line(until)) is not None:
+                self._check_given_up()
                 if self._says_who_it_is(line):
                     self.modules[0].answered(self.sent_at)
                     return
@@ -205,9 +211,7 @@ class TextLink:
 
     def _hear_what_has_come(self) -> None:
         """Lines that nobody waits for: printed ones, a late answer, a log line."""
-        for _ in range(_LINES_AT_ONCE):
-            if (line := self._line(self._clock())) is None:
-                break
+        while (line := self._line(self._clock())) is not None:
             self._unexpected(line)
 
     def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str,
@@ -236,7 +240,7 @@ class TextLink:
     def _reply(self, exchange: Exchange, timeout: float) -> dict[str, str]:
         """The answer, whatever other lines come before it. If it was asked more than once who it is, it may say so more than
         once: that must not be taken for something else."""
-        sent_at, others, expected = self._clock(), [], exchange.reply
+        sent_at, others, expected = self._clock(), deque(maxlen=_OTHERS_KEPT), exchange.reply
         until = sent_at + timeout
         assert expected is not None
         while (line := self._line(until)) is not None:
@@ -312,8 +316,16 @@ class TextLink:
             self._next_at = self.sent_at + self.profile.settings.pacing_ms / 1000
 
     def _line(self, until: float) -> str | None:
-        """The next line that is not empty, or None if none is complete by then."""
+        """The next line that is not empty, or None if none is complete by then. What has come already still counts after
+        that (this PC may have been busy), but not without end: some boards never stop talking."""
         assert self._stream is not None
+        now = self._clock()
+        self._overdue = self._overdue + 1 if now >= until else 0
+        if self._overdue == 1:
+            self._overdue_since = now
+        elif self._overdue > _LINES_AT_ONCE or self._overdue and now > self._overdue_since + _READS_THEM_WITHIN_S:
+            self._overdue = 0
+            return None
         while True:
             end = next((i for i, byte in enumerate(self._buffer) if byte in b"\r\n"), None)
             if end is not None:
@@ -331,6 +343,7 @@ class TextLink:
             if data:
                 self._buffer += data
             elif self._clock() >= until:
+                self._overdue = 0
                 return None
 
     def _is_printed(self, line: str) -> bool:

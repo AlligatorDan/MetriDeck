@@ -11,7 +11,7 @@ from metrideck.errors import ControlDenied, ControlEnded, DsoError, StaleDecisio
 from metrideck.outputs.client import OutputClient
 from metrideck.service import bench as bench_module
 from metrideck.service.client import RemoteTransport
-from metrideck.service.stopped import StoppedPrograms, allow_again, stop_program
+from metrideck.service.stopped import allow_again, still_gets, stop_program
 
 from outputs.rig import Pause, caught, in_thread
 
@@ -207,12 +207,13 @@ def test_its_oscilloscope_goes_on_working(bench, script, as_process):
 
 def test_only_changes_of_supplies_loads_and_boards_are_refused(bench):
     """Of everything a program can ask for."""
-    programs = StoppedPrograms(lambda pid: True)
-    programs.stop(PID, "ripple_test.py")
-    refused = {op for op in bench.rig.service._ops if programs.refuses(PID, op, {"on": True})}
+    refused = {op for op in bench.rig.service._ops if still_gets(op, {"op": op, "on": True}) is None}
     assert refused == {"out_apply", "out_apply_load", "out_rearm", "out_override", "out_acknowledge_off", "out_keep", "out_told",
                        "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go"}
-    assert not programs.refuses(PID, "out_apply", {"on": False}) and not programs.refuses(PID + 1, "out_apply", {"on": True})
+    off = {"op": "out_apply", "channel": "CH1", "on": False, "volts": None}
+    assert still_gets("out_apply", off) == off
+    assert still_gets("out_apply", {**off, "volts": 5.0, "amps": 1.0}) == {"op": "out_apply", "channel": "CH1", "on": False}
+    assert still_gets("out_apply_load", {"on": False, "mode": "CC", "level": 0.5}) == {"on": False}
 
 
 def test_a_program_that_gives_no_process_is_known_by_its_connection(bench, as_process):
@@ -244,6 +245,17 @@ def test_once_allowed_again_the_same_connections_work(bench, script):
     assert bench.supply.is_on("CH1") and bench.load.is_on("input") and bench.board.outputs["dut_power"] == "on"
     script.supply.safe_state()                                  # (its second connection, too)
     assert not bench.supply.is_on("CH1")
+
+
+def test_its_second_connection_goes_on_too_if_the_first_is_faster(bench, script):
+    """The first one may have its new session before the second one is told of it."""
+    script.supply.apply("CH1", on=True)
+    first = next(c for c in bench.rig.service._conns if c.out_session and not c.out_urgent and c.slot.config.id == "psu1")
+    gets = first.gets
+    first.gets = lambda *args: gets(*args) and bool(first.goes_on())
+    stop_program("psu1", script.supply.session, PID)
+    second = next(c for c in bench.rig.service._conns if c.out_urgent and c.slot.config.id == "psu1")
+    assert second.session == first.session == first.out_session
 
 
 def test_a_script_that_wanted_its_outputs_to_stay_gets_that_again(bench, as_process):

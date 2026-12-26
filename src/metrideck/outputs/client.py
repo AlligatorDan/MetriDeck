@@ -161,12 +161,16 @@ class OutputClient(SeenViews):
         self.instrument_id = instrument_id
         hello = remote.hello_reply
         self.features = list(remote.features)
-        self.session: str = hello["session"]
         self.service_incarnation: str = hello["service_incarnation"]
         self.engine_incarnation: str = hello["engine_incarnation"]
         self._start_seen(status_from(hello["view"]))
         self.transition: tuple[str, int, int] | None = None    # the epoch change the last OFF or release made
         self._end = OneEnd(instrument_id)
+
+    @property
+    def session(self) -> str:
+        """With the engine. Another one once somebody has stopped this program and allowed it again."""
+        return self._remote.hello_reply["session"]
 
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",

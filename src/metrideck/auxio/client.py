@@ -31,7 +31,6 @@ class IoClient:
         """`hello`: how it was connected; a Safe State is sent on a connection of its own, made the same way. `profile` is
         the description that is in force in the service: the file may say something else by now."""
         self._remote, self.instrument_id, self._hello = remote, instrument_id, hello
-        self.session: str = remote.hello_reply["session"]
         self.first_view = view_from(remote.hello_reply["view"])
         head, text = _request(remote, "io_describe", _WAIT_S, {})
         self.profile = io_profile_from_text(text.decode("utf-8"), source=head["source"]).with_options(head["options"])
@@ -39,6 +38,11 @@ class IoClient:
         # (before its first change everything is made safe, in two attempts, and each waits for the slowest output)
         self._wait_s = _WAIT_S + 4 * (self.profile.takes_its_time_s + (self.profile.settings.stale_s if prints else 0.0))
         self._end = OneEnd(instrument_id)
+
+    @property
+    def session(self) -> str:
+        """With the board's controller. Another one once somebody has stopped this program and allowed it again."""
+        return self._remote.hello_reply["session"]
 
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",

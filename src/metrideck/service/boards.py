@@ -209,15 +209,15 @@ class Boards:
                                only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
 
     def gone(self, conn: Any) -> None:
-        """Its connection has ended. Without `io_end` before, the program has crashed."""
-        if conn.ended:
+        """Its connection has ended. Without `io_end` before, the program has crashed. (If somebody stops it just then, that
+        is what ends its session: also what it wanted to be left on goes safe.)"""
+        if not conn.goes():
             return
-        conn.ends(anyway=True)
-        if conn.io_urgent:                                      # it was there for one Safe State
-            conn.io.end_session(conn.io_session, clean=True)
-            return
-        log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
         try:
+            if conn.io_urgent:                                  # it was there for one Safe State
+                conn.io.end_session(conn.io_session, clean=True)
+                return
+            log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
             for r in conn.io.end_session(conn.io_session, clean=False, power_off=self._power_off_of(conn.client.pid)):
                 log.info("%s %s after %s: %s %s", conn.io.instrument_id, r.channel, conn.client.name, r.outcome, r.detail)
         except DsoError as exc:                                 # the service is stopping, and has made it safe
@@ -302,7 +302,7 @@ class Boards:
     def _let_go(self, conn: Any, _h: dict, _payload: bytes):
         io, session = self._of(conn)
         io.let_go(session)
-        conn.ends(anyway=True)
+        conn.goes()
         return _OK, b""
 
     def _end(self, conn: Any, h: dict, _payload: bytes):
@@ -314,32 +314,39 @@ class Boards:
 
 
 class _Aside:
-    """Calls it on a thread of its own, once for all that has come until then: whoever looks after a board never waits for
-    a lock of the service."""
+    """Calls it on a thread of its own, one at a time, once for all that has come until then: whoever looks after a board
+    never waits for a lock of the service."""
 
     def __init__(self, what: Callable[[], None]) -> None:
-        self._what, self._lock, self._waits = what, threading.Lock(), False
+        self._what, self._lock, self._is_new, self._runs = what, threading.Lock(), False, False
 
     def __call__(self) -> None:
         with self._lock:
-            if self._waits:
-                return
-            self._waits = True
-        threading.Thread(target=self._run, name="scope-service-io-change", daemon=True).start()
+            self._is_new, runs, self._runs = True, self._runs, True
+        if not runs:
+            threading.Thread(target=self._run, name="scope-service-io-change", daemon=True).start()
 
     def _run(self) -> None:
-        with self._lock:
-            self._waits = False
-        self._what()
+        while True:
+            with self._lock:
+                self._is_new, self._runs = False, self._is_new
+                if not self._runs:
+                    return
+            try:
+                self._what()
+            except Exception:  # noqa: BLE001 - the next change is told all the same
+                log.exception("a change of an I/O board could not be told")
 
 
 def _what_fits(messages: Iterable[Message]) -> bytes:
-    parts, size = [], 0
+    """As many as half of the longest answer holds. (One message is never as long as that.)"""
+    parts, left = [], MAX_PAYLOAD // 2 - 2
     for message in messages:
-        parts.append(json.dumps(to_wire(message)).encode("utf-8"))
-        size += len(parts[-1]) + 1
-        if size > MAX_PAYLOAD // 2:             # (one message is never as long as the other half)
+        part = json.dumps(to_wire(message)).encode("utf-8")
+        left -= len(part) + 1
+        if left < 0:
             break
+        parts.append(part)
     return b"[" + b",".join(parts) + b"]"
 
 

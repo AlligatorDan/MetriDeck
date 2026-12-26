@@ -52,10 +52,19 @@ def test_numbers_that_begin_anew_are_read_from_the_start():
     assert [x.text for x in m.after(1700)[0]] == ["OK"]
 
 
+def test_a_number_below_the_first_one_is_the_start():
+    m = Messages(keep=10)
+    m.add(">", "ID?", "connect")
+    assert m.after(-5) == m.after(0) and m.after(-5)[1] == 0
+    for _ in range(12):
+        m.add(">", "ID?", "connect")
+    assert m.after(-5)[1] == 3
+
+
 def test_a_very_long_line_is_cut():
     m = Messages()
-    m.add("?", "x" * 5000, "routine")
-    assert m.after(0)[0][0].text == "x" * 1000 + "..."
+    m.add("?", "x" * 5000, "routine", "y" * 5000)
+    assert (m.after(0)[0][0].text, m.after(0)[0][0].about) == ("x" * 1000 + "...", "y" * 1000 + "...")
 
 
 def test_threads_may_add_and_read_at_once():

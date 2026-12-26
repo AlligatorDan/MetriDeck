@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -60,22 +60,11 @@ class StoppedPrograms:
         with self._lock:
             self._programs.pop(pid, None)
 
-    def refuses(self, pid: int, op: str, header: Mapping[str, Any]) -> str:
-        """Why this program does not get that. Empty: it does, but see `only_off`."""
+    def why(self, pid: int) -> str:
+        """Why this program gets no more than `still_gets` says. Empty: it has not been stopped."""
         with self._lock:
             program = self._programs.get(pid)
-        if program is None or op not in _REFUSED or op in _SETTINGS and header.get("on") is False:
-            return ""
-        return program.words
-
-    def only_off(self, pid: int, op: str, header: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        """An OFF of a stopped program is carried out, but not the settings it brings along: without them, and what the
-        program is told then."""
-        with self._lock:
-            program = self._programs.get(pid)
-        if program is None or all(header.get(key) is None for key in _SETTINGS.get(op, ())):
-            return header, ""
-        return {key: value for key, value in header.items() if key not in _SETTINGS[op]}, program.words
+        return "" if program is None else program.words
 
     def forget_ended(self) -> bool:
         """Those whose process has ended: the number may be given to another one. True if there were any."""
@@ -89,6 +78,13 @@ class StoppedPrograms:
             return list(self._programs.values())
 
 
+def still_gets(op: str, header: dict[str, Any]) -> dict[str, Any] | None:
+    """What is carried out of a stopped program's request: None if nothing is; of an OFF, not the settings it brings along."""
+    if op in _SETTINGS and header.get("on") is False:
+        return {key: value for key, value in header.items() if key not in _SETTINGS[op] or value is None}
+    return None if op in _REFUSED else header
+
+
 # ---- in the service ---------------------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Had:
@@ -99,6 +95,13 @@ class Had:
     session: str
     is_board: bool
 
+    @staticmethod
+    def by_its_process(instrument: str, of: OutputEngine | IoController, is_board: bool, pid: int) -> list[Had]:
+        """What this process still answers for here, also by sessions that have ended, or are ending just now."""
+        those = of.answering(pid) if is_board else dict.fromkeys(
+            o.responsible_session for o in of.view().outputs if o.responsible_session and o.responsible_pid == pid)
+        return [Had(instrument, of, session, is_board) for session in those]
+
     def end(self, power_off: Callable[[], bool]) -> list[Any]:
         if self.is_board:
             return self.of.end_session(self.session, clean=False, power_off=power_off, even_if_kept=True)
@@ -106,13 +109,14 @@ class Had:
 
     def may_be_on(self) -> list[str]:
         if self.is_board:
-            return self.of.what_is_away()
+            return self.of.what_is_away(self.session)
         return [o.channel for o in self.of.view().outputs if o.responsible_session == self.session]
 
 
 def take_away(had: Iterable[Had], power_off: Callable[[], bool]) -> tuple[BenchResult, ...]:
-    """End all of these. `power_off`: whether the supplies and loads this program has switched on are off. What gives no
-    answer as fast as in a Safe State is said to have failed, and goes on being tried."""
+    """End all of these, and say what became of each output. (Of those that have ended by themselves: what that did.)
+    `power_off`: whether the supplies and loads this program has switched on are off. What gives no answer as fast as in a
+    Safe State is said to have failed, and goes on being tried."""
     had, answers = list(had), {}
     supplies = {h for h in had if not h.is_board}
     patience = {h: bench.WITHIN_S + (bench.more_s(h.of) if h.is_board else 0.0) for h in had}

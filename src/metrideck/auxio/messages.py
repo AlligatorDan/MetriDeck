@@ -9,7 +9,7 @@ from typing import Literal
 
 Cause = Literal["connect", "routine", "command", "typed"]
 
-_LONGEST = 1000                 # characters of one message
+_LONGEST = 1000                 # characters of one message, and of what it is for
 
 
 @dataclass(frozen=True)
@@ -35,17 +35,20 @@ class Messages:
         self._lock = threading.Lock()
 
     def add(self, way: str, text: str, cause: Cause, about: str = "") -> None:
-        text = text if len(text) <= _LONGEST else text[:_LONGEST] + "..."
         with self._lock:
             self._last += 1
-            self._kept.append(Message(self._last, time.time(), way, text, cause, about))
+            self._kept.append(Message(self._last, time.time(), way, _cut(text), cause, _cut(about)))
 
     def after(self, number: int, limit: int = 500) -> tuple[list[Message], int]:
         """Those after this number, the oldest first, and how many of them are no longer kept. A number that has not been
         reached yet is from before a restart of the service: then it begins with the first one."""
         with self._lock:
-            if number > self._last:
+            if not 0 <= number <= self._last:
                 number = 0
             first = self._last - len(self._kept) + 1        # (the number of the oldest that is kept)
             begins = max(number + 1, first)
             return [self._kept[n - first] for n in range(begins, min(self._last, begins + limit - 1) + 1)], begins - number - 1
+
+
+def _cut(text: str) -> str:
+    return text if len(text) <= _LONGEST else text[:_LONGEST] + "..."

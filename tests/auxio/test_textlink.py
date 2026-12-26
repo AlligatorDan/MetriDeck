@@ -276,3 +276,72 @@ def test_the_last_moment_is_right_before_the_command(make_link, change):
     assert seen[0][0] == link.sent == ["ID?"] and seen[0][1] >= 0.1
     change(link, lambda: None)
     assert len(link.sent) == 2                          # it is still in step
+
+
+# ---- one that never stops talking ------------------------------------------------------------------------------------
+class Flood:
+    """From now on the board prints without end, and answers nothing."""
+
+    def __init__(self, link: Linked, *, line: str = "[D] {n}", then=lambda _n: None) -> None:
+        self.link, self.line, self.then, self.reads, self.lines = link, line, then, 0, 0
+        link.scripted.read, link.scripted.write = self.read, lambda _data: None
+
+    def read(self, _timeout: float) -> bytes:
+        self.reads += 1
+        assert self.reads < 5000, "it never stops listening"
+        self.then(self.reads)
+        self.link.time.now += 0.01
+        first, self.lines = self.lines, self.lines + 5
+        return "".join(self.line.format(n=n) + "\n" for n in range(first, self.lines)).encode()
+
+
+def test_a_board_that_never_stops_talking_has_no_answer_in_time(link):
+    Flood(link)
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match=r"no reply that fits within 0.5 s, only '\[D\] \d+'") as e:
+        link.set("dut_power", "on")
+    assert link.time.now - before < 0.7 and e.value.kind == "garbled"
+    assert e.value.received.count("[D]") == 5                   # what it has said last (the rest is not kept)
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match="no longer answers"):
+        link.set("dut_power", "on")
+    assert link.time.now - before < 0.7
+
+
+def test_connecting_to_one_that_never_stops_talking_ends_in_time(make_link):
+    link = make_link()
+    Flood(link)
+    with pytest.raises(InstrumentMismatch, match="another board answers here"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 3.5
+
+
+def test_connecting_to_one_that_never_stops_talking_can_be_given_up(make_link):
+    link = make_link()
+    Flood(link, then=lambda n: link.give_up() if n == 20 else None)
+    with pytest.raises(ExchangeFailed, match="closed while it was being connected"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 0.3
+
+
+def test_one_without_a_name_that_never_stops_talking_is_not_waited_for(make_link):
+    link = make_link(outputs=None, actions=None, identify=None, keepalive=None, inputs={"t_board": {}},
+                     reads=[{"send": "T?", "reply": "T={t_board}"}])
+    Flood(link)
+    with pytest.raises(ExchangeFailed, match="does not answer within 3 s"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 5.0
+
+
+def test_an_answer_that_has_come_in_time_is_found_after_a_pause_of_the_pc(link):
+    """...behind whatever else the board has said meanwhile."""
+    read = link.scripted.read
+
+    def late(timeout: float) -> bytes:
+        link.time.now += 3.0
+        link.scripted.read = read
+        return b"[D] a line\n" * 300 + b"OK\n"
+    link.scripted.read = late
+    link._in_step = True
+    link._hear_what_has_come = lambda: None
+    link.set("dut_power", "on")
