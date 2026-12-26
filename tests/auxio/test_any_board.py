@@ -489,17 +489,10 @@ def faulty(case: Case) -> None:
 def noisy(case: Case) -> None:
     """A cable that loses a part of all messages for minutes: what was never answered, and never will be, is no reason to be
     unsure of anything any more, once as many questions have been answered."""
-    r, lost = case.r, 0
-
-    def wrong(_line: str) -> str:
-        nonlocal lost
-        if r.randrange(100) >= share:
-            return ""
-        lost += 1
-        return r.choice(kinds)
+    r = case.r
     case.switch_on()
     share, kinds = r.choice([1, 5, 20, 50, 80]), r.sample(["lost_command", "lost_reply", "garbled_reply", "late_reply"], r.randint(1, 3))
-    case.wrong_now.append(wrong)
+    case.wrong_now.append(lambda _line: r.choice(kinds) if r.randrange(100) < share else "")
     case.broken, case.slowest = True, max(case.slowest, case.board.reply_s)
     case.story.append((round(case.clock.now, 2), f"{share} % {kinds}"))
     until = case.clock.now + r.choice([30, 60, 180])
@@ -507,6 +500,7 @@ def noisy(case: Case) -> None:
         case.pass_time(r.uniform(0.5, 15))
         case.somebody()
     case.is_mended()
+    lost = case.board.unanswered                                # (also what was sent while it was starting)
     assert case.owed <= lost, f"{case.owed} messages are said to have no answer yet, but {lost} were lost"
     _recovers(case, lost)
 

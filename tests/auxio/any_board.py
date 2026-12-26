@@ -261,6 +261,7 @@ class HarshBoard(SimBoard):
         self.echoes = profile.connection == "modbus-rtu" and int(1e6 * self.runs) % 7 == 0      # (its adapter does)
         self.late_by = min(0.1, 0.1 * s.timeout_s)
         self.intact = True
+        self.unanswered = 0                                         # commands it never got, or did not answer in time and whole
         self.reads_as: dict[str, str] = {}                          # what an output says of itself, whatever it does
         self.last_heard_from = 0.0
         self.unheard: set[str] = set()                              # told in vain, and nobody can know: no reply, no reading,
@@ -367,6 +368,7 @@ class HarshBoard(SimBoard):
             self.refuses[line] = what.split()[1] if self.profile.connection.startswith("modbus") else "not now"
         elif what or isinstance(stream, HarshStream) and stream.is_behind():
             self.faults[n] = what or "lost_command"
+        self.unanswered += n in self.faults or self.clock() < self._silent_until
         super().take(line, stream, number)
         self._has_it_arrived(line)
 
