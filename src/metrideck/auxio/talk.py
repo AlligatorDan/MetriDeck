@@ -152,9 +152,27 @@ class Talk:
         return any(out.held and (out.differs or out.unread_since is not None or out.away_since is not None)
                    for name in names if (out := self._outs.get(name)))
 
+    def _how_urgent(self, index: int) -> tuple[bool, bool, float]:
+        """The first of these comes first: an output that is on and could not be read has `timeout_s`, one whose module was
+        silent for a while has as long as it takes to look at all of them. Then what nobody has looked at for longest."""
+        names = self._board.polls[index]
+        unread = any(out.held and out.unread_since is not None for name in names if (out := self._outs.get(name)))
+        return not unread, not self._matters(names), self._asked_at_last(index)
+
     def _may_be_gone(self, module: Module) -> bool:
-        """It has not answered just once, and something of it is on: whether it is still there cannot wait."""
-        return module.one_of_several and module.misses == 1 and self._held_locked(module)
+        """Something of it is on, and it has not answered just once, or it has to be asked now if its answer is to come before
+        `timeout_s` is over: whether it is still there cannot wait."""
+        return module.one_of_several and self._held_locked(module) and (
+            module.misses == 1 or module.tried < self._last_chance(module) <= self._clock())
+
+    def _last_chance(self, module: Module) -> float:
+        """To ask it, so that its answer still comes within `timeout_s` after the last one."""
+        return _NEVER if module.reached is None else module.reached + self._contact.timeout - self.profile.pause_s \
+            - self.profile.settings.reply_timeout_ms / 1000
+
+    def _asked_at_last(self, index: int) -> float:
+        """When this one of the `polls` was last read."""
+        return self._asked_at.get((self._board.module_of(index), self._board.polls[index]), _NEVER)
 
     def _pause_of(self, module: Module) -> float:
         """Seconds until it may be sent something again."""
@@ -205,8 +223,14 @@ class Talk:
             return None
         oldest = self._stale_s
         if self._link is None or reading.channel not in self._link.printed:
-            oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took)
+            oldest = max(oldest, 2 * self.profile.settings.poll_s, 2 * self._look_took, 2 * self._look_takes)
         return reading.at + oldest if self._clock() > reading.at + oldest else None
+
+    @property
+    def _look_takes(self) -> float:
+        """Seconds at least to read everything once: known before that has been done for the first time."""
+        polls = Counter(self._board.module_of(n) for n in range(len(self._board.polls))) if self._link is not None else {}
+        return max(polls.values(), default=0) * self.profile.pause_s
 
     def _look_at_everything(self) -> bool:
         """Every read once, except of silent modules. One that fails does not stop the others; False then."""
@@ -437,14 +461,12 @@ class Talk:
 
     def _look_at_one(self) -> bool:
         """What nobody has looked at for the longest time. False if it is too soon for that, or its module needs a pause."""
-        def asked_at(index: int) -> float:
-            return self._asked_at.get((self._board.module_of(index), self._board.polls[index]), _NEVER)
         due = [n for n in range(len(self._board.polls)) if not self._board.module_of(n).silent
-               and not self._pause_of(self._board.module_of(n)) and self._clock() - asked_at(n) >= self.profile.settings.poll_s]
+               and not self._pause_of(self._board.module_of(n)) and self._clock() - self._asked_at_last(n) >= self.profile.settings.poll_s]
         if not due:
             return False
         try:
-            self._poll(min(due, key=asked_at))
+            self._poll(min(due, key=self._asked_at_last))
         except ExchangeFailed as exc:
             if exc.kind == "lost":
                 raise
@@ -471,8 +493,8 @@ class Talk:
         timeout, pause, waits = self._contact.timeout, self.profile.pause_s, self.profile.settings.reply_timeout_ms / 1000
         if module.silent:
             again = module.tried + min(_IS_IT_BACK_S, timeout / 2, max(timeout / 4, 4 * waits))
-            if module.reached is not None and module.tried < (last := module.reached + timeout - waits - pause):
-                again = min(again, last)        # (once more before `timeout_s` is over)
+            if module.tried < (last := self._last_chance(module)):
+                again = min(again, last)
             return max(again, module.free_at)
         timer = self.profile.keepalive == "any"
         only_heard = module.reached is None or self._board.printed and not timer
@@ -495,7 +517,8 @@ class Talk:
                 others = [m for m in self._board.modules if m is not besides]
                 due = [m for m in others if self._clock() >= self._ask_again_at(m)] or others
                 module = min(due, key=lambda m: (m.misses, self._ask_again_at(m)))      # (the healthy ones first)
-                self._poll(next(i for i in range(len(self._board.polls)) if self._board.module_of(i) is module))
+                its_own = [n for n in range(len(self._board.polls)) if self._board.module_of(n) is module]
+                self._poll(min(its_own, key=self._how_urgent))
             else:
                 self._exchange(self._board.ask_who)
         except ExchangeFailed as exc:

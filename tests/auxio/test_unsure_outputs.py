@@ -692,8 +692,10 @@ def test_a_silent_module_is_no_reason_to_ask_the_others_more_often():
     assert rig.io._link._owed[2].sent and len(of_the_first) <= 2 * 21
 
 
-def test_a_module_that_was_away_for_a_moment_is_looked_at_as_long_as_that_takes():
+@pytest.mark.parametrize("phase", range(14))
+def test_a_module_that_was_away_for_a_moment_is_looked_at_as_long_as_that_takes(phase):
     rig = two_slow_modules()
+    rig.pass_time(phase / 4)
     is_away_for_a_second(rig)
     rig.pass_time(12)
     assert rig.io.view().controller and all(rig.board.outputs[name] == "on" for name in ON)

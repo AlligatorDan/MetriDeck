@@ -559,6 +559,76 @@ def test_one_bad_reply_with_the_longest_reply_time(connection, n, fault):
     assert rig.board.outputs["k1"] == "on" and rig.io.view().controller == s, rig.io.view().note
 
 
+@pytest.mark.parametrize("addresses", [1, 3, 4])
+@pytest.mark.parametrize("module", [1, 3, 6])
+@pytest.mark.parametrize("nth", range(3))
+def test_signs_of_life_do_not_take_the_turn_of_an_output(nth, module, addresses):
+    """The longest pause that is allowed: each of its messages is a sign of life. If the output could not be read once, the
+    next one asks for the output, and not for the first address the module has."""
+    rig = Rig(MODULE, connection="modbus-tcp", identify=None, actions=None, timeout_s=20, min_poll_ms=5000,
+              outputs={f"k{d}": {"register": 100, "safe": 0, "min": 0, "max": 9, "device_id": d} for d in range(1, 7)},
+              inputs={f"t{d}{n}": {"coil": 10 * n, "device_id": d} for d in range(1, 7)
+                      for n in range(1 if d == module else addresses)})
+    s = rig.session()
+    for name in rig.profile.outputs:
+        rig.io.set(s, name, 5)
+    rig.pass_time(60)
+    left = nth
+
+    def before(n: int, line: str) -> None:
+        nonlocal left
+        if line.startswith(f"0{module} 03"):
+            if left == 0:
+                rig.board.faults[n] = "garbled_reply"
+            left -= 1
+    rig.board.before = before
+    rig.pass_time(120)
+    assert left < 0 and rig.io.view().controller == s and set(rig.board.outputs.values()) == {5}, rig.io.view().note
+
+
+@pytest.mark.parametrize("modules", [1, 2])
+@pytest.mark.parametrize("nth", [None, *range(9)])
+def test_right_after_the_first_command_a_long_round_is_not_too_long(nth, modules):
+    """Seven addresses with 2 s between them: nobody can have read them all within `stale_s`, and how long it takes is not
+    known before that has been done once. No reading is too old because of that, and one lost message is nothing."""
+    outs = {f"k{d}{n}": {"coil": 10 * n, "safe": "off", "device_id": d} for d in range(1, modules + 1) for n in range(7)}
+    rig = Rig(MODULE, identify=None, actions=None, inputs=None, timeout_s=8, min_poll_ms=2000, outputs=outs)
+    s = rig.session()
+    for name in outs:
+        rig.io.set(s, name, "on")
+    if nth is not None:
+        rig.board.faults[len(rig.board.received) + nth] = "lost_reply"
+    begun, old = rig.clock.now, []
+    while rig.clock.now < begun + 60:
+        rig.pass_time(1)
+        old += [out.spec.name for out in rig.io._outs.values() if out.away_since is not None]
+    assert rig.io.view().controller == s and set(rig.board.outputs.values()) == {"on"}, rig.io.view().note
+    assert nth is not None or not old, old
+
+
+@pytest.mark.parametrize("connection", ["modbus-rtu", "modbus-tcp"])
+@pytest.mark.parametrize("nth", range(12))
+def test_a_module_that_missed_two_questions_is_asked_again_before_its_time_is_over(nth, connection):
+    """The others can be asked all the time, and a round of that is long. That is no reason to forget it."""
+    outs = {f"k{d}": {"coil": 0, "safe": "off", "device_id": d} for d in (1, 2, 3)}
+    rig = Rig(MODULE, connection=connection, keepalive=None, identify=None, actions=None, min_poll_ms=0, reply_timeout_ms=250, outputs=outs,
+              inputs={f"t{d}{n}": {"register": 10 * n, "device_id": d} for d in (1, 2, 3) for n in range(4)})
+    rig.board.delay, s, asked = 0.08, rig.session(), 0
+    for name in outs:
+        rig.io.set(s, name, "on")
+    rig.pass_time(5)
+
+    def before(n: int, line: str) -> None:
+        nonlocal asked
+        if line.startswith("02"):
+            asked += 1
+            if asked in (nth, nth + 1):
+                rig.board.faults[n] = "lost_reply"
+    rig.board.before = before
+    rig.pass_time(12)
+    assert rig.io.view().controller == s and set(rig.board.outputs.values()) == {"on"}, rig.io.view().note
+
+
 @pytest.mark.parametrize("lost", ["lost_reply", "lost_command"])
 @pytest.mark.parametrize("n", range(24))
 def test_a_round_that_is_cut_short_does_not_make_the_next_one_too_long(n, lost):
@@ -780,7 +850,7 @@ def test_the_first_look_at_such_a_block_finds_all_the_others():
 
 
 @pytest.mark.parametrize("bad", [2, 9, 14])
-def test_a_sign_of_life_splits_another_block_while_a_question_waits(bad):
+def test_a_sign_of_life_splits_another_block_while_a_question_waits(bad, monkeypatch):
     """Its number is not the same any more then: each block is read once in a round, all the same."""
     more = {f"u{n}": {"input_register": 2 * n, "device_id": 2} for n in range(2)}
     rig = cable(**{**SENSORS, "inputs": {**more, **SENSORS["inputs"]}}, keepalive="any", min_poll_ms=500, poll_s=60)
@@ -789,10 +859,17 @@ def test_a_sign_of_life_splits_another_block_while_a_question_waits(bad):
     rig.pass_time(12)
     rig.board.highest_register = bad
     rig.pass_time(3)                                            # (a sign of life has found that out)
-    heard = len(rig.board.received)
+    heard, signs, sign_of_life = len(rig.board.received), collections.Counter(), rig.io._sign_of_life
+
+    def sign(**besides) -> None:
+        before = len(rig.board.received)
+        sign_of_life(**besides)
+        signs.update(rig.board.received[before:])
+    monkeypatch.setattr(rig.io, "_sign_of_life", sign)
     view = rig.io.refresh(rig.session("other"))
     questions = collections.Counter(line for line in rig.board.received[heard:] if line.startswith("02 04"))
-    assert len(questions) == 2 and len(set(questions.values())) == 1, questions
+    in_rounds = {count - signs[line] for line, count in questions.items()}
+    assert signs and len(questions) == 2 and len(in_rounds) == 1 and in_rounds != {0}, (questions, signs)
     assert {r.channel for r in view.inputs if r.value is None} == {f"t{n}" for n in range(bad + 1, 16)}
 
 
