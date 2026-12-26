@@ -83,7 +83,7 @@ jobs:
     # the time, so more of its tests run at once than there are cores
     name: ${{ matrix.tests.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +121,7 @@ jobs:
           python -m pip install -e ".[plot,gui,fluke,parquet,dev]"
 
       - name: Run them
-        timeout-minutes: 15
+        timeout-minutes: 25                     # (the I/O boards take 16 of them on Windows)
         run: python -m pytest -n ${{ matrix.tests.workers }} --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 ${{ matrix.tests.folder }}
 
   fault-model:

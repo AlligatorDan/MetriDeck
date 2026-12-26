@@ -33,6 +33,7 @@ from .test_board_programs import BOARDS, Program, compiled, for_a_pi
 
 TIMEOUT_S = 2.0                 # in all of the files, and in the two Modbus programs
 A_ROUND_S = 1.5                 # noticing it, a few messages, and what this PC may need for them
+PRINTED_S = 2.0                 # what the program prints is read here so much later at most, on a busy PC
 
 
 # ---- the cable -------------------------------------------------------------------------------------------------------
@@ -126,7 +127,7 @@ class Bench:
     def switched_on(self) -> str:
         s = self.io.open_session("script")
         assert self.io.set(s, "dut_power", "on").output.value == "on"
-        self.until(lambda: self.led == "on", 0.5)
+        self.until(lambda: self.led == "on", PRINTED_S)
         return s
 
     def until(self, is_so: Callable[[], bool], within: float) -> float:
@@ -149,11 +150,12 @@ class Bench:
             except DsoError:
                 assert steady() < end, self.io.view()
                 time.sleep(0.1)
+        self.until(lambda: self.led == "on", PRINTED_S)
         begun = len(self.program.lines)
         time.sleep(1.5 * TIMEOUT_S)
         assert self.led == "on" and len(self.program.lines) == begun, self.io.view()
         assert self.io.set(s, "dut_power", "off").output.value == "off"
-        self.until(lambda: self.led == "off", 0.5)
+        self.until(lambda: self.led == "off", PRINTED_S)
 
     def stop(self) -> None:
         self.io.close()
@@ -277,4 +279,5 @@ def test_a_program_and_everything_that_can_happen_to_its_cable(name, tmp_path):
         done = {what: pool.submit(run, tried) for what, tried in TRIED.items()}
     failed = {what: error for what, future in done.items() if (error := future.exception()) is not None}
     if failed:
-        raise AssertionError(f"{name}: {', '.join(failed)}") from next(iter(failed.values()))
+        why = "\n".join(f"{what}: {type(error).__name__}: {error}" for what, error in failed.items())
+        raise AssertionError(f"{name}: {', '.join(failed)}\n{why}") from next(iter(failed.values()))

@@ -12,7 +12,7 @@ jobs:
   verify:
     name: Verify & build distributions (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -57,7 +57,7 @@ jobs:
         run: python -m pytest -n auto --dist loadscope --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
 
       - name: Run the tests of the I/O boards
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: python -m pytest -n auto --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 tests/auxio
 
       # on their own: they wait for simulated instruments most of the time, so more of them run at once than there are cores
