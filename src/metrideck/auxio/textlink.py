@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -25,6 +25,7 @@ _LONGEST_LINE = 4096
 _QUIET_S = 0.2
 _LINES_AT_ONCE = 1000           # that have come already, and
 _READS_THEM_WITHIN_S = 0.05     # ...how long that may take: so nobody who never stops talking takes up all the time
+_LOOKS_EVERY_S = 0.05           # whether somebody is in a hurry, while the answer to a typed line is awaited
 _OTHERS_KEPT = 5                # of the lines that came instead of an answer, the last ones: to say what they were
 
 
@@ -43,6 +44,11 @@ class TextLink:
         self._printing = tuple(x.reply for x in profile.reads if x.send is None and x.reply is not None)
         self.polls: tuple[tuple[str, ...], ...] = tuple(x.reply.names if x.reply else () for x in self._asked)
         self.printed: tuple[str, ...] = tuple(name for reply in self._printing for name in reply.names)
+        self._replies = tuple(x.reply for x in (profile.identify, profile.keepalive, profile.safe, *profile.reads,
+                                                *(o.exchange for o in profile.outputs.values()),
+                                                *(a.exchange for a in profile.actions.values()))
+                              if isinstance(x, Exchange) and x.reply is not None) + (
+            () if profile.error is None else (profile.error,))
         self.modules = (Module(),)
         self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
@@ -214,13 +220,61 @@ class TextLink:
         while (line := self._line(self._clock())) is not None:
             self._unexpected(line)
 
+    def say(self, line: str, last_moment: Callable[[], None]) -> list[str]:
+        """What a person has typed, once, and every line that comes within `reply_timeout_ms`, or until somebody is in a hurry.
+        None of them says how anything is: that is only certain after `get_in_step`."""
+        said, waits = [], self.profile.settings.reply_timeout_ms / 1000
+        with self._failing(wanted="a typed line", sent=line):
+            while self._whatever_comes(self._clock()) is not None:
+                pass                                            # (what has come before)
+            if self._in_step and self._clock() >= self.sent_at + waits:
+                self._asked_who = 0                             # (what it was asked while it was starting is lost)
+            self._write(line, last_moment)
+            self._in_step, until = False, self._clock() + waits
+            while (now := self._clock()) < until and not self.hurry():
+                heard = self._whatever_comes(min(until, now + _LOOKS_EVERY_S))
+                if heard is not None and len(said) < _LINES_AT_ONCE:
+                    said.append(heard)
+            self._unanswered = not said
+        return said
+
+    def _whatever_comes(self, until: float) -> str | None:
+        """The next line, whatever it is about; also the beginning of one that has no end."""
+        try:
+            line = self._line(until)
+        except ExchangeFailed as exc:
+            if exc.kind == "lost":
+                raise
+            line = exc.received
+        if line is not None and not self._is_printed(line) and not (self._asked_who and self._says_who_it_is(line)):
+            self._note("<" if any(reply.match(line) is not None for reply in self._replies) else "?", line)
+        return line
+
+    def get_in_step(self) -> None:
+        """Whatever was still to come has come: from now on nothing that is heard is older than what was sent last."""
+        self.about = ""
+        with self._failing(wanted="who are you"):
+            self._get_in_step()
+        self._heard.clear()
+
+    @contextlib.contextmanager
+    def _failing(self, **about: str) -> Iterator[None]:
+        """What has to be done after a failure, and what it was `about`."""
+        try:
+            yield
+        except ExchangeFailed as exc:
+            if exc.kind == "lost":
+                self.close()
+            elif exc.kind != "refused":
+                self._in_step = False
+            raise ExchangeFailed(exc.why, kind=exc.kind, received=exc.received, **about) from exc
+
     def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str,
                   last_moment: Callable[[], None] | None = None) -> dict[str, str]:
         line = exchange.render(values)
-        about = {"channel": channel, "wanted": wanted, "sent": line}
         self.about = ""                         # (what comes before the question is no answer to it)
-        try:
-            self._get_in_step(exchange)
+        with self._failing(channel=channel, wanted=wanted, sent=line):
+            self._get_in_step(asks_who=exchange is self.profile.identify)
             self.about = wanted
             self._write(line, last_moment)
             self._late = exchange.reply
@@ -230,12 +284,6 @@ class TextLink:
             answer = self._reply(exchange, self.profile.settings.reply_timeout_ms / 1000)
             self._in_step, self._late = True, None
             return answer
-        except ExchangeFailed as exc:
-            if exc.kind == "lost":
-                self.close()
-            elif exc.kind != "refused":
-                self._in_step = False
-            raise ExchangeFailed(exc.why, kind=exc.kind, received=exc.received, **about) from exc
 
     def _reply(self, exchange: Exchange, timeout: float) -> dict[str, str]:
         """The answer, whatever other lines come before it. If it was asked more than once who it is, it may say so more than
@@ -265,13 +313,13 @@ class TextLink:
                                  received=excerpt(" | ".join(others)))
         raise ExchangeFailed(f"no reply within {timeout:g} s", kind="no reply")
 
-    def _get_in_step(self, before: Exchange) -> None:
+    def _get_in_step(self, *, asks_who: bool = False) -> None:
         """An answer is missing: whatever comes until the board has said who it is belongs to an earlier question. It may need
         longer for that too, so it is not asked again at once; and if it was asked several times, it says so as often, unless
-        nothing more comes."""
+        nothing more comes. `asks_who`: that is the next question anyway."""
         if self._stream is None:
             raise ExchangeFailed("not connected", kind="lost")
-        if self._in_step or before is self.profile.identify:
+        if self._in_step or asks_who:
             self._hear_what_has_come()
             return
         elif self.profile.identify is None:

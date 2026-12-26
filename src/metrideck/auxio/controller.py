@@ -22,7 +22,7 @@ import itertools
 import logging
 import secrets
 import time
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping
 from concurrent.futures import Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -37,9 +37,10 @@ from .contact import steady
 from .journal import BoardNote, hms
 from .output import OutputState
 from .profile import IoProfile, Output
+from .typed import Typed
 from .types import BoardLink, ErrorEntry, IoStop, IoView, Lock, Reading, SetResult, Value, shown, uncertain
 from .watch import Watch
-from .worker import is_true
+from .worker import is_true, pass_on
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ class IoController(Watch):
         self._access = Access(instrument_id, profile.display_name, self._incarnation, latch or self._note.latch, clock,
                               lambda: [o.in_words() for o in self._outs.values() if o.held or o.owed])
         self._ends: OrderedDict[str, Future] = OrderedDict()    # by session, for whoever asks again
-        self._about_to: Counter[str] = Counter()        # outputs somebody is about to move away from safe
+        self.typed = Typed(self)                        # what a person types in the MetriDeck window
         self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
@@ -120,7 +121,7 @@ class IoController(Watch):
         with self._note.saved_afterwards():
             try:
                 self._worker.submit(lambda: self._end(s, clean, power_off if waits else None), urgent=not clean) \
-                    .add_done_callback(partial(_pass_on, done))
+                    .add_done_callback(partial(pass_on, done))
             except DsoError as exc:                 # it is closed
                 done.set_exception(exc)
             if not waits or even_if_kept:
@@ -339,21 +340,11 @@ class IoController(Watch):
             raise ValueError(f"{output} is an input: it can only be read")
         wanted, out = spec.wanted(value), self._outs[output]
         s, decided = self._may_change(session, decided_at)
-        with self._note.saved_afterwards():
-            if wanted == spec.safe:
+        if wanted == spec.safe:
+            with self._note.saved_afterwards():
                 return self._call(s, lambda: self._set_safe(s, out, decided))
-            with self._lock:
-                self._about_to[output] += 1
-            try:
-                try:
-                    self._note.save()
-                except OSError as exc:
-                    raise DsoError(f"{output} was not changed: the note that it is away from its safe value cannot be "
-                                   f"written to disk ({exc})") from exc
-                return self._call(s, lambda: self._set(s, out, wanted, decided))
-            finally:
-                with self._lock:
-                    self._about_to[output] -= 1
+        with self._note.on_record([output], f"{output} was not changed"):
+            return self._call(s, lambda: self._set(s, out, wanted, decided))
 
     def _set_safe(self, s: Session, out: OutputState, decided: float) -> SetResult:
         try:
@@ -375,7 +366,7 @@ class IoController(Watch):
             with self._lock:
                 self._check_last_moment_locked(s, decided, out.name)
                 out.held, out.owed, out.expected, out.by, out.told = True, False, value, s, False
-                out.accepted = out.told_safe = False
+                out.accepted = out.told_safe = out.typed = False
                 out.moves_until = self._clock() + spec.settle_ms / 1000
                 out.returned.clear()
             sent.append(True)
@@ -887,12 +878,5 @@ class IoController(Watch):
     # ---- the note on disk --------------------------------------------------------------------------------------
     def _to_note(self) -> tuple[set[str], dict | None]:
         with self._lock:
-            held = {o.name for o in self._outs.values() if o.held} | {n for n, count in self._about_to.items() if count}
+            held = {o.name for o in self._outs.values() if o.held} | self._note.about_to
             return held or {o.name for o in self._outs.values() if o.owed}, self._access.latch
-
-
-def _pass_on(to: Future, done: Future) -> None:
-    if (error := done.exception()) is not None:
-        to.set_exception(error)
-    else:
-        to.set_result(done.result())

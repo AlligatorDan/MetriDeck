@@ -58,6 +58,7 @@ class Boards:
             "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
             "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
             "io_end": self._end, "io_describe": self._describe, "io_watch": self._watch, "io_let_go": self._let_go,
+            "io_line": self._line,
         }
         self.left: list[dict] = []          # notes of boards that nobody looks after: see `look_for_what_is_left`
 
@@ -279,6 +280,14 @@ class Boards:
             raise DsoError("the parameters of an action are names with values (params)")
         return {"ok": True, "values": io.run(session, _word(h, "action"), params, decided_at=_decided(h))}, b""
 
+    def _line(self, conn: Any, h: dict, _payload: bytes):
+        """What a person has typed. No script gets this: it would get around what the board's file allows."""
+        io, session = self._of(conn)
+        if conn.client.kind != "gui":
+            raise DsoError("lines are typed in the MetriDeck window only")
+        said = io.typed.line(session, _word(h, "text"), decided_at=_decided(h))
+        return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, _what_fits(said)
+
     def _check_timer(self, conn: Any, h: dict, _payload: bytes):
         io, session = self._of(conn)
         seconds = _number(h, "seconds")
@@ -339,8 +348,8 @@ class _Aside:
                 log.exception("a change of an I/O board could not be told")
 
 
-def _what_fits(messages: Iterable[Message]) -> bytes:
-    """As many as half of the longest answer holds. (One message is never as long as that.)"""
+def _what_fits(messages: Iterable[Message | str]) -> bytes:
+    """As many as half of the longest answer holds. (One message, or line, is never as long as that.)"""
     parts, left = [], MAX_PAYLOAD // 2 - 2
     for message in messages:
         part = json.dumps(to_wire(message)).encode("utf-8")

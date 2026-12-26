@@ -42,6 +42,7 @@ class OutputState:
     let_go: bool = False
     found_on: bool = False
     waits: bool = False                 # it is still on on purpose, until the supplies are off
+    typed: bool = False                 # nobody has asked for a value since a person has typed something
     returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
     @property
@@ -69,6 +70,27 @@ class OutputState:
             return f"{self.name} is " + ("UNKNOWN" if self.silent else self.with_unit(self.reading.value))
         return f"{self.name} was set to {self.with_unit(self.expected)}"
 
+    def may_be_anything(self, by: Session, at: float) -> None:
+        """A person has typed something for the board, and nobody knows what that does. If it was safe, it need not be told so
+        again, should it say that it still is."""
+        self.told_safe = self.told_safe and not (self.held or self.owed)
+        self.held, self.owed, self.accepted, self.expected = True, False, False, None
+        self.by, self.told, self.typed = by, False, True
+        self.forget_reading()
+        self.away_since, self.moves_until = at if self.spec.readback else None, at + self.spec.settle_ms / 1000
+        self.returned.clear()
+
+    @property
+    def is_safe_by_hand(self) -> bool:
+        """What was typed has made it safe, or it was not told so: that is what it says, twice in a row."""
+        return self.typed and self.held and self.safe_streak >= 2 and self.spec.same(self.expected, self.spec.safe)
+
+    def is_so_then(self) -> None:
+        """What it said last counts as what was asked for, and not what it said before."""
+        if self.reading is not None:
+            self.expected, self.differs = self.reading.value, 0
+            self.safe_streak = 1 if self.spec.same(self.expected, self.spec.safe) else -1
+
     def heard(self, reading: Reading) -> None:
         value, self.reading, self.unread_since, self.away_since = reading.value, reading, None, None
         if reading.at is not None and reading.at < self.moves_until:
@@ -81,7 +103,8 @@ class OutputState:
             self.safe_streak = min(self.safe_streak, 0) - 1
         if self.expected is None and self.held:
             self.expected = value
-        self.differs = 0 if self.expected is None or self.spec.same(value, self.expected) else self.differs + 1
+        fits = self.spec.same(value, self.expected) if self.expected is not None else value is not None or not self.held
+        self.differs = 0 if fits else self.differs + 1
         self.settle()
 
     def settle(self) -> None:

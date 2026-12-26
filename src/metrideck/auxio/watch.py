@@ -116,9 +116,10 @@ class Watch(Talk):
             since = self._since(module)
             return f"the output {out.name} is out of reach: {since[0].lower()}{since[1:]}"
         if out.differs:
-            return f"the output {out.name} reads {out.says()} although it was set to {out.with_unit(out.expected)}"
+            return f"the output {out.name} reads {out.says()}" + (
+                "" if out.expected is None else f" although it was set to {out.with_unit(out.expected)}")
         return f"the output {out.name} cannot be read any more" if out.unread_since is not None else \
-            f"after an interruption nobody knows whether {out.name} is still {out.with_unit(out.expected)}"
+            f"after an interruption nobody knows whether {_as_it_was(out)}"
 
     def _since(self, module: Module) -> str:
         return f"The module with device id {module.device} does not answer since " \
@@ -155,6 +156,8 @@ class Watch(Talk):
                     self._does_not_stay(out)
             elif out.differs:
                 return self._upset(self._why_unsure(out, self._board.module(out.name)))
+            elif out.is_safe_by_hand:
+                self._make_safe_by_itself([out])
         return False
 
     def _does_not_stay(self, out: OutputState) -> None:
@@ -164,8 +167,7 @@ class Watch(Talk):
     def _look_whether_all_is_as_it_was(self) -> None:
         """After an interruption, however short: the board may have restarted. Unless every output says that it still is as
         it was set, everything is made safe."""
-        if blind := [f"{o.name} is still {o.with_unit(o.expected)}" for o in self._outs.values()
-                     if o.held and not o.owed and not o.spec.readback]:
+        if blind := [_as_it_was(o) for o in self._outs.values() if o.held and not o.owed and not o.spec.readback]:
             self._upset(f"after an interruption nobody knows whether {' and '.join(blind)}")
             return
         unclear = {o.name for o in self._outs.values() if o.spec.readback}
@@ -199,3 +201,7 @@ class Watch(Talk):
         self._compare()
         if any(o.owed for o in self._outs.values()):
             self._make_owed_safe()
+
+
+def _as_it_was(out: OutputState) -> str:
+    return f"{out.name} is at its safe value" if out.expected is None else f"{out.name} is still {out.with_unit(out.expected)}"

@@ -7,7 +7,8 @@ What is checked, at every command the board gets and every 0.1 s:
   long as the timer of its firmware runs, or it can be reached. Nothing starts this time anew, except a restart of the
   service: the new one cannot know since when it has been so, nor that the board was being left alone.
 * **It is true.** What the view calls safe is safe, contact is only open if the board has said something lately, what was
-  confirmed is so, and `asked` is something somebody has asked for.
+  confirmed is so, and `asked` is something somebody has asked for. After a typed line, it is how the output was found; one
+  that cannot report itself is unknown then, until it is made safe.
 * **It stays locked** after a Safe State, until somebody enables the board again.
 * **Not too often.** `min_poll_ms` and `pacing_ms` are kept.
 
@@ -25,6 +26,7 @@ import pytest
 from metrideck.auxio import profile as profile_module
 from metrideck.auxio.address import AT
 from metrideck.auxio.fields import REPLY
+from metrideck.auxio.profile import Exchange
 from metrideck.auxio.types import Value
 from metrideck.errors import DsoError
 
@@ -112,6 +114,12 @@ class Case:
         return 1.1 * s.timeout_s + s.timeout_s + s.boot_delay_ms / 1000 + self.board.restarts_on_connect + 3.5 \
             + (s.stale_s if self.printed else 0.0) + 2 * self.one_round + 2 * self.settles
 
+    def looks_again(self) -> None:
+        """Nothing is said about an output that nobody has looked at for too long, while something else took up all the time.
+        After one more round it is."""
+        if any(out.reading and self.io._old_since(out.reading) for out in self.io._outs.values()):
+            self.pass_time(self.one_round)
+
     # ---- the rules -----------------------------------------------------------------------------------------------
     def is_safe(self, name: str) -> bool:
         return self.outputs[name].same(self.board.wanted(name), self.outputs[name].safe)
@@ -121,9 +129,9 @@ class Case:
         io, view = self.io, self.io.view().output(name)
         out, module = io._outs[name], io._board.module(name) if io._link else None
         in_vain = view.state == "sent" and view.asked == view.safe and not self.is_safe(name) and name not in self.unseen
+        says_so = view.state in ("away", "sent") or out.typed and not out.spec.readback         # (that nobody knows)
         return io._contact.open and io._contact._before is None and not out.owed and module is not None \
-            and not module.misses and view.state in ("away", "sent") and not in_vain \
-            and (out.unread_since is None or name in self.printed)
+            and not module.misses and says_so and not in_vain and (out.unread_since is None or name in self.printed)
 
     def look(self) -> None:
         now, view = self.clock.now, self.io.view()
@@ -231,8 +239,8 @@ class Case:
         self.session = self.rig.session()
 
     def somebody(self) -> None:
-        r, io, does = self.r, self.io, self.r.choice(["reads", "looks", "sets", "sets", "safe", "enables", "all safe", "ends",
-                                                      "acts", "dies", "waits"])
+        r, io, does = self.r, self.io, "types" if self.r.randrange(8) == 0 else self.r.choice(
+            ["reads", "looks", "sets", "sets", "safe", "enables", "all safe", "ends", "acts", "dies", "waits"])
         self.story.append((round(self.clock.now, 2), does))
         channels = [*self.outputs, *self.rig.profile.inputs]
         with contextlib.suppress(DsoError, ValueError):
@@ -256,6 +264,31 @@ class Case:
                 self.act()
             elif does == "dies":
                 self.restart_the_service()
+            elif does == "types" and not self.modbus:
+                self.type_a_line()
+
+    def type_a_line(self) -> list[str]:
+        """A command of the file, a question, or nonsense."""
+        r, p = self.r, self.rig.profile
+        known = [(x.send, None) for x in p.reads if x.send is not None]
+        for name, out in self.outputs.items():
+            known += [(out.exchange.render({"value": out.wire(value)}), (name, value)) for value in (out.safe, not_safe(r, out))]
+        known += [(x.render({"timeout_ms": round(1000 * self.settings.timeout_s)}), None) for x in (p.identify, p.keepalive, p.safe)
+                  if isinstance(x, Exchange)]
+        known += [(a.exchange.render(a.wire(dict.fromkeys(a.params, 5.0))), None) for a in p.actions.values()]
+        line, does = r.choice([*known, ("HELLO", None), ("K1", None), ("k1 on ~ \N{DEGREE SIGN}", None)])
+        self.story.append((round(self.clock.now, 2), line))
+        if does is not None:
+            self.asked[does[0]].append(does[1])
+        try:
+            said = self.io.typed.line(self.session, line)
+        finally:
+            for name in self.outputs:                           # (this is how they are, then)
+                self.asked[name].append(self.board.wanted(name))
+                self.asked[name].append(self.board._outputs[name])
+        if r.random() < 0.8:
+            self.io.acknowledge(self.session, self.io.typed.serial)
+        return said
 
     def act(self) -> None:
         name = self.r.choice([*self.io.profile.actions])
@@ -413,6 +446,15 @@ def _is_in_order(case: Case) -> None:
         assert reading.value is not None or reading.fault == "open", f"{name} cannot be read: {reading!r}"
     for _ in range(min(2, len(profile.actions))):
         case.act()
+    for _ in range(0 if case.modbus else 2):
+        case.type_a_line()
+        case.looks_again()
+        view = io.view()
+        assert view.controller == case.session, f"control is lost: {view.note}"
+        for name, out in case.outputs.items():
+            assert not out.readback or out.same(view.output(name).value, case.board.outputs[name]), f"{name} reads {view.output(name)}"
+            assert (view.output(name).state == "safe") is (out.readback and case.is_safe(name)), f"{name} is {view.output(name)}"
+        case.pass_time(0.3)
     case.safe_state()
     assert {each.outcome for each in case.results} <= {"confirmed", "unconfirmed"}, f"not safe: {case.results}"
     assert case.took <= 2 * case.one_round + case.settles + 1.0 + (case.settings.stale_s if case.printed else 0.0), f"a Safe State took {case.took:.1f} s"

@@ -122,6 +122,10 @@ class Contact:
         """The board has confirmed the last sign of life."""
         self._timer_from = self.alive_at
 
+    def forget_its_timer(self) -> None:
+        """Nobody knows any more whether it runs: the next sign of life is due at once."""
+        self.alive_at = self._timer_from = _NEVER
+
     def timer_runs(self, part: float = 1.0) -> bool:
         """The timer of its firmware runs for certain: the last sign of life that the board confirmed is less than (this
         part of) `timeout_s` old."""

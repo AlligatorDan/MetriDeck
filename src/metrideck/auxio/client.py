@@ -96,14 +96,24 @@ class IoClient:
     def set(self, output: str, value: object) -> SetResult:
         result = set_from(self._ask("io_set", output=output, value=_plain(value),
                                     decided_at=self._when_decided())["result"])
+        self._is_told(result.serial, f"{output} was set")
+        return result
+
+    def _is_told(self, serial: int, what: str) -> None:
         try:
-            self._ask("io_told", serial=result.serial)
+            self._ask("io_told", serial=serial)
         except (ServiceGone, ScopeTimeout) as exc:
             # The program must not hear that this failed: it did not. That the connection is gone, its next call says.
             self._remote.abort()
-            log.warning("%s: %s was set, and then the connection to the service was lost (%s): everything is made safe",
-                        self.instrument_id, output, exc)
-        return result
+            log.warning("%s: %s, and then the connection to the service was lost (%s): everything is made safe",
+                        self.instrument_id, what, exc)
+
+    def type_line(self, text: str) -> list[str]:
+        """What a person has typed for the board, and every line that has come within its `reply_timeout_ms`. Only for the
+        MetriDeck window: what such a line does is not in the board's file."""
+        head, said = _request(self._remote, "io_line", self._wait_s, {"text": text, "decided_at": self._when_decided()})
+        self._is_told(head["serial"], "a line was typed")
+        return json.loads(said)
 
     def run(self, action: str, params: Mapping[str, object]) -> dict[str, str]:
         return self._ask("io_run", action=action, params={name: _plain(value) for name, value in params.items()},

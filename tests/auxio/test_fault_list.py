@@ -3,8 +3,9 @@
 A run has one fault: a command or a reply that is lost, late, garbled, ignored or wrong, a board that restarts or hangs,
 a cable, contact lost for 1 or 5 s, an answer the program never gets, the program or the service dying. Or two: such a
 fault, and one believable wrong reply soon after it. Or the same fault again and again, six times in all. The faults also
-come while nothing is going on, after the program has ended. There are two kinds of program: one stops at the first error, one goes on as if nothing had happened and then
-ends properly."""
+come while nothing is going on, after the program has ended. There are two kinds of program: one stops at the first error,
+one goes on as if nothing had happened and then ends properly. And there are two of each: a script, and the MetriDeck window,
+in which somebody types lines."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
@@ -35,6 +36,9 @@ SWITCHES = {("dut_power", "on"): ("K1 1", "01 05 00 00 FF 00"),
             ("move", 200): ("MOVE 200", "01 06 00 09 00 C8")}
 PROGRAM = [("set", "dut_power", "on"), ("set", "fan", 40), ("run", "move", 200), ("read", "t_board", None),
            ("set", "dut_power", "off"), ("set", "dut_power", "on")]
+WINDOW = [("set", "dut_power", "on"), ("type", "FAN 40", None), ("type", "K1 0", None), ("type", "STATUS?", None),
+          ("type", "K1 1", None), ("type", "HELLO", None), ("set", "fan", 100)]
+DOES = {"FAN 40": ("fan", 40), "K1 1": ("dut_power", "on"), "K1 0": ("dut_power", "off")}
 OTHER_FAULTS = ("program dies", "service dies", "answer lost", "gone for 1 s", "gone for 5 s")
 IDLE_EXCHANGES = 6              # so many more after the program has ended
 
@@ -48,6 +52,7 @@ class Run:
     rig: Rig
     fault: str | None
     lie_at: int | None = None           # the one believable wrong reply
+    steps: list[tuple] = field(default_factory=lambda: PROGRAM)
     asked: list[tuple[str, object]] = field(default_factory=list)
     untold: set[str] = field(default_factory=set)
     happened: bool = False
@@ -57,9 +62,21 @@ class Run:
     def program(self, *, goes_on: bool) -> None:
         io, board, outputs = self.rig.io, self.rig.board, self.rig.profile.outputs
         s = self.rig.session()
-        for what, name, value in PROGRAM:
+        for what, name, value in self.steps:
             already = self.happened
             try:
+                if what == "type":
+                    self.asked += [DOES[name]] if name in DOES else []
+                    before = board.received.count(name)
+                    try:
+                        io.typed.line(s, name)
+                    finally:
+                        if board.received.count(name) > before:
+                            self.untold.update(outputs)
+                    if already or not self.happened or self.fault not in ("program dies", "answer lost"):
+                        io.acknowledge(s, io.typed.serial)
+                        self.untold.clear()
+                    continue
                 if what == "read":
                     assert io.read(s, name).value in (55.0, None)
                     continue
@@ -111,10 +128,11 @@ class Run:
         assert rig.io.away() == bool(away) == bool(noted) and away <= noted, f"on disk: {noted}, on: {away}"
 
 
-def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, lie: int | None = None, again: int = 0) -> Run:
+def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, lie: int | None = None, again: int = 0,
+        steps: list[tuple] = PROGRAM) -> Run:
     """`again`: the fault comes back after so many exchanges, five times."""
     rig = make()
-    r = Run(rig, fault, None if lie is None else at + lie)
+    r = Run(rig, fault, None if lie is None else at + lie, steps)
     when = {at + again * i for i in range(6)}
 
     def before(n: int, _line: str) -> None:
@@ -150,8 +168,8 @@ def run(make: Callable[[], Rig], fault: str | None, at: int, *, goes_on: bool, l
     return r
 
 
-def exchanges(make: Callable[[], Rig]) -> int:
-    r = Run(make(), None)
+def exchanges(make: Callable[[], Rig], steps: list[tuple]) -> int:
+    r = Run(make(), None, None, steps)
     r.program(goes_on=False)
     assert not r.ended_badly
     return len(r.rig.board.received)
@@ -159,29 +177,31 @@ def exchanges(make: Callable[[], Rig]) -> int:
 
 def everything() -> Iterator[pytest.param]:
     for board, make in BOARDS.items():
-        for at in range(exchanges(make) + IDLE_EXCHANGES):
-            yield pytest.param(board, at, id=f"{board}-{at}")
+        for who, steps in (("script", PROGRAM), ("window", WINDOW)):
+            if who == "script" or make().profile.connection == "serial":
+                for at in range(exchanges(make, steps) + IDLE_EXCHANGES):
+                    yield pytest.param(board, steps, at, id=f"{board}-{who}-{at}")
 
 
-@pytest.mark.parametrize("board, at", everything())
-def test_every_fault(board, at):
+@pytest.mark.parametrize("board, steps, at", everything())
+def test_every_fault(board, steps, at):
     for fault in (*FAULTS, *OTHER_FAULTS):
         for goes_on in (False, True):
             for lie in (None,) if fault == "wrong_reply" else (None, 1, 2, 3):
                 try:
-                    run(BOARDS[board], fault, at, goes_on=goes_on, lie=lie)
+                    run(BOARDS[board], fault, at, goes_on=goes_on, lie=lie, steps=steps)
                 except AssertionError as exc:
                     raise AssertionError(f"{fault} at exchange {at}" + ("" if lie is None else f", a lie at {at + lie}") +
                                          f", {'going on' if goes_on else 'stopping'}: {exc}") from exc
 
 
-@pytest.mark.parametrize("board, at", everything())
-def test_every_fault_again_and_again(board, at):
+@pytest.mark.parametrize("board, steps, at", everything())
+def test_every_fault_again_and_again(board, steps, at):
     for fault in (*(f for f in FAULTS if f not in ("wrong_reply", "hang")), "gone for 1 s", "gone for 5 s"):
         for goes_on in (False, True):
             for again in (1, 2, 5):
                 try:
-                    run(BOARDS[board], fault, at, goes_on=goes_on, again=again)
+                    run(BOARDS[board], fault, at, goes_on=goes_on, again=again, steps=steps)
                 except AssertionError as exc:
                     raise AssertionError(f"{fault} at exchange {at} and each {again} later, "
                                          f"{'going on' if goes_on else 'stopping'}: {exc}") from exc

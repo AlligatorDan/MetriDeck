@@ -27,6 +27,7 @@ from .worker import Worker
 
 _NEVER = float("-inf")
 _IS_IT_BACK_S = 1.0             # a silent module is asked this often (or a few times in `timeout_s`)
+_CAUSES: dict[str, Cause] = {"set": "command", "run": "command", "make_safe": "command", "say": "typed"}
 _LISTEN_EVERY_S = 0.5           # to a board that prints by itself: its lines must not pile up, however long `poll_s` is
 
 
@@ -406,7 +407,7 @@ class Talk:
 
     def _exchange(self, what: Callable[..., Any], *args: Any, contact: bool = False) -> Any:
         """One exchange with the board. If it answers, it is there. `contact`: even without an answer."""
-        self._cause = "command" if what in (self._board.set, self._board.run, self._board.make_safe) else "routine"
+        self._cause = _CAUSES.get(getattr(what, "__name__", ""), "routine")
         were_silent = {module: module.silent for module in self._board.modules}
         replies = sum(module.replies for module in self._board.modules)
         try:
@@ -553,4 +554,5 @@ class Talk:
             raise self._no_timer(what)
 
     def _no_timer(self, what: str) -> DsoError:
-        return DsoError(f"{what} was not changed: the board does not confirm the sign of life, so its timer may not run")
+        return DsoError(f"{what} was not {'changed' if what in self._outs else 'sent'}: the board does not confirm the sign of "
+                        "life, so its timer may not run")

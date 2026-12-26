@@ -5,10 +5,11 @@ import contextlib
 import logging
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 
+from ..errors import DsoError
 from .types import ErrorEntry
 
 log = logging.getLogger(__name__)
@@ -100,8 +101,9 @@ class BoardNote:
         self._name, self._state, self._write, self._clock, self._threads = name, state, write, clock, threads
         self.records: list[dict] = list((inherited or {}).get("records") or [])
         self.latch: dict | None = (inherited or {}).get("latch") or None
-        self._disk = threading.Lock()
+        self._disk, self._lock = threading.Lock(), threading.Lock()
         self._again_at = float("-inf")
+        self._about_to: Counter[str] = Counter()
 
     @property
     def outputs(self) -> set[str]:
@@ -126,6 +128,30 @@ class BoardNote:
             if self._write is not None:
                 self._write(records, latch)
             self.records, self.latch = records, latch
+
+    @property
+    def about_to(self) -> set[str]:
+        """The outputs that somebody is about to move away from their safe values: for `state()`."""
+        with self._lock:
+            return {name for name, count in self._about_to.items() if count}
+
+    @contextlib.contextmanager
+    def on_record(self, outputs: Iterable[str], or_else: str) -> Iterator[None]:
+        """It is on disk that these may be away from their safe values, before anything in here can move them."""
+        names = list(outputs)
+        with self.saved_afterwards():
+            with self._lock:
+                self._about_to.update(names)
+            try:
+                try:
+                    self.save()
+                except OSError as exc:
+                    raise DsoError(f"{or_else}: the note on what may be away from its safe value cannot be written to disk "
+                                   f"({exc})") from exc
+                yield
+            finally:
+                with self._lock:
+                    self._about_to.subtract(names)
 
     @contextlib.contextmanager
     def saved_afterwards(self) -> Iterator[None]:
