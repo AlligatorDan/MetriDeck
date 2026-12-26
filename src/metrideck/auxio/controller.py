@@ -786,6 +786,10 @@ class IoController(Watch):
             self._next_poll = self._clock() + self.profile.settings.poll_s
             if not self._look_at_everything():
                 self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
+            elif self._board.is_behind:
+                if not self._board.polls:
+                    self._sign_of_life()        # (it can only be asked who it is)
+                self._next_poll = self._clock()
         elif self._board.printed and self._clock() >= self._listen_at - 1e-6:
             self._listen(0.0)
         self._first_things_first()

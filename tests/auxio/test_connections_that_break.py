@@ -40,6 +40,37 @@ def went_off(rig: Rig) -> float:
     return next(at for at, name, value in reversed(rig.board.history) if (name, value) == ("dut_power", "off"))
 
 
+@pytest.mark.parametrize("breaks_after", [0.5, 2.0, 4.0, 4.8])
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_asking_who_it_is_does_not_keep_an_output_on_that_nobody_has_been_sure_of(board, breaks_after):
+    """The output cannot be read any more; then the connection breaks, and on the new one another board seems to answer. Each
+    question starts its timer anew."""
+    rig = make(board, timeout_s=5)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.pass_time(1.3)
+    begun, a_round = rig.clock.now, rig.io._a_round_s
+    rig.board.before = lambda _n, line: rig.board.refuses.update({} if line in WHO | ON | OFF else {line: "1"})
+    rig.pass_time(breaks_after)
+    rig.board.unplug(0)
+    rig.board.before = lambda _n, line: rig.board.refuses.update({line: "1"})
+    rig.pass_time(20)
+    assert a_round < 3.5 and rig.board.outputs["dut_power"] == "off" and went_off(rig) - begun < 5 + a_round + 5 + 0.6
+
+
+@pytest.mark.parametrize("board", ["text, any", "rtu", "tcp"])
+def test_a_new_service_finds_a_board_that_was_out_of_reach_for_a_while(board):
+    """It knows that an output was left on, and has never been sure of it. That is no reason not to wait for an answer."""
+    rig = make(board, timeout_s=5)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.board.silent = True
+    rig = rig.restart_of_the_service()
+    rig.pass_time(25)
+    assert rig.io.view().contact == "lost" and rig.io.away()
+    rig.board.silent = False
+    rig.pass_time(5)
+    assert not rig.io.away() and rig.board.received[-1] not in WHO      # (and then it is left in peace)
+
+
 # ---- it breaks again each time -------------------------------------------------------------------------------------
 @pytest.mark.parametrize("timeout", [1, 2, 5])
 @pytest.mark.parametrize("board", BOARDS)

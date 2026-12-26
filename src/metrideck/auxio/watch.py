@@ -76,7 +76,7 @@ class Watch(Talk):
                 began = min(now, max(out.moves_until, min(known))) if known else now    # nobody has been sure of it since)
                 out.unsure_since = began if out.unsure_since is None else min(out.unsure_since, began)
             unsure_for, waits = now - out.unsure_since, self._stale_s if out.name in self._board.printed else timeout
-            at_most = timeout if out.found_on else max(timeout, waits) + (0.0 if module.misses else self._a_round_s)
+            at_most = self._unsure_at_most(out, module)
             if not out.owed and unsure_for >= (waits if out.differs or module.misses or out.unread_since is not None else at_most):
                 self._start_from_safe_locked(self._why_unsure(out, module))
             if unsure_for < at_most or out.let_go or self._contact.last_good is None:
@@ -93,6 +93,23 @@ class Watch(Talk):
             else:
                 give_up = True
         return give_up
+
+    def _unsure_at_most(self, out: OutputState, module: Module) -> float:
+        """Seconds until the timer of its firmware is no longer fed."""
+        timeout = self._contact.timeout
+        waits = self._stale_s if out.name in self._board.printed else timeout
+        return timeout if out.found_on else max(timeout, waits) + (0.0 if module.misses else self._a_round_s)
+
+    def _patience(self) -> float:
+        """Asking who it is feeds its timer, too: not for longer than that. (Once contact is lost, it has been left to run
+        out.)"""
+        with self._lock:
+            patience, feeds = super()._patience(), self.profile.keepalive == "any" and self._contact.last_good is not None
+            for out in self._outs.values() if feeds else ():
+                if out.held and not out.let_go and out.unsure_since is not None:
+                    at_most = self._unsure_at_most(out, self._board.module(out.name))
+                    patience = min(patience, out.unsure_since + at_most - self._clock())
+            return patience
 
     def _why_unsure(self, out: OutputState, module: Module) -> str:
         if module.misses and module.one_of_several:

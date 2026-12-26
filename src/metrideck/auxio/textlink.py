@@ -30,6 +30,8 @@ def excerpt(text: str, limit: int = 200) -> str:
 
 
 class TextLink:
+    is_behind = False
+
     def __init__(self, profile: IoProfile, connect: Callable[[], Stream], *,
                  clock: Callable[[], float] = steady, sleep: Callable[[float], None] = time.sleep) -> None:
         self.profile = profile

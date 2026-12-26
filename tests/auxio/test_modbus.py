@@ -521,6 +521,86 @@ def test_one_quick_answer_does_not_make_the_next_one_quick(make_link):
     assert link.poll(1)["valve"].value == "off"
 
 
+@pytest.mark.parametrize("times", [1, 5, 30])
+def test_the_same_command_again_does_not_put_in_doubt_what_was_read_after_it(make_link, times):
+    """Many messages have been lost. One `off` has been answered now: what is read after that is right, whichever it was."""
+    link = make_link(outputs=TWO, inputs=None)
+    link.says(READ_K1)
+    link.says(K1_OFF)
+    for _ in range(times):
+        for what in (lambda: link.set("dut_power", "off"), lambda: link.poll(0)):
+            with pytest.raises(ExchangeFailed):
+                what()
+    link.says(READ_K1, (0.01, coils(0)))
+    link.says(K1_OFF, (0.01, K1_OFF))
+    for _ in range(3):
+        link.set("dut_power", "off")
+        assert [link.poll(0)["dut_power"].value for _ in range(3)] == ["off"] * 3
+
+
+def test_another_command_in_between_does(make_link):
+    """Off, a question, on, and all without an answer. Then off is answered: that may have been the first one."""
+    link = make_link(outputs=TWO, inputs=None)
+    link.says(READ_K1)
+    for what in (lambda: link.set("dut_power", "off"), lambda: link.poll(0), lambda: link.set("dut_power", "on")):
+        with pytest.raises(ExchangeFailed):
+            what()
+    link.says(K1_OFF, (0.01, K1_OFF))
+    with pytest.raises(ExchangeFailed, match="may be the late answer to an earlier command"):
+        link.set("dut_power", "off")
+    link.says(READ_K1, (0.01, coils(0)))
+    assert link.poll(0) == {}                               # (from before `on`, perhaps)
+    link.set("dut_power", "off")
+    assert link.poll(0)["dut_power"].value == "off"
+
+
+@pytest.mark.parametrize("lost", [1, 60, 400])
+def test_however_much_was_lost_the_same_command_once_more_settles_it(make_link, lost):
+    """`off`, `on` and many questions have been lost. Then all is well, but the answer to `off` may be that to the first
+    one, so it is uncertain. Once more, and it is certain, and two questions later no other command is uncertain either."""
+    link = make_link(outputs=TWO, inputs=None)
+    link.says(READ_K1)
+    link.says(K1_OFF)
+    link.says(K1_ON)
+    for what in (lambda: link.set("dut_power", "off"), lambda: link.set("dut_power", "on"), *[lambda: link.poll(0)] * lost):
+        with pytest.raises(ExchangeFailed):
+            what()
+    link.says(READ_K1, (0.01, coils(0)))
+    link.says(K1_OFF, (0.01, K1_OFF))
+    link.says(K1_ON, (0.01, K1_ON))
+    with pytest.raises(ExchangeFailed, match="may be the late answer to an earlier command"):
+        link.set("dut_power", "off")
+    link.set("dut_power", "off")
+    for value in ("on", "off", "on"):
+        link.poll(0)
+        link.poll(0)
+        link.set("dut_power", value)
+
+
+@pytest.mark.parametrize("off_is", ["lost since", "refused"])
+def test_a_command_that_got_no_answer_may_have_been_done(make_link, off_is):
+    """Off is answered, then `on` is not: from then on, `off` once more is no repetition. Nor is it if `off` was refused."""
+    link = make_link(outputs=TWO, inputs=None)
+    if off_is == "refused":
+        link.says(K1_OFF, (0.01, refusal(5, 6)))
+        with pytest.raises(ExchangeFailed, match="busy"):
+            link.set("dut_power", "off")
+    else:
+        link.says(K1_OFF, (0.01, K1_OFF))
+        link.set("dut_power", "off")
+        with pytest.raises(ExchangeFailed):
+            link.set("dut_power", "on")
+    link.says(READ_K1, (0.01, coils(1)))
+    assert link.poll(0)["dut_power"].value == "on"
+    link.says(READ_K1)
+    link.says(K1_OFF)
+    for what in (lambda: link.poll(0), lambda: link.set("dut_power", "off")):
+        with pytest.raises(ExchangeFailed):
+            what()
+    link.says(READ_K1, (0.01, coils(1)))
+    assert link.poll(0) == {}                               # (from before `off`, perhaps)
+
+
 def test_waiting_for_a_late_reply_ends_when_somebody_is_in_a_hurry(make_link):
     link = make_link(outputs=TWO, inputs=None)
     link.says(READ_K1)

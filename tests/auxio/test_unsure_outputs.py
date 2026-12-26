@@ -627,6 +627,71 @@ def test_a_module_that_takes_as_long_as_it_likes(seed):
             rig.pass_time(0.1)
 
 
+def after_a_bad_cable(poll_s: float, kind: str, *, can_be_read: bool = True) -> Rig:
+    """One output, of two registers. For a minute four of five messages are lost; then all is well."""
+    k1 = {"register": 100, "type": "float32", "min": 0, "max": 100, "safe": 0}
+    others = {} if can_be_read else {"identify": {"register": 40, "value": 7}}
+    rig, r = rig_of({"format": 1, "id": "bad-cable", "archetype": "io", "connection": "modbus-rtu", "poll_s": poll_s,
+                     "min_poll_ms": 100, "reply_timeout_ms": 250, "timeout_s": 4 * poll_s,
+                     "outputs": {"k1": k1 if can_be_read else {**k1, "readback": "none"}}, **others}), random.Random(3)
+
+    def before(n: int, _line: str) -> None:
+        if r.random() < 0.8:
+            rig.board.faults[n] = kind
+    rig.board.before = before
+    until = rig.clock.now + 60
+    while rig.clock.now < until:
+        with contextlib.suppress(DsoError):
+            rig.io.set(rig.session(), "k1", r.choice([20, 40]))
+        rig.pass_time(3)
+    rig.board.before = None
+    return rig
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("can_be_read", [True, False])
+@pytest.mark.parametrize("kind", ["lost_command", "lost_reply"])
+@pytest.mark.parametrize("poll_s", [1, 5])
+def test_soon_after_a_bad_cable_was_mended_no_command_is_in_doubt(poll_s, kind, can_be_read):
+    """As far as anybody knows, a module on a serial line may still answer what was lost, and the answer to a command says
+    only to which registers it was. So it is asked until all of that is behind it, not only every `poll_s`."""
+    rig = after_a_bad_cable(poll_s, kind, can_be_read=can_be_read)
+    rig.pass_time(35 + poll_s)                              # (it may be tried every 30 s only)
+    s = rig.io.view().controller or rig.session()
+    for value in (60, 80, 0, 100):
+        rig.io.set(s, "k1", value)
+        assert rig.board.outputs["k1"] == value
+
+
+RELAYS_OF_TWO = {"format": 1, "id": "two", "archetype": "io", "connection": "modbus-rtu", "poll_s": 1, "min_poll_ms": 0,
+                 "reply_timeout_ms": 250, "timeout_s": 4,
+                 "outputs": {"k1": {"coil": 0, "safe": "off"}, "k2": {"coil": 0, "safe": "off", "device_id": 2}}}
+
+
+def test_lost_questions_are_no_reason_to_ask_more_often():
+    """Only a command can be mistaken for another one."""
+    rig = rig_of(RELAYS_OF_TWO)
+    rig.io.set(rig.session(), "k1", "on")
+    for n in range(3):
+        rig.board.faults[len(rig.board.received) + 2 * n] = "lost_reply"
+    rig.pass_time(5)
+    before = len(rig.board.received)
+    rig.pass_time(20)
+    assert rig.board.outputs["k1"] == "on" and len(rig.board.received) - before <= 2 * 21
+
+
+def test_a_silent_module_is_no_reason_to_ask_the_others_more_often():
+    """It owes the answer to a command. Whoever else is asked, that does not change it."""
+    rig = rig_of(RELAYS_OF_TWO)
+    rig.io.set(rig.session(), "k2", "on")
+    rig.board.silent_modules.add(2)
+    rig.pass_time(10)
+    before = len(rig.board.received)
+    rig.pass_time(20)
+    of_the_first = [line for line in rig.board.received[before:] if line.startswith("01")]
+    assert rig.io._link._owed[2].sent and len(of_the_first) <= 2 * 21
+
+
 def test_a_module_that_was_away_for_a_moment_is_looked_at_as_long_as_that_takes():
     rig = two_slow_modules()
     is_away_for_a_second(rig)

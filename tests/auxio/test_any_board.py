@@ -477,9 +477,39 @@ def faulty(case: Case) -> None:
         case.is_mended()
         if not last:
             case.pass_time(r.uniform(0.05, timeout))
+    _recovers(case)
+
+
+@told
+def noisy(case: Case) -> None:
+    """A cable that loses a part of all messages for minutes: what was never answered, and never will be, is no reason to be
+    unsure of anything any more, once as many questions have been answered."""
+    r, lost = case.r, 0
+
+    def wrong(_line: str) -> str:
+        nonlocal lost
+        if r.randrange(100) >= share:
+            return ""
+        lost += 1
+        return r.choice(kinds)
+    case.switch_on()
+    share, kinds = r.choice([1, 5, 20, 50, 80]), r.sample(["lost_command", "lost_reply", "garbled_reply", "late_reply"], r.randint(1, 3))
+    case.wrong_now.append(wrong)
+    case.broken, case.slowest = True, max(case.slowest, case.board.reply_s)
+    case.story.append((round(case.clock.now, 2), f"{share} % {kinds}"))
+    until = case.clock.now + r.choice([30, 60, 180])
+    while case.clock.now < until:
+        case.pass_time(r.uniform(0.5, 15))
+        case.somebody()
+    case.is_mended()
+    _recovers(case, lost * case.polls * (case.rig.profile.pause_s + case.board.reply_s))
+
+
+def _recovers(case: Case, catches_up_in: float = 0.0) -> None:
+    """All has been mended: after a while everything is in order, by itself."""
     looks_again = (max(case.pressed_at, case.mended_at) if case.by_hand else case.pressed_at) + case.settings.poll_s \
         + case.one_round + 31           # (nobody notices it before that: a board that is needed for nothing is tried every 30 s)
-    case.pass_time(case.soon + max(0.0, looks_again - case.clock.now))
+    case.pass_time(case.soon + max(0.0, looks_again - case.clock.now) + catches_up_in)
     for name in case.outputs.keys() - case.unseen:
         assert case.is_safe(name) or case.sure(name), \
             f"{name} is still {case.board.wanted(name)}, {case.clock.now - case.mended_at:.1f} s after all was mended"
@@ -492,8 +522,8 @@ def faulty(case: Case) -> None:
     _is_in_order(case)
 
 
-def few(kind: Callable[[int], None], numbers: int, of: int = 10) -> None:
-    each = max(20, MANY // of)
+def few(kind: Callable[[int], None], numbers: int, *, only_one_in: int = 1) -> None:
+    each = max(20, MANY // 10) // only_one_in
     for number in range(each * numbers, each * numbers + each):
         kind(number)
 
@@ -511,6 +541,11 @@ def test_one_bad_answer_is_nothing(numbers):
 @pytest.mark.parametrize("numbers", range(10))
 def test_whatever_goes_wrong(numbers):
     few(faulty, numbers)
+
+
+@pytest.mark.parametrize("numbers", range(10))
+def test_minutes_of_lost_messages(numbers):
+    few(noisy, numbers, only_one_in=5)                          # (each takes several times as long as the others)
 
 
 def test_every_key_a_file_may_have_is_tried():

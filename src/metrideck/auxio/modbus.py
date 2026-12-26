@@ -233,11 +233,13 @@ class _Owed:
     answer to something later proves that something was lost: so however slow a module is, what an output was before a command
     is never taken for what it is now.
 
-    `takes`: so long for the last answer, or the reply time if that is longer."""
+    `takes`: so long for the last answer, or the reply time if that is longer. `done`: the last command to each channel that
+    has been answered; the same once more changes nothing."""
 
     takes: float
     heard_at: float = 0.0
     until: float = 0.0
+    done: dict[str, bytes] = field(default_factory=dict)
     sent: deque[_Sent] = field(default_factory=lambda: deque(maxlen=_LONG_AGO))
 
     @property
@@ -376,6 +378,11 @@ class ModbusLink:
     @property
     def polls(self) -> tuple[tuple[str, ...], ...]:
         return tuple(block.names for block in self._blocks)
+
+    @property
+    def is_behind(self) -> bool:
+        return any(sent.pdu[0] not in _MOST_AT_ONCE for device, owed in self._owed.items() if not self._modules[device].misses
+                   for sent in owed.sent)
 
     def module(self, name: str) -> Module:
         channel = self.profile.actions.get(name) or self.profile.channel(name)
@@ -584,9 +591,13 @@ class ModbusLink:
         fits = [sent for sent in owed.sent if _fits(said, sent.pdu)]
         if fits:
             expected = next((sent for sent in fits if not sent.is_given_up), None)
-            while owed.sent.popleft() is not fits[0]:
-                pass
-            self._set_since = {sent.channel for sent in owed.sent if sent.pdu[0] not in _MOST_AT_ONCE}
+            while (lost := owed.sent.popleft()) is not fits[0]:
+                if lost.pdu != owed.done.get(lost.channel):
+                    owed.done.pop(lost.channel, None)           # (it may have been done; only its answer was lost, then)
+            if fits[0].pdu[0] not in _MOST_AT_ONCE and not said[0] & 0x80:
+                owed.done[fits[0].channel] = fits[0].pdu
+            self._set_since = {sent.channel for sent in owed.sent if sent.pdu[0] not in _MOST_AT_ONCE
+                               and sent.pdu != owed.done.get(sent.channel)}
             owed.takes = max(self._timeout, min(now - max(owed.heard_at, (expected or fits[0]).at), _SLOWEST * self._timeout))
             for sent in owed.sent:              # (if those given up were lost, it was the answer to the one expected)
                 sent.is_given_up |= expected is not None and sent.at <= expected.at

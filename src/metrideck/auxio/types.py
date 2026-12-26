@@ -203,8 +203,12 @@ class BoardLink(Protocol):
     `may_repeat` whether a question may be asked a second time, and `missed` gets a failure that is not raised: it is asked
     a second time, or these channels are read apart from now on. `is_there` is called at each answer, also one that is too
     late for its question. (Not if it only says who it is before it is asked something else: one that
-    can do no more than that is out of reach.)"""
+    can do no more than that is out of reach.)
 
+    `is_behind`: a module that answers may still answer a command from long ago, too, as far as anybody knows; then one that
+    looks like it is in doubt. Each question that is answered brings the end of that nearer."""
+
+    is_behind: bool
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may put two in the place of one instead
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
     printed: tuple[str, ...]                    # what the board says by itself
