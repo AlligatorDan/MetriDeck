@@ -1,0 +1,278 @@
+"""Text boards: one command, one reply, and getting back in step when one was missed."""
+from __future__ import annotations
+
+import contextlib
+
+import pytest
+
+from metrideck.auxio.sim import VirtualClock
+from metrideck.auxio.textlink import TextLink
+from metrideck.errors import ExchangeFailed, InstrumentMismatch
+
+from .rig import Scripted, profile
+
+OK = [(0.01, b"OK\r\n")]
+
+
+class Linked(TextLink):
+    """A text link on a scripted board, and what a test wants to see of both."""
+
+    def __init__(self, described) -> None:
+        self.time = VirtualClock()
+        self.scripted = Scripted(self.time, {"*": OK, "ID?": [(0.01, b"bench-fixture\r\n")]})
+        super().__init__(described, self.scripted.connect, clock=self.time, sleep=self.time.sleep)
+        self.traced: list[tuple[str, str]] = []
+        self.trace = lambda way, text: self.traced.append((way, text))
+
+    board = property(lambda self: self.scripted.board)
+    sent = property(lambda self: self.scripted.sent)
+
+
+@pytest.fixture
+def make_link():
+    def make(**changes) -> Linked:
+        return Linked(profile(**changes))
+    return make
+
+
+@pytest.fixture
+def link(make_link):
+    made = make_link()
+    made.open()
+    made.sent.clear()
+    return made
+
+
+def test_a_command_and_its_answer(link):
+    link.set("dut_power", "on")
+    assert link.run("move", {"steps": 200.0}) == {}
+    link.board["STATUS?"] = [(0.01, b"K1=1 FAN=40 T=24.6 LID=0\n")]
+    readings = link.poll(0)
+    assert link.polls == (("dut_power", "fan", "t_board", "lid"),)
+    assert {name: r.value for name, r in readings.items()} == {"dut_power": "on", "fan": 40.0, "t_board": 24.6,
+                                                              "lid": "closed"}
+    assert readings["fan"].at == link.time.now
+    assert link.sent == ["K1 1", "MOVE 200", "STATUS?"]
+
+
+def test_a_line_that_fits_nothing_is_ignored(link):
+    link.board["K1 1"] = [(0.01, b"[I] relay task\r\nK1 1\r\nOK\r\n")]          # a log line, and an echo
+    link.set("dut_power", "on")
+    assert ("?", "[I] relay task") in link.traced and ("<", "OK") in link.traced
+
+
+def test_a_late_answer_is_not_taken_for_the_next_one(link):
+    link.board["K1 1"] = [(0.8, b"OK\r\n")]                                     # after the 0.5 s
+    with pytest.raises(ExchangeFailed, match="no reply") as e:
+        link.set("dut_power", "on")
+    assert e.value.kind == "no reply"
+    link.board["K1 0"] = []                                                     # never answered
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("dut_power", "off")
+    assert link.sent == ["K1 1", "ID?", "K1 0"]
+
+
+def test_an_answer_that_comes_between_two_commands_is_nobodys(link):
+    link.scripted.prints(0.1, b"OK\r\n")
+    link.time.sleep(1.0)
+    link.board["K1 1"] = []
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("dut_power", "on")
+
+
+def test_the_boards_own_error_comes_through(link):
+    link.board["FAN 40"] = [(0.01, b"ERR fan is blocked\n")]
+    with pytest.raises(ExchangeFailed, match="the board said: fan is blocked") as e:
+        link.set("fan", 40.0)
+    assert (e.value.kind, e.value.sent, e.value.channel) == ("refused", "FAN 40", "fan")
+    link.set("fan", 50.0)
+    assert link.sent == ["FAN 40", "FAN 50"]                                    # it was an answer: still in step
+
+
+def test_a_garbled_answer(link):
+    link.board["FAN 40"] = [(0.01, b"O\xff\x80\n")]
+    with pytest.raises(ExchangeFailed) as e:
+        link.set("fan", 40.0)
+    assert e.value.kind == "garbled" and "O" in e.value.received
+
+
+def test_a_board_that_restarts_when_it_is_connected(link):
+    link.sent.clear()
+    link.scripted.silent_for = 3.0
+    before = link.time.now
+    link.open()
+    assert link.time.now - before >= 3.0 and set(link.sent) == {"ID?"}
+
+
+def test_it_waits_before_it_asks_if_the_file_says_so(make_link):
+    link = make_link(boot_delay_ms=1500)
+    link.open()
+    assert link.time.now >= 1.5 and link.sent == ["ID?"]
+
+
+def test_another_board_gets_nothing_but_the_question(link):
+    link.board["ID?"] = [(0.01, b"some-other-board\n")]
+    link.sent.clear()
+    with pytest.raises(InstrumentMismatch, match="some-other-board.*bench-fixture"):
+        link.open()
+    assert set(link.sent) == {"ID?"}
+
+
+def test_what_a_board_says_while_it_starts_is_no_answer(link):
+    """The same line over and over is not yet another board."""
+    link.scripted.silent_for = 6.0
+    connect = link.scripted.connect
+
+    def starts():
+        stream = connect()
+        for n in range(12):
+            stream.prints(0.5 * n + 0.1, b"Connecting to WiFi...\n")
+        return stream
+    link._connect = starts
+    link.open()
+    assert set(link.sent) == {"ID?"}
+
+
+def test_no_answer_at_all_is_said_after_ten_seconds(link):
+    link.scripted.silent_for = 1e9
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match="did not say who it is within 10 s"):
+        link.open()
+    assert 9.5 < link.time.now - before < 11.5
+
+
+def test_opening_can_be_given_up(link):
+    link.scripted.silent_for = 1e9
+    link.scripted.read = lambda timeout: (link.give_up(), link.time.sleep(timeout), b"")[-1]
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match="closed"):
+        link.open()
+    assert link.time.now - before < 1.5
+
+
+def test_endless_bytes_without_a_line_end(link):
+    link.board["STATUS?"] = [(0.01, b"\xff" * 100_000)]
+    with pytest.raises(ExchangeFailed) as e:
+        link.poll(0)
+    assert e.value.kind == "garbled" and len(e.value.received) < 300
+
+
+def test_a_board_that_no_longer_says_who_it_is(link):
+    link.board["K1 1"] = link.board["ID?"] = []
+    with pytest.raises(ExchangeFailed):
+        link.set("dut_power", "on")
+    for _ in range(4):
+        with pytest.raises(ExchangeFailed, match="the board no longer answers") as e:
+            link.set("dut_power", "on")
+        assert e.value.kind == "no reply"                                       # (one late answer is no end of contact)
+    assert link.sent == ["K1 1", "ID?", "ID?"]          # no command any more, and only every second time the question again
+
+
+def test_who_it_is_said_more_than_once_is_no_value(make_link):
+    """One answer took so long that it was asked several times who it is. `{dut_power}` alone fits all of these lines."""
+    link = make_link(reply_timeout_ms=20, reads=[{"send": "K1?", "reply": "{dut_power}"}, {"send": "FAN?", "reply": "FAN={fan}"},
+                                                 {"send": "T?", "reply": "T={t_board}"}, {"send": "LID?", "reply": "LID={lid}"}])
+    link.open()
+    link.board.update({"K1?": [(0.008, b"1\n")], "ID?": [(0.008, b"bench-fixture\n")], "FAN?": [(0.128, b"FAN=4\n")],
+                       "T?": [(0.008, b"T=20\n")]})
+    said = []
+    for n in [1, *[2, 0] * 12]:
+        with contextlib.suppress(ExchangeFailed):
+            said += [reading for reading in link.poll(n).values() if reading.channel == "dut_power"]
+    assert len(said) > 5 and {(reading.value, reading.fault) for reading in said} == {("on", None)}
+
+
+def test_values_that_a_board_prints_by_itself(make_link):
+    link = make_link(outputs=None, actions=None, identify=None, keepalive=None,
+                     reads=[{"reply": "T={t_board} LID={lid}"}])
+    link.open()
+    link.scripted.prints(0.2, b"T=24.6 LID=0\n")
+    assert link.listen(1.0)["t_board"].value == 24.6
+    assert link.polls == () and link.printed == ("t_board", "lid")
+    assert link.listen(1.0) == {}
+
+
+def test_the_last_of_many_printed_values_counts(make_link):
+    link = make_link(outputs=None, actions=None, identify=None, keepalive=None, reads=[{"reply": "T={t_board}"}],
+                     inputs={"t_board": {"unit": "degC"}})
+    link.open()
+    for n in range(50):
+        link.scripted.prints(0.1 * n, f"T={n}\n".encode())
+    link.time.sleep(3.05)
+    assert link.listen(0.0)["t_board"].value == 30.0 and link.listen(0.0) == {}
+    assert link.listen(1.0)["t_board"].value == 31.0
+
+
+def test_a_board_that_never_stops_talking_does_not_hold_up_everything(make_link):
+    link = make_link(reads=[{"send": "S", "reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}])
+    link.open()
+    lines = []
+    link.scripted.read = lambda timeout: lines.append(1) or b"T=30 LID=1\n"
+    assert link.listen(0.0)["lid"].value == "open" and len(lines) <= 1001
+    link.scripted.read = lambda timeout: lines.append(1) or b"noise\n"
+    assert link.listen(0.0) == {} and len(lines) <= 2002
+
+
+def test_printed_values_are_not_lost_while_something_else_is_asked(make_link):
+    link = make_link(reads=[{"send": "S", "reply": "K1={dut_power} FAN={fan}"}, {"reply": "T={t_board} LID={lid}"}])
+    link.open()
+    link.board["K1 1"] = [(0.01, b"T=30 LID=1\nOK\n")]
+    link.set("dut_power", "on")
+    assert link.listen(0.0)["lid"].value == "open"
+
+
+def test_the_sign_of_life(link, make_link):
+    link.keepalive(2000)
+    assert link.sent == ["ALIVE 2000"]
+    other = make_link(keepalive="any")
+    other.open()
+    other.sent.clear()
+    other.keepalive(2000)
+    assert other.sent == []
+
+
+def test_a_command_that_gets_no_answer_by_its_file(make_link):
+    link = make_link(safe={"send": "SAFE"})
+    link.open()
+    link.board["SAFE"] = []
+    before = link.time.now
+    assert link.make_safe() is True and link.time.now == before
+    assert make_link().make_safe() is False
+
+
+def test_a_pause_between_two_commands(make_link):
+    link = make_link(pacing_ms=100)
+    link.open()
+    link.set("fan", 1.0)
+    before = link.time.now
+    link.set("fan", 2.0)
+    assert link.time.now - before >= 0.1
+
+
+def test_a_connection_that_breaks(link):
+    def broken(_data):
+        raise ExchangeFailed("the cable is gone", kind="lost")
+    link.scripted.write = broken
+    with pytest.raises(ExchangeFailed, match="dut_power.*the cable is gone") as e:
+        link.set("dut_power", "on")
+    assert (e.value.kind, e.value.sent) == ("lost", "K1 1")
+
+
+@pytest.mark.parametrize("change", [lambda link, check: link.set("dut_power", "on", check),
+                                    lambda link, check: link.run("move", {"steps": 9.0}, check)])
+def test_the_last_moment_is_right_before_the_command(make_link, change):
+    """After it has got back in step, and after the pause."""
+    link = make_link(pacing_ms=100)
+    link.open()
+    link._in_step = False
+    link.sent.clear()
+    seen, before = [], link.time.now
+
+    def not_any_more() -> None:
+        seen.append((list(link.sent), link.time.now - before))
+        raise KeyError("not any more")
+    with pytest.raises(KeyError):
+        change(link, not_any_more)
+    assert seen[0][0] == link.sent == ["ID?"] and seen[0][1] >= 0.1
+    change(link, lambda: None)
+    assert len(link.sent) == 2                          # it is still in step

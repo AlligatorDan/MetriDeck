@@ -69,15 +69,21 @@ def find_service(directory: Path | None = None, *, cancel: threading.Event | Non
     return ep
 
 
-def service_entry(instrument_id: str, *, model: str | None = None,
-                  endpoint: str | None = None) -> tuple[Endpoint, dict] | None:
+def cannot_be_used(instrument_id: str, why: str) -> str:
+    return f"{instrument_id} cannot be used: {why}. Correct its description file, or remove it and add it again with other " \
+           "options"
+
+
+def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str | None = None,
+                  leaving: bool = False) -> tuple[Endpoint, dict] | None:
     """The running service and what it says about this instrument. None: no service runs, or it does not have
     the instrument, so whoever wants it connects to it directly.
 
     Going past a service that does have it would put two programs on one instrument without either knowing. So a
     service that is there but does not answer is an error, and so is one that is just letting go of it.
     `model` and `endpoint` are what the caller takes the instrument for: another one by the same name (the registry
-    was changed since the service read it) raises `InstrumentMismatch`."""
+    was changed since the service read it) raises `InstrumentMismatch`. `leaving`: one that the service is letting go
+    of will do, too. An I/O board that the service cannot use, because its options do not fit its file, is an error."""
     ep = find_service()
     if ep is None:
         ep = read_endpoint()                        # it may only be slow to answer
@@ -89,8 +95,10 @@ def service_entry(instrument_id: str, *, model: str | None = None,
                           "try again, or stop it with: metrideck service --stop")
     entry = (status.get("instruments") or {}).get(instrument_id)
     if not entry:
+        if why := (status.get("unusable") or {}).get(instrument_id):
+            raise DsoError(cannot_be_used(instrument_id, why))
         return None
-    if entry.get("retiring"):
+    if entry.get("retiring") and not leaving:
         raise DsoError(f"the MetriDeck service is just letting go of {instrument_id}: try again in a moment")
     here, there = entry.get("port"), endpoint
     if (model not in (None, entry.get("model", model))

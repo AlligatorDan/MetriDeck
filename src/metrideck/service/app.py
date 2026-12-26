@@ -13,7 +13,7 @@ from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from ..errors import DsoError
+from ..errors import DsoError, ServiceGone
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
 from .client import RemoteTransport
 from .endpoint import instance_lock, process_alive, read_endpoint, service_dir, try_lock_file, unlock_file
@@ -28,7 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--no-tray", action="store_true", help="run headless, without the tray icon")
     p.add_argument("--status", action="store_true", help="print the running service's status as JSON")
     p.add_argument("--stop", action="store_true", help="stop the running service")
-    p.add_argument("--force", action="store_true", help="with --stop: even with clients connected")
+    p.add_argument("--force", action="store_true", help="with --stop: even with clients connected, or "
+                   "if a supply or load would stay on while I/O boards go safe")
     return p
 
 
@@ -138,12 +139,15 @@ def _stop(force: bool) -> int:
     try:
         t = RemoteTransport.connect(ep, name="metrideck service --stop", kind="gui")
         try:
-            t.shutdown(force)
+            if warning := t.shutdown(force):
+                print(f"warning: {warning}", file=sys.stderr, flush=True)
         finally:
             t.close()
     except DsoError as e:
-        print(str(e), file=sys.stderr)
-        return 1
+        if not isinstance(e, ServiceGone) or (still := find_service()) is not None and still.pid == ep.pid:
+            print(str(e), file=sys.stderr)
+            return 1
+        print("the service was already being stopped", file=sys.stderr)
     if exited is not None:
         _wait_for_exit(exited, service_dir())
     return 0

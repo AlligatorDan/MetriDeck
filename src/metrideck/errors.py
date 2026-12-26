@@ -161,6 +161,18 @@ class VerificationFailed(DsoError):
     """The instrument did not confirm what was asked: a setting or a switch reads back otherwise."""
 
 
+class ExchangeFailed(DsoError):
+    """An I/O board did not answer a command as it should. `kind`: `no reply`, `refused` (the board said so itself),
+    `garbled` (something came, but no answer), or `lost` (the connection is gone). `wanted`, `sent` and `received` say
+    what it was about; across the service only the text comes along."""
+
+    def __init__(self, why: str, *, kind: str = "no reply", channel: str = "", wanted: str = "", sent: str = "",
+                 received: str = ""):
+        self.why, self.kind, self.channel, self.wanted = why, kind, channel, wanted
+        self.sent, self.received = sent, received
+        super().__init__(f"{wanted}: {why}" if wanted else why)
+
+
 class UncertainExecution(DsoError):
     """The link failed while a command that may switch something on was on its way: it may still take effect.
     It is never sent again by itself."""

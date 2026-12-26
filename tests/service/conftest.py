@@ -74,6 +74,39 @@ def load(make_supply):
     return make_supply("siglent-sdl1020x")
 
 
+@pytest.fixture
+def board_text():
+    """The description file of the board: a test can be run with others, too."""
+    from auxio.rig import TEXT
+
+    return TEXT
+
+
+@pytest.fixture
+def make_io(make_service, tmp_path, monkeypatch, board_text):
+    """`make_io(**changes)`: a simulated I/O board behind a service, from a description file in a folder of its own."""
+    from metrideck.drivers.loader import REGISTRY
+
+    from .io_rig import IoRig
+
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(tmp_path / "profiles"))
+    rigs = []
+
+    def make(text: str = board_text, **changes) -> IoRig:
+        rigs.append(IoRig(make_service, tmp_path, text, **changes))
+        return rigs[-1]
+    yield make
+    for r in rigs:
+        r.close()
+    monkeypatch.delenv("METRIDECK_PROFILES_DIR")
+    REGISTRY.reload()
+
+
+@pytest.fixture
+def io(make_io):
+    return make_io()
+
+
 def call(sock: socket.socket, header: dict, payload: bytes = b"", waits: list | None = None):
     """Send one request; returns (reply header, payload). Interim `waiting` messages go to `waits`."""
     send_msg(sock, header, payload)

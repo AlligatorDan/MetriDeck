@@ -324,8 +324,18 @@ def add_instrument(model: str, port: str | None = None, *, id: str | None = None
         if options:
             raw["options"] = dict(options)
         new = _validate(raw, configs[1:])
+        _check_options(new)
         _save(path, [*configs[1:], new])
     return new
+
+
+def _check_options(config: InstrumentConfig) -> None:
+    """The options of an I/O board are settings of its description file, and have to fit it."""
+    from ..drivers.loader import REGISTRY
+
+    registration = REGISTRY.get(config.model)
+    if registration is not None and registration.io is not None:
+        registration.io.with_options(config.options_dict)
 
 
 def remove_instrument(id: str, path: Path | None = None) -> None:  # noqa: A002

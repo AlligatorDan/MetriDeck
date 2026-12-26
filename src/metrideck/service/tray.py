@@ -69,6 +69,7 @@ class ServiceTray(QObject):
     marshalled to the Qt thread by a signal; `stopped` fires (on the Qt thread) when the service ends."""
 
     _changed = Signal()
+    _looked = Signal(list)          # why it should perhaps not be stopped
     stopped = Signal()
 
     def __init__(self, service: ScopeService, app: QApplication):
@@ -78,6 +79,7 @@ class ServiceTray(QObject):
         self._closed = False
         self._emit_lock = threading.Lock()      # emits from service threads never race close()
         self._status: dict = {}
+        self._agreed: set[str] | None = None    # it is being stopped: what the person wants to do that in spite of
         apply_dark(app)
         apply_app_icon(app)                     # its dialogs (Show clients, Stop service) are MetriDeck's; the tray
         self._tray = QSystemTrayIcon(_icon("green"))    # icon itself is the status dot
@@ -94,6 +96,7 @@ class ServiceTray(QObject):
         self._tray.setContextMenu(menu)
         self._color = "green"
         self._changed.connect(self.refresh)
+        self._looked.connect(self._stop_or_ask)
         self._remove_listener = service.add_change_listener(self._notify)   # service threads; queued to this thread
         self.refresh()
         self._tray.show()
@@ -168,15 +171,30 @@ class ServiceTray(QObject):
         QMessageBox.information(None, "Scope service clients", text)
 
     def stop_service(self) -> None:
-        clients = self._service.status_v2()["clients"]
-        if clients:
-            names = ", ".join(f"{c['name']} (PID {c['pid']})" for c in clients)
-            answer = QMessageBox.question(None, "Stop scope service",
-                                          f"These programs are connected: {names}.\nStop the service anyway?")
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        # off the Qt thread: stop() joins connection threads and must never freeze the UI
-        threading.Thread(target=self._service.stop, name="tray-stop", daemon=True).start()
+        """Off the Qt thread, which must never freeze: looking takes a second, and `stop()` joins connection threads."""
+        if self._agreed is None:
+            self._agreed = set()
+            threading.Thread(target=self._look, name="tray-look", daemon=True).start()
+
+    def _look(self) -> None:
+        clients, warning = self._service.why_not_stop()
+        why = [f"These programs are connected: {', '.join(clients)}."] if clients else []
+        if warning:
+            why.append(f"{warning} To switch everything off first, in the right order: metrideck safe.")
+        with self._emit_lock:
+            if not self._closed:
+                self._looked.emit(why)
+
+    def _stop_or_ask(self, why: list[str]) -> None:
+        """After a Yes it looks once more: something else may be on by now."""
+        assert self._agreed is not None
+        ask = not self._agreed.issuperset(why)
+        if ask and QMessageBox.question(None, "Stop scope service", "\n".join([*why, "Stop the service anyway?"])) \
+                != QMessageBox.StandardButton.Yes:
+            self._agreed = None
+            return
+        self._agreed.update(why)
+        threading.Thread(target=self._look if ask else self._service.stop, name="tray-stop", daemon=True).start()
 
     def close(self) -> None:
         with self._emit_lock:

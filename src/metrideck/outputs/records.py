@@ -24,8 +24,8 @@ def record_key(model: str, endpoint: str) -> str:
 
 
 class ObligationStore:
-    def __init__(self, directory: Path) -> None:
-        self.path = Path(directory) / OBLIGATIONS_FILE
+    def __init__(self, directory: Path, filename: str = OBLIGATIONS_FILE) -> None:
+        self.path = Path(directory) / filename
         self._lock = threading.Lock()
 
     def _read(self) -> dict:
@@ -59,6 +59,11 @@ class ObligationStore:
             return None
         entry.setdefault("records", [])
         return entry
+
+    def entries(self) -> dict[str, dict]:
+        """Everything on record, by key."""
+        with self._lock:
+            return {key: entry for key, entry in self._read().items() if isinstance(entry, dict)}
 
     def save_state(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict],
                    latch: dict | None) -> None:

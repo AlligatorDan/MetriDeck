@@ -1,0 +1,20 @@
+format: 1
+id: pi-modbus
+display_name: Test module (Pi Zero)
+archetype: io
+connection: modbus-tcp
+default_port: 5021
+device_id: 1
+
+identify: { register: 100, value: 7102 }
+timeout_s: 2                      # the timer in the program has the same time
+keepalive: any                    # and any message starts it again
+
+outputs:
+  dut_power: { coil: 0, safe: off }                                                  # the LED
+  fan: { register: 4, min: 0, max: 100, unit: "%", safe: 100, when: now }            # only a number in these programs
+
+inputs:
+  t_board: { input_register: 1, type: int16, scale: 0.1, unit: degC, min: -40, max: 150 }      # always 24.6
+  uptime: { input_register: 2, type: uint32, unit: s }                                         # since the board has started
+  lid: { discrete_input: 0, values: { closed: 0, open: 1 } }                                   # the wire to ground

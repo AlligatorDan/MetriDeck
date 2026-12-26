@@ -55,8 +55,8 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=tuple(f"ch{c}.{i}" for c in (1, 2) for i in hw.MEASURE_ITEMS),
         # listed here, not read from `cli.main`: importing the CLI from this module would invite a cycle
         actions=frozenset({"acquire", "arb", "burst", "capture", "check", "drivers", "find", "fluke", "gen", "get",
-                           "import", "info", "instruments", "lcr", "load", "log", "measure", "meter", "mod", "psu", "raw",
-                           "service", "set", "spectrum", "stats", "status", "trigger", "watch"}),
+                           "import", "info", "instruments", "io", "lcr", "load", "log", "measure", "meter", "mod", "psu",
+                           "raw", "safe", "service", "set", "spectrum", "stats", "status", "trigger", "watch"}),
         has_generator=True, decodable_setup=False, addable=False,
         tested_firmware="3.0.0(230831.00)"),
     # Fluke 120 ScopeMeter family: 123 is hardware-tested (V02.04); 124 and 125 are protocol-compatible siblings

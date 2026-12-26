@@ -287,3 +287,114 @@ def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
     """)
     r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
     r.assert_outcomes(passed=1)
+
+
+# ---- I/O boards -------------------------------------------------------------------------------------------------
+def test_a_board_is_back_at_safe_for_the_next_test(pytester, board_files):
+    pytester.makepyfile("""
+        def test_one(instrument):
+            instrument("bench-fixture").set("dut_power", "on")
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.read("dut_power").value == "off"
+            assert io.sim.received.count("ID?") == 1            # the same connection
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+@pytest.mark.parametrize("ends", ["pass", "assert False"])
+def test_a_test_that_only_looks_at_a_board_switches_nothing(pytester, board_files, ends):
+    """Somebody has left the relay on with `metrideck io set`."""
+    pytester.makepyfile(f"""
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.sim.change("dut_power", "on")
+            assert io.read("lid").value == "closed"
+            {ends}
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.sim.outputs["dut_power"] == "on"
+            io.set("fan", 40)
+
+        def test_three(instrument):
+            assert instrument("bench-fixture").sim.outputs == {{"dut_power": "off", "fan": 100}}
+    """)
+    failed = int(ends != "pass")
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=3 - failed, failed=failed)
+
+
+def test_a_board_that_cannot_be_made_safe_fails_the_test_that_used_it(pytester, board_files):
+    pytester.makepyfile("""
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io.sim.stuck["dut_power"] = "on"
+
+        def test_two():
+            pass
+    """)
+    result = pytester.runpytest("--metrideck-fake")
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines(["*SafeStateError*dut_power*"])
+
+
+def test_an_output_that_cannot_report_itself_is_a_warning(pytester, board_files):
+    file = board_files / "bench-fixture.yaml"
+    file.write_text(file.read_text("utf-8").replace("    safe: off\n", "    safe: off\n    readback: none\n")
+                    .replace("K1={dut_power} ", ""), "utf-8")
+    pytester.makepyfile("""
+        def test_one(instrument):
+            instrument("bench-fixture").set("dut_power", "on")
+
+        def test_two(instrument):
+            instrument("bench-fixture").read("lid")
+    """)
+    result = pytester.runpytest_subprocess("--metrideck-fake")          # (warnings of its own)
+    result.assert_outcomes(passed=2, warnings=1)
+    result.stdout.fnmatch_lines(["*bench-fixture: dut_power cannot report itself*"])
+
+
+def test_a_board_that_was_taken_away_is_opened_again_for_the_next_test(pytester, board_files):
+    pytester.makepyfile("""
+        import pytest
+        from metrideck import SafeStateLatched
+
+        seen = []
+
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io._backend._io.safe_state("somebody else")
+            with pytest.raises(SafeStateLatched):
+                io.set("dut_power", "on")
+            seen.append(io)
+
+        def test_two(instrument):
+            assert instrument("bench-fixture") is not seen[0]
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+def test_a_test_fails_if_nobody_can_say_that_its_board_is_safe(pytester, board_files):
+    """The service has died in the middle of the test, for example."""
+    pytester.makepyfile("""
+        from metrideck.errors import ServiceGone
+
+        def gone(*args, **kwargs):
+            raise ServiceGone("the MetriDeck service has gone")
+
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            io._backend.view = gone
+
+        def test_two(instrument):
+            io = instrument("bench-fixture")
+            assert io.read("lid").value == "closed"
+            io._backend.view = gone                     # it has only looked: nothing to say
+    """)
+    result = pytester.runpytest("--metrideck-fake")
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines(["*SafeStateError*bench-fixture*may not be*"])

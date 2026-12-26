@@ -194,6 +194,9 @@ def _open_scpi_driver(
         model_id = target
         endpoint = address
         opts = {}
+    described = REGISTRY.get(model_id)
+    if described is not None and described.io is not None:
+        raise DsoError(f"{target!r} ({described.io.display_name}) is an I/O board: use metrideck io")
     drv = REGISTRY.open_driver(
         model_id,
         endpoint,
@@ -218,11 +221,12 @@ def drivers_list(ctx: click.Context):
         for ident, reg in sorted(REGISTRY.all().items()):
             m = reg.model
             status = f"tested ({m.tested_firmware})" if m.tested_firmware else "protocol-compatible (untested)"
-            archetype = (
-                reg.profile.archetype
-                if reg.profile
-                else ("oscilloscope" if "waveform_source" in m.capabilities else "plugin")
-            )
+            if reg.io is not None:
+                archetype, status = "io", "described by its file"
+            elif reg.profile is not None:
+                archetype = reg.profile.archetype
+            else:
+                archetype = "oscilloscope" if "waveform_source" in m.capabilities else "plugin"
             rows.append({
                 "id": ident,
                 "display_name": m.display_name,

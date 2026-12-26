@@ -50,10 +50,10 @@ Every PR or feature implementation must enforce these nine rules:
    2. Optical-Serial Handheld ScopeMeter (Fluke 120 / 190C series)
    3. Frequency-Sweep LCR Meter (OpenLCR on FNIRSI LC1020E)
    4. Standard SCPI Bench DMM / Stimulus (OWON XDM1041, Siglent SDM3045X, OWON SPE6103, Siglent SPD1305X/SPD3303X-E, Siglent SDL1020X-E via YAML profile)
-   5. Auxiliary Bench I/O (Arduino/ESP32/RP2040/STM32 & Raspberry Pi nodes via `MBP v1`, plus pluggable Modbus RTU/TCP profiles)
+   5. Auxiliary Bench I/O (any microcontroller or Raspberry Pi with the user's own firmware or program, and Modbus RTU/TCP modules, each through a description file)
 4. **Hybrid Driver Layer with Quirk Hooks:**
-   * **Python Plugin Drivers** (`pyproject.toml` `entry_points` under `metrideck.drivers`) for stateful, binary, or non-standard protocols: Hantek USB, Fluke optical serial, OpenLCR, Rigol/Siglent waveform transfers, and `MBP v1` I/O nodes.
-   * **Declarative YAML/TOML Profiles** for simple SCPI or text-serial DMMs, programmable DC supplies/loads, and Modbus RTU/TCP I/O modules. Profiles **must** support real-world firmware quirk fields—specifically per-command settling/pacing delays (e.g., Siglent SPD series needing ~300 ms delays after SCPI output toggles) and field scale/transform hooks (e.g., OWON XDM1041 SCPI `FREQ` scaling bug).
+   * **Python Plugin Drivers** (`pyproject.toml` `entry_points` under `metrideck.drivers`) for stateful, binary, or non-standard protocols: Hantek USB, Fluke optical serial, OpenLCR, and Rigol/Siglent waveform transfers.
+   * **Declarative YAML/TOML Profiles** for simple SCPI or text-serial DMMs, programmable DC supplies/loads, and auxiliary I/O (text commands or Modbus RTU/TCP). Profiles **must** support real-world firmware quirk fields—specifically per-command settling/pacing delays (e.g., Siglent SPD series needing ~300 ms delays after SCPI output toggles) and field scale/transform hooks (e.g., OWON XDM1041 SCPI `FREQ` scaling bug).
 5. **Defensive Isolation for Moving-Target Firmware (OpenLCR):**
    * OpenLCR v1.0.0 is *"tested on one LC1020E, so expect rough edges"* and *"With the source release, the USB serial port also gets OpenLCR's own USB ID in place of the generic one it uses now"* ([Merulab OpenLCR](https://merulab.com/projects/openlcr)).
    * **Rule:** Never bind device discovery solely to OpenLCR's current generic USB VID/PID. Always support explicit manual COM/serial port selection, probe/version handshake verification, and strict response parsing.
@@ -62,15 +62,15 @@ Every PR or feature implementation must enforce these nine rules:
    * Every automated workflow must enforce `setup -> steps -> teardown` where `teardown` **always executes** (*"Cleanup that always runs. Outputs disabled, loads disconnected, even when a step throws"* — [TestFlow](https://testflowinc.com/blog/test-sequencer-comparison)) on normal exit, step failure, monitor trip, timeout, disconnect, or operator abort.
    * **Asymmetric Safe States:** Every controllable output must declare an explicit per-channel safe state (e.g., power relay `OPEN`, cooling fan `100%` on thermal fault—never assume `0` is safe).
    * **One Path to Supplies and Loads:** Every program, workflow, and GUI control switches supplies and loads through the output engine (`src/metrideck/outputs`) in the background service, never over a connection of its own. Its rules and fault model are in [`docs/design/output-safety.md`](design/output-safety.md). Auxiliary I/O gets a separate controller (Phase 3B).
-   * **Hardware Watchdogs:** Where an I/O node or Modbus module supports a hardware watchdog timer, the background service must stream periodic `WDG` heartbeats so a frozen host PC or dropped USB cable triggers fail-safe states autonomously in hardware (*"Hardware can automatically reset itself or place the system in a fail-safe mode when a watchdog timeout occurs"* — [EWB Design](https://www.plantation-productions.com/Electronics/EWB/EWB.html)).
+   * **Hardware Watchdogs:** Where an I/O board or Modbus module goes safe by itself without contact (its description file has `keepalive`), the background service must keep sending that message so a frozen host PC or dropped USB cable triggers fail-safe states autonomously in hardware (*"Hardware can automatically reset itself or place the system in a fail-safe mode when a watchdog timeout occurs"* — [EWB Design](https://www.plantation-productions.com/Electronics/EWB/EWB.html)).
 8. **Data-Driven Limits & Unified `RunRecord` Schema:**
    * Test limits must live in configuration data, not hardcoded Python (*"Limits as data, not code. Upper and lower bounds live in configuration so a test engineer can change them without a code review"* — [TestFlow](https://testflowinc.com/blog/test-sequencer-comparison)).
    * Every workflow execution must emit a structured `RunRecord` (UUT ID/serial, operator, station/instrument inventory with firmware versions, per-step measurements with units/limits/verdict, auxiliary I/O telemetry, linked waveform/log/sweep artifacts, and timestamps) consumable by both the GUI monitor and all report exporters.
 9. **Typed Auxiliary I/O Channels, Hardware Hygiene & Bus Locking:**
-   * Expose all auxiliary I/O through four typed channel primitives (`DigitalInput`, `DigitalOutput`, `SensorChannel`, `PwmOutput`) reporting physical units (`degC`, `V`, `A`, `RPM`, `%`) and explicit sensor-fault states (`fault_open`, `fault_range`, `NaN`). Firmware should read calibrated external I2C/SPI sensor ICs (ADS1115, MAX31855/31856, INA226) locally rather than streaming raw noisy internal MCU ADC counts (note: Raspberry Pi has no onboard ADC, and Espressif documents offset/nonlinearity errors on internal ESP32 ADCs — [Espressif](https://developer.espressif.com/blog/2025/08/adc-performance/)).
+   * Describe every channel in the board's file as an output (named values or a number, always with a safe value) or an input, with physical units (`degC`, `V`, `A`, `RPM`, `%`) and explicit sensor faults (`open`, `range`, `stale`), never a number in place of a fault. Advice for the user's firmware: read calibrated external I2C/SPI sensor ICs (ADS1115, MAX31855/31856, INA226) locally instead of streaming raw noisy internal MCU ADC counts (note: Raspberry Pi has no onboard ADC, and Espressif documents offset/nonlinearity errors on internal ESP32 ADCs — [Espressif](https://developer.espressif.com/blog/2025/08/adc-performance/)).
    * **Persistent Serial & AVR DTR Hygiene:** The background service must hold MCU serial ports persistently during a session with configurable `dtr: false` / `boot_delay_ms` to prevent AVR Arduino auto-reset relay chatter between commands.
-   * **Galvanic Isolation Path:** Support `MBP v1` identically over raw TCP (Wi-Fi/Ethernet) as well as USB-CDC Serial so isolated-supply ESP32/Pi fixture nodes avoid mains-earth USB ground loops with benchtop oscilloscopes.
-   * **Linux SBC Compatibility & Bus Locking:** Use kernel `/dev/gpiochip` (`gpiod`/`lgpio`), `smbus2`, and `spidev` on Raspberry Pi (Zero 2 W through Pi 5). Enforce exclusive per-port serial locking in the background service for shared RS-485/Modbus RTU buses to prevent master/polling collisions ([Industrial Monitor Direct](https://industrialmonitordirect.com/blogs/knowledgebase/modbus-rtu-master-with-python-minimalmodbus-implementation-guide)).
+   * **Galvanic Isolation Path:** Support the same description file over raw TCP (Wi-Fi/Ethernet) as well as USB-CDC Serial so isolated-supply ESP32/Pi fixture nodes avoid mains-earth USB ground loops with benchtop oscilloscopes.
+   * **One Owner per Cable:** The background service alone opens a serial port. One RS-485 cable is one board to MetriDeck, however many Modbus modules are on it, so two programs never talk on it at once ([Industrial Monitor Direct](https://industrialmonitordirect.com/blogs/knowledgebase/modbus-rtu-master-with-python-minimalmodbus-implementation-guide)).
 
 ---
 
@@ -122,7 +122,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 4. Phased Execution Roadmap
 
-### Where Things Stand (2026-12-23)
+### Where Things Stand (2026-12-25)
 
 | Phase | Version | Status |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ Every PR or feature implementation must enforce these nine rules:
 | 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Completed |
 | 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | ✅ Completed, on simulators and sample files only |
 | 3A follow-up: output control for supplies & loads | `v0.4.0` | ✅ Completed, on simulators only |
-| 3B: Auxiliary bench I/O | `v0.5.0` | 🔜 Next up |
+| 3B: Auxiliary bench I/O | `v0.5.0` | 🔨 In progress |
 | 4: Test workflows, live monitoring & reports | `v0.6.0` | Planned |
 | 5: Bus decoders, handoff exports & MCP | `v0.7.0` | Planned |
 
@@ -140,8 +140,13 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 * **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 * **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**.
+* **I/O boards** (no date: the owner cannot do it at present, 2026-12-25): an Arduino Mega, an STM32 Nucleo, and a Pi Zero, step by step after [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench). An LED in place of the relay is enough. Everything for it is ready:
+  * As text boards (all three): `io try`, `instruments add` and `io status`; `io check`; whether it restarts when it is connected; the service killed; the board unplugged, or its network interrupted; the description file of another board.
+  * As Modbus modules (the Mega over RTU, the Pi over TCP): the same, and an address that does not exist, a wrong `parity`, and a wrong `device_id`.
 
-**Deferred on purpose:** a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). Smaller gaps are in the [known issues](known-issues.md).
+**Still to be decided by the owner:** whether an aborted test run uses the latched Safe State, as P4.1 says now, or an ordinary switch-off that the next run can follow at once. Needed before Phase 4 starts.
+
+**Deferred on purpose:** ready-made packages of commands and matching firmware for common I/O boards (the user writes both in `v0.5.0`), a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). Smaller gaps are in the [known issues](known-issues.md).
 
 ---
 
@@ -222,28 +227,28 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3B: MCU/Pi-First Auxiliary Bench I/O (`v0.5.0`) — 🔜 Next Up
-**Objective:** Introduce a flexible MCU/Pi-first auxiliary I/O layer for relays, probes, fans, and interlocks managed cleanly by the multi-instrument service.
+### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — 🔨 In Progress
+**Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
 
-* **[P3.4] Flexible Auxiliary Bench I/O (Arduino, ESP32, Raspberry Pi & Pluggable Backends)**
-  * Define typed channel interfaces (`DigitalInput`, `DigitalOutput`, `SensorChannel`, `PwmOutput`) with explicit per-channel `safe_state` / `safe_value` declarations, sensor-fault states (`fault_open`, `fault_range`, `NaN`), and simulated `--fake` equivalents (including simulated thermal rise/cooling response to load and fan PWM).
-  * **Tier 1 — MetriDeck Bridge Protocol (`MBP v1`, JSON-Lines over USB-CDC Serial & TCP):**
-    * Six self-describing verbs: `PING` (liveness/firmware), `CAPS` (channel manifest with types/units/safe states), `READ`, `WRITE`, `WDG` (local hardware watchdog heartbeat), and `SAFE` (immediate fail-safe trigger).
-    * Persistent serial port ownership in the background service with configurable `dtr: false` / `boot_delay_ms` to prevent AVR Arduino auto-reset relay chatter.
-    * Support identical `MBP v1` framing over raw TCP sockets (Wi-Fi/Ethernet) for galvanically isolated ESP32/Pico W/Pi fixture nodes.
-    * Ship two clean reference templates in `examples/io_nodes/` (avoiding bloated universal firmware maintenance): one **Arduino / ESP32 / RP2040 C++ template** and one **MicroPython template** covering relays, 25 kHz PWM fans, interlock inputs, and I2C/SPI sensor hooks.
-  * **Tier 1 — Linux SBC / Raspberry Pi Daemon (`metrideck node`):**
-    * Built-in headless Python TCP daemon speaking `MBP v1`, configured via simple YAML mapping kernel `/dev/gpiochip` (`gpiod`/`lgpio`), `smbus2`, and `spidev` (explicitly avoiding legacy `RPi.GPIO`/`pigpio` for Pi Zero 2 W through Pi 5 compatibility).
-  * **Tier 2 — Pluggable Industrial & Legacy Backends (`metrideck.drivers`):**
-    * Declarative **Modbus RTU / TCP** YAML profiles (`pymodbus` with exclusive per-port serial bus locking) mapping coils, discrete inputs, and scaled holding/input registers for off-the-shelf industrial relay/thermocouple modules and LabJack T4/T7.
-    * Optional third-party wrappers (Firmata/Telemetrix, Phidgets, Yoctopuce, LabJack native) kept strictly as external plugins outside core dependencies.
+**Where it stands (2026-12-25):** the first part is built and passes on simulators: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). Open: the [check on the three real boards](#where-things-stand-2026-12-25), which has no date, then the desktop part ([P3.5]) with a plan of its own, then the release.
 
-* **A controller of its own (decided 2026-12-23):** auxiliary I/O gets a separate controller in the background service. It does not go through the output engine for supplies and loads (`src/metrideck/outputs`), whose safe state is always "off"; a relay or fan needs its own safe value per channel (Invariant #7).
-  * **In general the same safety rules** as for supplies and loads ([output safety](design/output-safety.md)): one program in control while others may read and make safe, a safe value that counts only once the node has confirmed it, clean-up after a failed program or a restart, a latched Safe State, and a written fault model that runs in CI.
-  * **More flexible in what it does:** several channel types (digital, PWM, sensor), a safe value per channel, and nodes that say themselves which channels they have.
-  * *To settle in its design:* where a rule has to differ for I/O, whether a program controls a whole node or single channels, and how one Safe State or guard trip reaches both controllers, and in which order.
+**Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
 
-**Phase 3B Exit Criteria:** `MBP v1` (Serial + TCP, Pi `metrideck node`, and MCU template) and at least one Modbus RTU/TCP profile pass end-to-end tests through the background service enforcing per-channel safe states and watchdog heartbeats.
+* **[P3.4] Description File per Board:** The user writes the firmware (or the program on a Pi) and a YAML file that says what to send, how to read the reply, and which value of each output is safe. Text over serial and TCP, and Modbus RTU/TCP. Every file gets a simulated board for `--fake`.
+  * **Modbus:** The user gives the connection (IP address or serial settings, port, device id). MetriDeck does the whole transaction and logs every error in plain words.
+* **A Controller of Its Own** in the background service, not the output engine for supplies and loads. One program controls a whole board; others may read it and make it safe. In general the same safety rules ([output safety](design/output-safety.md)); the design lists each difference.
+* **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
+* **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest. The same order when a program fails, and for programs that still run when the service stops. Supplies and loads that were left on on purpose stay on at a stop; whoever stops the service is told first (K46).
+* **[P3.5] In the Desktop (second part, a plan of its own):** Built once the first part has been checked on the real boards, and before `v0.5.0` is released:
+  * An **I/O tab** with a card for each board: a control for each output, the inputs, buttons for actions, the last error, and what happens if the PC fails.
+  * A **tab for supplies and loads**, whose panels are in **Meters** today. They move there; no panel is in two tabs ([ADR 001](adr/001-meter-workspace.md), which needs an update for both tabs).
+  * Its channels in the **Log**, as columns and as triggers.
+  * A **Safe State** button for the whole bench.
+  * The service has to tell its listeners when something on a board changes. Today they hear only of programs that come and go; whoever wants the state of a board asks for it.
+  * Taking a board over from another program, and letting go of it while staying connected. Until then the way is a Safe State, then `metrideck io rearm`.
+* **Not in this phase:** firmware from MetriDeck, a protocol of our own, a MetriDeck program for the Pi, binary protocols other than Modbus ([planned features](planned-features.md)).
+
+**Phase 3B Exit Criteria:** A text board over serial and one over TCP, and Modbus RTU and TCP, pass end-to-end tests through the background service, with safe values, loss of contact, and the bench-wide Safe State; and an Arduino Mega, an STM32 Nucleo, and a Pi Zero have passed `metrideck io check`.
 
 ---
 
@@ -264,7 +269,7 @@ Every PR or feature implementation must enforce these nine rules:
   * **Starting point:** simulated supplies and loads already take scripted faults in MetriDeck's own tests (`src/metrideck/outputs/sim.py`): ignored and late commands, lost and garbled replies, a slow relay, front-panel changes, and another unit at the same address. Still missing are a public way to script them from `pytest` or a test plan, and the electrical faults below.
   * Extend `--fake` instruments and I/O nodes with scriptable fault triggers (*"Faults happen on schedule. A real supply does not trip its overvoltage protection on demand; a virtual one trips at a virtual time you pick, so a safe-state test is a few lines of pytest"* — [Galois Labs, Oct 2026](https://galoislabs.ai/blog/edgesim-open-source-bench-simulator)):
     * PSU OVP/OCP trip, instrument comms timeout, out-of-spec measurement, mid-step operator abort.
-    * Open thermocouple (`fault_open`/`NaN`), simulated thermal runaway crossing guard limits, interlock opening mid-step, and dropped `WDG` heartbeat verifying node-side fail-safe fallback.
+    * Open thermocouple (`fault_open`/`NaN`), simulated thermal runaway crossing guard limits, interlock opening mid-step, and lost contact with an I/O board, with and without a timer of its own. Simulated temperatures that follow load and fan speed belong here too, as the guards need them.
 * **[P4.3] Golden-Waveform Mask Testing**
   * Add `check_mask(channel, reference_npz, tol_v=..., tol_t=...)` usable both standalone and as a workflow step.
   * Auto-generate failure overlay PNGs highlighting out-of-mask regions whenever a mask check fails.
@@ -304,9 +309,9 @@ Before marking any task complete, verify all applicable items:
 - [ ] **Simulator First:** New hardware, I/O node, protocol, or workflow features include a deterministic `--fake` implementation (with fault-injection tests for stimulus, monitors, and safe-state teardown) that runs without physical hardware.
 - [ ] **No GUI Leakage:** Core acquisition, sweep, logging, I/O bridge, workflow execution, DSP, and report logic have zero `PySide6` imports and remain installable via base `pip install metrideck`.
 - [ ] **CLI & API Parity:** New capabilities are exposed in both the CLI (with strict exit codes: `0` pass, `1` fail, `2` error) and the Python API.
-- [ ] **Asymmetric Safe-State & Sensor-Fault Tested:** Every controllable output defines an explicit fault/teardown value (never blindly zeroed), hardware watchdog fallback is verified where supported, and open/disconnected sensors (`NaN`/`fault_open`/timeout) trigger deterministic faults rather than silently passing limit checks.
+- [ ] **Asymmetric Safe-State & Sensor-Fault Tested:** Every controllable output defines an explicit fault/teardown value (never blindly zeroed), a board that goes safe by itself is checked with `metrideck io check`, and open/disconnected sensors (`NaN`/`fault_open`/timeout) trigger deterministic faults rather than silently passing limit checks.
 - [ ] **Output Engine Changes Run the Whole Fault Model:** any change in `src/metrideck/outputs` passes `tests/outputs/test_fault_model.py` with `METRIDECK_FAULTS=all` ([how](../CONTRIBUTING.md#non-hardware-suite-default)).
-- [ ] **Transport & Hardware Hygiene:** Persistent serial handles respect `dtr`/`boot_delay_ms`, RS-485/Modbus RTU ports enforce exclusive locking, and Linux SBC code uses `/dev/gpiochip` (`gpiod`/`lgpio`) with zero `RPi.GPIO`/`pigpio` imports.
+- [ ] **Transport & Hardware Hygiene:** Persistent serial handles respect `dtr`/`boot_delay_ms`, and only the background service opens an I/O board's port.
 - [ ] **Unit & Metadata Fidelity:** Logged values, LCR sweeps, auxiliary sensor readings, workflow verdicts, and exports preserve explicit physical units (`V`, `A`, `Hz`, `F`, `H`, `Ohm`, `ESR`, `D`, `Q`, `degC`, `RPM`, `%`), limits, and UUT/instrument/firmware metadata.
 - [ ] **Sanitized Diagnostics:** Any new connection, node, or driver error surfaces cleanly through `Help -> Copy diagnostics` without leaking serial numbers, local usernames/paths, or tokens.
 - [ ] **Strict Hardware Labeling:** README and docs distinguish **Tested Hardware (exact model + firmware)** from **Protocol-Compatible / Untested** devices.

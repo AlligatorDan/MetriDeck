@@ -3,6 +3,7 @@
 MetriDeck supports two ways to add new bench instruments — both are **headless-first** (zero `PySide6` imports) and automatically integrate with the CLI (`metrideck drivers list`, `metrideck meter`, `metrideck psu`, `metrideck log`), Python API, background service (`InstrumentSlot`), and Desk UI (**+ Add instrument…** and **Meters**):
 
 1. **Declarative YAML SCPI Profiles** *(no Python code required)* — ideal for standard SCPI or text-serial **bench DMMs** (`scalar_meter`), **programmable DC power supplies** (`power_stimulus`), and **electronic DC loads** (`electronic_load`), including real-world firmware quirks (settling delays, scaling bugs, bitmask status registers, overload tokens).
+   **A board of your own** with relays, fans or sensors (Arduino, STM32, Raspberry Pi, Modbus module) is also described by a YAML file in the same folder, with `archetype: io`. Its keys are different, and are in the guide [I/O boards](bench-io.md#the-description-file).
 2. **Python Driver Plugins** (`metrideck.drivers` entry points) — for stateful, binary, or non-standard protocols (e.g., oscilloscopes with binary waveform blocks, custom USB/serial framing, or specialized sweep workflows).
 
 ---
@@ -30,7 +31,7 @@ Drop any `.yaml` or `.yml` file into your user profiles folder and run `metridec
 | `format` | Yes | Schema version; must be `1`. |
 | `id` | Yes | Unique lowercase slug (`^[a-z0-9][a-z0-9-]{0,47}$`), e.g. `keysight-34461a`. |
 | `display_name` | Yes | Human-readable label shown in the CLI and Desk UI. |
-| `archetype` | Yes | One of `scalar_meter`, `power_stimulus`, `electronic_load`. |
+| `archetype` | Yes | One of `scalar_meter`, `power_stimulus`, `electronic_load`. (`io` is for I/O boards. Their keys are in [their own guide](bench-io.md#the-description-file), not in this table.) |
 | `connection` | Yes | One of `tcp` (raw LXI socket), `serial` (USB-serial / RS-232), or `visa` (`pyvisa-py` / NI-VISA). |
 | `default_port` | Optional | Default TCP port (e.g. `5025` for SCPI LAN). |
 | `baudrate` | Optional | Serial baud rate (default `115200`). |

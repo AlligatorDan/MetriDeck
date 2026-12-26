@@ -628,3 +628,19 @@ def test_sidebar_is_wide_enough_and_every_row_says_its_full_name(make_page):
     assert rows
     for row, _ident in rows:                                 # before any status has arrived, too
         assert lst.item(row).toolTip().startswith(lst.item(row).text())
+
+
+def test_an_io_board_is_in_the_list_and_is_no_meter(make_page, board_files):
+    board = InstrumentConfig("fixture", "bench-fixture", "COM7")
+    page = make_page(FLUKE, board)
+    page.reload()
+    status = {"usb": "closed", "holder": None, "waiting": [], "clients": [], "instruments": {
+        "fixture": _slot("fixture", "COM7", model="bench-fixture", state="open", io={"contact": "open"})}}
+    page.widget.set_status(status, ME)
+    page.meters.set_status(status, ME)
+    assert "fixture" in page.ids()
+    assert "fixture" not in page.meters.ordered_ids() and "fixture" not in page.widget.panels
+    assert [w.instrument_id for w in page.workers] == [FLUKE.id]        # nobody opens its port as if it were a meter
+    assert not page.widget._is_meter("bench-fixture")
+    page.widget.select("fixture")
+    assert page.widget.stack.currentWidget() is not None

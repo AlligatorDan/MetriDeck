@@ -277,3 +277,39 @@ def test_visa_profile_opens_through_instrument_slot(monkeypatch):
         assert link.lost is False
     finally:
         link.close()
+
+
+def test_an_io_board_is_loaded_beside_the_scpi_profiles(tmp_path, caplog):
+    from auxio import rig
+
+    (tmp_path / "a.yaml").write_text(rig.TEXT, "utf-8")
+    (tmp_path / "b.yaml").write_text(rig.TEXT.replace("safe: 100", "safe: 200"), "utf-8")      # refused, not fatal
+    registry = DriverRegistry()
+    registry._loaded = True
+    assert [p.id for p in registry.load_profile_dir(tmp_path)] == ["bench-fixture"]
+    reg = registry.get("bench-fixture")
+    assert reg.io.outputs["fan"].safe == 100.0 and reg.profile is None and registry.profiles() == {}
+    assert (reg.model.connection, reg.model.capabilities, reg.model.actions) == (
+        "serial", frozenset({"aux_io"}), frozenset({"io"}))
+    assert "b.yaml" in caplog.text and "0 to 100" in caplog.text
+
+
+def test_drivers_list_names_an_io_board(tmp_path, monkeypatch):
+    import json
+
+    from click.testing import CliRunner
+
+    from auxio import rig
+    from metrideck.cli import main
+    from metrideck.drivers.loader import REGISTRY
+
+    (tmp_path / "a.yaml").write_text(rig.TEXT, "utf-8")
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(tmp_path))
+    REGISTRY.reload()
+    try:
+        out = CliRunner().invoke(main, ["--json", "drivers", "list"]).output
+    finally:
+        monkeypatch.delenv("METRIDECK_PROFILES_DIR")
+        REGISTRY.reload()
+    row = next(r for r in json.loads(out) if r["id"] == "bench-fixture")
+    assert (row["archetype"], row["connection"], row["status"]) == ("io", "serial", "described by its file")

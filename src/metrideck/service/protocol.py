@@ -9,9 +9,9 @@ import threading
 import time
 from collections.abc import Callable
 
-from ..errors import (ControlDenied, ControlEnded, DsoError, FlukeRejected, InstrumentMismatch, Interrupted,
-                      NotInControl, NoTrigger, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
-                      ScopeNotFound, ScopeTimeout, StaleDecision, UncertainExecution, VerificationFailed)
+from ..errors import (ControlDenied, ControlEnded, DsoError, ExchangeFailed, FlukeRejected, InstrumentMismatch,
+                      Interrupted, NotInControl, NoTrigger, Preempted, ProtocolError, SafeStateError, SafeStateLatched,
+                      ScopeBusy, ScopeNotFound, ScopeTimeout, StaleDecision, UncertainExecution, VerificationFailed)
 
 # The newest protocol. A `hello` or `subscribe` without it is protocol 1, which is frozen: it sees the
 # Hantek only.
@@ -29,7 +29,7 @@ FLUKE_COMMAND = re.compile(r"[A-Z]{2}( [ -~]*)?")
 WIRE_ERRORS = {cls.__name__: cls for cls in (DsoError, ScopeNotFound, ScopeTimeout, ProtocolError,
                                              NoTrigger, ScopeBusy, Preempted, NotInControl, ControlEnded,
                                              ControlDenied, StaleDecision, Interrupted, VerificationFailed,
-                                             UncertainExecution, InstrumentMismatch)}
+                                             UncertainExecution, InstrumentMismatch, ExchangeFailed)}
 
 
 def check_cancel(cancel: threading.Event | None) -> None:

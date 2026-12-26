@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .auxio.driver import IoDriver
+from .auxio.types import Reading
 from .datalog import ScpiProfileSource, ScpiScopeSource, TriggerRule, export_log_parquet
 from .drivers import (
     REGISTRY as DRIVER_REGISTRY,
@@ -19,8 +21,8 @@ from .drivers import (
     SignalGenerator,
     WaveformSource,
 )
-from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, Interrupted, InvalidMeasurement, NoTrigger,
-                     NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
+from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, ExchangeFailed, Interrupted, InvalidMeasurement,
+                     NoTrigger, NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
                      ScopeNotFound, ScopeTimeout, SettingMismatch, StaleDecision, UncertainExecution,
                      VerificationFailed, WaitsForItself)
 from .importers import ImportFormatError, ImportedCapture, import_capture
@@ -28,6 +30,7 @@ from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
 from .scope import Identity, Scope
+from .service.bench import BenchResult, ask_the_service, failure
 from .service.client import RemoteScpiTransport
 from .outputs.driver import LoadDriver, SupplyDriver
 from .storage import CaptureStore, load_capture_data, save_capture_data
@@ -75,16 +78,26 @@ def open_instrument(
     )
 
 
+def bench_safe_state(*, name: str = "python") -> list[BenchResult]:
+    """One Safe State for the whole bench: every supply and load off and every I/O board at its safe values, whoever
+    controls them. One result for each output, what may still be on first; then it raises `SafeStateError`, which has them
+    all in `results`. Everything stays locked until each instrument is enabled again (`rearm`). `name`: who asked for it."""
+    results = list(ask_the_service(name).results)
+    if (error := failure(results)) is not None:
+        raise error
+    return results
+
+
 __all__ = [
-    "BatchResult", "BatchSession", "BatchSpec", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
+    "BatchResult", "BatchSession", "BatchSpec", "BenchResult", "Capture", "CaptureStore", "CheckFailed", "ControlDenied", "ControlEnded",
     "DRIVER_REGISTRY",
-    "DriverRegistration", "DsoError", "ElectronicLoad", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
-    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement",
+    "DriverRegistration", "DsoError", "ElectronicLoad", "ExchangeFailed", "FakeLCR", "FakeRigolDHO", "FakeScpiTransport",
+    "FakeSiglentHD", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement", "IoDriver",
     "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
-    "ProtocolError", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
+    "ProtocolError", "Reading", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",
     "StaleDecision", "SupplyDriver", "SweepResult", "TcpSocketTransport", "Trace", "Transport", "TriggerRule", "UncertainExecution", "VerificationFailed", "VisaTransport",
     "WaitsForItself", "WaveformSource", "export_log_parquet", "import_capture", "load_capture_data", "open_instrument",
-    "save_capture_data",
+    "bench_safe_state", "save_capture_data",
 ]

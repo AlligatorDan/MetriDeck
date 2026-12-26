@@ -77,6 +77,16 @@ python tools/bench_outputs.py run --model siglent-spd3303x --at 192.168.1.50
 
 Start with `--only look`: it sends nothing but questions, also when something goes wrong. The answers, the measured times and every exchange go to `metrideck-bench` in your home folder.
 
+### A real I/O board
+
+The same rule holds as for a real supply or load: only with a person at the board, and with nothing connected to it that could cause harm. An LED with a resistor and a wire are enough. [`tools/io_boards`](tools/io_boards/README.md) has small test programs for an Arduino Mega, an STM32 Nucleo and a Raspberry Pi, a wiring table, and the steps. The results go into the [table in the guide](docs/guides/bench-io.md#checked-on-the-bench). Automated tests never open a real port: they use the simulated board that every description file gives.
+
+After a change under `src/metrideck/auxio`, the list of faults has to pass. It is part of the ordinary suite, and also runs on its own:
+
+```powershell
+python -m pytest -n auto tests/auxio/test_fault_list.py
+```
+
 ## Building release artifacts and verifying clean installs
 
 Build a source distribution (`.tar.gz`) and wheel (`.whl`):

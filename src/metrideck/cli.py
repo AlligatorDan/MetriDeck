@@ -27,6 +27,7 @@ import click
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
+from .cli_io import bench_safe, io
 from .cli_lcr import lcr
 from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, import_cmd, load, meter, psu
 from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
@@ -52,7 +53,7 @@ from .waveform import Capture
 _UNITS = {"scale": "V/div", "offset": "V", "level": "V", "freq": "Hz", "amplitude": "V", "position": "s",
           "srate": "Sa/s", "duty": "%", "width": "s", "time": "s", "holdoff": "s", "high": "V", "low": "V",
           "scl_level": "V", "sda_level": "V", "clk_level": "V", "data_level": "V", "deviation": "Hz", "depth": "%"}
-_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "lcr", "log")     # how "(available: ...)" lists them
+_ACTION_ORDER = ("capture", "measure", "watch", "fluke", "lcr", "log", "io")     # how "(available: ...)" lists them
 _NOT_RUNNING = "MetriDeck service not running"
 _OLD_SERVICE_NOTICE = "The running service is older: restart it to see other instruments."
 _SAVED_NOTICE = "Saved; the running service will use it after a restart."
@@ -310,9 +311,9 @@ def main(ctx: click.Context, demo, instrument_name, fake, resource, timeout, str
     if demo:
         raise click.UsageError(
             "--demo launches the desktop app without a command; use --fake for simulated CLI commands", ctx)
-    # `log` names the instruments it opens inside its own readings, and `service` manages the daemon itself,
-    # so resolve `-i` only for the commands that act on a single instrument
-    ctx.obj["instrument"] = (HANTEK if ctx.invoked_subcommand in ("log", "service")
+    # `log` names the instruments it opens inside its own readings, `service` manages the daemon itself, and `safe` is
+    # for all of them, so resolve `-i` only for the commands that act on a single instrument
+    ctx.obj["instrument"] = (HANTEK if ctx.invoked_subcommand in ("log", "safe", "service")
                              else _instrument(ctx, instrument_name))
 
 
@@ -1317,14 +1318,35 @@ def _status_line(ident: str, entry: dict) -> str:
     where, state = (entry["port"], entry["state"]) if "port" in entry else ("USB", entry["usb"])
     holder = entry.get("holder")
     engine = entry.get("outputs") if isinstance(entry.get("outputs"), dict) else {}
+    board = entry.get("io") if isinstance(entry.get("io"), dict) else {}
     use = "free" if holder is None else f"held by {holder['name']} (PID {holder['pid']})"
-    if holder is None and engine.get("controller") is not None:
-        use = f"controlled by {engine.get('controller_name')} (PID {engine.get('controller_pid')})"
+    controlled = engine or board
+    if holder is None and controlled.get("controller") is not None:
+        use = f"controlled by {controlled.get('controller_name')} (PID {controlled.get('controller_pid')})"
     if entry.get("waiting"):
         use += f", {len(entry['waiting'])} waiting"
     notes = (["being removed"] if entry.get("retiring") else []) + ([entry["error"]] if entry.get("error") else [])
-    notes += _outputs_notes(engine)
+    notes += _outputs_notes(engine) + _board_notes(board)
+    if board.get("note") and not entry.get("error"):            # (else that is the same)
+        notes.append(board["note"])
     return f"{ident:<12} {where:<6} {state:<7} {use}" + (f"  ({'; '.join(notes)})" if notes else "")
+
+
+def _board_notes(board: dict) -> list[str]:
+    """Which outputs of an I/O board are, or may be, away from their safe values."""
+    notes = []
+    for o in board.get("outputs") or ():
+        name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
+        state, asked = o.get("state"), o.get("asked")
+        says = o.get("value") if state == "away" else asked
+        if says is None or state != "away" and asked == o.get("safe"):
+            continue
+        says = f"{says if isinstance(says, str) else format(says, 'g')} {o.get('unit') or ''}".rstrip()
+        if state == "sent":
+            notes.append(f"{name} {says} (told; it cannot report itself){by}")
+        elif state in ("away", "unknown"):
+            notes.append(f"{name} {'may be ' if state == 'unknown' else ''}{says}{by}")
+    return notes
 
 
 def _outputs_notes(engine: dict) -> list[str]:
@@ -1352,6 +1374,8 @@ def _outputs_notes(engine: dict) -> list[str]:
 @click.pass_context
 def status(ctx: click.Context):
     """Who is using each instrument, as the running MetriDeck service sees it (none is started)."""
+    from .service import bench
+
     with _exit_codes(ctx):
         current = _service_status()
         if current is None:
@@ -1361,11 +1385,16 @@ def status(ctx: click.Context):
             return
         if "instruments" in current:
             data = {"instruments": current["instruments"]}
+            data |= {key: current[key] for key in ("io_left", "unusable") if current.get(key)}
         else:
             hantek = {key: current.get(key) for key in ("usb", "resource", "holder", "waiting")}
             data = {"protocol": 1, "instruments": {HANTEK.id: hantek}}
             click.echo(_OLD_SERVICE_NOTICE, err=True)
-        _emit(ctx, data, "\n".join(_status_line(*item) for item in data["instruments"].items()))
+        lines = [_status_line(*item) for item in data["instruments"].items()]
+        lines += [f"{b['model']} on {b['endpoint']}: {', '.join(b['outputs'])} may not be at the safe value, and "
+                  f"{bench.what_to_do(b)}" for b in data.get("io_left", ())]
+        lines += [f"{ident} cannot be used: {why}" for ident, why in data.get("unusable", {}).items()]
+        _emit(ctx, data, "\n".join(lines))
 
 
 def _tell_service() -> None:
@@ -1415,7 +1444,8 @@ def _live_state(config: InstrumentConfig, live: dict) -> str:
 @click.option("--no-tray", is_flag=True, help="Run headless, without the tray icon.")
 @click.option("--status", "show_status", is_flag=True, help="Print the running service's status as JSON.")
 @click.option("--stop", "stop_service", is_flag=True, help="Stop the running service.")
-@click.option("--force", is_flag=True, help="With --stop: stop even with clients connected.")
+@click.option("--force", is_flag=True, help="With --stop: stop even with clients connected, or if a supply or load would stay on while "
+                   "I/O boards go safe.")
 @click.pass_context
 def service(ctx: click.Context, fake, idle_minutes, no_tray, show_status, stop_service, force):
     """Run, query, or stop the background MetriDeck instrument service."""
@@ -1510,6 +1540,25 @@ def instruments_remove(ctx: click.Context, ident):
         _tell_service()
 
 
+@instruments.command(name="forget")
+@click.argument("endpoint", metavar="PORT_OR_ADDRESS")
+@click.option("--model", help="Which one, if several have had that port.")
+@click.pass_context
+def instruments_forget(ctx: click.Context, endpoint, model):
+    """Say that you have looked, and that what was left on at this port or address is off.
+
+    Only for a supply, load or I/O board that is no longer in the instrument list, for example because it has another COM
+    port now. MetriDeck switches nothing: it no longer says that something may still be on there."""
+    from .service import bench
+
+    with _exit_codes(ctx):
+        forgotten = bench.forget(endpoint, "metrideck instruments", model)
+        if not forgotten:
+            raise DsoError(f"nothing is on record for {endpoint}" + (f" and {model}" if model else ""))
+        _emit(ctx, {"forgotten": forgotten}, "\n".join(
+            f"{f['model']} on {f['endpoint']}: {', '.join(f['outputs'])} noted as off" for f in forgotten))
+
+
 @instruments.command(name="scan")
 @click.option("--add", "add_found", is_flag=True, help="Add every meter found.")
 @click.pass_context
@@ -1543,6 +1592,8 @@ main.add_command(drivers)                        # YAML profiles & metrideck.dri
 main.add_command(meter)                          # Generic SCPI ScalarMeter CLI
 main.add_command(psu)                            # Generic SCPI PowerStimulus CLI
 main.add_command(load)                           # Generic SCPI ElectronicLoad CLI
+main.add_command(io)                             # I/O boards by a description file: metrideck io ...
+main.add_command(bench_safe)                     # one Safe State for all of these: metrideck safe
 main.add_command(import_cmd, name="import")      # External waveform importer (.csv/.wfm/.bin)
 
 

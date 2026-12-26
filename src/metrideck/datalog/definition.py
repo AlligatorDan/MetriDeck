@@ -357,6 +357,8 @@ def _check_readings_against_models(readings: tuple[ReadingRef, ...],
             model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in known_models else None)
         if model is None or model not in known_models:
             continue                              # nothing known about this instrument: nothing to check
+        if "aux_io" in known_models[model].capabilities:
+            raise ValueError(f"{ref}: the channels of an I/O board cannot be logged yet")
         if ref.reading not in known_models[model].readings:
             raise ValueError(f"{ref.reading!r} is not a reading of {model} "
                              f"({known_models[model].display_name}); its readings are: "

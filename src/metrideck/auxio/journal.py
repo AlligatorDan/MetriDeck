@@ -1,0 +1,139 @@
+"""What is kept about a board: its errors, and the note on disk for a restarted service."""
+from __future__ import annotations
+
+import contextlib
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
+
+from .types import ErrorEntry
+
+log = logging.getLogger(__name__)
+
+_KEPT = 100
+_SAME_WITHIN_S = 60.0           # the same error again within this time is counted, not written again
+_WRITE_AGAIN_S = 10.0           # what could not be written is tried again so often
+
+
+def hms(at: float) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(at))
+
+
+class ErrorLog:
+    """The last 100 errors. One that repeats is one entry with a count, and one line in the log when it begins and one
+    when it is over."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.count = 0
+        self._entries: deque[ErrorEntry] = deque(maxlen=_KEPT)
+        self._repeating: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
+
+    def entries(self) -> list[ErrorEntry]:
+        with self._lock:
+            return list(self._entries)
+
+    @property
+    def last(self) -> ErrorEntry | None:
+        with self._lock:
+            return self._entries[-1] if self._entries else None
+
+    def add(self, channel: str, wanted: str, why: str, *, sent: str = "", received: str = "") -> None:
+        now = time.time()
+        with self._lock:
+            self.count += 1
+            for old in list(self._entries)[-5:]:
+                if (old.channel, old.why) == (channel, why) and now - old.last_at < _SAME_WITHIN_S:
+                    self._entries.remove(old)
+                    self._entries.append(replace(old, count=old.count + 1, last_at=now))
+                    self._repeating.add((channel, why))
+                    return
+        self.over()
+        with self._lock:
+            self._entries.append(ErrorEntry(now, channel, wanted, sent, received, why, 1, now))
+        about = f"{wanted}: " if wanted and wanted not in why else ""
+        log.warning("%s: %s%s%s%s", self.name, about, why, f" [sent: {sent}]" if sent else "",
+                    f" [received: {received}]" if received else "")
+
+    def over(self) -> None:
+        """What has been repeating has stopped: say how often it came."""
+        with self._lock:
+            ended = [e for e in self._entries if (e.channel, e.why) in self._repeating]
+            self._repeating.clear()
+        for e in ended:
+            log.info("%s: %s, %d times since %s", self.name, e.why, e.count, hms(e.at))
+
+
+class BoardNote:
+    """On disk before the first output leaves its safe value: which outputs may be away from it, and the lock of a Safe
+    State. It only grows until everything is safe again, so that most changes need no disk."""
+
+    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None]],
+                 write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None,
+                 clock: Callable[[], float], *, threads: bool = True) -> None:
+        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already.
+        `threads`: False if nothing may go on beside the caller."""
+        self._name, self._state, self._write, self._clock, self._threads = name, state, write, clock, threads
+        self.records: list[dict] = list((inherited or {}).get("records") or [])
+        self.latch: dict | None = (inherited or {}).get("latch") or None
+        self._disk = threading.Lock()
+        self._again_at = float("-inf")
+
+    @property
+    def outputs(self) -> set[str]:
+        return {name for record in self.records for name in record.get("outputs", ())}
+
+    def _records(self, away: Iterable[str]) -> list[dict]:
+        away = set(away)
+        if not away:
+            return []
+        if self.records and away <= self.outputs:
+            return self.records
+        return [{"away": True, "since": self.records[0]["since"] if self.records else time.time(),
+                 "outputs": sorted(away | self.outputs)}]
+
+    def save(self) -> None:
+        """May raise `OSError`: then the disk still says what it said."""
+        with self._disk:
+            away, latch = self._state()
+            records = self._records(away)
+            if (records, latch) == (self.records, self.latch):
+                return
+            if self._write is not None:
+                self._write(records, latch)
+            self.records, self.latch = records, latch
+
+    @contextlib.contextmanager
+    def saved_afterwards(self) -> Iterator[None]:
+        """What has changed in here is on disk afterwards. (That it is not only means more care after a restart.)"""
+        try:
+            yield
+        finally:
+            self._save_or_say()
+
+    def _save_or_say(self) -> None:
+        try:
+            self.save()
+        except OSError as exc:
+            log.warning("%s: the note about its outputs cannot be written: %s", self._name, exc)
+
+    def catch_up(self) -> None:
+        """What has changed by itself, or could not be written before. Whoever calls this never waits for the disk."""
+        if self._clock() < self._again_at or self._disk.locked():
+            return
+        away, latch = self._state()
+        if (self._records(away), latch) != (self.records, self.latch):
+            self._again_at = self._clock() + _WRITE_AGAIN_S
+            if self._threads:
+                threading.Thread(target=self._save_or_say, name=f"io-{self._name}-note", daemon=True).start()
+            else:
+                self._save_or_say()
+
+    def close(self) -> None:
+        """Nothing is written any more: the board may have another controller by now."""
+        with self._disk:
+            self._write = None

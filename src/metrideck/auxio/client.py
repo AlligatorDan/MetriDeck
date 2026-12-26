@@ -1,0 +1,166 @@
+"""An I/O board as a program sees it: every call is a request to its controller in the service.
+
+There is no way around the service: a board is never opened directly from here."""
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Mapping
+from typing import Any
+
+from ..drivers.protocols import SafeStateResult
+from ..errors import DsoError, ScopeTimeout, ServiceGone
+from ..outputs.client import OneEnd
+from ..outputs.wire import results_from
+from ..service.client import RemoteTransport
+from ..service.endpoint import Endpoint
+from .contact import steady
+from .profile import io_profile_from_text
+from .types import ErrorEntry, IoStop, IoView, Reading, SetResult
+from .wire import CAPABILITY, IO_VERSION, errors_from, readings_from, set_from, stop_from, view_from
+
+log = logging.getLogger(__name__)
+
+_WAIT_S = 30.0              # for each request, and longer for a slow board. Then the connection is given up, and the
+                            # service makes the board safe
+
+
+class IoClient:
+    def __init__(self, remote: RemoteTransport, instrument_id: str, hello: dict[str, Any]) -> None:
+        """`hello`: how it was connected; a Safe State is sent on a connection of its own, made the same way. `profile` is
+        the description that is in force in the service: the file may say something else by now."""
+        self._remote, self.instrument_id, self._hello = remote, instrument_id, hello
+        self.session: str = remote.hello_reply["session"]
+        self.first_view = view_from(remote.hello_reply["view"])
+        head, text = _request(remote, "io_describe", _WAIT_S, {})
+        self.profile = io_profile_from_text(text.decode("utf-8"), source=head["source"]).with_options(head["options"])
+        prints = any(x.send is None for x in self.profile.reads)
+        # (before its first change everything is made safe, in two attempts, and each waits for the slowest output)
+        self._wait_s = _WAIT_S + 4 * (self.profile.takes_its_time_s + (self.profile.settings.stale_s if prints else 0.0))
+        self._end = OneEnd(instrument_id)
+
+    @classmethod
+    def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
+                keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None) -> IoClient:
+        """`keep_outputs_on`: the outputs stay as they are even if this program ends badly. `expect`: the `model` and
+        `endpoint` this program takes the instrument for."""
+        hello = {"ep": endpoint, "name": name, "kind": kind, "instrument": instrument_id, "expect": expect}
+        return cls(_open(hello, keep_outputs_on=keep_outputs_on), instrument_id, hello)
+
+    def _ask(self, op: str, *, more_s: float = 0.0, **fields: Any) -> dict:
+        return _request(self._remote, op, self._wait_s + more_s, fields)[0]
+
+    # ---- reading ----------------------------------------------------------------------------------------------
+    def view(self) -> IoView:
+        """What the service knows right now, without asking the board."""
+        return view_from(self._ask("io_view")["view"])
+
+    def refresh(self) -> IoView:
+        """Asks the board for everything first."""
+        return view_from(self._ask("io_refresh")["view"])
+
+    def read(self, channel: str) -> Reading:
+        return readings_from({channel: self._ask("io_read", channel=channel)["reading"]})[channel]
+
+    def errors(self) -> list[ErrorEntry]:
+        """The last 100, the newest last."""
+        return errors_from(json.loads(_request(self._remote, "io_errors", self._wait_s, {})[1]))
+
+    # ---- changing ---------------------------------------------------------------------------------------------
+    def set(self, output: str, value: object) -> SetResult:
+        result = set_from(self._ask("io_set", output=output, value=_plain(value), decided_at=steady())["result"])
+        try:
+            self._ask("io_told", serial=result.serial)
+        except (ServiceGone, ScopeTimeout) as exc:
+            # The program must not hear that this failed: it did not. That the connection is gone, its next call says.
+            self._remote.abort()
+            log.warning("%s: %s was set, and then the connection to the service was lost (%s): everything is made safe",
+                        self.instrument_id, output, exc)
+        return result
+
+    def run(self, action: str, params: Mapping[str, object]) -> dict[str, str]:
+        return self._ask("io_run", action=action, params={name: _plain(value) for name, value in params.items()},
+                         decided_at=steady())["values"]
+
+    def check_timer(self, seconds: float) -> dict[str, Reading]:
+        """Silence for so long, and then what every channel reads. Everything is made safe afterwards."""
+        more_s = seconds if isinstance(seconds, (int, float)) and 0 < seconds < 1e6 else 0.0
+        return readings_from(self._ask("io_check_timer", seconds=seconds, more_s=more_s)["readings"])
+
+    # ---- making safe ------------------------------------------------------------------------------------------
+    def all_safe(self) -> list[SafeStateResult]:
+        return list(results_from(self._ask("io_all_safe")["results"]))
+
+    def safe_state(self) -> IoStop:
+        """Everything safe, and locked until `rearm`. It does not wait for anything else this program is doing: it goes on
+        a connection of its own, or on this one if there is none to be had."""
+        outputs = [o.channel for o in self.first_view.outputs]
+        try:
+            remote = _open(self._hello, urgent=True)
+        except DsoError as exc:
+            log.info("%s: Safe State on the connection in use, as there is no other: %s", self.instrument_id, exc)
+            return stop_from(self._ask("io_safe_state").get("result"), outputs)
+        try:
+            return stop_from(_request(remote, "io_safe_state", self._wait_s, {})[0].get("result"), outputs)
+        finally:
+            remote.close(total_s=1.0)
+
+    def rearm(self, revision: int) -> None:
+        self._ask("io_rearm", revision=int(revision))
+
+    # ---- the end ----------------------------------------------------------------------------------------------
+    def close(self, *, clean: bool = True) -> list[SafeStateResult]:
+        """Says what was made safe because of that: nothing, if the program ended well (`clean`) and knows of everything it
+        has set. It ends once; whoever closes again gets the same answer."""
+        def end() -> list[SafeStateResult]:
+            try:
+                return list(results_from(self._ask("io_end", clean=bool(clean))["results"]))
+            finally:
+                self._remote.close(total_s=1.0)
+        return self._end.once(end)
+
+    def abort(self) -> None:
+        """As if the program had crashed: the service makes the board safe."""
+        self._end.dropped()
+        self._remote.abort()
+
+    def __enter__(self) -> IoClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is not None and self._end.asked:
+            return
+        for r in self.close(clean=exc_type is None):
+            if r.outcome == "failed":
+                log.warning("%s: %s %s", self.instrument_id, r.channel, r.detail)
+
+
+def _open(hello: dict[str, Any], *, urgent: bool = False, keep_outputs_on: bool = False) -> RemoteTransport:
+    remote = RemoteTransport.connect(hello["ep"], name=hello["name"], kind=hello["kind"], share=True, protocol=2,
+                                     instrument=hello["instrument"], expect=hello["expect"],
+                                     keep_outputs_on=keep_outputs_on, extra={"aux_io": IO_VERSION, "io_urgent": urgent},
+                                     hello_deadline_s=_WAIT_S)
+    if CAPABILITY not in remote.features:
+        remote.close(total_s=1.0)
+        raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this program. Stop it "
+                       "(metrideck service --stop) and try again.")
+    return remote
+
+
+def _plain(value: object) -> object:
+    """Numbers of every kind (`Decimal`, those of numpy) can be sent."""
+    if isinstance(value, (str, int, float)):
+        return value
+    try:
+        return float(value)                                     # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError(f"{value!r} is neither a number nor a word") from None
+
+
+def _request(remote: RemoteTransport, op: str, wait_s: float, fields: dict[str, Any]) -> tuple[dict, bytes]:
+    try:
+        return remote._request({"op": op, **fields}, waits=True, total_s=wait_s)
+    except DsoError as exc:
+        if getattr(exc, "value_error", False):
+            raise ValueError(str(exc)) from None
+        raise

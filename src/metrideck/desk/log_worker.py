@@ -462,7 +462,8 @@ class LogWorker(QObject):
             return self._connect[model]
         if model in PROFILES:
             return self._connect["fluke123"]
-        if REGISTRY.get(model) is not None:
+        registration = REGISTRY.get(model)
+        if registration is not None and registration.io is None:        # (an I/O board cannot be logged yet)
             @contextlib.contextmanager
             def _open_scpi(*, ident: str, port: str | None, kind: str, share: bool, name: str,
                            cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
