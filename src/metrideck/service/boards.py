@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from ..auxio.contact import steady
 from ..auxio.controller import BOARDS_FILE, IoController
 from ..auxio.link import open_link
+from ..auxio.messages import Message
 from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
 from ..auxio.stream import Stream, open_stream
 from ..auxio.types import BoardLink
@@ -26,6 +27,7 @@ from ..instruments.registry import InstrumentConfig
 from ..outputs.records import ObligationStore, record_key
 from ..outputs.wire import to_wire
 from .broker import ClientInfo
+from .protocol import MAX_PAYLOAD
 
 if TYPE_CHECKING:
     from .slots import InstrumentSlot
@@ -43,16 +45,18 @@ class UnusableBoard(ValueError):
 
 class Boards:
     def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
-                 power_off_of: Callable[[int], Callable[[], bool]]) -> None:
+                 power_off_of: Callable[[int], Callable[[], bool]], on_change: Callable[[], None]) -> None:
         """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests).
-        `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off."""
+        `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off. `on_change`: a board
+        is not as it was."""
         self._folder, self._open_board, self._power_off_of = folder, open_board, power_off_of
+        self._on_change = _Aside(on_change)
         self._notes: ObligationStore | None = None
         self.ops = {
             "io_view": self._view, "io_refresh": self._refresh, "io_read": self._read, "io_errors": self._errors,
             "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
             "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
-            "io_end": self._end, "io_describe": self._describe,
+            "io_end": self._end, "io_describe": self._describe, "io_watch": self._watch, "io_let_go": self._let_go,
         }
         self.left: list[dict] = []          # notes of boards that nobody looks after: see `look_for_what_is_left`
 
@@ -135,7 +139,7 @@ class Boards:
             notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, latch=latch,
                              records=[{**r, "text": profile.text} for r in records])
         return IoController(profile, connect, instrument_id=config.id, on_state=write, inherited=notes.load(key),
-                            latch=latch)
+                            latch=latch, on_change=self._on_change)
 
     @staticmethod
     def what_its_file_says(slot: InstrumentSlot) -> str:
@@ -230,6 +234,12 @@ class Boards:
         io, _session = self._of(conn)
         return {"ok": True, "view": to_wire(io.view())}, b""
 
+    def _watch(self, conn: Any, h: dict, _payload: bytes):
+        """The view, and the messages after that number, as many as fit into one answer: the others come with the next."""
+        io, _session = self._of(conn)
+        messages, missed = io.messages.after(_whole(h, "after"))
+        return {"ok": True, "view": to_wire(io.view()), "missed": missed}, _what_fits(messages)
+
     def _describe(self, conn: Any, _h: dict, _payload: bytes):
         """The description that is in force: its file may say something else by now."""
         io, _session = self._of(conn)
@@ -287,12 +297,48 @@ class Boards:
         io.rearm(session, _whole(h, "revision"))
         return _OK, b""
 
+    def _let_go(self, conn: Any, _h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        io.let_go(session)
+        conn.io_ended = True
+        return _OK, b""
+
     def _end(self, conn: Any, h: dict, _payload: bytes):
         """The program has ended by itself: well (`clean`), or because of an error."""
         io, session = self._of(conn)
         conn.io_ended = True
         results = io.end_session(session, clean=h.get("clean") is not False, power_off=self._power_off_of(conn.client.pid))
         return {"ok": True, "results": to_wire(results)}, b""
+
+
+class _Aside:
+    """Calls it on a thread of its own, once for all that has come until then: whoever looks after a board never waits for
+    a lock of the service."""
+
+    def __init__(self, what: Callable[[], None]) -> None:
+        self._what, self._lock, self._waits = what, threading.Lock(), False
+
+    def __call__(self) -> None:
+        with self._lock:
+            if self._waits:
+                return
+            self._waits = True
+        threading.Thread(target=self._run, name="scope-service-io-change", daemon=True).start()
+
+    def _run(self) -> None:
+        with self._lock:
+            self._waits = False
+        self._what()
+
+
+def _what_fits(messages: Iterable[Message]) -> bytes:
+    parts, size = [], 0
+    for message in messages:
+        parts.append(json.dumps(to_wire(message)).encode("utf-8"))
+        size += len(parts[-1]) + 1
+        if size > MAX_PAYLOAD // 2:             # (one message is never as long as the other half)
+            break
+    return b"[" + b",".join(parts) + b"]"
 
 
 def make_safe_and_close(io: IoController, why: str, power_off: Callable[[], bool] | None = None) -> None:

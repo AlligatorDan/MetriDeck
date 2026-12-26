@@ -52,11 +52,13 @@ _NEVER = float("-inf")
 class IoController(Watch):
     def __init__(self, profile: IoProfile, connect: Callable[[], BoardLink], *, instrument_id: str,
                  on_state: Callable[[list[dict], dict | None], None] | None = None, inherited: dict | None = None,
-                 latch: dict | None = None, clock: Callable[[], float] = steady,
-                 sleep: Callable[[float], None] = time.sleep, start: bool = True) -> None:
+                 latch: dict | None = None, on_change: Callable[[], None] | None = None,
+                 clock: Callable[[], float] = steady, sleep: Callable[[float], None] = time.sleep,
+                 start: bool = True) -> None:
         """`on_state(records, latch)` writes the note and the lock to disk; `inherited`: what it had written before the
         service was restarted. `latch`: the lock of the controller before this one, which may not be on disk.
-        `start=False`: no thread, the caller calls `run_due()`."""
+        `on_change()` hears that contact, control, the lock or the state of an output has changed; it is not to wait for
+        anything. `start=False`: no thread, the caller calls `run_due()`."""
         super().__init__(profile, connect, instrument_id=instrument_id, clock=clock, sleep=sleep, start=start)
         self._incarnation = secrets.token_hex(4)
         self._seq, self._serials = itertools.count(1), itertools.count(1)
@@ -69,6 +71,7 @@ class IoController(Watch):
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
             out.found_on = out.held
+        self._on_change, self._told = on_change, self._what_counts_locked()
         self._worker.begin()
 
     # ---- programs ----------------------------------------------------------------------------------------------
@@ -105,6 +108,33 @@ class IoController(Watch):
             done.add_done_callback(partial(self._say_what_failed, s.name))
             return [SafeStateResult(name, "unconfirmed", "goes safe once this program's supplies and loads are off, "
                                     f"{_POWER_OFF_WITHIN_S:g} s later at most") for name in self._outs]
+
+    def let_go(self, session: str) -> None:
+        """This program is done with the board, and its port is closed now, not only after a while: somebody wants to put
+        other firmware on it. Not while something is, or may be, away from its safe value, or another program uses it."""
+        with self._lock:
+            s, away = self._session(session), self.what_is_away()
+            others = sorted({o.name for o in self._access.sessions.values() if o is not s})
+            if away or others:
+                raise DsoError(f"{self.instrument_id} stays connected: " + (f"{', '.join(others)} uses it" if not away else
+                               f"{away[0]} is not at its safe value" if len(away) == 1 else
+                               f"{', '.join(away)} are not at their safe values"))
+            self._access.end(s)
+            self._leaving, link = True, self._link
+        if link is not None:
+            link.give_up()                      # (it may be asked who it is just now, in vain)
+
+        def work() -> None:
+            with self._lock:
+                self._access.close(s)
+                self._unused_since = _NEVER
+            self._periodic()
+        try:
+            self._worker.call(work)
+        finally:
+            self._leaving = False
+        if self._contact.up:
+            raise DsoError(f"{self.instrument_id} stays connected: another program has just opened it")
 
     def _say_what_failed(self, name: str, done: Future) -> None:
         """Nobody waits for this answer any more."""
@@ -211,6 +241,20 @@ class IoController(Watch):
                 out is not None and out.unread_since is not None and self._clock() - out.unread_since >= self._contact.timeout:
             return replace(reading, value=None, fault="stale")
         return reading
+
+    def _what_counts_locked(self) -> tuple:
+        """What others hear of at once, unlike a new reading."""
+        c = self._access.controller
+        return (self._contact.state, self._access.latch is not None, self._access.revision, c and c.id, self._words_locked(),
+                *(o.view(self._reading(o.name)).state for o in self._outs.values()))
+
+    def _tell_of_a_change(self) -> None:
+        if self._on_change is not None:
+            with self._lock:
+                now, before = self._what_counts_locked(), self._told
+                self._told = now
+            if now != before:
+                self._on_change()
 
     def _words_locked(self) -> str:
         """What a person should know."""
@@ -477,6 +521,7 @@ class IoController(Watch):
         except OSError as exc:
             log.error("%s: the lock of a Safe State cannot be written to disk: %s", self.instrument_id, exc)
             stop = replace(stop, record_error=str(exc))
+        self._tell_of_a_change()
         with self._note.saved_afterwards():
             while done is not None and not lost:
                 try:
@@ -494,6 +539,7 @@ class IoController(Watch):
             self._access.rearm(self._session(session), revision)
         with self._note.saved_afterwards():
             self._worker.due_now()
+        self._tell_of_a_change()
 
     def nothing_more(self, why: str) -> None:
         """From now on nothing is changed for any program, nor is the board enabled again."""
@@ -744,6 +790,7 @@ class IoController(Watch):
         return self._worker.call(self._periodic)
 
     def _periodic(self) -> float:
+        self._tell_of_a_change()                # (what was just done; and below what has happened by itself)
         try:
             self._do_what_is_due()
         except (Interrupted, ExchangeFailed):
@@ -751,6 +798,7 @@ class IoController(Watch):
         except DsoError:
             if not self._worker.closing:
                 raise
+        self._tell_of_a_change()
         with self._lock:
             if self._worker.urgent:
                 return 0.0

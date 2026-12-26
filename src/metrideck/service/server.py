@@ -221,7 +221,8 @@ class ScopeService:
         # reloads publish in the order they read. Taken in this order: this, the service folder's lock
         # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
-        self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of)
+        self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of,
+                              self._changed)
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why

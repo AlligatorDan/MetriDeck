@@ -7,6 +7,7 @@ from typing import Any, Literal, Protocol
 
 from ..drivers.protocols import SafeStateResult
 from ..errors import ExchangeFailed, UncertainExecution
+from .messages import Message
 
 Value = str | float         # a name from the description file ("on"), or a number
 
@@ -128,6 +129,15 @@ class IoStop:
     record_error: str = ""
 
 
+@dataclass(frozen=True)
+class Watched:
+    """The view, and what has been said since the last question; `missed`: so many messages are no longer kept."""
+
+    view: IoView
+    messages: tuple[Message, ...]
+    missed: int
+
+
 @dataclass(eq=False)
 class Module:
     """One of the modules on a cable. A board that speaks text is just one, and so are most Modbus files.
@@ -203,7 +213,8 @@ class BoardLink(Protocol):
     `may_repeat` whether a question may be asked a second time, and `missed` gets a failure that is not raised: it is asked
     a second time, or these channels are read apart from now on. `is_there` is called at each answer, also one that is too
     late for its question. (Not if it only says who it is before it is asked something else: one that
-    can do no more than that is out of reach.)
+    can do no more than that is out of reach.) `trace` hears each message; `about` says what that one is for, or nothing if
+    it was not asked for.
 
     `is_behind`: a module that answers may still answer a command from long ago, too, as far as anybody knows; then one that
     looks like it is in doubt. Each question that is answered brings the end of that nearer."""
@@ -214,6 +225,7 @@ class BoardLink(Protocol):
     printed: tuple[str, ...]                    # what the board says by itself
     sent_at: float
     trace: Callable[[str, str], None] | None
+    about: str
     hurry: Callable[[], bool]
     may_repeat: Callable[[], bool]
     missed: Callable[[ExchangeFailed], None]

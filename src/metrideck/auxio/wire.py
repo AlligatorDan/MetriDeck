@@ -6,7 +6,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any, TypeVar
 
 from ..outputs.wire import checked_stop_from
-from .types import ErrorEntry, IoStop, IoView, OutputView, Reading, SetResult
+from .messages import Message
+from .types import ErrorEntry, IoStop, IoView, OutputView, Reading, SetResult, Watched
 
 IO_VERSION = 1
 CAPABILITY = f"auxio/{IO_VERSION}"
@@ -37,6 +38,10 @@ def readings_from(d: Mapping[str, Mapping[str, Any]]) -> dict[str, Reading]:
 
 def errors_from(items: Iterable[Mapping[str, Any]]) -> list[ErrorEntry]:
     return [_known(ErrorEntry, e) for e in items]
+
+
+def watched_from(d: Mapping[str, Any], messages: Iterable[Mapping[str, Any]]) -> Watched:
+    return Watched(view_from(d["view"]), tuple(_known(Message, m) for m in messages), int(d["missed"]))
 
 
 def stop_from(d: Any, outputs: list[str]) -> IoStop:

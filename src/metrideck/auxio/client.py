@@ -16,8 +16,9 @@ from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
 from .contact import steady
 from .profile import io_profile_from_text
-from .types import ErrorEntry, IoStop, IoView, Reading, SetResult
-from .wire import CAPABILITY, IO_VERSION, errors_from, readings_from, set_from, stop_from, view_from
+from .types import ErrorEntry, IoStop, IoView, Reading, SetResult, Watched
+from .wire import (CAPABILITY, IO_VERSION, errors_from, readings_from, set_from, stop_from, view_from,
+                   watched_from)
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +66,12 @@ class IoClient:
     def errors(self) -> list[ErrorEntry]:
         """The last 100, the newest last."""
         return errors_from(json.loads(_request(self._remote, "io_errors", self._wait_s, {})[1]))
+
+    def watch(self, after: int) -> Watched:
+        """What the service knows right now, and what it and the board have said since the message with this number (0: as
+        far back as it goes). The board is not asked, and not waited for."""
+        head, messages = _request(self._remote, "io_watch", self._wait_s, {"after": int(after)})
+        return watched_from(head, json.loads(messages))
 
     # ---- changing ---------------------------------------------------------------------------------------------
     def set(self, output: str, value: object) -> SetResult:
@@ -118,6 +125,13 @@ class IoClient:
             finally:
                 self._remote.close(total_s=1.0)
         return self._end.once(end)
+
+    def let_go(self) -> None:
+        """Ends like `close`, and the port is free at once. Refused, and nothing ends, while an output is not at its safe
+        value or another program uses the board."""
+        self._ask("io_let_go")
+        self._end.dropped()
+        self._remote.close(total_s=1.0)
 
     def abort(self) -> None:
         """As if the program had crashed: the service makes the board safe."""

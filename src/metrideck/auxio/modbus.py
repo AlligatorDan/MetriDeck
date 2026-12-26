@@ -265,6 +265,7 @@ class ModbusLink:
         self.modules = tuple(self._modules.values())
         self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
+        self.about = ""
         self.hurry: Callable[[], bool] = lambda: False
         self.may_repeat: Callable[[], bool] = lambda: True
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -488,13 +489,14 @@ class ModbusLink:
         try:
             if self._stream is None:
                 raise ExchangeFailed("not connected", kind="lost")
-            module = self._modules[device]
+            module, self.about = self._modules[device], ""      # (what comes before the question is no answer to it)
             self._get_clear(device, pdu)
             while (pause := max(self._next_at, module.free_at) - self._clock()) > 0:
                 self._check_hurry()
                 self._sleep(min(pause, _QUIET_S))
             if last_moment is not None:
                 last_moment()
+            self.about = wanted
             self._note(">", raw)
             try:
                 self._stream.write(raw)

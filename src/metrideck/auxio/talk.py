@@ -19,6 +19,7 @@ from typing import Any
 from ..errors import DsoError, ExchangeFailed, Interrupted
 from .contact import Contact
 from .journal import ErrorLog, hms
+from .messages import Cause, Messages
 from .output import OutputState
 from .profile import Exchange, IoProfile
 from .types import BoardLink, Module, Reading
@@ -42,6 +43,9 @@ class Talk:
         self._inputs: dict[str, Reading] = {}
         self._looked_after = False              # everything has been made safe since contact began, or set since
         self._link: BoardLink | None = None
+        self.messages = Messages()
+        self._cause: Cause = "routine"          # why it is being talked to just now
+        self._leaving = False                   # the port is to be closed now: `let_go`
         self._next_poll = self._safe_again_at = self._listen_at = self._listening_since = _NEVER
         self._printed_at: dict[str, float] = {}
         self._silence = False                   # on purpose: `check_timer`
@@ -293,16 +297,21 @@ class Talk:
         try:
             with self._lock:
                 self._check_open()
+                if self._leaving:
+                    raise ExchangeFailed("it is being disconnected", kind="lost")
                 before, self._link = self._link, self._connect()
+                self._link.trace = self._keep
                 if before is not None:
                     self._link.goes_on(before, after_a_rest=rested)
                 for module in self._link.modules if lost else ():
                     module.reached = None               # (contact with all of them begins anew)
             self._board.hurry, self._board.missed = lambda: self._worker.urgent, self._log
             self._board.may_repeat = lambda: not (self._worker.urgent or self._contact.overdue())
+            self._cause = "connect"
             try:
                 self._board.open(self._patience)
             finally:
+                self._cause = "routine"
                 self._contact.sent(self._board.sent_at)
         except Interrupted:
             raise
@@ -311,8 +320,9 @@ class Talk:
                 self._check_contact_locked()
                 self._contact.failed(started, self._needed_locked())
             why = getattr(exc, "why", None) or str(exc) or type(exc).__name__
-            if not self._worker.closing:
+            if not (self._worker.closing or self._leaving):
                 self._errors.add("", "connect", why, sent=getattr(exc, "sent", ""), received=getattr(exc, "received", ""))
+                self.messages.add("!", why, "connect", "connect")
             raise ExchangeFailed(why, kind="lost", wanted="connect") from exc
         with self._lock:
             self._check_contact_locked()                # (it may have taken too long: then everything is made safe)
@@ -396,6 +406,7 @@ class Talk:
 
     def _exchange(self, what: Callable[..., Any], *args: Any, contact: bool = False) -> Any:
         """One exchange with the board. If it answers, it is there. `contact`: even without an answer."""
+        self._cause = "command" if what in (self._board.set, self._board.run, self._board.make_safe) else "routine"
         were_silent = {module: module.silent for module in self._board.modules}
         replies = sum(module.replies for module in self._board.modules)
         try:
@@ -409,6 +420,7 @@ class Talk:
                     self._check_contact_locked()
             raise
         finally:
+            self._cause = "routine"
             self._contact.sent(self._board.sent_at)
             for module, was_silent in were_silent.items():
                 if module.silent is not was_silent:
@@ -447,6 +459,10 @@ class Talk:
     def _log(self, exc: ExchangeFailed) -> None:
         self._failures += 1
         self._errors.add(exc.channel, exc.wanted, exc.why, sent=exc.sent, received=exc.received)
+        self.messages.add("!", exc.why, self._cause, exc.wanted)
+
+    def _keep(self, way: str, text: str) -> None:
+        self.messages.add(way, text, self._cause, self._board.about)
 
     def _pause(self, seconds: float, *, until: Callable[[], bool] = lambda: False, looks: bool = False) -> None:
         """Wait, with the signs of life going on. A Safe State cuts it short. `looks`: an output needs that time, and meanwhile

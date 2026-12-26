@@ -43,6 +43,7 @@ class TextLink:
         self.modules = (Module(),)
         self.sent_at = float("-inf")
         self.trace: Callable[[str, str], None] | None = None
+        self.about = ""
         self.hurry: Callable[[], bool] = lambda: False
         self.may_repeat: Callable[[], bool] = lambda: True                      # (nothing is asked a second time here)
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -66,6 +67,7 @@ class TextLink:
     def open(self, patience: Callable[[], float] = lambda: float("inf")) -> None:
         """Connect, and wait until the board has said who it is, or, if its file has no `identify`, answered anything."""
         self.close()
+        self.about = "connect"
         self._stream = self._connect()
         try:
             if self.profile.settings.boot_delay_ms:
@@ -193,7 +195,7 @@ class TextLink:
     def listen(self, timeout: float) -> dict[str, Reading]:
         """What the board has printed by itself since the last time, waiting `timeout` for it at most. If that is a lot, the
         last value of each channel counts: a board prints whether anybody listens or not."""
-        until = self._clock() + timeout
+        self.about, until = "", self._clock() + timeout
         self._hear_what_has_come()
         while not self._heard and self._clock() < until and (line := self._line(until)) is not None:
             self._unexpected(line)
@@ -212,8 +214,10 @@ class TextLink:
                   last_moment: Callable[[], None] | None = None) -> dict[str, str]:
         line = exchange.render(values)
         about = {"channel": channel, "wanted": wanted, "sent": line}
+        self.about = ""                         # (what comes before the question is no answer to it)
         try:
             self._get_in_step(exchange)
+            self.about = wanted
             self._write(line, last_moment)
             self._late = exchange.reply
             if exchange.reply is None:
@@ -269,7 +273,7 @@ class TextLink:
         elif self.profile.identify is None:
             self._wait_for_quiet()
         else:
-            waits, said = self.profile.settings.reply_timeout_ms / 1000, False
+            waits, said, self.about = self.profile.settings.reply_timeout_ms / 1000, False, "who are you"
             if not (self._asked_who and self._who_was_last) or self._clock() >= self.sent_at + 1.9 * waits:
                 self._write(self.profile.identify.render())
             until = self._clock() + waits
