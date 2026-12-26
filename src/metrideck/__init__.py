@@ -29,6 +29,7 @@ from .importers import ImportFormatError, ImportedCapture, import_capture
 from .instruments import registry as _registry
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeRigolDHO, FakeSiglentHD, RigolDHO, ScpiScopeBase, SiglentHD
+from .names import program_name
 from .scope import Identity, Scope
 from .service.bench import BenchResult, ask_the_service, failure
 from .service.client import RemoteScpiTransport
@@ -78,11 +79,12 @@ def open_instrument(
     )
 
 
-def bench_safe_state(*, name: str = "python") -> list[BenchResult]:
+def bench_safe_state(*, name: str = "") -> list[BenchResult]:
     """One Safe State for the whole bench: every supply and load off and every I/O board at its safe values, whoever
     controls them. One result for each output, what may still be on first; then it raises `SafeStateError`, which has them
-    all in `results`. Everything stays locked until each instrument is enabled again (`rearm`). `name`: who asked for it."""
-    results = list(ask_the_service(name).results)
+    all in `results`. Everything stays locked until each instrument is enabled again (`rearm`). `name`: who asked for it (default: the file
+    name of this program)."""
+    results = list(ask_the_service(name or program_name()).results)
     if (error := failure(results)) is not None:
         raise error
     return results

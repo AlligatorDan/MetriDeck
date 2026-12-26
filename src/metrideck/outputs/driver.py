@@ -19,6 +19,7 @@ from typing import Any
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
+from ..names import program_name
 from .client import NOW, OneEnd, OutputClient, SeenViews, left_open
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, StopResult
 from .profile import compiled
@@ -535,7 +536,7 @@ def open_output_driver(profile: ScpiProfile, endpoint: str | None = None, *, fak
     opts = dict(options or {})
     keep = _truthy(opts.get("keep_outputs_on", False))
     cls = SupplyDriver if profile.archetype == SUPPLY else LoadDriver
-    name = name or "python"
+    name = name or program_name()
     if fake:
         sim = SimInstrument(profile)
         clock = _VirtualClock()
