@@ -275,11 +275,11 @@ def _boxes(load) -> tuple[str, float]:
 
 def test_the_load_panel_shows_what_the_load_said(sdl, load):
     _load_is_in(sdl, "CR", on=True)
-    assert load.state() == "INPUT UNKNOWN"
+    assert load.state() == "UNKNOWN"
     load.read()
-    assert load.state() == "INPUT ON" and _boxes(load) == ("CR", 100.0) and load.left_on == ["the input is ON"]
+    assert load.state() == "ON" and _boxes(load) == ("CR", 100.0) and load.left_on == ["the input is ON"]
     load.click("off")
-    assert not sdl.on(LOAD_INPUT) and load.state() == "INPUT OFF"
+    assert not sdl.on(LOAD_INPUT) and load.state() == "OFF"
 
 
 def test_a_new_load_mode_needs_a_level_of_its_own(sdl, load):
