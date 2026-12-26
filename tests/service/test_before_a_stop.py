@@ -10,9 +10,10 @@ import pytest
 
 from metrideck.errors import DsoError, ServiceGone
 from metrideck.outputs.client import OutputClient
-from metrideck.outputs.engine import OutputView
+from metrideck.outputs.engine import OutputEngine, OutputView
 from metrideck.service import bench as bench_module
 from metrideck.service.client import RemoteTransport
+from metrideck.service.server import ScopeService
 
 from . import test_bench_safe
 from .conftest import wait_until
@@ -231,6 +232,31 @@ def test_somebody_else_has_noticed_first_that_it_cannot_be_reached(bench):
     looks = bench.program("psu1")
     assert looks.status().output("CH1").state == "unknown"
     assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+
+
+def test_what_was_seen_before_the_service_was_ready_counts(bench, monkeypatch):
+    """What an earlier service left on is switched off as soon as there is an engine for it, on a thread of its own."""
+    bench.rig.dies()
+    bench.supply.press("CH1", True)
+    real, listens = ScopeService._new_engine, OutputEngine.add_listener
+
+    def looks_first(service, config, open_link):
+        if (engine := real(service, config, open_link)) is not None:
+            engine.status(engine.open_session("the first", pid=1))
+        return engine
+
+    def is_told_at_once(engine, fn):
+        remove = listens(engine, fn)
+        fn(engine.view())
+        return remove
+    monkeypatch.setattr(ScopeService, "_new_engine", looks_first)
+    bench.rig.start()
+    bench.relay_on()
+    is_unreachable(bench)
+    assert "psu1 CH1 may be on" in bench.rig.service.before_a_stop()
+    monkeypatch.setattr(OutputEngine, "add_listener", is_told_at_once)
+    bench.rig.dies()
+    bench.rig.start()                                   # (its status can be asked for that early)
 
 
 def test_a_supply_that_was_off_when_it_was_seen_last_is_not_named(bench):

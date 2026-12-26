@@ -227,9 +227,9 @@ class ScopeService:
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
         self._reads_lock = threading.Lock()
         self._reads: dict[str, Future] = {}         # what is being read from the disk: see `_from_disk`
-        self._add_wanted_slots_locked()             # nothing else sees this object yet
         self._stopping_file_lock = threading.Lock()
         self._draining = False                      # stopping, with every broker closed
+        self._add_wanted_slots_locked()             # last: the engine of what was left on starts at once, and tells of it
         self._ops = {
             "hello": self._op_hello, "acquire": self._op_acquire, "release": self._op_release,
             "write": self._op_write, "write_raw": self._op_write_raw, "read_raw": self._op_read_raw,
@@ -266,6 +266,7 @@ class ScopeService:
         slot.engine = self._new_engine(config, open_link)
         if slot.engine is not None:
             slot.engine.add_listener(slot.seen.note)
+            slot.seen.note(slot.engine.view())      # (it may have begun already)
         slot.board = board
         return slot
 

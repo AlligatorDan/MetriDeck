@@ -361,6 +361,16 @@ def test_a_supply_that_a_plugin_drives_was_not_reached(bench):
 
 
 # ---- the service ------------------------------------------------------------------------------------------------
+def goes_off_after_a_crash(bench: Bench) -> None:
+    """A board whose first answers take long just then, as on a busy PC, is left alone until its own timer has run out (see
+    `Contact`). `safe` says so, and it is made safe right after that."""
+    first = bench.safe()
+    assert all(r.outcome == "confirmed" or "no contact with the board" in r.detail for r in first), first
+    wait_until(lambda: set(outcomes(bench.safe()).values()) == {"confirmed"}, timeout=10)
+    assert not bench.supply.is_on("CH1") and not bench.load.is_on("input")
+    assert all(b.outputs["dut_power"] == "off" for b in bench.rig.boards.values())
+
+
 def test_after_a_crash_the_service_is_started_and_everything_goes_off(bench, monkeypatch):
     bench.everything_on()
     bench.rig.dies()
@@ -370,9 +380,7 @@ def test_after_a_crash_the_service_is_started_and_everything_goes_off(bench, mon
         bench.rig.start()
         return bench.rig.endpoint
     monkeypatch.setattr(launch, "start_service", start)
-    assert set(outcomes(bench.safe()).values()) == {"confirmed"}
-    assert not bench.supply.is_on("CH1") and not bench.load.is_on("input")
-    assert all(b.outputs["dut_power"] == "off" for b in bench.rig.boards.values())
+    goes_off_after_a_crash(bench)
 
 
 def test_nothing_to_switch_off(spawn_env):
@@ -1066,4 +1074,4 @@ def test_only_what_nobody_looks_after_can_be_forgotten(bench, run):
     bench.rig.dies()
     bench.rig.start()                                           # both are still on record
     assert bench.rig.note()["bench-fixture@com7"]["records"]
-    assert {r.outcome for r in bench.safe()} == {"confirmed"} and not bench.supply.is_on("CH1")
+    goes_off_after_a_crash(bench)
