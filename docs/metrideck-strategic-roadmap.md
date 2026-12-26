@@ -230,7 +230,7 @@ Every PR or feature implementation must enforce these nine rules:
 ### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — 🔨 In Progress
 **Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
 
-**Where it stands (2026-12-26):** the first part is merged and passes on simulators: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). The desktop part ([P3.5]) has a [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md) that waits for the owner's approval; its plan and the code follow. `v0.5.0` is released once both parts are done and **at least one** real board has passed its [check](#where-things-stand-2026-12-26), which has no date.
+**Where it stands (2026-12-26):** the first part is merged and passes on simulators: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). The desktop part ([P3.5]) has an approved [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md) and a [plan](superpowers/plans/2026-12-26-desktop-io-and-supplies.md); the code follows. `v0.5.0` is released once both parts are done and **at least one** real board has passed its [check](#where-things-stand-2026-12-26), which has no date.
 
 **Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
 
@@ -239,7 +239,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Controller of Its Own** in the background service, not the output engine for supplies and loads. One program controls a whole board; others may read it and make it safe. In general the same safety rules ([output safety](design/output-safety.md)); the design lists each difference.
 * **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
 * **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest. The same order when a program fails, and for programs that still run when the service stops. Supplies and loads that were left on on purpose stay on at a stop; whoever stops the service is told first (K46).
-* **[P3.5] In the Desktop (second part):** [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md), waiting for approval. In short:
+* **[P3.5] In the Desktop (second part):** [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md), approved on 2026-12-26. In short:
   * An **I/O tab** for checking a setup and finding faults, one board at a time: controls for its outputs, its inputs, buttons for its commands, and beside them a terminal, or reading and writing registers for Modbus.
   * A **tab for supplies and loads**, whose panels are in **Meters** today. They move there; no panel is in two tabs ([ADR 001](adr/001-meter-workspace.md), which needs an update for both tabs).
   * **A popup when a script is using what you want to change:** wait, or stop the script.
