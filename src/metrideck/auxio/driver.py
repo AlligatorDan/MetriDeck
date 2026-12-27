@@ -96,7 +96,11 @@ class IoDriver:
 
     def status(self, *, refresh: bool = True) -> IoView:
         """Everything about the board. `refresh`: it is asked first; otherwise what is known already."""
-        return self._backend.refresh() if refresh else self._backend.view()
+        return self._backend.refresh() if refresh else self.view()
+
+    def view(self) -> IoView:
+        """What is known already: the board is not asked."""
+        return self._backend.view()
 
     def errors(self) -> list[ErrorEntry]:
         """What went wrong with the board lately, the newest last."""

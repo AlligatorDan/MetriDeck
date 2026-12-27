@@ -6,7 +6,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from collections.abc import Iterator, Mapping
+import socket
+import threading
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -15,6 +17,7 @@ from ..outputs.client import OneEnd
 from ..outputs.wire import results_from
 from ..service.client import RemoteTransport
 from ..service.endpoint import Endpoint
+from ..service.protocol import check_cancel
 from .address import Table
 from .contact import steady
 from .profile import io_profile_from_text
@@ -49,11 +52,18 @@ class IoClient:
 
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
-                keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None) -> IoClient:
+                keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None,
+                cancel: threading.Event | None = None,
+                on_socket: Callable[[socket.socket], None] | None = None) -> IoClient:
         """`keep_outputs_on`: the outputs stay as they are even if this program ends badly. `expect`: the `model` and
-        `endpoint` this program takes the instrument for."""
+        `endpoint` this program takes the instrument for. `cancel`, `on_socket`: to give it up, see `RemoteTransport.connect`."""
         hello = {"ep": endpoint, "name": name, "kind": kind, "instrument": instrument_id, "expect": expect}
-        return cls(_open(hello, keep_outputs_on=keep_outputs_on), instrument_id, hello)
+        remote = _open(hello, keep_outputs_on=keep_outputs_on, cancel=cancel, on_socket=on_socket)
+        try:
+            return cls(remote, instrument_id, hello)
+        except DsoError:
+            check_cancel(cancel)                                # (closed while it was asked for the board's description)
+            raise
 
     def _ask(self, op: str, *, more_s: float = 0.0, **fields: Any) -> dict:
         return _request(self._remote, op, self._wait_s + more_s, fields)[0]
@@ -191,11 +201,11 @@ class IoClient:
                 log.warning("%s: %s %s", self.instrument_id, r.channel, r.detail)
 
 
-def _open(hello: dict[str, Any], *, urgent: bool = False, keep_outputs_on: bool = False) -> RemoteTransport:
+def _open(hello: dict[str, Any], *, urgent: bool = False, keep_outputs_on: bool = False, **give_up: Any) -> RemoteTransport:
     remote = RemoteTransport.connect(hello["ep"], name=hello["name"], kind=hello["kind"], share=True, protocol=2,
                                      instrument=hello["instrument"], expect=hello["expect"],
                                      keep_outputs_on=keep_outputs_on, extra={"aux_io": IO_VERSION, "io_urgent": urgent},
-                                     hello_deadline_s=_WAIT_S)
+                                     hello_deadline_s=_WAIT_S, **give_up)
     if CAPABILITY not in remote.features:
         remote.close(total_s=1.0)
         raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this program. Stop it "

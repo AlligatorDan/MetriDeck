@@ -181,6 +181,74 @@ def test_trigger_rule_parse_rejects_invalid(expr):
         TriggerRule.parse(expr)
 
 
+def test_is_for_named_values_on_the_command_line():
+    rule = TriggerRule.parse("fixture:lid is open:bookmark")
+    assert (str(rule.reading), rule.op, rule.value, rule.action) == ("fixture:lid", "is", "open", "bookmark")
+    assert rule.describe() == "fixture:lid is open" and TriggerRule.from_json(rule.to_json()) == rule
+    assert not rule.matches(1.0)                                    # not before its place in the file is known
+    assert rule.threshold is None
+
+
+@pytest.mark.parametrize("expr, value, action, target", [
+    ("fixture:lid is open", "open", "both", None), ("fixture:lid   is   half open->capture:hantek", "half open", "capture", "hantek"),
+    ("fixture:mode is a<5", "a<5", "both", None), ("fixture:mode is this is it:both", "this is it", "both", None),
+    ("fixture:mode is outside 1..2", "outside 1..2", "both", None)])
+def test_a_name_may_contain_whatever_it_likes(expr, value, action, target):
+    rule = TriggerRule.parse(expr)
+    assert (rule.op, rule.value, rule.action, rule.capture_instrument) == ("is", value, action, target)
+    assert str(rule.reading) in ("fixture:lid", "fixture:mode")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"value": None}, {"value": ""}, {"value": "  "}, {"value": 1}, {"threshold": 1.5}, {"threshold": -1}, {"threshold": True},
+    {"threshold_high": 2.0}, {"op": "gt"}, {"op": "gt", "threshold": 1.0}, {"op": "gt", "value": None}])
+def test_what_an_is_needs_and_the_others_do_not_have(kwargs):
+    with pytest.raises(ValueError):
+        TriggerRule(**{**dict(reading=ReadingRef("fixture", "lid"), op="is", value="open"), **kwargs})
+
+
+def test_the_places_of_its_names_come_from_the_board():
+    lid, fan = ReadingRef("fixture", "lid"), ReadingRef("fixture", "fan")
+    rules = tuple(map(TriggerRule.parse, ("fixture:lid is open:bookmark", "fixture:fan < 50:both:hantek")))
+    d = LogDefinition(name="Lid", readings=(lid, fan), interval_s=1.0, triggers=rules)
+    known = d.with_places({lid: {"closed": 0, "open": 1}, fan: {}})
+    assert [r.threshold for r in known.triggers] == [1.0, 50.0] and known.triggers[1] == rules[1]
+    assert [known.triggers[0].matches(v) for v in (1.0, 0.0, None)] == [True, False, False]
+    assert known.triggers[0].describe() == "fixture:lid is open"
+    assert LogDefinition.from_json(known.to_json()) == known        # the sidecar has it, too
+    again = known.with_places({lid: {"open": 0, "closed": 1}, fan: {}})
+    assert again.triggers[0].threshold == 0.0                       # what a preset says about it does not count
+    assert (known.name, known.readings, known.interval_s) == (d.name, d.readings, d.interval_s)
+
+
+def test_a_name_is_found_however_it_is_written():
+    lid = ReadingRef("fixture", "lid")
+    d = LogDefinition(name="Lid", readings=(lid,), interval_s=1.0, triggers=(TriggerRule.parse("fixture:lid is OPEN"),))
+    [rule] = d.with_places({lid: {"closed": 0, "open": 1}}).triggers
+    assert (rule.value, rule.threshold) == ("open", 1.0)
+
+
+@pytest.mark.parametrize("trigger, why", [
+    ("fixture:lid is ajar", "^fixture:lid is ajar: it can be closed or open$"),
+    ("fixture:lid>0.5", '^fixture:lid > 0.5: its values have names: use "is" .closed, open.$'),
+    ("fixture:lid outside 0..0.5", '^fixture:lid outside 0..0.5: its values have names: use "is"'),
+    ("fixture:fan is 50", "^fixture:fan is 50: its values are numbers: use >, < or outside$"),
+    ("fluke123:A.main is 50", "^fluke123:A.main is 50: its values are numbers: use >, < or outside$")])
+def test_what_does_not_go_together(trigger, why):
+    refs = (ReadingRef("fixture", "lid"), ReadingRef("fixture", "fan"), REF_MAIN)
+    d = LogDefinition(name="Lid", readings=refs, interval_s=1.0, triggers=(TriggerRule.parse(trigger),))
+    with pytest.raises(ValueError, match=why):
+        d.with_places({refs[0]: {"closed": 0, "open": 1}, refs[1]: {}})
+
+
+def test_a_preset_with_names_and_one_from_before(tmp_path):
+    d = LogDefinition(name="Lid", readings=(ReadingRef("fixture", "lid"), REF_MAIN), interval_s=1.0, triggers=(
+        TriggerRule.parse("fixture:lid is half open:bookmark"), TriggerRule(REF_MAIN, "lt", 3.1)))
+    d.save_preset(tmp_path / "lid.json")
+    assert LogDefinition.load_preset(tmp_path / "lid.json") == d
+    assert "value" not in d.to_json()["triggers"][1]                # as MetriDeck 0.4 has written it, and reads it
+
+
 def test_trigger_rule_json_roundtrip():
     rule = TriggerRule(
         reading=REF_MAIN,
@@ -393,6 +461,19 @@ def test_runner_cooldown_and_none_nan_safety(tmp_path):
     events = [json.loads(line) for line in w.journal_path.read_text(encoding="utf-8").splitlines()]
     bookmarks = [e for e in events if e["kind"] == "bookmark"]
     assert [b["row"] for b in bookmarks] == [0, 5]
+
+
+def test_an_is_fires_when_the_value_appears(tmp_path):
+    """And not again as long as it stays, with or without empty cells in between."""
+    lid = ReadingRef("fixture", "lid")
+    values = [1.0, 1.0, 0.0, 1.0, None, 1.0, 0.0, 0.0, 1.0]
+    d = LogDefinition(name="Lid", readings=(lid,), interval_s=0.2, max_rows=len(values), triggers=(
+        TriggerRule.parse("fixture:lid is open:bookmark"),)).with_places({lid: {"closed": 0, "open": 1}})
+    source, clock, marks = ScriptedSource("fixture", series={"lid": values}), StepClock(), []
+    writer = CsvLogWriter(tmp_path, d, {"fixture": source}, started=STARTED)
+    runner = LogRunner(d, {"fixture": source}, writer, clock=clock.now, now=clock.pc,
+                       on_notice=lambda kind, event: marks.append(event["row"]) if kind == "bookmark" else None)
+    assert runner.run() == "rows" and marks == [0, 3, 8]
 
 
 def test_runner_deduplicates_multiple_firing_rules_and_periodic_waveform(tmp_path):

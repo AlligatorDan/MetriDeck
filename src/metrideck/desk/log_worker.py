@@ -24,14 +24,16 @@ import socket
 import threading
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QObject, QMetaObject, QThread, Qt, Signal, Slot
 
 from ..datalog.definition import LogDefinition
-from ..datalog.runner import LogRunner, Waveform, header_units, pc_now
-from ..datalog.sources import FlukeSource, HantekSource, OpenLcrSource, ScpiProfileSource, ScpiScopeSource
+from ..datalog.runner import LogRunner, Waveform, header_units, pc_now, with_the_names_known
+from ..datalog.sources import (FlukeSource, HantekSource, IoSource, OpenLcrSource, ScpiProfileSource,
+                               ScpiScopeSource)
 from ..datalog.writer import CsvLogWriter
 from ..drivers.loader import REGISTRY
 from ..errors import DsoError
@@ -39,10 +41,11 @@ from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.profiles import PROFILES
 from ..instruments.models import get_model
 from ..instruments.openlcr import OpenLCR
-from ..instruments.registry import HANTEK, find_instrument, load_instruments
+from ..instruments.registry import HANTEK, InstrumentConfig, find_instrument, load_instruments
 from ..instruments.scpi_scopes import ScpiScopeBase
 from ..scope import Scope
 from ..service.protocol import is_cancelled
+from . import io_worker
 from .library import Library
 
 log = logging.getLogger("metrideck.desk")
@@ -59,7 +62,8 @@ class LogState:
     """What the Log tab shows: the newest row, the notices it has not seen yet, and how many it missed."""
 
     rows: int
-    row: dict | None                # the newest committed row: {"row", "time", "elapsed_s", "values"}
+    row: dict | None                # the newest committed row: {"row", "time", "elapsed_s", "values", "words"}; the
+                                    # words are the names of the values that have some
     notices: tuple[str, ...]        # oldest first, at most MAX_NOTICES of them
     dropped: int                    # notices that fell out of the queue since the view last looked
     notice_events: int              # notices this log has published in all: what the view missed is this
@@ -109,6 +113,16 @@ def open_openlcr(*, ident: str, port: str | None, kind: str, share: bool, name: 
         meter.close()
 
 
+@contextlib.contextmanager
+def open_board(model: str, *, ident: str, port: str | None, kind: str, share: bool, name: str,
+               cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
+    """An I/O board. The log only looks: who controls the board, the I/O tab and it do not hinder each other."""
+    del kind, share                                 # (always "gui", and always shared)
+    client = io_worker.connect(InstrumentConfig(ident, model, port), start=True, name=name, cancel=cancel, on_socket=on_socket)
+    with contextlib.closing(IoSource(client, ident)) as source:
+        yield source
+
+
 class LogWorker(QObject):
     """One log at a time: the instruments, the runner and the bounded view of what happened."""
 
@@ -142,6 +156,7 @@ class LogWorker(QObject):
         self._wake = False                       # a `pending()` the GUI has not answered
         self._logging = False
         self._definition: LogDefinition | None = None
+        self._names: dict[str, dict[float, str]] = {}   # of a log's columns: what the numbers of named values mean
         self._folder: Path | None = None
         self._csv_path: Path | None = None
 
@@ -311,6 +326,9 @@ class LogWorker(QObject):
                             cancel=self.stop_event)
                     if self.stop_event.is_set():
                         raise _Cancelled()
+                    definition = with_the_names_known(definition, sources)      # (before there is a file)
+                    self._names = {ref.column: {float(n): word for word, n in source.places(ref.reading).items()}
+                                   for ref in definition.readings if isinstance(source := sources[ref.instrument], IoSource)}
                     units = header_units(definition, sources)      # the models' tables: no instrument traffic
                     writer = CsvLogWriter(folder, definition, sources, started=pc_now(), units=units)
                     self._csv_path = writer.csv_path
@@ -457,13 +475,15 @@ class LogWorker(QObject):
 
     def _connector(self, model: str) -> Callable | None:
         """How this log opens that instrument. Every Fluke ScopeMeter shares the Fluke connector; OpenLCR
-        uses its own connector; YAML/plugin SCPI profiles use ScpiProfileSource."""
+        uses its own connector; YAML/plugin SCPI profiles use ScpiProfileSource, I/O boards IoSource."""
         if model in self._connect:
             return self._connect[model]
         if model in PROFILES:
             return self._connect["fluke123"]
         registration = REGISTRY.get(model)
-        if registration is not None and registration.io is None:        # (an I/O board cannot be logged yet)
+        if registration is not None and registration.io is not None:
+            return partial(open_board, model)
+        if registration is not None:
             @contextlib.contextmanager
             def _open_scpi(*, ident: str, port: str | None, kind: str, share: bool, name: str,
                            cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
@@ -532,11 +552,13 @@ class LogWorker(QObject):
     def _on_row(self, row: dict) -> None:
         """A committed row: the view wants the newest one, and nothing else this row published."""
         values = {ref.column: value for ref, value in row["values"].items()}
+        words = {column: self._names[column][value] for column, value in values.items()
+                 if value in self._names.get(column, ())}
         with self._lock:
             self._rows += 1
             self._elapsed_s = float(row["elapsed_s"])
             self._row = {"row": row["row"], "time": row["time"], "elapsed_s": row["elapsed_s"],
-                         "values": values, "events": list(row.get("events", ()))}
+                         "values": values, "words": words, "events": list(row.get("events", ()))}
         self._wakeup()
 
     def _on_notice(self, kind: str, event: dict) -> None:

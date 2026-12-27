@@ -38,9 +38,9 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from ..errors import Preempted, ScopeBusy, ServiceGone
-from ..instruments.models import MODELS
+from ..instruments.models import get_model
 from .definition import LogDefinition, ReadingRef, TriggerRule
-from .sources import Source
+from .sources import IoSource, Source
 from .writer import CsvLogWriter, LogWriteError
 
 log = logging.getLogger("metrideck.datalog")
@@ -104,9 +104,8 @@ def _saver_accepts_trigger(save_capture: WaveformSaver | None) -> bool:
 
 
 def _source_is_capturable(source: Source) -> bool:
-    """Whether `source` can produce waveform captures according to its model table and interface."""
-    model = getattr(source, "model", "")
-    description = MODELS.get(model)
+    """Whether `source` can produce waveform captures according to its model's description and its interface."""
+    description = get_model(getattr(source, "model", ""))
     if description is not None and not description.captures:
         return False
     return callable(getattr(source, "capture", None))
@@ -143,6 +142,14 @@ def header_units(definition: LogDefinition, sources: Mapping[str, Source]) -> di
     return prepared
 
 
+def with_the_names_known(definition: LogDefinition, sources: Mapping[str, Source]) -> LogDefinition:
+    """The definition with the numbers for the names that its triggers wait for, from the boards that were just opened. Call it
+    before there is a file: it raises ValueError for a trigger that cannot be (`LogDefinition.with_places`)."""
+    places = {ref: source.places(ref.reading) for ref in definition.readings
+              if isinstance(source := sources.get(ref.instrument), IoSource)}
+    return definition.with_places(places)
+
+
 class LogRunner:
     """One log's loop: the cadence, one bounded hold per instrument per row, a Stop from any thread."""
 
@@ -176,6 +183,7 @@ class LogRunner:
         self.writer.clock = clock
         self._saver_takes_trigger = _saver_accepts_trigger(save_capture)
         self._last_trigger_row: dict[int, int] = {}
+        self._is_so: set[int] = set()                    # the "is" rules whose value was there last: they fire when it appears
         # what each instrument last said, and whether the sidecar has it yet
         self._settings: dict[str, dict[str, str]] = {}
         self._described: set[str] = set()
@@ -563,6 +571,8 @@ class LogRunner:
         fired_indices: list[int] = []
         captures: dict[str, list[dict]] = {}
         for idx, rule in enumerate(self.definition.triggers):
+            if rule.op == "is" and not self._appears(idx, rule, values.get(rule.reading)):
+                continue
             last = self._last_trigger_row.get(idx)
             if last is not None and (row - last) <= rule.cooldown_rows:
                 continue
@@ -593,6 +603,13 @@ class LogRunner:
                 }
                 captures.setdefault(target if target is not None else "", []).append(hit)
         return fired_indices, captures
+
+    def _appears(self, idx: int, rule: TriggerRule, value: float | None) -> bool:
+        """Whether a named value is there that was not there before. An empty cell says nothing about that."""
+        before = idx in self._is_so
+        if value is not None:
+            (self._is_so.add if rule.matches(value) else self._is_so.discard)(idx)
+        return not before and idx in self._is_so
 
     def _save_waveforms(self, row: int, committed: int,
                         triggered_captures: Mapping[str, list[dict]] | None = None) -> None:

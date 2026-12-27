@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import logging
+import socket
 import threading
 import time
 from collections import deque
@@ -66,17 +67,19 @@ class _Job:
     do: Callable[[int], Any]            # (it gets the number)
 
 
-def connect(config: InstrumentConfig, *, start: bool) -> IoClient:
-    """`start`: start the service if none runs."""
+def connect(config: InstrumentConfig, *, start: bool, name: str = NAME, cancel: threading.Event | None = None,
+            on_socket: Callable[[socket.socket], None] | None = None) -> IoClient:
+    """`start`: start the service if none runs. `cancel`, `on_socket`: to give it up."""
+    give_up = {"cancel": cancel, "on_socket": on_socket} if cancel is not None else {}
     if start:
-        launch.ensure_service()
-    found = launch.service_entry(config.id, model=config.model, endpoint=config.endpoint)
+        launch.ensure_service(**give_up)
+    found = launch.service_entry(config.id, model=config.model, endpoint=config.endpoint, **give_up)
     if found is None:
         raise DsoError(NO_SERVICE if launch.find_service() is None else
                        f"the running MetriDeck service does not have {config.id!r}: it may have been added after the service "
                        "started (metrideck service --stop, then try again)")
-    return IoClient.connect(found[0], config.id, name=NAME, kind="gui",
-                            expect={"model": config.model, "endpoint": config.endpoint})
+    return IoClient.connect(found[0], config.id, name=name, kind="gui",
+                            expect={"model": config.model, "endpoint": config.endpoint}, **give_up)
 
 
 class BoardWorker(QObject):

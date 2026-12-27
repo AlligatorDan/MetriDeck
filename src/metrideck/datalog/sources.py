@@ -5,10 +5,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import re
+from pathlib import Path
 from typing import Any, Protocol
 
 from .. import hardware as hw
-from ..errors import Preempted, ProtocolError, ServiceGone
+from ..auxio.client import IoClient
+from ..auxio.driver import IoDriver
+from ..auxio.types import IoView, OutputView, Reading, Value, with_unit
+from ..errors import DsoError, Preempted, ProtocolError, ServiceGone
 from ..instruments.fluke.f123 import Fluke123
 from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.fluke.setup_map_123 import active_channels, decode_settings
@@ -447,6 +451,69 @@ class ScpiProfileSource:
     @property
     def lost(self) -> str | None:
         return "connection lost" if getattr(self._driver.transport, "lost", False) else None
+
+
+class IoSource:
+    """An I/O board: what the MetriDeck service knows of it, at most as old as its last poll. The board is asked for nothing
+    more, and nothing is taken from whoever controls it. Its named values are the numbers of their places in the file."""
+
+    def __init__(self, client: IoClient | IoDriver, id: str) -> None:  # noqa: A002 - Source protocol uses `id`
+        self.id, self._client, self._profile = id, client, client.profile
+        self.model = self._profile.id
+
+    def identity(self) -> str:
+        return f"{self._profile.display_name}, as {Path(self._profile.source).name} describes it"
+
+    def hold(self, wait_s: float | None) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()                         # it is only looked at
+
+    def places(self, reading: str) -> dict[str, int]:
+        """The numbers of its named values; empty if it is a number itself."""
+        return self._profile.places(reading)
+
+    def units(self, readings: list[str]) -> dict[str, str | None]:
+        """Of a number its unit, of named values what the numbers mean: `closed=0 open=1`."""
+        return {name: " ".join(f"{' '.join(word.split())}={n}" for word, n in self.places(name).items())
+                or self._profile.channel(name).unit for name in readings}
+
+    def words(self, reading: str, value: float) -> str:
+        """A value of a row as people write it: `open`, `23.5 degC`."""
+        for word, place in self.places(reading).items():
+            if place == value:
+                return word
+        return with_unit(value, self._profile.channel(reading).unit)
+
+    def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        view = self._client.view()
+        known = {x.channel: x for x in (*view.outputs, *view.inputs)}
+        return {name: self._cell(view, known[name]) for name in readings}
+
+    def _cell(self, view: IoView, channel: OutputView | Reading) -> tuple[float | None, str | None]:
+        if view.contact != "open":
+            return None, view.note or "the board has not said anything yet"
+        fault = getattr(channel, "fault", None)
+        value = channel.asked if getattr(channel, "state", None) == "sent" else channel.value
+        if value is None:
+            return None, f"fault: {fault}" if fault is not None else "the board has not said what it is"
+        return self._number(channel.channel, value), None
+
+    def _number(self, name: str, value: Value) -> float:
+        return float(self.places(name)[value] if isinstance(value, str) else value)
+
+    def snapshot(self) -> dict[str, str]:
+        """What the values mean and how old they can be. It does not change: what is set is a reading, too."""
+        of = self._profile
+        return {"description": of.fingerprint, **({"poll_s": f"{of.settings.poll_s:g}"} if of.is_asked else {}),
+                **{out.name: "cannot report itself: the log has what it was told last"
+                   for out in of.outputs.values() if not out.readback}}
+
+    def capture(self) -> tuple[Capture, dict[str, str]]:
+        raise ProtocolError(f"{self._profile.display_name} has no waveforms")
+
+    def close(self) -> None:
+        """It has set nothing, so that is all the same to the board, also if the service has gone first."""
+        with contextlib.suppress(DsoError):
+            self._client.close()
 
 
 _SCPI_SCOPE_UNITS: dict[str, str] = {

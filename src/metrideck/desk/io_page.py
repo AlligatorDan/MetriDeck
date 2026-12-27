@@ -93,6 +93,13 @@ class LeftOutBar(QWidget):
         self.show_boards(self._boards)
 
 
+def _with_its_options(profile: IoProfile, config: InstrumentConfig) -> IoProfile:
+    try:
+        return profile.with_options(config.options_dict)
+    except ValueError:                                  # (they do not fit its file any more, as `left_out` says)
+        return profile
+
+
 def _started(config: InstrumentConfig) -> BoardWorker:
     return BoardWorker(config).start()
 
@@ -135,13 +142,17 @@ class IoPage(InstrumentTab):
         self._show_what_there_is()
         self._show_the_chosen()
 
+    def profiles(self) -> dict[str, IoProfile]:
+        """The description of every board: the one that is in force as far as that is known, else the one in its file."""
+        return {ident: panel.profile for ident, panel in self.panels.items() if panel.profile is not None}
+
     def _new_panel(self, config: InstrumentConfig) -> IoPanel:
         worker = self._make_worker(config)
         panel = IoPanel(config, worker)
         self._adopt(config.id, panel)
-        profile = REGISTRY.get(config.model)
-        if profile is not None and profile.io is not None:
-            panel.set_profile(profile.io)               # (what the service goes by comes with the connection)
+        known = REGISTRY.get(config.model)
+        if known is not None and known.io is not None:
+            panel.set_profile(_with_its_options(known.io, config))      # (what the service goes by comes with the connection)
         worker.described.connect(panel.set_profile)
         worker.described.connect(self._is_described)
         worker.seen.connect(panel.show_watched)

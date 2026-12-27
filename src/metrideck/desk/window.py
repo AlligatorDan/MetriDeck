@@ -368,9 +368,6 @@ class MainWindow(QMainWindow):
         self.supplies_page.panel_leaving.connect(self.instruments_page.bench_page.instrument_leaving)
         self.supplies_page.panel_closing.connect(self.instruments_page.bench_page.instrument_closing)
         self.supplies_page.instruments_changed.connect(self.instruments_page.sync_bench)
-        self.supplies_page.instruments_changed.connect(
-            lambda: self.log_tab.set_instruments(self._log_instruments())
-        )
         self.supplies_page.instruments_changed.connect(self._paint_status_bar)
         self.supplies_page.instruments_changed.connect(self._look_at_the_list)
         self._look_at_the_list()
@@ -793,7 +790,7 @@ class MainWindow(QMainWindow):
         self.supplies_page.set_status(status, self._me_pid)
         self.io_page.set_status(status, self._me_pid)
         self.instruments_page.set_status(status, self._me_pid)
-        self.log_tab.set_instruments(self._log_instruments())
+        self.log_tab.set_instruments(self._log_instruments(), self.io_page.profiles())
         if not self._capturing:
             self._paint_status_bar()
 
@@ -807,6 +804,7 @@ class MainWindow(QMainWindow):
             self._can_be_switched = any(can_be_switched(config.model) for config in items)
             self.io_page.set_instruments(items)
             self.io_page.set_left_out(left_out())
+        self.log_tab.set_instruments(self._log_instruments(), self.io_page.profiles())
         self._offer_safe_state()
 
     def _offer_safe_state(self) -> None:

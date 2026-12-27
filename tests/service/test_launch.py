@@ -715,3 +715,40 @@ def test_stopping_a_service_that_does_not_answer_says_so(tmp_path, monkeypatch, 
         assert app.main(["--stop"]) == 1
     said = capsys.readouterr().err
     assert "does not answer" in said and str(os.getpid()) in said
+
+
+@pytest.mark.parametrize("answers", [0, 1], ids=["whether one runs", "what it has"])
+def test_the_question_for_an_instrument_can_be_given_up(tmp_path, monkeypatch, answers):
+    """While the service does not answer. The desktop's Stop closes the socket that is waited for."""
+    import socket
+    import threading
+
+    from metrideck.service.protocol import recv_msg, send_msg
+
+    monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path))
+    cancel, socks, said = threading.Event(), [], []
+
+    def ask() -> None:
+        try:
+            said.append(launch.service_entry("fixture", cancel=cancel, on_socket=socks.append))
+        except DsoError as exc:
+            said.append(str(exc))
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        write_endpoint(Endpoint(listener.getsockname()[1], "t", os.getpid()))
+        thread = threading.Thread(target=ask, daemon=True)
+        thread.start()
+        for _ in range(answers):
+            conn, _addr = listener.accept()
+            with conn:
+                recv_msg(conn)
+                send_msg(conn, {"ok": True})
+                send_msg(conn, {"event": "status", "status": {"instruments": {}}})
+        silent, _addr = listener.accept()
+        with silent:
+            wait_until(lambda: len(socks) == answers + 1, timeout=0.8)
+            began = time.monotonic()
+            cancel.set()
+            socks[-1].shutdown(socket.SHUT_RDWR)
+            socks[-1].close()
+            thread.join(3)
+            assert said == ["cancelled"] and time.monotonic() - began < 0.5

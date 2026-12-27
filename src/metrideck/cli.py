@@ -27,15 +27,16 @@ import click
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
 from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
+from .auxio.driver import open_io_driver
 from .cli_io import bench_safe, io
 from .cli_lcr import lcr
 from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, import_cmd, load, meter, psu
-from .datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefinition, LogRunner, OpenLcrSource,
+from .datalog import (CsvLogWriter, FlukeSource, HantekSource, IoSource, LogDefinition, LogRunner, OpenLcrSource,
                       ReadingRef, ScpiProfileSource, ScpiScopeSource, TriggerRule, Waveform, export_log_parquet,
                       header_units, parquet_available)
 from .drivers.loader import REGISTRY as DRIVER_REGISTRY
 from .datalog.definition import validate as validate_log_definition
-from .datalog.runner import pc_now
+from .datalog.runner import pc_now, with_the_names_known
 from .errors import CheckFailed, DsoError, NoTrigger
 from .instruments.fluke import Fluke123
 from .instruments.fluke.profiles import PROFILES
@@ -1016,11 +1017,11 @@ def _resolve_log_instrument(ident: str, configured: dict[str, InstrumentConfig],
         model = ident if ident in MODELS and MODELS[ident].addable else "<model>"
         raise DsoError(f"no instrument named {ident!r} (configured: {', '.join(configured) or 'none'}); "
                        f"metrideck instruments add {model} COMx")
-    if config.model not in _LOG_METERS:
+    if config.model not in _LOG_METERS and DRIVER_REGISTRY.get(config.model) is None:
         shown = MODELS[config.model].display_name if config.model in MODELS else config.model
-        raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek, a Fluke ScopeMeter, or an OpenLCR "
-                       f"({_LOG_METER_NAMES})")
-    if not config.port:
+        raise DsoError(f"log cannot read {ident} ({shown}): only the Hantek, a Fluke ScopeMeter, an OpenLCR "
+                       f"({_LOG_METER_NAMES}), and instruments that have a description file")
+    if not config.endpoint:
         raise DsoError(f"{ident} has no serial port in the instrument list: metrideck instruments "
                        f"add {config.model} COMx")
     return config
@@ -1107,7 +1108,14 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
         finally:
             lcr_meter.close()
         return
-    if DRIVER_REGISTRY.get(config.model) is not None:
+    described = DRIVER_REGISTRY.get(config.model)
+    if described is not None and described.io is not None:
+        with contextlib.closing(IoSource(open_io_driver(
+                described.io, config.endpoint, fake=bool(o["fake"]), options=config.options_dict, instrument_id=ident,
+                name=_LOG_CLIENT), ident)) as board:
+            yield board
+        return
+    if described is not None:
         scpi_drv = DRIVER_REGISTRY.open_driver(
             config.model,
             config.address or config.port,
@@ -1135,7 +1143,7 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
         meter.close()                                     # through the client: the meter ends at 1200 baud
 
 
-def _echo_log_row(ctx: click.Context, row: dict, units: dict) -> None:
+def _echo_log_row(ctx: click.Context, row: dict, units: dict, sources: dict) -> None:
     """One committed row on stdout: the instant it was taken at, and each reading as its column."""
     if ctx.obj["json"]:
         out = {"row": row["row"], "time": row["time"], "elapsed_s": row["elapsed_s"],
@@ -1149,6 +1157,8 @@ def _echo_log_row(ctx: click.Context, row: dict, units: dict) -> None:
         unit = units.get(ref.instrument, {}).get(ref.reading)
         if value is None:
             cells.append(f"{ref.column}=-")
+        elif isinstance(sources.get(ref.instrument), IoSource):
+            cells.append(f"{ref.column}={sources[ref.instrument].words(ref.reading, value)}")
         elif unit:
             cells.append(f"{ref.column}={format_eng(value, unit)}")
         else:                                       # a reading the instrument gives no unit for
@@ -1200,6 +1210,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         capture_sources = {}
         for ident, config in extra_captures.items():
             capture_sources[ident] = stack.enter_context(_log_source(ctx, ident, config))
+        definition = with_the_names_known(definition, sources)
         units = header_units(definition, sources)      # from the models' tables: no instrument traffic
         writer = CsvLogWriter(folder, definition, sources, started=started, units=units)
         stack.callback(writer.close, "failed to start")
@@ -1225,7 +1236,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
         def row_reported(row: dict) -> None:
             nonlocal rows_done
             rows_done += 1
-            _echo_log_row(ctx, row, units)
+            _echo_log_row(ctx, row, units, sources)
 
         click.echo(f"logging {len(definition.readings)} readings from {', '.join(sources)} every "
                    f"{format_eng(definition.interval_s, 's')} to {writer.csv_path}", err=True)
@@ -1252,7 +1263,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
 
 @main.command()
 @click.option("--read", "reads", metavar="INSTR:READING", multiple=True,
-              help="One reading to log (hantek:ch1.freq, fluke123:A.main, openlcr:primary); repeat for more.")
+              help="One reading to log (hantek:ch1.freq, fluke123:A.main, fixture:t_board); repeat for more.")
 @click.option("--every", type=float, default=None, metavar="S",
               help="Seconds between rows (default: 1, or the preset's).")
 @click.option("--duration", callback=_log_duration, default=None, metavar="2h|90m|30s",
@@ -1261,8 +1272,8 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
 @click.option("--waveform-every", "waveform_every", type=int, default=None, metavar="N",
               help="Save a waveform into the Library every N rows.")
 @click.option("--trigger", "triggers", metavar="EXPR", multiple=True,
-              help="Cross-instrument correlation rule, e.g. 'openlcr:primary<9e-6->both:hantek' or "
-                   "'fluke123:A.main>5->bookmark'. Repeatable.")
+              help="Cross-instrument correlation rule, e.g. 'openlcr:primary<9e-6->both:hantek', "
+                   "'fluke123:A.main>5->bookmark' or, for an I/O board, 'fixture:lid is open:bookmark'. Repeatable.")
 @click.option("--parquet", is_flag=True,
               help="Also export the finished log to Apache Parquet (requires metrideck[parquet]).")
 @click.option("--name", default=None, metavar="NAME", help="The log's name, in its file names (default: log).")

@@ -75,7 +75,8 @@ def cannot_be_used(instrument_id: str, why: str) -> str:
 
 
 def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str | None = None,
-                  leaving: bool = False) -> tuple[Endpoint, dict] | None:
+                  leaving: bool = False, cancel: threading.Event | None = None,
+                  on_socket: Callable[[socket.socket], None] | None = None) -> tuple[Endpoint, dict] | None:
     """The running service and what it says about this instrument. None: no service runs, or it does not have
     the instrument, so whoever wants it connects to it directly.
 
@@ -83,13 +84,15 @@ def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str
     service that is there but does not answer is an error, and so is one that is just letting go of it.
     `model` and `endpoint` are what the caller takes the instrument for: another one by the same name (the registry
     was changed since the service read it) raises `InstrumentMismatch`. `leaving`: one that the service is letting go
-    of will do, too. An I/O board that the service cannot use, because its options do not fit its file, is an error."""
-    ep = find_service()
+    of will do, too. An I/O board that the service cannot use, because its options do not fit its file, is an error.
+    `cancel`, `on_socket`: to give it up."""
+    watched = _watched(cancel, on_socket)
+    ep = find_service(**watched)
     if ep is None:
         ep = read_endpoint()                        # it may only be slow to answer
         if not somebody_listens(ep):
             return None
-    status = fetch_status(ep, _SLOW_ANSWER_S, protocol=2)
+    status = fetch_status(ep, _SLOW_ANSWER_S, protocol=2, **watched)
     if status is None:
         raise ServiceGone(f"the MetriDeck service is running but does not answer, and it may be using {instrument_id}: "
                           "try again, or stop it with: metrideck service --stop")

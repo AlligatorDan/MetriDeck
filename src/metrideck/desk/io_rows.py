@@ -21,8 +21,12 @@ _NUMBER = "-8888.88"
 _UNITS = {"degC": "°C", "degF": "°F"}       # as a description file may write them, and as the other tabs do
 
 
+def unit_shown(unit: str) -> str:
+    return _UNITS.get(unit, unit)
+
+
 def with_unit(value: Value | None, unit: str) -> str:
-    return f"{shown(value)} {_UNITS.get(unit, unit)}".rstrip()
+    return f"{shown(value)} {unit_shown(unit)}".rstrip()
 
 
 def is_at_its_safe_value(out: OutputView) -> bool:
@@ -52,7 +56,7 @@ class Entry(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-        self.unit = QLabel(_UNITS.get(channel.unit, channel.unit))
+        self.unit = QLabel(unit_shown(channel.unit))
         self.box: QLineEdit | NoWheelCombo
         if channel.values is None:
             self.box = QLineEdit()

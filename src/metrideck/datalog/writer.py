@@ -15,6 +15,8 @@ settings - through `set_identity` and `set_snapshot`, from a caller that asked u
 hold. Its once-a-second sidecar throttle follows the `clock` it is given, which is the runner's own."""
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import tempfile
@@ -251,7 +253,9 @@ class CsvLogWriter:
         for ref in self.definition.readings:
             unit = self.units.get(ref.instrument, {}).get(ref.reading)
             columns.append(ref.column + (f" [{unit}]" if unit else ""))
-        return ",".join(columns)
+        line = io.StringIO()
+        csv.writer(line, lineterminator="").writerow(columns)       # (in quotes where a name has a comma)
+        return line.getvalue()
 
     # ---- rows ---------------------------------------------------------------------------------------------
 
