@@ -10,6 +10,7 @@ from .profile import Output
 from .types import Module, OutputView, Reading, Value, shown
 
 RETURNS_AT_MOST, RETURNS_WITHIN_S = 3, 30.0     # so often one that does not stay safe is made safe again by itself
+_NEW_CHANGES_AT_MOST = 4                        # how many changing answers after a typed line before it counts as unstable
 
 
 @dataclass
@@ -44,6 +45,7 @@ class OutputState:
     waits: bool = False                 # it is still on on purpose, until the supplies are off
     typed: bool = False                 # nobody has asked for a value since a person has typed something
     is_new: bool = False                # and it has not said the same twice in a row since: what counts is how it is found
+    new_changes: int = 0                # how many times it changed while `is_new`
     by_hand: bool = False               # that was while the port was lent (`Loan`): its timer may not run, either
     returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
@@ -77,7 +79,7 @@ class OutputState:
         again, should it say that it still is."""
         self.told_safe = self.told_safe and not (self.held or self.owed)
         self.held, self.owed, self.accepted, self.expected = True, False, False, None
-        self.by, self.told, self.typed, self.is_new = by, False, True, self.spec.readback
+        self.by, self.told, self.typed, self.is_new, self.new_changes = by, False, True, self.spec.readback, 0
         self.forget_reading()
         self.away_since, self.moves_until = at if self.spec.readback else None, at + self.spec.settle_ms / 1000
         self.returned.clear()
@@ -107,8 +109,11 @@ class OutputState:
         if self.is_new and not self.owed and value is not None and self.expected is not None:
             self.is_new = not self.spec.same(value, self.expected)
             if self.is_new:
-                self.is_so_then()
-                return
+                self.new_changes += 1
+                if self.new_changes < _NEW_CHANGES_AT_MOST:
+                    self.is_so_then()
+                    return
+                self.is_new = False
         if self.expected is None and self.held:
             self.expected = value
         fits = self.spec.same(value, self.expected) if self.expected is not None else value is not None or not self.held
@@ -121,6 +126,7 @@ class OutputState:
         done = self.told_safe and (self.safe_streak >= 2 if self.spec.readback else self.accepted)
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
             self.held = self.owed = self.by_hand = self.is_new = False
+            self.new_changes = 0
             self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)
 
     def forget_reading(self) -> None:

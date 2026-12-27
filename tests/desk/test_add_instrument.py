@@ -20,6 +20,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtWidgets import QFileDialog  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
 from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
@@ -658,6 +659,10 @@ def from_a_file(tmp_path, monkeypatch, qtbot):
         path.write_text(text, "utf-8")
         monkeypatch.setattr("metrideck.desk.add_instrument.QFileDialog.getOpenFileName", lambda *_a, **_k: (str(path), ""))
         dialog.file_button.click()
+        picker = next(d for d in dialog.findChildren(QFileDialog) if d.isVisible())
+        assert not picker.isModal()
+        picker.selectFile(str(path))
+        picker.accept()
         qtbot.waitUntil(lambda: not dialog.busy(), timeout=10000)
         return path
     return choose
@@ -693,6 +698,7 @@ def test_no_file_chosen(qtbot, profiles, registry_file, monkeypatch):
     dialog = build_dialog(qtbot, list_ports=lambda: [])
     monkeypatch.setattr("metrideck.desk.add_instrument.QFileDialog.getOpenFileName", lambda *_a, **_k: ("", ""))
     dialog.file_button.click()
+    dialog.findChild(QFileDialog).reject()
     assert not dialog.busy() and dialog.result_label.text() == ""
 
 

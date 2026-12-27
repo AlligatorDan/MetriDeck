@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from metrideck.errors import ControlDenied, DsoError
+from metrideck.errors import ControlDenied, DsoError, StaleDecision
 
 from .rig import MODULE, Rig
 
@@ -60,6 +60,27 @@ def test_a_window_that_was_in_control_is_not_any_more(rig):
     rig.io.loan.end("it was closed")
     rig.io.set(rig.window, "dut_power", "on")
     assert rig.board.outputs["dut_power"] == "on"
+
+
+def test_a_loan_invalidates_decisions_even_while_the_terminal_is_open(rig):
+    before = rig.clock.now
+    rig.pass_time(0.1)
+    Port(rig)
+    during = rig.clock.now
+    rig.pass_time(0.1)
+    rig.io.loan.end("done")
+    for when in (before, during):
+        with pytest.raises(StaleDecision):
+            rig.io.set(rig.window, "dut_power", "on", decided_at=when)
+
+
+def test_only_the_window_in_control_may_borrow(rig):
+    other = rig.session("another", window=True, pid=17)
+    rig.io.set(other, "dut_power", "on")
+    rig.io.set(other, "dut_power", "off")
+    with pytest.raises(DsoError, match="another"):
+        rig.io.loan.begin(WINDOW, lambda why: None, pid=19)
+    rig.io.loan.begin(WINDOW, lambda why: None, pid=17)
 
 
 def test_what_was_typed_is_undone_first(rig):
@@ -151,6 +172,18 @@ def test_only_who_has_the_port_gives_it_back(rig):
     port = Port(rig)
     rig.io.loan.end("it was closed", of=before.close)
     assert port.why == "" and rig.io.loan.to == WINDOW
+
+
+def test_stopping_refuses_new_lines_before_waiting_for_any_serial_port(rig):
+    port = Port(rig)
+    port.types(**ON_AND_FAST)
+    rig.io.nothing_more("the service is stopping")
+    assert port.why == ""  # this phase must never wait for the OS to release a port
+    with pytest.raises(DsoError, match="the service is stopping"):
+        port.types(**ON_AND_FAST)
+    rig.io.make_safe_and_close("the service is stopping")
+    assert port.why == "the service is stopping"
+    assert rig.board.outputs == {"dut_power": "off", "fan": 100.0}
 
 
 def test_once_the_service_stops_nobody_gets_it_any_more(rig):

@@ -585,7 +585,7 @@ With a wrong speed, other firmware or a swapped cable, the board does not answer
 
 ### Closing the window
 
-MetriDeck looks at every supply, load and board first, and asks about what is on or away from its safe value, unless a running script is in control of it. **Yes** switches supplies and loads off, then makes the boards safe, and closes once that is confirmed. **No** leaves everything as it is.
+MetriDeck asks about supplies and loads that may be on, including those controlled by a running script. It also asks about board outputs that may be away from their safe values. It skips boards controlled by another running program or window. **Yes** switches the listed supplies and loads off first, then makes the listed boards safe. If an output cannot report its state, check it before confirming. **No** closes without changing the outputs. **Cancel** keeps the window open.
 
 ---
 
@@ -674,26 +674,28 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 
 ## Checked on the bench
 
-A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and it says there how each step is done. They are examples, not firmware that MetriDeck supports.
+A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and the instructions there cover each step. These examples are for testing.
+
+On 2026-12-26, the command-line checks ran through an isolated Windows service on a USB-only Mega 2560 and Nucleo-F446RE. For each successful timer check, the board reported `on` and 40%, then `off` and 100% after four seconds of silence. This verifies firmware readback only. There was no external LED or load, and the exact switch-off time was not measured. The Mega RTU profile needed a two-second startup delay. Without it, repeated requests received no reply.
 
 | Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
 | --- | --- | --- | --- |
 | Connected by | USB | USB (ST-LINK) | network |
-| `io try`, `instruments add`, `io status` | not yet | not yet | not yet |
-| `io check fixture dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet | not yet |
+| `io try`, `instruments add`, `io status` | passed | passed | not yet |
+| `io check fixture dut_power=on fan=40`: timer check | passed by readback | passed by readback | not yet |
 | Restarts when it is connected | not yet | not yet | not yet |
 | Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet | not yet |
 | Network interrupted with the LED on: off after about 2 s | - | - | not yet |
 | Unplugged with the LED on, and plugged in again: reported, and safe | not yet | not yet | not yet |
-| The file of another board: refused, and only `ID?` is sent | not yet | not yet | not yet |
+| The file of another board: refused, and only `ID?` is sent | passed | passed | not yet |
 
 The same with Modbus:
 
 | Check | Arduino Mega (RTU, over USB) | Raspberry Pi Zero (TCP) |
 | --- | --- | --- |
-| `io try`, `instruments add`, `io status` | not yet | not yet |
-| `io check` with `dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet |
-| An address that does not exist: said in words, with both messages in hex | not yet | not yet |
-| Another `parity` and another `device_id`: no answer | not yet | - |
+| `io try`, `instruments add`, `io status` | passed | not yet |
+| `io check` with `dut_power=on fan=40`: timer check | passed by readback | not yet |
+| An address that does not exist: said in words, with both messages in hex | passed, reply `01 83 02 C0 F1` | not yet |
+| Another `parity` and another `device_id`: no answer | passed for both | - |
 | Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet |
 | Cable or network interrupted with the LED on: reported, and safe | not yet | not yet |

@@ -46,9 +46,11 @@ class BoardDesk(Desk):
 
     def sets(self, name: str = "dut_power", value="on", ident: str = "fixture") -> None:
         """This window does, by its worker, as a click would."""
-        self.w.io_page.panels[ident].worker.ask(name, lambda board: board.set(name, value))
+        worker = self.w.io_page.panels[ident].worker
+        worker.ask(name, lambda board: board.set(name, value))
         self.until(lambda: self.rig.boards[ident].outputs[name] == value)
         self.until(lambda: self.rig.service._slots[ident].board.view().output(name).state != "unknown")
+        self.until(lambda: not worker._jobs and not worker._busy)
 
 
 @pytest.fixture

@@ -115,6 +115,19 @@ def test_a_real_supply_needs_a_registered_name():
                            instrument_id="psu1", options={"direct": True})
 
 
+def test_measure_only_once_per_log_row(monkeypatch):
+    with _open() as psu:
+        measured, status = [], psu.status
+
+        def count(*, measure=False):
+            measured.append(measure)
+            return status(measure=measure)
+        monkeypatch.setattr(psu, "status", count)
+        psu.snapshot()
+        psu.read_measurements()
+        assert measured == [False, True]
+
+
 def test_readings_for_a_log_and_the_snapshot():
     with _open() as psu:
         psu.apply_output("CH1", volts=5.0, amps=0.5, on=True)

@@ -41,14 +41,17 @@ def _summary(status: dict) -> tuple[str, str]:
     """The icon's colour and tooltip for a protocol-2 status: red if any instrument is in error, else amber if
     any is held, else green."""
     instruments = status["instruments"]
-    if len(instruments) == 1:                    # only the Hantek
+    problems = [f"{ident}: {error}" for ident, error in status.get("unusable", {}).items()]
+    problems.extend(f"{board['model']} ({board['endpoint']}): unconfirmed outputs {', '.join(board['outputs'])}"
+                    for board in status.get("io_left", ()))
+    if len(instruments) == 1 and not problems:                    # only the Hantek
         holder = status["holder"]
         if status["usb"] == "error":
             return "red", "Scope not connected"
         if holder is not None:
             return "amber", f"In use by {holder['name']} (PID {holder['pid']})"
         return "green", "Scope free"
-    lines, in_error, held = [], False, False
+    lines, in_error, held = problems, bool(problems), False
     for ident, entry in instruments.items():
         if ident == HANTEK.id:                   # its entry says how USB is, and gives no message
             name = MODELS[HANTEK.model].display_name
@@ -59,9 +62,11 @@ def _summary(status: dict) -> tuple[str, str]:
             error = " ".join(str(entry["error"]).split()) if entry["state"] == "error" else None
         if error is not None:
             state, in_error = f"error: {error}", True
+        elif (view := entry.get("io") or entry.get("outputs") or {}).get("latched"):
+            state, held = "locked by Safe State", True
         elif entry["holder"] is not None:
             state, held = f"in use by {entry['holder']['name']} (PID {entry['holder']['pid']})", True
-        elif (view := entry.get("io") or entry.get("outputs") or {}).get("controller") is not None:
+        elif view.get("controller") is not None:
             state, held = f"controlled by {view['controller_name']} (PID {view['controller_pid']})", True
         else:
             state = "free"
@@ -74,6 +79,7 @@ class ServiceTray(QObject):
     marshalled to the Qt thread by a signal; `stopped` fires (on the Qt thread) when the service ends."""
 
     _changed = Signal()
+    _look_failed = Signal(str)
     _looked = Signal(list)          # why it should perhaps not be stopped
     stopped = Signal()
 
@@ -102,6 +108,7 @@ class ServiceTray(QObject):
         self._color = "green"
         self._changed.connect(self.refresh)
         self._looked.connect(self._stop_or_ask)
+        self._look_failed.connect(self._could_not_check)
         self._show()                            # (first of all: what cannot be shown at all has no icon, and no listener)
         self._remove_listener = service.add_change_listener(self._notify)   # service threads; queued to this thread
         self._notify()
@@ -188,8 +195,19 @@ class ServiceTray(QObject):
             self._agreed = set()
             threading.Thread(target=self._look, name="tray-look", daemon=True).start()
 
+    def _could_not_check(self, error: str) -> None:
+        self._agreed = None
+        QMessageBox.warning(None, "Service still running", f"Could not check whether to stop the service: {error}")
+
     def _look(self) -> None:
-        clients, warning = self._service.why_not_stop()
+        try:
+            clients, warning = self._service.why_not_stop()
+        except Exception as exc:
+            log.exception("checking whether to stop the service")
+            with self._emit_lock:
+                if not self._closed:
+                    self._look_failed.emit(str(exc))
+            return
         why = [f"These programs are connected: {', '.join(clients)}."] if clients else []
         if warning:
             why.append(f"{warning} To switch everything off first, in the right order: metrideck safe.")

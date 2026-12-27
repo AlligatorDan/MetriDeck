@@ -350,8 +350,17 @@ class AddInstrumentDialog(QDialog):
 
     @Slot()
     def _on_file(self) -> None:
-        name, _kind = QFileDialog.getOpenFileName(self, "The description file of an I/O board", "",
-                                                  "Description files (*.yaml *.yml);;All files (*)")
+        picker = QFileDialog(self)
+        picker.setOption(QFileDialog.DontUseNativeDialog)
+        picker.setAttribute(Qt.WA_DeleteOnClose)
+        picker.setWindowTitle("The description file of an I/O board")
+        picker.setNameFilter("Description files (*.yaml *.yml);;All files (*)")
+        picker.setFileMode(QFileDialog.ExistingFile)
+        picker.fileSelected.connect(self._file_selected)
+        picker.show()
+
+    @Slot(str)
+    def _file_selected(self, name: str) -> None:
         if name and not self._busy:
             self._file = Path(name)
             self._take_in(replace=False)

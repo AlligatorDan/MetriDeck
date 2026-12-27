@@ -381,7 +381,8 @@ class Talk:
         each of the others), until it may be sent something again. If it may, a silent one does not hold it up; and none that
         has not answered holds up a safe value. If it is to be left alone (`quiet_until`), that is a failure at once."""
         while True:
-            for left in range(len(self._board.modules), -1, -1):
+            done = retry = False
+            for left in range(len(self._board.modules) + int(self._signals), -1, -1):
                 self._check_open()
                 if self._worker.urgent:
                     raise Interrupted(f"{self.profile.display_name}: cut short, a Safe State or the end of a program came "
@@ -396,9 +397,12 @@ class Talk:
                 asks = ready and not safe_value and self._long_unanswered(module)
                 besides = None if asks else module
                 due = self._due_for_a_sign(besides=besides, ready=ready, safe_value=safe_value)
-                if not left or self._silence or due == float("inf") or self._clock() < due and not asks:
+                ahead = module is not None and not safe_value and self._sign_would_be_late(due)
+                if not left or done or self._silence or due == float("inf") or (
+                        self._clock() < due and not asks and not ahead):
                     break
-                self._sign_of_life(besides=besides)
+                retry = self._sign_of_life(besides=besides) == "retry" and not safe_value and not retry
+                done = self._signals and not retry
             if module is None or not (pause := self._pause_of(module)):
                 return
             self._worker.wait(min(pause, 0.05))
@@ -540,7 +544,19 @@ class Talk:
         often = timeout / 4 if soon else max(timeout / 4, min(timeout / 2 - pause, timeout - 3 * waits - 2 * pause))
         return max(reached + often - 1e-6, module.free_at)
 
-    def _sign_of_life(self, besides: Module | None = None) -> None:
+    def _sign_would_be_late(self, due: float) -> bool:
+        """Sending another message now would push the next sign of life past `due` (`timeout_s / 4`)."""
+        if not (self._signals and self._looked_after) or due == float("inf"):
+            return False
+        now = self._clock()
+        if self._board.sent_at <= self._contact.alive_at and (
+                self._contact.last_good is None or now <= self._contact.last_good + 1e-6):
+            return False
+        starts = max(now, self._board.sent_at + self.profile.pause_s)
+        step = max(self.profile.pause_s, self._answered_in[-1] if self._answered_in else 0.0)
+        return starts + min(step, self._contact.timeout / 4) > due + 2e-6
+
+    def _sign_of_life(self, besides: Module | None = None) -> str:
         try:
             if self._signals and self._looked_after:
                 self._contact.alive_at = self._clock()
@@ -548,6 +564,7 @@ class Talk:
                     self._exchange(self._board.keepalive, round(self._contact.timeout * 1000))
                 finally:
                     self._contact.sent(self._board.sent_at, sign_of_life=True)
+                self._contact.alive_at = max(self._contact.alive_at, self._board.sent_at)
                 self._contact.timer_started()
             elif self._board.polls:
                 others = [m for m in self._board.modules if m is not besides]
@@ -560,6 +577,8 @@ class Talk:
         except ExchangeFailed as exc:
             if exc.kind == "lost":
                 raise
+            return "retry" if self._signals and self._looked_after and exc.kind != "refused" else ""
+        return ""
 
     def _start_its_timer(self, what: str) -> None:
         """Firmware goes safe by itself only while its timer runs: nothing leaves its safe value before the board has

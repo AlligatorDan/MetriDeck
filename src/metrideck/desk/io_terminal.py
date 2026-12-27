@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -274,12 +275,37 @@ class Terminal(QGroupBox):
     def _save(self) -> None:
         self._fail("")
         name = f"{self._name} {time.strftime('%Y-%m-%d %H%M%S')}.txt"
-        path, _filter = QFileDialog.getSaveFileName(self, "Save the messages", str(Path.home() / name), "Text (*.txt)")
-        if path:
-            try:
-                Path(path).write_text(self.text() + "\n", encoding="utf-8")
-            except OSError as exc:
+        picker = QFileDialog(self)
+        picker.setOption(QFileDialog.DontUseNativeDialog)
+        picker.setOption(QFileDialog.DontConfirmOverwrite)  # ask without blocking Safe State
+        picker.setAttribute(Qt.WA_DeleteOnClose)
+        picker.setWindowTitle("Save the messages")
+        picker.setAcceptMode(QFileDialog.AcceptSave)
+        picker.setNameFilter("Text (*.txt)")
+        picker.setDefaultSuffix("txt")
+        picker.selectFile(str(Path.home() / name))
+        messages = self.text() + "\n"
+        picker.fileSelected.connect(lambda path: self._write(Path(path), messages))
+        picker.show()
+
+    def _write(self, path: Path, messages: str, *, replace: bool = False) -> None:
+        try:
+            with path.open("w" if replace else "x", encoding="utf-8") as stream:
+                stream.write(messages)
+        except FileExistsError as exc:
+            if replace or not path.is_file():
                 self._fail(f"The messages could not be saved: {exc}")
+                return
+            question = QMessageBox(QMessageBox.Question, "Save the messages", f"Replace {path}?",
+                                   QMessageBox.Yes | QMessageBox.No, self)
+            question.setDefaultButton(QMessageBox.No)
+            question.setAttribute(Qt.WA_DeleteOnClose)
+            question.setWindowModality(Qt.NonModal)
+            question.finished.connect(lambda answer: self._write(path, messages, replace=True)
+                                      if answer == QMessageBox.Yes else None)
+            question.show()
+        except OSError as exc:
+            self._fail(f"The messages could not be saved: {exc}")
 
     # ---- a line ----------------------------------------------------------------------------------------------------
     def allow(self, why_not: str, why_not_read: str) -> None:

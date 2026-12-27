@@ -280,7 +280,8 @@ class ScopeService:
         self._reload_lock = threading.Lock()
         self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of,
                               self._changed)
-        self._ports = bare_port.BarePorts(self._state, lambda: self._slots, self._changed, open_port)
+        self._ports = bare_port.BarePorts(self._state, lambda: self._slots, self._changed, open_port,
+                                          lambda pid: "service stopping" if self._stopping else self._programs.why(pid))
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
@@ -415,6 +416,7 @@ class ScopeService:
             if self._stopping:
                 return
             self._stopping = True
+            free_ports = self._ports.shutdown()
             if self._idle is not None:
                 self._idle.cancel()
                 self._idle = None
@@ -438,6 +440,8 @@ class ScopeService:
             self._boards.make_all_safe_and_close([slot.board for slot in slots if slot.board is not None],
                                                  "the MetriDeck service is stopping",
                                                  power_off=lambda: not any(thread.is_alive() for thread in ends))
+            for port in free_ports:
+                port.close("the MetriDeck service is stopping")
             for thread in ends:
                 thread.join()                   # (30 s at most)
             if self._listener is not None:
@@ -2131,6 +2135,7 @@ class ScopeService:
                     if urgent.out_urgent and urgent.slot is conn.slot and urgent.session == old:
                         urgent.gets(lambda conn=conn: conn.session, why)
             had.append(stopped.Had(conn.slot.config.id, of, old, conn.io is not None))
+        had += self._ports.stop_program(program)
         taken = {(each.of, each.session) for each in had}
         for ident, slot in self._slots.items() if program > 0 else ():
             if (of := slot.board or slot.engine) is not None:

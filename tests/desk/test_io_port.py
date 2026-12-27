@@ -166,7 +166,9 @@ def test_registers(page, opens, until):  # noqa: F811
         form.device.setText("9")
         form.read_button.click()
         until(lambda: "no reply within" in form.said.text())
-        assert "read register 4 of device 9" in port.terminal.text() and page.state() == ("green", "open")
+        # The register result and the transcript arrive on separate updates.
+        until(lambda: "read register 4 of device 9" in port.terminal.text())
+        assert page.state() == ("green", "open")
     finally:
         board.switch_off()
 
@@ -271,6 +273,7 @@ def test_it_remembers_what_was_chosen_last(page, opens, serial_ports, tmp_path, 
     press(page.strip, OPEN_LABEL)
     assert page.port_window.settings() == DEFAULTS
     opens(page, "COM9", baudrate=57600, parity="odd", stopbits=2, dtr=True, end_of_line="\r")
+    assert OPEN_LABEL in chips(page)
     press(page.strip, OPEN_LABEL)
     assert page.port_window.settings() == chosen
     assert OpenPortDialog(DeskConfig.load(tmp_path / "cfg.json"), lambda *_a: None).settings() == chosen
@@ -360,16 +363,21 @@ def test_one_that_is_not_wanted_any_more_is_not_said_to_be_open(qtbot):
     assert ended.args == ["it was closed"]
 
 
-def test_a_long_reason_has_room(page, fonts, until):  # noqa: F811
-    press(page.strip, OPEN_LABEL)
-    window = page.port_window
-    before = window.height()
-    fill(window, "COM9")
-    window.baudrate.setCurrentText("as fast as it can, and somewhat faster than that if the cable is not too long for it")
-    press(window, "Open")
-    QApplication.processEvents()
-    assert window.said.height() >= window.said.heightForWidth(window.said.width()) > 0
-    assert window.height() > before and cut(window) == []
+def test_a_long_reason_has_room(page, fonts, qapp, until):  # noqa: F811
+    old_font = qapp.font()
+    qapp.setFont(fonts)
+    try:
+        press(page.strip, OPEN_LABEL)
+        window = page.port_window
+        before = window.height()
+        fill(window, "COM9")
+        window.baudrate.setCurrentText("as fast as it can, and somewhat faster than that if the cable is not too long for it")
+        press(window, "Open")
+        QApplication.processEvents()
+        assert window.said.height() >= window.said.heightForWidth(window.said.width()) > 0
+        assert window.height() > before and cut(window) == []
+    finally:
+        qapp.setFont(old_font)
 
 
 def test_the_window_closes_while_one_is_being_opened(page, monkeypatch, until):  # noqa: F811

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import socket
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +30,20 @@ def test_every_folder_is_a_private_one(tmp_path_factory, monkeypatch, unset):
 
 def test_a_service_that_is_started_by_accident_is_a_simulated_one():
     assert "--fake" in os.environ["METRIDECK_SERVICE_EXTRA_ARGS"].split()
+
+
+def test_demo_and_port_list_are_private(tmp_path_factory):
+    assert Path(os.environ["METRIDECK_DEMO_DIR"]).resolve().is_relative_to(tmp_path_factory.getbasetemp().resolve())
+    ports = pytest.importorskip("serial.tools.list_ports")
+    assert ports.comports() == []
+
+
+@pytest.mark.parametrize("method", ["connect", "connect_ex"])
+def test_raw_sockets_are_local_only(method):
+    with socket.socket() as sock:
+        sock.close()      # never send even if the guard is missing
+        with pytest.raises(AssertionError, match="a test tried to reach"):
+            getattr(sock, method)(("192.0.2.1", 1))
 
 
 def test_no_port_no_usb_and_no_network():

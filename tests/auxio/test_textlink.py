@@ -72,6 +72,48 @@ def test_a_late_answer_is_not_taken_for_the_next_one(link):
     assert link.sent == ["K1 1", "ID?", "K1 0"]
 
 
+def test_who_are_you_waits_for_its_own_reply_after_a_late_answer(link):
+    """If ID? was queued behind the late answer, give it `reply_timeout_ms` once that late answer finishes."""
+    link.board["K1 1"] = [(0.9, b"OK\r\n")]                                     # arrives 0.4 s into ID?'s 0.5 s wait
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("dut_power", "on")
+    link.board["ID?"] = [(0.2, b"bench-fixture\r\n")]                           # 0.2 s after the late OK (0.6 s after ID?)
+    link.board["K1 0"] = [(0.01, b"OK\r\n")]
+    link.set("dut_power", "off")
+    assert link.sent == ["K1 1", "ID?", "K1 0"]
+
+
+def test_extra_who_are_you_reply_after_getting_in_step_is_still_skipped(make_link):
+    """When ID? was asked twice and only the first answered before _get_in_step returned, the second is not a reading."""
+    link = make_link(reply_timeout_ms=100, reads=[{"send": "T0?", "reply": "{t_board}"}, {"send": "T1?", "reply": "{lid}"}],
+                     outputs={}, inputs={"t_board": {}, "lid": {}})
+    link.open()
+    link.board["T0?"] = []
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.poll(0)
+    # Two ID? attempts: first times out with a late reply, second answers right after; a second "bench-fixture" arrives during T0?.
+    link.board["ID?"] = [(0.25, b"bench-fixture\r\n")]
+    with pytest.raises(ExchangeFailed, match="the board no longer answers"):
+        link.poll(0)
+    link.time.sleep(0.1)
+    link.board["ID?"] = [(0.14, b"bench-fixture\r\n")]                          # first arrives at +0.05, second arrives during T0?
+    link.board["T0?"] = [(0.01, b"25\r\n")]
+    link.board["T1?"] = [(0.01, b"50\r\n")]
+    assert link.poll(0)["t_board"].value == 25.0
+    assert link.poll(1)["lid"].value == 50.0
+
+
+def test_bare_channel_reply_does_not_swallow_garbled_line(make_link):
+    """A reply template `{t_board}` with no framing must not accept garbage and shift later replies."""
+    link = make_link(reply_timeout_ms=100, reads=[{"send": "T0?", "reply": "{t_board}"}, {"send": "T1?", "reply": "{lid}"}],
+                     outputs={}, inputs={"t_board": {}, "lid": {}})
+    link.open()
+    link.board["T0?"] = [(0.01, b"~any-\r\n25\r\n")]
+    link.board["T1?"] = [(0.01, b"50\r\n")]
+    assert link.poll(0)["t_board"].value == 25.0
+    assert link.poll(1)["lid"].value == 50.0
+
+
 def test_an_answer_that_comes_between_two_commands_is_nobodys(link):
     link.scripted.prints(0.1, b"OK\r\n")
     link.time.sleep(1.0)

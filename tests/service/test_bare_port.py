@@ -60,12 +60,17 @@ class Peer:
         self._sock.sendall(data)
 
     def hangs_up(self) -> None:
+        # Linux keeps a socket alive while the reader is blocked in recv.
+        self._sock.shutdown(socket.SHUT_RDWR)
         self._sock.close()
 
     def close(self) -> None:
+        with contextlib.suppress(OSError):  # also wake accept on Linux
+            self._listener.shutdown(socket.SHUT_RDWR)
         self._listener.close()
         if self._sock is not None:
-            self._sock.close()
+            with contextlib.suppress(OSError):
+                self.hangs_up()
 
 
 @pytest.fixture
@@ -409,6 +414,30 @@ def serial_ports(monkeypatch):
     return opened
 
 
+def test_slow_modbus_read_yields_the_port_before_close_returns():
+    stream = Quiet()
+    profile = bare_port.profile_for(PortSettings("modbus", "COM9"))
+    port = bare_port.BarePort(replace(profile, settings=replace(profile.settings, reply_timeout_ms=3000)), lambda: stream)
+
+    def read():
+        with contextlib.suppress(DsoError):
+            port.registers(1, "register", 0, 1)
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    wait_until(lambda: stream.written)
+    started = time.monotonic()
+    port.close("needed")
+    assert not stream.is_open and time.monotonic() - started < 0.8
+    thread.join(1)
+
+
+def test_service_stop_notifies_a_free_port(io, open_port, serial_ports):
+    open_port("COM9")
+    handle = io.service._ports._open[0]
+    io.service.stop()
+    assert "stopping" in handle.port.why_closed and not serial_ports["COM9"][0].is_open
+
+
 def test_a_serial_port_is_opened_as_was_chosen(open_port, serial_ports):
     open_port("com9", baudrate=115200, parity="even", stopbits=2, dtr=False)
     [port], settings = serial_ports["COM9"], serial_ports["COM9"][0].profile.settings
@@ -667,9 +696,18 @@ def test_a_safe_state_while_the_port_is_just_being_opened(served, terminal, monk
         opening = threading.Thread(target=lambda: ports.append(terminal()), daemon=True)
         opening.start()
         assert begun.wait(5)
-        assert bench_safe() == {"dut_power": "confirmed", "fan": "confirmed"}
-        go.set()
-        opening.join(5)
+        results = []
+        taking = threading.Thread(target=lambda: results.append(bench_safe()), daemon=True)
+        taking.start()
+        try:
+            wait_until(lambda: served.io.view().latched)
+            taking.join(0.3)
+            assert taking.is_alive(), "the port was handed back before open returned"
+        finally:
+            go.set()
+            opening.join(5)
+            taking.join(5)
+        assert results == [{"dut_power": "confirmed", "fan": "confirmed"}]
     ports[0].watch(0)
     assert ports[0].closed == "the Safe State of bench needs the port"
     with pytest.raises(DsoError, match="not sent"):

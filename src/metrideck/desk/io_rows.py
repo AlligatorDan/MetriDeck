@@ -45,6 +45,14 @@ class _Choice(NoWheelCombo):
         return self.sizeHint().expandedTo(QSize(_FIELD_WIDTH, 0))
 
 
+class _Number(QLineEdit):
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key_Escape:
+            self.clear()
+            return
+        super().keyPressEvent(event)
+
+
 class Entry(QWidget):
     """A field for a number, or a list of names. Nothing is sent by typing or choosing: `entered` is the Enter key."""
 
@@ -59,7 +67,7 @@ class Entry(QWidget):
         self.unit = QLabel(unit_shown(channel.unit))
         self.box: QLineEdit | NoWheelCombo
         if channel.values is None:
-            self.box = QLineEdit()
+            self.box = _Number()
             self.box.setMinimumWidth(_FIELD_WIDTH)
             self.box.setPlaceholderText(_limits(channel))
             self.box.setAlignment(Qt.AlignRight)
@@ -119,7 +127,8 @@ class _Row(QFrame):
 
     def apply_theme(self, dark: bool) -> None:
         self.setStyleSheet(row_style("ioRow", bar_colour(dark)))
-        self.title.setStyleSheet("font-size: 11pt; font-weight: 600;")
+        self.title.setStyleSheet("font-size: 10pt; font-weight: 600;")
+        self.title.updateGeometry()
         self.failure.setStyleSheet(colours.style("red", dark))
 
 
@@ -197,6 +206,7 @@ class OutputRow(_Sends):
         self.bar = None if spec.values is not None else Bar(spec.min, spec.max)
         self.away, self.pending = QLabel(), OneLine()
         self.away.setTextFormat(Qt.PlainText)
+        self.away.setWordWrap(True)
         self.sides: dict[str, Side] = {}
         self.entry: Entry | None = None
         self.line.addWidget(self.reading)
@@ -262,9 +272,9 @@ class OutputRow(_Sends):
             self.reading.say("UNKNOWN", "amber") if value is None else self.reading.say(with_unit(value, unit))
         if self.bar is not None:
             self.bar.show_value(value if isinstance(value, float) else None)
-        for name, side in self.sides.items():
-            side.setChecked(name == value)
         away = out is not None and not is_at_its_safe_value(out)
+        for name, side in self.sides.items():
+            side.setChecked(name == value and not (away and name == self.spec.safe))
         reads_safe = value is not None and self.spec.same(value, self.spec.safe)     # (once, or although it was switched on)
         self.away.setText("" if not away else "not confirmed" if reads_safe else f"safe: {with_unit(self.spec.safe, unit)}")
         self.away.setVisible(away)

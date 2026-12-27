@@ -79,6 +79,35 @@ def test_a_stopped_script_loses_everything_and_stays_stopped(bench, as_process):
     supply.close(), board.close()
 
 
+@pytest.mark.parametrize("op", ["port_open", "port_send", "port_write_register", "port_registers"])
+def test_stopped_windows_cannot_request_terminal_io(op):
+    assert still_gets(op, {}) is None
+
+
+def test_stopping_a_window_takes_back_its_terminal(bench, as_process, monkeypatch):
+    from metrideck.service.bare_port import BarePortClient, PortSettings
+
+    monkeypatch.setattr(bench.rig.service._ports, "_open_port", lambda *args: bench.board.connect())
+    with as_process(PID):
+        supply = bench.program("psu1")
+        supply.apply("CH1", on=True)
+        port = BarePortClient(PortSettings("text", ""), "fixture", service=bench.rig.endpoint)
+    try:
+        port.send("K1 1")
+        wait_until(lambda: bench.board.outputs["dut_power"] == "on")
+        done = stop_program("psu1", supply.session, PID)
+        assert outcomes(done.results)["fixture", "dut_power"] == "confirmed"
+        assert bench.board.outputs["dut_power"] == "off"
+        port.watch(0)
+        assert port.closed
+        with pytest.raises(ControlEnded):
+            port.send("K1 1")
+        with as_process(PID), pytest.raises(ControlEnded):
+            BarePortClient(PortSettings("text", ""), "fixture", service=bench.rig.endpoint)
+    finally:
+        port.abort()
+
+
 def test_if_somebody_else_has_it_by_now_nothing_is_stopped(bench, as_process):
     with as_process(4120):
         first = OutputClient.connect(bench.rig.endpoint, "psu1", name="a.py")
@@ -205,12 +234,12 @@ def test_its_oscilloscope_goes_on_working(bench, script, as_process):
     scope.close()
 
 
-def test_only_changes_of_supplies_loads_and_boards_are_refused(bench):
+def test_changes_of_supplies_loads_boards_and_raw_port_access_are_refused(bench):
     """Of everything a program can ask for."""
     refused = {op for op in bench.rig.service._ops if still_gets(op, {"op": op, "on": True}) is None}
     assert refused == {"out_apply", "out_apply_load", "out_rearm", "out_override", "out_acknowledge_off", "out_keep", "out_told",
                        "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line",
-                       "io_write_register"}
+                       "io_write_register", "port_open", "port_send", "port_registers", "port_write_register"}
     off = {"op": "out_apply", "channel": "CH1", "on": False, "volts": None}
     assert still_gets("out_apply", off) == off
     assert still_gets("out_apply", {**off, "volts": 5.0, "amps": 1.0}) == {"op": "out_apply", "channel": "CH1", "on": False}

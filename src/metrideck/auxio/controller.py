@@ -485,6 +485,9 @@ class IoController(Watch):
             self._silence = True
             try:
                 self._pause(seconds)
+                # Ignore the deliberate gap while draining old messages too. A concurrent view must not
+                # end control or make the outputs safe before we see what the firmware did.
+                self._only_looks = True
             finally:
                 with self._lock:                # no sign of life before the outputs have been read
                     self._silence = False
@@ -500,7 +503,6 @@ class IoController(Watch):
                     pass                        # what it has printed meanwhile
                 self._inputs.clear()
                 self._forget_the_outputs()
-                self._only_looks = True         # (else what is made safe would seem to have done it by itself)
                 self._look_at_everything()
                 self._read_until_clear(self._outs.values())
                 with self._lock:
@@ -571,12 +573,12 @@ class IoController(Watch):
         """From now on nothing is changed for any program, nor is the board enabled again."""
         with self._lock:
             self._access.over = why
-        self.loan.end(why)
 
     def make_safe_and_close(self, why: str, *, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe.
         `power_off`: as for `safe_state`."""
         self.nothing_more(why)                  # (else another program could switch something on again before `close`)
+        self.loan.end(why)                     # wait for this port only after all boards have refused new work
 
         def work() -> list[SafeStateResult]:
             with self._lock:

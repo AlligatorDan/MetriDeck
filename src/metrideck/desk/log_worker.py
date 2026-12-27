@@ -486,16 +486,15 @@ class LogWorker(QObject):
             @contextlib.contextmanager
             def _open_scpi(*, ident: str, port: str | None, kind: str, share: bool, name: str,
                            cancel: threading.Event | None, on_socket: Callable[[socket.socket], None] | None):
-                del kind, share, name, cancel, on_socket
                 cfg = next((c for c in load_instruments() if c.id == ident), None)
                 opts = cfg.options_dict if cfg is not None else {}
                 use_fake = bool(getattr(self, "demo", False))
-                driver = REGISTRY.open_driver(
+                driver = REGISTRY.open_for_log(
                     model,
                     port,
                     fake=use_fake,
                     options=opts,
-                    instrument_id=ident,
+                    instrument_id=ident, name=name, kind=kind, share=share, cancel=cancel, on_socket=on_socket,
                 )
                 try:
                     yield ScpiScopeSource(driver, ident) if isinstance(driver, ScpiScopeBase) else ScpiProfileSource(driver, ident)

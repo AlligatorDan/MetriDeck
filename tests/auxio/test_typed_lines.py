@@ -405,6 +405,55 @@ def test_if_nothing_is_heard_after_the_line_the_next_answer_alone_settles_nothin
     assert states(rig)["fan"] == ("away", 40.0) and rig.io.view().controller == s, rig.io.view().note
 
 
+def test_interrupted_look_confirms_twice_even_with_long_poll_s(make_rig):
+    """When _look() fails on a board with poll_s=60, recovery must still confirm each output twice right away."""
+    rig = make_rig(timeout_s=2, reply_timeout_ms=20, poll_s=60)
+    s = rig.session(**WINDOW)
+    rig.io.set(s, "dut_power", "on")
+    lost = [4]
+
+    def before(n: int, line: str) -> None:
+        if line == "ID?" and lost[0]:
+            lost[0] -= 1
+            rig.board.faults[n] = "lost_reply"
+    rig.board.before = before
+    typed(rig, s, "HELLO")
+    rig.pass_time(3)
+    assert states(rig) == {"dut_power": ("away", "on"), "fan": ("safe", 100.0)}
+    assert all(not out.is_new for out in rig.io._outs.values())
+    assert rig.io.view().controller == s
+
+
+def test_interrupted_look_waits_for_settle_then_confirms_twice_with_long_poll_s(make_rig, monkeypatch):
+    """If _look() is cut short during settle_ms on a board with poll_s=60, it still settles right after settle_ms."""
+    outputs = described()["outputs"]
+    outputs["fan"]["settle_ms"] = 900
+    rig = make_rig(outputs=outputs, timeout_s=2, reply_timeout_ms=20, poll_s=60)
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    texts, until = rig.board.texts, []
+    rig.board.texts = lambda: {**texts(), **({"fan": "100"} if until and rig.clock.now < until[0] else {})}
+    rig.board.before = lambda _n, line: line == "FAN 40" and until.append(rig.clock.now + 0.85)
+    the_look_is_cut_short(monkeypatch)
+    typed(rig, s, "FAN 40")
+    rig.pass_time(3)
+    assert states(rig)["fan"] == ("away", 40.0)
+    assert all(not out.is_new for out in rig.io._outs.values())
+    assert rig.io.view().controller == s
+
+
+def test_interrupted_look_on_oscillating_output_still_goes_safe(make_rig, monkeypatch):
+    """Even if _look() was cut short, an output that keeps changing must not stay is_new forever."""
+    rig = make_rig(timeout_s=2, reply_timeout_ms=20, poll_s=60)
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    says_of_the_fan(rig, *[40, 50, 60] * 100)
+    the_look_is_cut_short(monkeypatch)
+    typed(rig, s, "FAN 40")
+    rig.pass_time(4)
+    assert states(rig)["fan"] == ("safe", 100.0) and rig.io.view().controller is None
+
+
 def test_what_is_set_after_that_is_what_somebody_has_asked_for(make_rig):
     """Also if the first answer about it is wrong. So it is noticed when it is something else later on."""
     rig, s = nothing_heard_after(make_rig, "HELLO")
@@ -682,6 +731,40 @@ def test_also_without_a_line(make_rig, fault):
     assert rig.board.outputs["dut_power"] == "off" and rig.io.view().controller is None
 
 
+@pytest.mark.parametrize("reconnect", [True, False])
+def test_only_a_confirmed_timer_extends_the_deadline(reconnect):
+    now = [0.0]
+    contact = Contact(2.0, lambda: now[0])
+    contact.opened()
+    contact.answered()
+    contact.is_in_order()
+    contact.alive_at = 0.25
+    contact.timer_started()
+    for now[0] in (1.0, 1.75, 2.25):
+        if reconnect:
+            contact.broke(True, True)
+            contact.opened()
+            contact.answered()
+            contact.is_in_order()
+        else:
+            contact.forget_its_timer()
+        assert not contact.timer_runs()
+    assert contact.unconfirmed_for == 2.0
+
+
+def test_short_reconnections_cannot_keep_a_relay_on_without_a_timer(make_rig):
+    rig = make_rig(timeout_s=2, reply_timeout_ms=100, poll_s=0.2)
+    rig.io.set(rig.session(), "dut_power", "on")
+    rig.board.timer = False
+    rig.board._alive_until.clear()
+    rig.board.refuses["ALIVE 2000"] = "no timer"
+    for _ in range(3):
+        rig.pass_time(0.65)
+        rig.board.unplug(0.05)
+        rig.pass_time(0.5)
+    assert rig.board.outputs["dut_power"] == "off" and rig.io.view().controller is None
+
+
 def test_how_long_nobody_knows_begins_with_the_connection():
     """That it was not connected for an hour is no reason to switch anything off."""
     now = [0.0]
@@ -705,6 +788,53 @@ def test_a_sign_of_life_that_is_lost_now_and_then_does_no_harm(make_rig):
     rig.board.before = before
     rig.pass_time(20)
     assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
+
+
+def test_a_single_late_sign_of_life_does_not_lose_control(make_rig):
+    """After one late ALIVE reply, ID? waits behind it, gets back in step, and confirms the next ALIVE in time."""
+    rig, once = make_rig(timeout_s=1, reply_timeout_ms=250, poll_s=0.2), [True]
+    rig.board.delay, rig.board.late_by = 0.1, 0.1
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(1.0)
+    rig.board.before = lambda n, line: line.startswith("ALIVE") and once and once.pop() and rig.board.faults.update(
+        {n: "late_reply"})
+    rig.pass_time(5.0)
+    assert not once and rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
+
+
+@pytest.mark.parametrize("timeout_s, reply_ms, pacing_ms, delay", [
+    (2.0, 500, 0, 0.205),
+    (2.0, 500, 125, 0.205),
+    (1.0, 250, 125, 0.1),
+])
+def test_a_late_sign_of_life_during_tight_polling_does_not_lose_control(make_rig, timeout_s, reply_ms, pacing_ms, delay):
+    """Routine polls and pacing waits must not push ALIVE late or jump ahead of retrying a timed-out ALIVE."""
+    reads = [{"send": "K1?", "reply": "K1={dut_power}"}, {"send": "FAN?", "reply": "FAN={fan}"},
+             {"send": "T?", "reply": "T={t_board}"}, {"send": "LID?", "reply": "LID={lid}"}]
+    rig, once = make_rig(timeout_s=timeout_s, reply_timeout_ms=reply_ms, pacing_ms=pacing_ms, poll_s=0.05, reads=reads), [True]
+    rig.board.delay, rig.board.late_by = delay, 0.1
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(timeout_s)
+    # Wait until ALIVE runs mid-round (just after a poll, with more polls still to come in the round).
+    rig.board.before = lambda n, line: line.startswith("ALIVE") and rig.board.received[-2] == "FAN?" and once and once.pop() and rig.board.faults.update(
+        {n: "late_reply"})
+    rig.pass_time(6.0 * timeout_s)
+    assert not once and rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
+
+
+def test_losing_contact_during_sign_of_life_without_identify_raises_lost(make_rig):
+    """After a sign of life ends in lost contact, _between must check contact before returning."""
+    rig = make_rig(outputs=None, identify=None, reads=[{"reply": "T={t_board} LID={lid}"}],
+                   timeout_s=2.0, reply_timeout_ms=500)
+    s = rig.session(**WINDOW)
+    rig.io.refresh(s)
+    rig.pass_time(1.5)
+    rig.board.prints = []
+    rig.board.before = lambda n, _line: (rig.io.view(), rig.board.faults.update({n: "lost_reply"}))
+    with pytest.raises(DsoError, match="no contact|sign of life|timer"):
+        typed(rig, s, "MOVE 5")
 
 
 def test_a_timer_that_nobody_can_be_sure_of_switches_nothing_on(make_rig):

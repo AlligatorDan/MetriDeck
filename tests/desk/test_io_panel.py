@@ -131,8 +131,16 @@ def test_a_safe_value_that_is_not_confirmed_does_not_look_like_one_that_is(io_pa
     for state, words in (("safe", ""), ("unknown", "not confirmed"), ("away", "not confirmed"), ("safe", "")):
         outputs = tuple(dataclasses.replace(out, state=state) if out.channel == "dut_power" else out for out in now.outputs)
         io_panel.show_view(dataclasses.replace(now, outputs=outputs))
+        assert row.sides["off"].isChecked() == (state == "safe")
         assert row.reading.text() == "off" and row.away.text() == words and row.away.isVisible() is bool(words)
         assert io_panel.outputs["fan"].away.text() == ""
+
+
+def test_escape_cancels_a_number_without_sending(qtbot, io_panel):
+    field = io_panel.outputs["fan"].entry.box
+    field.setText("40")
+    qtbot.keyClick(field, Qt.Key_Escape)
+    assert not field.text() and not io_panel.worker.what
 
 
 def marked(row) -> list[str]:

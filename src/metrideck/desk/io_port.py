@@ -372,7 +372,9 @@ class OpenPortDialog(QDialog):
         dark = self.palette().window().color().lightness() < 128
         self._about.setStyleSheet(colours.style("muted", dark))
         self._colour = {"red": colours.style("red", dark), "muted": colours.style("muted", dark)}
-        self.resize(460, self.sizeHint().height())
+        self.said.setVisible(False)
+        whole.activate()
+        self.resize(460, whole.totalMinimumHeightForWidth(460))
         self._say("")
         if board is None:
             self._offer_the_ports()

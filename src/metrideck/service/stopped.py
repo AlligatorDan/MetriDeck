@@ -29,7 +29,7 @@ FEATURE = "stop_program"
 _REFUSED = frozenset({
     "out_apply", "out_apply_load", "out_rearm", "out_override", "out_acknowledge_off", "out_keep", "out_told",
     "io_set", "io_told", "io_run", "io_check_timer", "io_rearm", "io_let_go", "io_line",
-    "io_write_register"})
+    "io_write_register", "port_open", "port_send", "port_registers", "port_write_register"})
 _SETTINGS = {"out_apply": ("volts", "amps"), "out_apply_load": ("mode", "level")}       # what an OFF may change besides
 
 
@@ -95,6 +95,7 @@ class Had:
     of: OutputEngine | IoController
     session: str
     is_board: bool
+    terminal: Callable[[str], None] | None = None
 
     @staticmethod
     def by_its_process(instrument: str, of: OutputEngine | IoController, is_board: bool, pid: int) -> list[Had]:
@@ -104,13 +105,15 @@ class Had:
         return [Had(instrument, of, session, is_board) for session in those]
 
     def end(self, power_off: Callable[[], bool]) -> list[Any]:
+        if self.terminal is not None:
+            return self.of.loan.stop(self.terminal, power_off)
         if self.is_board:
             return self.of.end_session(self.session, clean=False, power_off=power_off, even_if_kept=True)
         return self.of.end_session(self.session, clean=False)
 
     def may_be_on(self) -> list[str]:
         if self.is_board:
-            return self.of.what_is_away(self.session)
+            return self.of.what_is_away(None if self.terminal else self.session)
         return [o.channel for o in self.of.view().outputs if o.responsible_session == self.session]
 
 

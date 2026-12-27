@@ -4,7 +4,7 @@
 
 Not released yet. Still to come before the release: the check on a real board.
 
-**Tested with simulators only.** No microcontroller, Raspberry Pi or Modbus module has been on the bench yet, and neither has a supply or load (see `v0.4.0`).
+The CLI and service were checked on a USB-only Mega 2560 (text and Modbus RTU) and Nucleo-F446RE (text). Both reported their safe values after four seconds of silence. External loads, desktop hardware controls, the Pi, supplies and electronic loads remain unverified. See the [bench results](guides/bench-io.md#checked-on-the-bench).
 
 ### New
 

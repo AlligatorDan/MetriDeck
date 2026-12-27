@@ -47,6 +47,36 @@ def _gc_on_gui_thread():
         gc.enable()
 
 
+def test_summary_includes_locks_and_unattended_boards(fake_service):
+    status = fake_service[0].status_v2()
+    status["io_left"] = [{"model": "stray", "endpoint": "COM8", "outputs": ["heater"]}]
+    status["unusable"] = {"broken": "bad file"}
+    colour, words = tray_module._summary(status)
+    assert colour == "red" and "heater" in words and "broken" in words
+    status["unusable"], status["io_left"] = {}, []
+    entry = {"model": "gone", "port": "COM7", "state": "idle", "holder": None}
+    status["instruments"]["fixture"] = entry
+    for what in ("io", "outputs"):
+        entry[what] = {"latched": True}
+        colour, words = tray_module._summary(status)
+        assert colour == "amber" and "Safe State" in words
+        entry.pop(what)
+
+
+def test_failed_stop_check_can_be_retried(qtbot, fake_service, monkeypatch):
+    service = fake_service[0]
+    tray = ServiceTray(service, QApplication.instance())
+    messages = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args))
+    monkeypatch.setattr(service, "why_not_stop", lambda: 1 / 0)
+    try:
+        tray.stop_service()
+        qtbot.waitUntil(lambda: bool(messages), timeout=1500)
+        assert tray._agreed is None and not service.is_stopped()
+    finally:
+        tray.close()
+
+
 def test_dark_palette_applied(qtbot):
     app = QApplication.instance()
     apply_dark(app)

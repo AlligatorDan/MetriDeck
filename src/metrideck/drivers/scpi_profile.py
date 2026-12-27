@@ -586,6 +586,8 @@ class ScpiProfileDriver:
         from ..service import launch
         from ..service.client import RemoteScpiTransport
 
+        if opening := opts.get("_log_connection"):
+            return opening.scpi(instrument_id, {"model": model, "endpoint": endpoint}, int(opts.get("timeout_ms", timeout_ms)))
         found = launch.service_entry(instrument_id, model=model, endpoint=endpoint)
         if found is None:
             return None

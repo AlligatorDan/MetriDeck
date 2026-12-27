@@ -238,8 +238,8 @@ class _Owed:
     """What one module on a serial line has been asked and told, and has not answered yet, the oldest first. It works through
     that in order. Once it has said nothing at all `until` then, everything is given up, and it is asked again. But only an
     answer to something later proves that something was lost: so however slow a module is, what an output was before a command
-    is never taken for what it is now. `over_at`: if nothing has come until then, no earlier question will be answered any more
-    (it is not that slow).
+    is never taken for what it is now. Each unanswered read stays ambiguous for ten reply times from transmission or the
+    last reply from that module, whichever is later, so a module draining a backlog keeps earlier reads in doubt.
 
     `takes`: so long for the last answer, or the reply time if that is longer. `done`: the last command to each channel that
     has been answered; the same once more changes nothing."""
@@ -247,7 +247,6 @@ class _Owed:
     takes: float
     heard_at: float = 0.0
     until: float = 0.0
-    over_at: float = 0.0
     done: dict[str, bytes] = field(default_factory=dict)
     sent: deque[_Sent] = field(default_factory=lambda: deque(maxlen=_LONG_AGO))
 
@@ -276,6 +275,7 @@ class ModbusLink:
         self.trace: Callable[[str, str], None] | None = None
         self.about = ""
         self.doubtful = False
+        self.cancel_read: Callable[[], bool] | None = None  # a bare terminal handing back its port
         self.hurry: Callable[[], bool] = lambda: False
         self.may_repeat: Callable[[], bool] = lambda: True
         self.missed: Callable[[ExchangeFailed], None] = lambda exc: None
@@ -302,7 +302,6 @@ class ModbusLink:
         for device, module in before._modules.items():
             self.module_at(device).goes_on(module, after_a_rest=after_a_rest)
             self._owed[device].sent = before._owed[device].sent     # (given up with the first question: nothing has come yet)
-            self._owed[device].over_at = before._owed[device].over_at
         self._next_at, self._written_at = before._next_at, before._written_at
         if not after_a_rest:
             self._blocks = before._blocks
@@ -541,9 +540,12 @@ class ModbusLink:
                 raise ExchangeFailed("not connected", kind="lost")
             module, self.about = self._modules[device], ""      # (what comes before the question is no answer to it)
             self._get_clear(device, pdu)
-            while (pause := max(self._next_at, module.free_at) - self._clock()) > 0:
+            while (until := max(self._next_at, module.free_at)) > self._clock():
                 self._check_hurry()
-                self._sleep(min(pause, _QUIET_S))
+                if (message := self._message(min(until, self._clock() + _QUIET_S))) is not None:
+                    self._nobodys(message)
+            if (left := self._free_at - self._clock()) > 0:
+                self._sleep(left)
             if last_moment is not None:
                 last_moment()
             self.about = wanted
@@ -561,10 +563,9 @@ class ModbusLink:
             other_owed = any(sent.pdu[0] == pdu[0] for sent in owed.expected)
             if not self._numbered:
                 for sent in owed.sent:
-                    sent.is_over |= sent_at >= min(owed.over_at, max(sent.at, owed.heard_at) + _SLOWEST * self._timeout)
+                    sent.is_over |= sent_at >= max(sent.at, owed.heard_at) + _SLOWEST * self._timeout
                 owed.sent.append(_Sent(pdu, channel, sent_at))
                 owed.until = max(owed.until, sent_at + owed.takes + self._timeout)
-                owed.over_at = max(owed.over_at, sent_at + _SLOWEST * self._timeout)
             reply = self._reply(device, pdu, begins, length, sent_at)
             if reply[0] & 0x80 and reply[1] in _BY_THE_GATEWAY:
                 module.missed(self._clock())
@@ -663,7 +664,6 @@ class ModbusLink:
             longest = _SLOWEST * self._timeout
             owed.takes = max(self._timeout, min(now - max(owed.heard_at, (expected or fits[0]).at), longest))
             its = next((sent for sent in fits if not sent.is_over), fits[0])        # (whose answer it is, at the latest)
-            owed.over_at = now + max(self._timeout, min(now - max(owed.heard_at, its.at), longest)) + self._timeout
             for sent in owed.sent:              # (if those given up were lost, it was the answer to the one expected)
                 sent.is_given_up |= expected is not None and sent.at <= expected.at
                 sent.is_over |= sent.at <= its.at
@@ -741,7 +741,12 @@ class ModbusLink:
             if message is not None:
                 return message
             begun = bool(self._buffer) and not self._numbered
-            data = self._stream.read(_QUIET_S if begun else max(0.0, until - self._clock()))
+            wait = _QUIET_S if begun else max(0.0, until - self._clock())
+            if self.cancel_read is not None:
+                if self.cancel_read():
+                    raise Interrupted("the terminal has been closed")
+                wait = min(wait, _QUIET_S)
+            data = self._stream.read(wait)
             if data:
                 self._buffer += data
                 self._free_at = self._clock() + self._gap

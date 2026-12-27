@@ -634,6 +634,8 @@ class RemoteScpiTransport:
         wait_s: float | None = None,
         on_wait: Callable[[dict], None] | None = None,
         expect: dict[str, str | None] | None = None,
+        cancel: threading.Event | None = None,
+        on_socket: Callable[[socket.socket], None] | None = None,
     ) -> "RemoteScpiTransport":
         remote = RemoteTransport.connect(
             endpoint,
@@ -646,6 +648,8 @@ class RemoteScpiTransport:
             on_wait=on_wait,
             timeout_ms=timeout_ms,
             expect=expect,
+            cancel=cancel,
+            on_socket=on_socket,
         )
         return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
 

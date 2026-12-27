@@ -244,7 +244,9 @@ class DriverRegistry:
         loaded: list[ScpiProfile | IoProfile] = []
         if not directory.is_dir():
             return loaded
-        for path in sorted(directory.glob("*.yaml")) + sorted(directory.glob("*.yml")):
+        # Match the import dialog on case-sensitive filesystems, preserving .yaml before .yml.
+        paths = [p for p in directory.iterdir() if p.suffix.lower() in (".yaml", ".yml")]
+        for path in sorted(paths, key=lambda p: (p.suffix.lower(), p)):
             try:
                 reg = _registration_from_file(path, source=f"{source}:{path.name}")
                 self.register(reg)
@@ -303,6 +305,18 @@ class DriverRegistry:
         if accepts_inst_id:
             kwargs["instrument_id"] = instrument_id
         return reg.open_driver(endpoint, **kwargs)
+
+    def open_for_log(self, model: str, endpoint: str | None, *, instrument_id: str, options: dict, fake: bool,
+                     name: str, kind: str = "client", share: bool = True, cancel=None, on_socket=None):
+        """Carry the log's connection through built-in factories. Plugins keep their own options contract."""
+        from ..service.launch import LogConnection
+
+        reg = self.get(model)
+        if not fake and reg and (reg.profile is not None or reg.source == "builtin-scpi-scope"):
+            if options.get("direct"):
+                raise DsoError(f"{instrument_id}: the log needs a service connection")
+            options = {**options, "_log_connection": LogConnection(name, kind, share, cancel, on_socket)}
+        return self.open_driver(model, endpoint, instrument_id=instrument_id, options=options, fake=fake)
 
     def open_link(self, config: Any):
         reg = self.get(config.model)

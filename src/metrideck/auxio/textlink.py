@@ -258,7 +258,7 @@ class TextLink:
                 raise
             line = exc.received
         if line is not None and not self._is_printed(line) and not (self._asked_who and self._says_who_it_is(line)):
-            self._note("<" if any(reply.match(line) is not None for reply in self._replies) else "?", line)
+            self._note("<" if any(self._fits(reply, line) is not None for reply in self._replies) else "?", line)
         return line
 
     def get_in_step(self) -> None:
@@ -305,7 +305,7 @@ class TextLink:
         while (line := self._line(until)) is not None:
             if self._asked_who and exchange is not self.profile.identify and self._says_who_it_is(line):
                 continue
-            found = expected.match(line)
+            found = self._fits(expected, line)
             if found is not None:
                 self._note("<", line)
                 self._asked_who = 0
@@ -349,10 +349,12 @@ class TextLink:
                 if self._says_who_it_is(line):
                     said, until = True, self._clock() + waits
                 else:
+                    was_late = self._late is not None
                     self._unexpected(line)
+                    if was_late and self._late is None:             # ID? was queued behind the late answer
+                        until = self._clock() + waits
             if not said:                    # (whether that is the end of contact, `timeout_s` says)
                 raise ExchangeFailed("the board no longer answers", kind="no reply")
-            self._asked_who = 0
         if after_a_line:                        # (what it has said since then may have been the answer to it)
             self._heard.clear()
         self._in_step, self._certain_after = True, 0
@@ -435,10 +437,20 @@ class TextLink:
                 self._overdue = 0
                 return None
 
+    def _fits(self, reply: Reply, line: str) -> dict[str, str] | None:
+        """Match `reply`, except a bare `{channel}` reply does not swallow garbage that cannot be a value or fault."""
+        found = reply.match(line)
+        if found is not None and type(reply) is Reply and len(reply.names) == 1 and reply.template == f"{{{reply.names[0]}}}":
+            name = reply.names[0]
+            channel = self.profile.outputs.get(name) or self.profile.inputs.get(name)
+            if channel is not None and channel.heard(found[name]).fault == "invalid":
+                return None
+        return found
+
     def _is_printed(self, line: str) -> bool:
         """A line that the board prints by itself, by its file: its values are kept."""
         for reply in self._printing:
-            found = reply.match(line)
+            found = self._fits(reply, line)
             if found is not None:
                 self._note("<", line)
                 self._heard.update(self._readings(found))
@@ -450,7 +462,7 @@ class TextLink:
         if self._is_printed(line):
             return False
         self._note("?", line)
-        if self._late is not None and self._late.match(line) is not None:
+        if self._late is not None and self._fits(self._late, line) is not None:
             self._late = None
             self.is_there()
         return True

@@ -4,6 +4,7 @@ display_name: Test module (Mega)
 archetype: io
 connection: modbus-rtu
 baudrate: 19200
+boot_delay_ms: 2000             # let the USB bootloader finish before the first RTU frame
 parity: even
 device_id: 1
 

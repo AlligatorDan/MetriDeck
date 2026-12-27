@@ -12,6 +12,7 @@ from ..errors import DsoError
 from .journal import hms
 
 if TYPE_CHECKING:
+    from ..drivers.protocols import SafeStateResult
     from .controller import IoController
 
 
@@ -21,19 +22,22 @@ class Loan:
         self.to = ""                                    # who has it. Guarded, as the rest, by the controller's lock
         self._give_back: Callable[[str], None] | None = None
 
-    def begin(self, to: str, give_back: Callable[[str], None]) -> None:
+    def begin(self, to: str, give_back: Callable[[str], None], *, pid: int = 0,
+              cancelled: Callable[[], str] = lambda: "") -> None:
         """`give_back(why)` closes the port, and returns once that is done. Refused, and nothing has changed, while a program
         uses the board, a Safe State locks it, or MetriDeck has something to make safe there."""
         io = self._io
 
         def now_it_has_it() -> None:
+            if why := cancelled():
+                raise DsoError(why)
             self.to, self._give_back = to, give_back
-            io._access.controller = None                # (a window at most, and nothing is away from its safe value)
+            io._access.hand_over_port()
             for out in io._outs.values():
                 out.trouble = ""
-        io.close_the_port(self._check_locked, now_it_has_it)
+        io.close_the_port(lambda: self._check_locked(pid), now_it_has_it)
 
-    def _check_locked(self) -> None:
+    def _check_locked(self, pid: int) -> None:
         io, latch = self._io, self._io.latch
         if self.to:
             raise DsoError(f"{io.instrument_id}: its port is open as a terminal already")
@@ -44,6 +48,9 @@ class Loan:
                            "again first")
         if others := sorted({s.name for s in io._access.sessions.values() if not s.window}):
             raise DsoError(f"{io.instrument_id} is in use by {', '.join(others)}")
+        controller = io._access.controller
+        if controller is not None and controller.pid != pid:
+            raise DsoError(f"{io.instrument_id} is controlled by {controller.name} (process {controller.pid})")
         away = [out for out in io._outs.values() if out.held or out.owed]
         # (what a person has typed here is made safe as soon as the board says who it is; and to find out why it does not, that
         # person has to get at it again)
@@ -58,11 +65,15 @@ class Loan:
     def words(self) -> str:
         return f"{self.to[0].upper()}{self.to[1:]} has its port open as a terminal." if self.to else ""
 
-    def before_typing(self) -> None:
+    def before_typing(self, *, of: Callable[[str], None] | None = None) -> None:
         """Every output may be away from its safe value from now on. Raises if that cannot be put on record: then nothing is to
         be sent."""
         io = self._io
         with io._lock:
+            if io._access.over:
+                raise DsoError(f"not sent: {io._access.over}")
+            if of is not None and self._give_back != of:
+                raise DsoError("not sent: the terminal no longer has this port")
             for out in io._outs.values() if self.to else ():        # (else somebody has just taken the port back)
                 out.held = out.owed = out.by_hand = out.told = True
                 out.accepted = out.told_safe = False
@@ -80,7 +91,20 @@ class Loan:
             if self._give_back is not give_back:        # (somebody else has done the same)
                 return
             self.to, self._give_back = "", None
+            io._access.hand_over_port()
             io._contact.begins_anew()
             for out in io._outs.values():
                 out.unsure_since, out.let_go, out.found_on = None, False, out.held
         io._worker.due_now()
+
+    def stop(self, of: Callable[[str], None], power_off: Callable[[], bool]) -> list[SafeStateResult]:
+        """Stop the borrowing window. Hand back and make safe in one turn, before automatic retries or a new loan."""
+        io = self._io
+
+        def work() -> list[SafeStateResult]:
+            if self._give_back != of:
+                return []
+            self.end("the window was stopped", of=of)
+            return io._make_safe(io._outs.values(), power_off=power_off) if io.away() else []
+        with io._note.saved_afterwards():
+            return io._worker.call(work, urgent=True)

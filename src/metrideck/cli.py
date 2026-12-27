@@ -1048,7 +1048,7 @@ def _log_capture_instruments(definition: LogDefinition,
     configured = {config.id: config for config in load_instruments()}
     reported_box: list[dict[str, InstrumentConfig] | None] = [None]
     extra: dict[str, InstrumentConfig] = {}
-    has_capturable_source = any(bool(MODELS[c.model].captures) for c in reading_instruments.values() if c.model in MODELS)
+    has_capturable_source = any((model := get_model(c.model)) and model.captures for c in reading_instruments.values())
     for rule in definition.triggers:
         if rule.action not in ("capture", "both"):
             continue
@@ -1116,12 +1116,12 @@ def _log_source(ctx: click.Context, ident: str, config: InstrumentConfig):
             yield board
         return
     if described is not None:
-        scpi_drv = DRIVER_REGISTRY.open_driver(
+        scpi_drv = DRIVER_REGISTRY.open_for_log(
             config.model,
             config.address or config.port,
             fake=bool(o["fake"]),
             options=config.options_dict,
-            instrument_id=ident,
+            instrument_id=ident, name=_LOG_CLIENT,
         )
         try:
             yield ScpiScopeSource(scpi_drv, ident) if isinstance(scpi_drv, ScpiScopeBase) else ScpiProfileSource(scpi_drv, ident)

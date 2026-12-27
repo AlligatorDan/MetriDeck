@@ -79,6 +79,8 @@ class Contact:
         self.up, self.last_good, self.lost_since = True, self._clock(), None
         self.in_order = self.heard = False
         self.forget_its_timer()                             # (it may have restarted)
+        if self._before[0] is None:                        # first connection, or contact had been lost
+            self._forgotten_at = self.last_good
 
     def is_in_order(self) -> None:
         self.in_order = self.up
@@ -124,7 +126,9 @@ class Contact:
 
     def forget_its_timer(self) -> None:
         """Nobody knows any more whether it runs: the next sign of life is due at once."""
-        self.alive_at, self._timer_from, self._forgotten_at = _NEVER, _NEVER, self._clock()
+        # Reconnecting or typing again cannot buy another timeout without a confirmed sign of life.
+        self._forgotten_at = max(self._timer_from, self._forgotten_at)
+        self.alive_at = self._timer_from = _NEVER
 
     @property
     def unconfirmed_for(self) -> float:

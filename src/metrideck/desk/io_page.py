@@ -106,6 +106,7 @@ def _started(config: InstrumentConfig) -> BoardWorker:
 
 class IoPage(InstrumentTab):
     panels: dict[str, IoPanel]
+    profiles_changed = Signal()
     state_changed = Signal()                # `state()` is another one
     look_again = Signal()                   # somebody has corrected the file of a board that is left out
 
@@ -168,6 +169,7 @@ class IoPage(InstrumentTab):
     @Slot(object)
     def _is_described(self, _profile: object) -> None:
         self._show_what_there_is()                      # (it may have another name now)
+        self.profiles_changed.emit()
 
     def _close_panel(self, ident: str) -> None:
         """The service puts a board that is removed at its safe values, as soon as nobody is connected to it."""

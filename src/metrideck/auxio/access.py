@@ -107,6 +107,11 @@ class Access:
         self.controller, self.why = s, ""
         return True
 
+    def hand_over_port(self) -> None:
+        """Discard decisions on either side of a loan. The same window may use its session again."""
+        self._changed_at = self._clock()
+        self.controller = None
+
     def end_control(self, why: str) -> None:
         self._changed_at = self._clock()
         if self.controller is not None:

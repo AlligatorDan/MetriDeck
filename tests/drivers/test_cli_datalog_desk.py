@@ -22,6 +22,14 @@ from metrideck.instruments.registry import InstrumentConfig
 
 # ---- Headless import purity & top-level API ------------------------------------------------------
 
+def test_log_uses_a_lan_scope_as_its_capture_source():
+    from types import SimpleNamespace
+    from metrideck.cli import _log_capture_instruments
+
+    rule = SimpleNamespace(action="capture", capture_instrument=None)
+    assert _log_capture_instruments(SimpleNamespace(triggers=[rule]), {"scope": SimpleNamespace(model="rigol-dho800")}) == {}
+
+
 def test_headless_core_import_never_loads_pyside6():
     code = (
         "import sys, metrideck, metrideck.drivers, metrideck.transport; "

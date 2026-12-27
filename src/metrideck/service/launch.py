@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import DsoError, InstrumentMismatch, ServiceGone
@@ -110,6 +111,32 @@ def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str
             f"instrument '{instrument_id}' is {entry.get('model')} on {here} in the running service, not "
             f"{model or entry.get('model')} on {there or here} (the registry changed; restart the service)")
     return ep, entry
+
+
+@dataclass(frozen=True)
+class LogConnection:
+    """A registered log source must use the service, including on reconnect."""
+    name: str
+    kind: str = "client"
+    share: bool = True
+    cancel: threading.Event | None = None
+    on_socket: Callable[[socket.socket], None] | None = None
+
+    def tracking(self) -> dict:
+        return _watched(self.cancel, self.on_socket)
+
+    def require(self, ident: str, expect: dict) -> Endpoint:
+        ensure_service(**self.tracking())
+        found = service_entry(ident, **expect, **self.tracking())
+        if found is None:
+            raise DsoError(f"the running MetriDeck service does not have {ident!r}: check the instrument list")
+        return found[0]
+
+    def scpi(self, ident: str, expect: dict, timeout_ms: int):
+        from .client import RemoteScpiTransport
+
+        return RemoteScpiTransport.connect(self.require(ident, expect), ident, expect=expect, timeout_ms=timeout_ms,
+                                           name=self.name, kind=self.kind, share=self.share, **self.tracking())
 
 
 class ServiceWatch:

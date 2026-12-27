@@ -13,7 +13,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 from ..auxio.address import Table
@@ -31,6 +31,7 @@ from .boards import _what_fits, _whole, _word, _words
 from .client import RemoteTransport
 from .endpoint import Endpoint
 from .slots import InstrumentSlot
+from .stopped import Had
 
 log = logging.getLogger("metrideck.service")
 
@@ -39,7 +40,6 @@ _SLICE_S = 0.05                 # so long it is waited for more, before somebody
 _QUIET_S = 0.1                  # half a line is shown once nothing has followed for so long,
 _AT_MOST_S = 1.0                # ...and in any case after this
 _LONGEST = 1000                 # characters of one message
-_CLOSE_WITHIN_S = 1.0           # a Safe State does not wait for longer until it has the port
 _WAIT_S = 10.0                  # for each request: opening takes longest
 _PORTS = {"text": 5025, "modbus": 502}      # of an address that names none
 
@@ -131,7 +131,7 @@ class BarePort:
         if profile.connection.startswith("modbus"):
             link = self._link = ModbusLink(profile, connect)
             link.trace = lambda way, text: self.messages.add(way, text, "typed", link.about)
-            link.hurry = self._over.is_set
+            link.hurry = link.cancel_read = self._over.is_set
             link.only_connect()
         else:
             self._stream = connect()
@@ -140,9 +140,9 @@ class BarePort:
 
     # ---- its end -----------------------------------------------------------------------------------------------
     def close(self, why: str) -> None:
-        """The port is free afterwards. (Unless what is being sent just now takes very long.)"""
+        """Return only once the stream has closed."""
         self.leave(why)
-        self._thread.join(_CLOSE_WITHIN_S)
+        self._thread.join()
 
     def leave(self, why: str) -> None:
         """The same, but nobody waits for it."""
@@ -242,25 +242,30 @@ class _Open:
     board: InstrumentSlot | None = None
     port: BarePort | None = None
     given_up: str = ""
+    program: int = 0
+    stopping: bool = False
+    connecting: threading.Lock = field(default_factory=threading.Lock)
 
     def leave(self, why: str) -> None:
-        self.given_up = why
+        self.given_up = self.given_up or why
         if self.port is not None:
             self.port.leave(why)
 
     def close(self, why: str) -> None:
-        self.given_up = why
-        if self.port is not None:
-            self.port.close(why)
+        self.leave(why)
+        with self.connecting:                   # also when open has the OS handle but has not published it yet
+            if self.port is not None:
+                self.port.close(why)
 
 
 class BarePorts:
     """Those of all windows. `lock` guards the slots, and what is in here."""
 
     def __init__(self, lock: Any, slots: Callable[[], Mapping[str, InstrumentSlot]], on_change: Callable[[], None],
-                 open_port: OpenPort = open_real_port) -> None:
+                 open_port: OpenPort = open_real_port, refused: Callable[[int], str] = lambda pid: "") -> None:
         self._lock, self._slots, self._on_change, self._open_port = lock, slots, on_change, open_port
         self._open: list[_Open] = []
+        self._refused = refused
         self.ops = {"port_open": self._open_one, "port_send": self._send, "port_watch": self._watch, "port_close": self._close,
                     "port_registers": self._registers, "port_write_register": self._write_register}
 
@@ -277,12 +282,29 @@ class BarePorts:
             if this.board is None and _same(where(this.endpoint), where(slot.config.endpoint)):
                 this.leave(f"{slot.config.id} has its port now")
 
+    def stop_program(self, pid: int) -> list[Had]:
+        """With the service lock. Block further sends now. Board recovery runs alongside supply shutdown."""
+        had = []
+        for this in self._open:
+            if this.program == pid and not this.given_up:
+                this.leave("the window was stopped")
+                if this.board is not None:
+                    this.stopping = True
+                    had.append(Had(this.board.config.id, this.board.board, "", True, this.close))
+        return had
+
+    def shutdown(self) -> list[_Open]:
+        """With the service lock. The boards take their own ports back."""
+        for this in self._open:
+            this.leave("the MetriDeck service is stopping")
+        return [this for this in self._open if this.board is None]
+
     def gone(self, conn: Any) -> None:
         """The window is done with it, or its connection has ended."""
         this, conn.port = conn.port, None
         if this is None:
             return
-        if this.board is not None:
+        if this.board is not None and not this.stopping:
             this.board.board.loan.end("it was closed", of=this.close)
         this.close("it was closed")
         with self._lock:
@@ -297,10 +319,20 @@ class BarePorts:
             settings = PortSettings(**h.get("settings", {}))
         except TypeError as exc:
             raise DsoError(f"these are no settings of a port: {exc}") from None
-        this = self._reserved(settings, h.get("instrument"))
-        conn.port = this[0]
+        with self._lock:
+            if why := self._refused(conn.program):
+                raise DsoError(why)
+            this, settings = self._reserved(settings, h.get("instrument"))
+            this.program = conn.program
+            conn.port = this
         try:
-            self._connect(*this)
+            if this.board is not None:
+                this.board.board.loan.begin("the MetriDeck window", this.close, pid=conn.client.pid,
+                                            cancelled=lambda: this.given_up)
+            with this.connecting:
+                if this.given_up:
+                    raise DsoError(this.given_up)
+                self._connect(this, settings)
         except BaseException:
             self.gone(conn)
             raise
@@ -311,21 +343,17 @@ class BarePorts:
     def _reserved(self, settings: PortSettings, instrument: object) -> tuple[_Open, PortSettings]:
         if instrument is None:
             settings = checked(settings)
-            with self._lock:
-                self._check_free(settings.endpoint)
-                self._open.append(this := _Open(settings.endpoint))
+            self._check_free(settings.endpoint)
+            self._open.append(this := _Open(settings.endpoint))
             return this, settings
-        with self._lock:
-            slot = self._slots().get(instrument) if isinstance(instrument, str) else None
+        slot = self._slots().get(instrument) if isinstance(instrument, str) else None
         if slot is None or slot.retiring:
             raise DsoError(f"no instrument named {instrument!r}")
         if slot.board is None:
             raise DsoError(f"{instrument} is no I/O board: there is no terminal for it")
         settings = checked(replace(settings, endpoint=slot.config.endpoint))
         this = _Open(settings.endpoint, slot)
-        slot.board.loan.begin("the MetriDeck window", this.close)       # (that waits for the board: not with the lock held)
-        with self._lock:
-            self._open.append(this)
+        self._open.append(this)
         return this, settings
 
     def _connect(self, this: _Open, settings: PortSettings) -> None:
@@ -360,7 +388,7 @@ class BarePorts:
         this = conn.port
         this.port.check_open()
         if this.board is not None:
-            this.board.board.loan.before_typing()
+            this.board.board.loan.before_typing(of=this.close)
         log.info("%s: %s (PID %s) typed %s", this.endpoint, conn.client.name, conn.client.pid, what)
 
     def _send(self, conn: Any, h: dict, _payload: bytes):

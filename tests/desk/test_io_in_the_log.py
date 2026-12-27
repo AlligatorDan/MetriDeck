@@ -294,12 +294,13 @@ def test_a_new_file_is_what_counts_from_then_on(qtbot, make_window, io, connecte
     win.config.logs_dir = tmp_path / "logs"
     win.tabs.setCurrentWidget(win.io_page)
     panel = connected(win.io_page)
+    win._on_service_status(status_of(io))
+    assert "fixture:lid" in win.log_tab.reading_checks
     io.edit("lid", "cover")
     qtbot.waitUntil(lambda: "Use the new file" in buttons(panel), timeout=2500)
     press(panel, "Use the new file")
     qtbot.waitUntil(lambda: list(panel.inputs) == ["t_board", "cover"] and panel.state() == ("green", "connected"), timeout=6000)
     REGISTRY._registrations["bench-fixture"] = old          # (the service is a process of its own: here nobody has read it)
-    win._on_service_status(status_of(io))
     tab = win.log_tab
     assert "fixture:lid" not in tab.reading_checks
     tab.reading_checks["fixture:cover"].setChecked(True)

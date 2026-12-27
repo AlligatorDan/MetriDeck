@@ -14,6 +14,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -155,6 +156,7 @@ class IoPanel(QWidget):
         self.note = WaitingNote()
         content = QWidget()
         self._cards = QVBoxLayout(content)
+        self._cards.setSizeConstraint(QLayout.SetMinimumSize)
         self._cards.setContentsMargins(0, 0, 0, 0)
         self._cards.setSpacing(10)
         self.scroll = QScrollArea()
@@ -175,6 +177,8 @@ class IoPanel(QWidget):
             self.split.addWidget(side)
             self.split.setStretchFactor(at, 1)
         self.split.setSizes([1000, 1000])
+        # Styled labels and the vertical scrollbar can change the required width after the first view.
+        self.scroll.horizontalScrollBar().rangeChanged.connect(self._share_the_width)
 
         self.last_error = OneLine()
         self.errors_button = QPushButton("All errors…")
@@ -522,6 +526,8 @@ class IoPanel(QWidget):
             self._dragged, self._shared = False, (0, 0)
             self.split.setOrientation(way)
             self.split.setSizes([1000, 1000])
+        # A scrollbar may also have asked for space mid-resize, before the splitter resized its children.
+        self._shared = (0, 0)
         self._share_the_width()
 
     def _has_dragged(self, _to: int, _which: int) -> None:

@@ -197,6 +197,13 @@ class Watch(Talk):
                 return self._upset(self._why_unsure(out, self._board.module(out.name)))
             elif out.is_safe_by_hand:
                 self._make_safe_by_itself([out])
+            elif out.is_new and out.name not in self._board.printed and not self._board.module(out.name).silent:
+                if self._clock() < out.moves_until:
+                    self._next_poll = min(self._next_poll, out.moves_until)
+                elif out.expected is not None and not out.silent and out.unread_since is None:
+                    self._next_poll = min(self._next_poll, self._clock())
+                else:
+                    self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
         return False
 
     def _does_not_stay(self, out: OutputState) -> None:
@@ -231,7 +238,10 @@ class Watch(Talk):
         """Is every output still as it was set? And what is to be safe is made so, before anything else is read."""
         if self._only_looks:
             return
-        if other := {o.name for o in self._outs.values() if o.differs == 1 and not o.owed and o.name not in self._board.printed}:
+        if other := {o.name for o in self._outs.values() if not o.owed and o.name not in self._board.printed
+                     and (o.differs == 1 or o.is_new and o.expected is not None and not o.silent
+                          and o.unread_since is None and not self._board.module(o.name).silent
+                          and self._clock() >= o.moves_until)}:
             try:
                 self._ask_for(other)                    # one reply may be wrong, and the next round may be far away
             except ExchangeFailed as exc:

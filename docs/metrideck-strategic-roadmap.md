@@ -140,7 +140,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 * **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 * **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**.
-* **I/O boards:** an Arduino Mega and an STM32 Nucleo (ready since 2026-12-26), and a Pi Zero (no date), step by step after [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench). An LED in place of the relay is enough. Everything for it is ready:
+* **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26. External LED, interruption and Pi Zero checks remain. Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench). An LED in place of the relay is enough. Everything for it is ready:
   * As text boards (all three): `io try`, `instruments add` and `io status`; `io check`; whether it restarts when it is connected; the service killed; the board unplugged, or its network interrupted; the description file of another board.
   * As Modbus modules (the Mega over RTU, the Pi over TCP): the same, and an address that does not exist, a wrong `parity`, and a wrong `device_id`.
 

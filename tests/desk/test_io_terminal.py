@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton  # noqa: E402
 
 from metrideck.auxio.messages import Message  # noqa: E402
 from metrideck.desk import colours  # noqa: E402
@@ -219,18 +219,37 @@ def test_copy_takes_what_is_shown(terminal):
 
 
 def test_save_writes_what_is_shown(terminal, tmp_path, monkeypatch):
-    path, asked = tmp_path / "bench µ.txt", []
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kw: asked.append(args) or (str(path), ""))
+    path = tmp_path / "bench µ.txt"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: ("", ""))
     terminal.add([Message(1, AT, "<", "T=21.5 °C", "typed"), *many(2, 2, "routine")], 0)
-    press(terminal, "Save…")
+
+    def saving():
+        press(terminal, "Save…")
+        dialog = next(d for d in terminal.findChildren(QFileDialog) if d.isVisible())
+        assert not dialog.isModal() and "fixture" in dialog.selectedFiles()[0]
+        return dialog
+
+    dialog = saving()
+    dialog.selectFile(str(path))
+    dialog.accept()
     assert path.read_text("utf-8") == terminal.text() + "\n" and "°C" in terminal.text()
-    assert "fixture" in asked[0][2]
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kw: (str(tmp_path), ""))
-    press(terminal, "Save…")                                            # (a folder cannot be written)
+    dialog = saving()
+    dialog.fileSelected.emit(str(tmp_path))
+    dialog.reject()
     assert "could not be saved" in says(terminal)
-    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kw: ("", ""))
-    press(terminal, "Save…")                                            # somebody has changed their mind
+    saving().reject()
     assert "could not be saved" not in says(terminal)
+
+
+@pytest.mark.parametrize("answer", [QMessageBox.No, QMessageBox.Yes])
+def test_replacing_a_transcript_keeps_the_window_available(terminal, tmp_path, answer):
+    path = tmp_path / "already.txt"
+    path.write_text("before")
+    terminal._write(path, "after")
+    prompt = terminal.findChild(QMessageBox)
+    assert prompt.isVisible() and not prompt.isModal()
+    prompt.button(answer).click()
+    assert path.read_text() == ("after" if answer == QMessageBox.Yes else "before")
 
 
 def test_clear_empties_this_view_only(terminal, make_terminal):

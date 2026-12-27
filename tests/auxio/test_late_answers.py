@@ -78,16 +78,62 @@ def test_something_else_that_was_answered_settles_it(make_link):  # noqa: F811
     assert not link.doubtful and link.poll(2)["b"].value == 2 and not link.doubtful
 
 
+def test_a_quick_first_reply_does_not_clear_a_slower_retry(link):
+    link.says(READ_A, (0.60, registers(1)))
+    # The retry is sent after the first timeout. Its answer comes while we ask about b.
+    link.missed = lambda exc: link.says(READ_A, (1.16, registers(1)))
+    assert link.poll(0)["a"].value == 1
+    link.says(READ_B, (0.25, registers(2)))
+    assert link.poll(1)["b"].value == 1 and link.doubtful
+
+
+def test_queued_replies_that_keep_arriving_stay_in_doubt(link):
+    """A busy module draining its queue in order (heard_at recent) must not have queued reads marked over."""
+    # Queue READ_A #0 (arrives at ~3.35), #1 (at ~5.85), #2 (at ~7.55).
+    # At ~5.75 (> #1.at + 5.0, only 2.4 s after #0's reply refreshed heard_at), a write arrives before #1 finishes.
+    # Without heard_at, #1 is marked is_over=True, so #1's reply cascades is_over=True onto #2,
+    # and READ_B then takes #2's late reply (value 1) with doubtful=False.
+    link.may_repeat = lambda: False
+    link.says(READ_A, (3.2, registers(1)))
+    in_vain(link)                                               # #0 sent at ~0.0 -> arrives at ~3.35
+    link.says(READ_A, (2.5, registers(1)))                      # queued behind #0 -> arrives at ~5.85
+    in_vain(link)                                               # #1 sent at ~0.7
+    link.time.sleep(2.0)
+    link.says(READ_A, (1.7, registers(1)))                      # queued behind #1 -> arrives at ~7.55
+    assert link.poll(0)["a"].value == 1                         # #2 sent at ~3.25; #0 arrives at ~3.35 (heard_at=3.35)
+    link.time.sleep(2.4)                                        # ~5.75 >= #1.at(0.7)+5.0, only 2.4 s after heard_at!
+    with contextlib.suppress(ExchangeFailed):
+        link.write_raw(1, "register", 20, [0], lambda: None)    # sees #1's late reply at ~5.85; must NOT mark #2 over!
+    link.says(READ_B, (0.4, registers(2)))
+    link.time.sleep(1.1)                                        # ~7.35: #2 arrives at ~7.55 during READ_B
+    res = link.poll(1)
+    assert res["b"].value == 2 or link.doubtful, (res["b"].value, link.doubtful)
+
+
+def test_a_late_reply_that_arrives_during_pacing_pause_is_not_mistaken_for_the_next_read(make_link):  # noqa: F811
+    """Listening during pacing/min_poll pauses absorbs late replies before they age past 10 reply timeouts."""
+    inputs = {"a": {"coil": 0}, "b": {"coil": 10}}
+    read_a = rtu(1, bytes([1, 0, 0, 0, 1]))
+    read_b = rtu(1, bytes([1, 0, 10, 0, 1]))
+    link = make_link(outputs=None, inputs=inputs, identify=None, baudrate=9600, reply_timeout_ms=20, pacing_ms=500,
+                     min_poll_ms=0, first=read_a, says=coils(1))
+    link.says(read_a, (0.12, coils(1)))                         # first reply arrives during the 500 ms pacing pause
+    link.missed = lambda exc: link.says(read_a, (0.008, coils(1)))
+    link.says(read_b, (0.008, coils(0)))
+    assert link.poll(0)["a"].value == "on"                      # times out once, retries after pacing
+    res = link.poll(1)
+    assert res["b"].value == "off" and not link.doubtful, (res["b"].value, link.doubtful)
+
+
 def test_after_a_while_nothing_can_be_late_any_more(link):
-    """Reply times: ten after a question that nobody has answered. After an answer, two in which nothing else has come: it is
-    not that slow, then."""
+    """Each unanswered question gets ten reply times, even after another reply."""
     in_vain(link)
     link.time.sleep(10 * 0.5)
     assert link.poll(1) and not link.doubtful
     in_vain(link)
     link.poll(1), link.poll(1), link.poll(1)
     link.says(READ_A, (0.01, registers(1)))
-    link.time.sleep(2 * 0.5)
+    link.time.sleep(10 * 0.5)
     assert link.poll(0)["a"].value == 1 and not link.doubtful
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -30,12 +31,13 @@ TOLD_AT_LEAST_S, TOLD_AT_MOST_S = 1.0, 5.0
 
 
 def _open(endpoint: Endpoint, instrument_id: str, *, name: str, kind: str, timeout_ms: int,
-          keep_outputs_on: bool, expect: dict | None, extra: dict, deadline_s: float = DEADLINE_S) -> RemoteTransport:
+          keep_outputs_on: bool, expect: dict | None, extra: dict, deadline_s: float = DEADLINE_S,
+          cancel: threading.Event | None = None, on_socket: Callable[[socket.socket], None] | None = None) -> RemoteTransport:
     remote = RemoteTransport.connect(endpoint, name=name, kind=kind, share=True, protocol=2,
                                      instrument=instrument_id, timeout_ms=timeout_ms,
                                      keep_outputs_on=keep_outputs_on, expect=expect,
                                      extra={"protected_outputs": PROTECTED_VERSION, **extra},
-                                     hello_deadline_s=deadline_s)
+                                     hello_deadline_s=deadline_s, cancel=cancel, on_socket=on_socket)
     if CAPABILITY not in remote.features:
         remote.close()
         raise DsoError(f"the running MetriDeck service does not offer {CAPABILITY}: it is older than this "
@@ -175,25 +177,27 @@ class OutputClient(SeenViews):
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
                 timeout_ms: int = 3000, keep_outputs_on: bool = False,
-                expect: dict[str, str | None] | None = None, deadline_s: float = DEADLINE_S) -> "OutputClient":
+                expect: dict[str, str | None] | None = None, deadline_s: float = DEADLINE_S,
+                cancel: threading.Event | None = None, on_socket: Callable[[socket.socket], None] | None = None) -> "OutputClient":
         """`keep_outputs_on`: if this program ends without closing, what it switched on stays on. `deadline_s`:
         the longest any request may take, the hello included (one that switches an output on: up to a second more, see
         `__init__`)."""
         remote = _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
-                       keep_outputs_on=keep_outputs_on, expect=expect, extra={}, deadline_s=deadline_s)
+                       keep_outputs_on=keep_outputs_on, expect=expect, extra={}, deadline_s=deadline_s,
+                       cancel=cancel, on_socket=on_socket)
         hello = remote.hello_reply
         if not hello.get("urgent_key") or not hello.get("engine_incarnation"):
             remote.close()
             raise DsoError(f"the running MetriDeck service does not speak {CAPABILITY} completely: stop it "
                            "(metrideck service stop) and start it again")
 
-        def urgent() -> RemoteTransport:
+        def urgent(**tracking) -> RemoteTransport:
             return _open(endpoint, instrument_id, name=name, kind=kind, timeout_ms=timeout_ms,
                          keep_outputs_on=keep_outputs_on, expect=expect,
                          extra={"urgent_for": hello["session"], "urgent_key": hello.get("urgent_key")},
-                         deadline_s=deadline_s)
+                         deadline_s=deadline_s, **tracking)
         try:
-            first = urgent()
+            first = urgent(cancel=cancel, on_socket=on_socket)
         except BaseException:
             remote.abort()
             raise

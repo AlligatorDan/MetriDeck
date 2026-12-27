@@ -68,9 +68,10 @@ def fonts(qapp):
     loaded = [QFontDatabase.addApplicationFont(str(folder / name)) for name in files]
     if not QFontDatabase.families():
         pytest.skip("no fonts here: nothing to measure")
+    initial = qapp.font().toString()
     yield QFont("Segoe UI", 9) if loaded else QFont()
     for number in loaded:
         QFontDatabase.removeApplicationFont(number)
     as_before = QFont()                         # a new one: the old one would go on measuring with what was just removed
-    as_before.fromString(qapp.font().toString())
+    as_before.fromString(initial)
     qapp.setFont(as_before)

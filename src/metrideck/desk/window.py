@@ -279,6 +279,7 @@ class MainWindow(QMainWindow):
         # waveforms it takes into this window's Library.
         self.log_worker = LogWorker(library=self.library, math_for=self.device_math.get)
         self.log_tab = LogTab(self.library, config, self.log_worker)
+        self.io_page.profiles_changed.connect(self._update_log_instruments)
         self.analyse_tab = AnalyseTab(self.library, lambda: self.latest_saved, self.lister)
         self.report_tab = ReportTab(self.library, config, lambda: self.current_record, self.lister)
         self.library_tab = LibraryTab(self.library, config, self.lister)
@@ -790,7 +791,7 @@ class MainWindow(QMainWindow):
         self.supplies_page.set_status(status, self._me_pid)
         self.io_page.set_status(status, self._me_pid)
         self.instruments_page.set_status(status, self._me_pid)
-        self.log_tab.set_instruments(self._log_instruments(), self.io_page.profiles())
+        self._update_log_instruments()
         if not self._capturing:
             self._paint_status_bar()
 
@@ -804,8 +805,11 @@ class MainWindow(QMainWindow):
             self._can_be_switched = any(can_be_switched(config.model) for config in items)
             self.io_page.set_instruments(items)
             self.io_page.set_left_out(left_out())
-        self.log_tab.set_instruments(self._log_instruments(), self.io_page.profiles())
+        self._update_log_instruments()
         self._offer_safe_state()
+
+    def _update_log_instruments(self) -> None:
+        self.log_tab.set_instruments(self._log_instruments(), self.io_page.profiles())
 
     def _offer_safe_state(self) -> None:
         """Its button is there as soon as the list, or the service, has something that it could switch off."""
