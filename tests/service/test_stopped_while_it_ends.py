@@ -283,7 +283,7 @@ def test_what_was_under_way_when_it_was_stopped_is_not_done_again(bench, as_proc
     script = Script(bench, as_process, instruments=("fixture",))
     script.all_on()
     pause, begun, check_timer = held_back(bench, monkeypatch, "fixture"), [], bench.rig.io.check_timer
-    monkeypatch.setattr(bench.rig.io, "check_timer", lambda *args: begun.append(args) or check_timer(*args))
+    monkeypatch.setattr(bench.rig.io, "check_timer", lambda *args, **kw: begun.append(args) or check_timer(*args, **kw))
     t, out = in_thread(lambda: script.board.check_timer(1.0))
     wait_until(lambda: bench.rig.io._silence, timeout=5)
     stop_program("fixture", bench.rig.io.view().controller, PID)

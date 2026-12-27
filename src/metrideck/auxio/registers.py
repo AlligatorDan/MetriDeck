@@ -79,17 +79,18 @@ def check_words(table: str, words: Sequence[int]) -> None:
 def in_the_file(profile: IoProfile, device: int, table: Table, address: int, words: Sequence[int]) -> str:
     """What the module's file says about this place; `words`: what stands from there on, as far as it was read."""
     found = []
-    named = [(name, c.modbus) for name, c in (*profile.outputs.items(), *profile.inputs.items(), *profile.actions.items())]
+    named = [(name, c.modbus, c) for name, c in (*profile.outputs.items(), *profile.inputs.items())]
+    named += [(name, action.modbus, None) for name, action in profile.actions.items()]
     if isinstance(profile.identify, Identity):
-        named.append(("identify", profile.identify.at))
-    for name, at in named:
+        named.append(("identify", profile.identify.at, None))
+    for name, at, channel in named:
         if at is None or (at.table, at.device_id or profile.settings.device_id) != (table, device) \
                 or not at.address <= address < at.end:
             continue
         if address > at.address or len(words) < at.end - at.address:
             found.append(f"a half of {name}")
-        elif name in profile.outputs or name in profile.inputs:
-            reading = profile.channel(name).heard(at.word(list(words[:at.end - at.address])))
+        elif channel is not None:
+            reading = channel.heard(at.word(list(words[:at.end - at.address])))
             found.append(f"{name} = {reading}" if reading.fault is None else f"{name}: {reading}")
         else:
             found.append(name)

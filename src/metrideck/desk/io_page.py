@@ -348,7 +348,7 @@ class IoPage(InstrumentTab):
 
     def switch_outputs_off(self) -> None:
         """Every output of these boards to its safe value."""
-        self._left_on.make_safe(self._workers(), self._me_pid or os.getpid())
+        self._left_on.make_safe(self._workers())
 
     def switching_outputs_off(self) -> bool:
         return self._left_on.busy()

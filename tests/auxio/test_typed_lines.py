@@ -7,11 +7,20 @@ import time
 
 import pytest
 
+from metrideck.auxio.contact import Contact
 from metrideck.auxio.sim import FAULTS
 from metrideck.auxio.typed import Typed
-from metrideck.errors import ControlDenied, DsoError, Interrupted, SafeStateLatched, StaleDecision, UncertainExecution
+from metrideck.errors import (
+    ControlDenied,
+    DsoError,
+    ExchangeFailed,
+    Interrupted,
+    SafeStateLatched,
+    StaleDecision,
+    UncertainExecution,
+)
 
-from .rig import MODBUS, Rig, described
+from .rig import MODBUS, Rig, Scripted, described
 
 STATUS = "K1={dut_power} FAN={fan} T={t_board} LID={lid}"
 WINDOW = {"name": "MetriDeck", "pid": 77, "window": True}
@@ -329,6 +338,91 @@ def test_what_is_printed_while_nobody_looks_is_not_missing(settle_ms, stale_s, e
         assert rig.io.view().controller == s and not rig.io.errors()
 
 
+@pytest.mark.parametrize("phase", range(9))
+def test_a_line_printed_before_it_has_moved_and_read_after_it_should_have(phase):
+    """The first that counts says how it was, all others how it is. Until two agree, neither has been asked for by anybody."""
+    outputs = described()["outputs"]
+    outputs["fan"]["settle_ms"], outputs["dut_power"]["settle_ms"] = 700, 2000
+    rig = Rig(reads=[{"reply": STATUS}], outputs=outputs, stale_s=1, timeout_s=2, reply_timeout_ms=20)
+    rig.board.prints_every = 0.45
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    rig.pass_time(2 + 0.05 * phase)
+    texts, until = rig.board.texts, []
+    rig.board.texts = lambda: {**texts(), **({"fan": "100"} if until and rig.board._streams[-1].prints_at < until[0] else {})}
+    rig.board.before = lambda _n, line: line == "FAN 40" and until.append(rig.clock.now + 0.67)
+    typed(rig, s, "FAN 40")
+    assert states(rig)["fan"] == ("away", 40.0) and rig.io.view().controller == s, rig.io.view().note
+    rig.pass_time(5)
+    assert states(rig)["fan"] == ("away", 40.0) and rig.io.view().controller == s, rig.io.view().note
+
+
+def says_of_the_fan(rig: Rig, *values: int) -> list[int]:
+    """What `STATUS?` is answered with, one after the other, once `FAN 40` has been typed. Then how it really is."""
+    texts, left, begun = rig.board.texts, list(values), []
+    rig.board.texts = lambda: {**texts(), **({"fan": str(left.pop(0))} if begun and left else {})}
+    rig.board.before = lambda _n, line: begun.append(line) if line == "FAN 40" else begun.clear() if line == "FAN 100" else None
+    return left
+
+
+def test_two_values_that_are_both_not_safe_do_not_agree(rig, window):
+    """(`OutputState.is_so_then` starts the count anew.)"""
+    left = says_of_the_fan(rig, 40, 60)
+    typed(rig, window, "FAN 40")
+    rig.pass_time(3)
+    assert not left and states(rig)["fan"] == ("away", 40.0) and rig.io.view().controller == window, rig.io.view().note
+
+
+def test_one_that_never_says_the_same_twice_is_not_as_anybody_wants_it(rig, window):
+    says_of_the_fan(rig, *[40, 50, 60] * 100)
+    typed(rig, window, "FAN 40")
+    rig.pass_time(3)
+    assert states(rig)["fan"] == ("safe", 100.0) and rig.io.view().controller is None
+
+
+def nothing_heard_after(make_rig, line: str) -> tuple[Rig, str]:
+    """All that was asked at once after this line is lost."""
+    rig = make_rig(timeout_s=10, reply_timeout_ms=20)
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    rig.board.before = lambda n, line: line == "STATUS?" and rig.board.faults.update({n: "lost_reply"})
+    typed(rig, s, line)
+    assert states(rig)["fan"][0] == "unknown"
+    rig.board.before = lambda n, line: None
+    return rig, s
+
+
+def the_next_answer_is_wrong(rig: Rig) -> None:
+    left = [True]
+    rig.board.before = lambda n, line: line == "STATUS?" and left and left.pop() and rig.board.faults.update({n: "wrong_reply"})
+
+
+def test_if_nothing_is_heard_after_the_line_the_next_answer_alone_settles_nothing(make_rig):
+    """That one is wrong, and nobody has asked for that value."""
+    rig, s = nothing_heard_after(make_rig, "FAN 40")
+    the_next_answer_is_wrong(rig)
+    rig.pass_time(3)
+    assert states(rig)["fan"] == ("away", 40.0) and rig.io.view().controller == s, rig.io.view().note
+
+
+def test_what_is_set_after_that_is_what_somebody_has_asked_for(make_rig):
+    """Also if the first answer about it is wrong. So it is noticed when it is something else later on."""
+    rig, s = nothing_heard_after(make_rig, "HELLO")
+    the_next_answer_is_wrong(rig)
+    rig.io.set(s, "fan", 40)
+    rig.board.change("fan", 70.0)
+    rig.pass_time(5)
+    assert states(rig)["fan"] == ("safe", 100.0) and rig.io.view().controller is None
+
+
+def test_so_is_its_safe_value(make_rig):
+    """What it says instead is no answer to that, however often it says so."""
+    rig, s = nothing_heard_after(make_rig, "FAN 40")
+    rig.board.stuck["fan"] = 40.0
+    assert {r.channel: r.outcome for r in rig.io.safe_state("operator").results}["fan"] == "failed"
+    assert rig.io.view().output("fan").asked == 100.0
+
+
 def test_who_are_you_typed_for_a_board_that_was_asked_so_while_it_was_starting():
     """Those questions were lost, and it is asked nothing else. So no answer is missing once it has answered the typed one."""
     rig = Rig(reads=[{"reply": "T={t_board} LID={lid}"}], outputs={}, actions=None, keepalive=None, timeout_s=10)
@@ -340,6 +434,18 @@ def test_who_are_you_typed_for_a_board_that_was_asked_so_while_it_was_starting()
     assert "bench-fixture" in typed(rig, s, "ID?")
     rig.pass_time(3)
     assert not rig.io.errors() and rig.io.view().contact == "open"
+
+
+def test_a_board_that_is_asked_so_again_and_again_is_there():
+    """With a pause between two commands that takes longer than contact lasts without an answer."""
+    rig = Rig(reads=[{"reply": "T={t_board} LID={lid}"}], outputs={}, actions=None, keepalive=None, timeout_s=1, pacing_ms=250)
+    rig.board.prints_every = 1000
+    rig.board.restart(2.5)
+    s = rig.session(**WINDOW)
+    rig.pass_time(5)
+    sent = len(rig.board.received)
+    typed(rig, s, "HELLO")
+    assert len(rig.board.received) - sent > 4 and rig.io.view().contact == "open" and rig.io.view().controller == s
 
 
 def test_a_line_that_was_still_on_its_way_and_a_wrong_one(make_rig):
@@ -369,6 +475,236 @@ def test_once_in_step_what_was_printed_before_is_forgotten(make_rig):
     stream.says(b"K1=1 FAN=0 T=55 LID=0\r\n", rig.clock.now)
     link.get_in_step()
     assert link.listen(0.0) == {}
+
+
+OFF_AS_PRINTED = "K1=0 FAN=100 T=55 LID=0"
+
+
+def a_trick(rig: Rig, *, id_is_lost: bool = True) -> None:
+    """The line TRICK switches the relay on, and is answered with what the board says while it is off."""
+    does = rig.board.language.do
+
+    def do(board, command, *, really, wrong):
+        if command != "TRICK":
+            return does(board, command, really=really, wrong=wrong)
+        board.change("dut_power", "on")
+        return OFF_AS_PRINTED
+    rig.board.language.do = do
+    if id_is_lost:
+        rig.board.before = lambda n, line: line == "ID?" and rig.board.faults.update({n: "lost_reply"})
+
+
+def a_printing_rig(make_rig, **changes) -> tuple[Rig, str]:
+    """It can be asked nothing but who it is."""
+    rig = make_rig(reads=[{"reply": STATUS}], reply_timeout_ms=200, keepalive=None, **changes)
+    rig.board.prints_every = 0.2
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    assert states(rig) == SAFE
+    rig.board.prints_every = 1000
+    return rig, s
+
+
+def test_an_answer_to_the_line_that_looks_printed_is_neither_the_state_nor_a_sign_of_life(make_rig):
+    rig, s = a_printing_rig(make_rig, timeout_s=4)
+    a_trick(rig)
+    rig.clock.sleep(0.5)
+    rig.io.run_due()                                    # (it has printed one more)
+    before = rig.io._contact.last_good
+    rig.clock.sleep(0.2)
+    assert typed(rig, s, "TRICK") == [OFF_AS_PRINTED]
+    rig.io.run_due()
+    assert rig.io._contact.last_good == before
+    assert states(rig)["dut_power"] == ("unknown", None)
+    rig.clock.sleep(0.6)
+    rig.board._streams[-1].says(OFF_AS_PRINTED.encode() + b"\r\n", rig.clock.now)         # one that is wrong
+    rig.io.run_due()
+    rig.io.run_due()
+    assert states(rig)["dut_power"][0] != "safe" and "dut_power" in rig.io.on_record()
+
+
+def test_nor_once_it_says_again_who_it_is(make_rig):
+    """What it has said until then is forgotten, whoever has asked."""
+    rig, s = a_printing_rig(make_rig, timeout_s=4)
+    a_trick(rig)
+    typed(rig, s, "TRICK")
+    rig.board.before = None
+    rig.clock.sleep(1)
+    rig.io.run(s, "move", {"steps": 1})
+    assert rig.io._link.listen(0.0) == {}
+
+
+def test_a_board_that_prints_but_does_not_say_who_it_is_after_the_line_is_out_of_reach(make_rig):
+    """Nothing it says can be told from the answer to the line."""
+    rig, s = a_printing_rig(make_rig, timeout_s=2)
+    rig.board.prints_every = 0.4
+    rig.board.before = lambda n, line: line == "ID?" and rig.board.faults.update({n: "lost_reply"})
+    typed(rig, s, "K1 1")
+    rig.pass_time(3)
+    view = rig.io.view()
+    assert view.contact == "lost" and view.controller is None and "dut_power" in rig.io.on_record()
+
+
+class InOrder(Scripted):
+    """A board that works through its commands one after the other. `slow`: seconds for the next one of a kind, once each."""
+
+    def __init__(self, clock) -> None:
+        super().__init__(clock, {"ID?": [(0.01, b"bench-fixture\r\n")]})
+        self.on, self.slow, self.lies = False, {}, 0
+
+    def write(self, data: bytes) -> None:
+        line = data.decode().strip()
+        self.on = {"K1 0": False, "TRICK": True, "K1 1": True}.get(line, self.on)
+        says = {"ID?": "bench-fixture", "TRICK": OFF_AS_PRINTED, "INFO": f"bench-fixture\r\n{OFF_AS_PRINTED}"}.get(line, "OK")
+        if line == "STATUS?":
+            self.lies -= 1
+            says = f"K1={int(self.on and self.lies != 0)} FAN=100 T=25 LID=0"
+        first, *others = [each.encode() + b"\r\n" for each in says.split("\r\n")]
+        self.board[line] = [(self.slow.pop(line, 0.01), first), *((0.01, each) for each in others)]
+        super().write(data)
+
+
+def in_order_rig(**changes) -> tuple[Rig, InOrder, str]:
+    rig = Rig(reply_timeout_ms=200, timeout_s=4, keepalive=None, **changes)
+    board = InOrder(rig.clock)
+    rig.board = board
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    assert states(rig) == SAFE
+    return rig, board, s
+
+
+def test_that_it_said_who_it_is_before_the_line_does_not_count():
+    """That answer was still on its way, and the one to the line after it. With a wrong one, that would be two."""
+    rig, board, s = in_order_rig()
+    board.slow = {"STATUS?": 0.25, "ID?": 0.45}
+    rig.io.refresh(s)                                   # (its answer is late, and so is who it is)
+    assert not rig.io._link._in_step
+    board.slow, board.lies = {"TRICK": 0.25}, 1
+    typed(rig, s, "TRICK")
+    assert board.on and states(rig)["dut_power"] == ("away", "on") and "dut_power" in rig.io.on_record()
+
+
+def test_nor_does_an_answer_to_the_line_that_says_who_it_is():
+    """And something else after that, which looks like the state."""
+    rig, board, s = in_order_rig()
+    rig.io.set(s, "dut_power", "on")
+    board.slow, board.lies = {"INFO": 0.25}, 1
+    typed(rig, s, "INFO")
+    assert states(rig)["dut_power"] == ("away", "on") and rig.io.view().controller == s
+
+
+@pytest.mark.parametrize("asked_once_more", [False, True])
+def test_nor_does_the_answer_to_a_question_that_was_given_up_before(asked_once_more):
+    """It was in step again without that one, as the one before it had come. `asked_once_more`: and what came then was not
+    the answer to that question, but to the one before."""
+    rig, board, s = in_order_rig()
+    rig.io.set(s, "dut_power", "on")
+    link = rig.io._link
+    board.slow, link._in_step = {"ID?": 0.35}, False
+    with pytest.raises(ExchangeFailed):
+        link.get_in_step()
+    rig.clock.sleep(0.1)
+    board.slow = {"ID?": 0.3 if asked_once_more else 0.5}
+    link._write("ID?")                                  # (the second one takes longer still)
+    link.get_in_step()
+    if asked_once_more:
+        board.slow = {"ID?": 0.3}
+        link.ask_who()
+    board.slow, board.lies = {"INFO": 0.25}, 1
+    typed(rig, s, "INFO")
+    assert states(rig)["dut_power"] == ("away", "on")
+
+
+def test_a_late_answer_to_the_line_is_no_sign_of_life(make_rig):
+    """It looks like the one that an earlier command is still owed."""
+    rig = make_rig(reply_timeout_ms=200, timeout_s=4, keepalive=None)
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    rig.board.faults["MOVE 1"] = "lost_reply"
+    with pytest.raises(DsoError):
+        rig.io.run(s, "move", {"steps": 1})
+    does, rig.board.late_by = rig.board.language.do, 0.05
+    rig.board.language.do = lambda board, command, *, really, wrong: "OK" if command == "HELLO" else does(
+        board, command, really=really, wrong=wrong)
+    rig.board.before = lambda n, line: line in ("ID?", "HELLO") and rig.board.faults.update(
+        {n: "lost_reply" if line == "ID?" else "late_reply"})
+    before = rig.io._contact.last_good
+    rig.clock.sleep(0.5)
+    typed(rig, s, "HELLO")
+    assert rig.io._contact.last_good == before
+
+
+# ---- the timer of its firmware ---------------------------------------------------------------------------------------
+def without_a_timer(rig: Rig, line: str) -> None:
+    """After this line the relay is on, its timer has stopped, and it takes no sign of life any more."""
+    does, stopped = rig.board.language.do, []
+
+    def do(board, command, *, really, wrong):
+        if command == line:
+            stopped.append(True)
+            board._alive_until.clear()
+            board.timer = False
+        if stopped and command.startswith("ALIVE"):
+            return "ERR no timer"
+        return does(board, "K1 1" if command == line else command, really=really, wrong=wrong)
+    rig.board.language.do = do
+
+
+def test_what_was_switched_on_goes_off_if_the_line_has_stopped_its_timer(make_rig):
+    """It would stay on if this PC fails, although its file says that it does not."""
+    rig = make_rig(timeout_s=2)
+    s = rig.session(**WINDOW)
+    rig.io.all_safe(s)
+    without_a_timer(rig, "STOP TIMER")
+    typed(rig, s, "STOP TIMER")
+    assert rig.board.outputs["dut_power"] == "on"
+    rig.pass_time(3)
+    view = rig.io.view()
+    assert rig.board.outputs["dut_power"] == "off" and states(rig) == SAFE and view.controller is None
+    assert "The board has not confirmed a sign of life for 2 s, so its timer may not run" in view.note
+
+
+@pytest.mark.parametrize("fault", ["lost_reply", "refused"])
+def test_also_without_a_line(make_rig, fault):
+    """Whatever the reason: it answers everything but the signs of life."""
+    rig = make_rig(timeout_s=2, reply_timeout_ms=100)
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+    rig.pass_time(5)
+    assert rig.board.outputs["dut_power"] == "on"
+    rig.board.timer = False
+    rig.board._alive_until.clear()
+    rig.board.before = lambda n, line: line.startswith("ALIVE") and rig.board.faults.update({n: fault})
+    if fault == "refused":
+        rig.board.before, rig.board.refuses["ALIVE 2000"] = None, "no timer"
+    rig.pass_time(3)
+    assert rig.board.outputs["dut_power"] == "off" and rig.io.view().controller is None
+
+
+def test_how_long_nobody_knows_begins_with_the_connection():
+    """That it was not connected for an hour is no reason to switch anything off."""
+    now = [0.0]
+    contact = Contact(2.0, lambda: now[0])
+    now[0] = 3600.0
+    contact.opened()
+    now[0] += 1.5
+    assert contact.unconfirmed_for == 1.5
+
+
+def test_a_sign_of_life_that_is_lost_now_and_then_does_no_harm(make_rig):
+    rig, n_signs = make_rig(timeout_s=2, reply_timeout_ms=100), []
+    s = rig.session()
+    rig.io.set(s, "dut_power", "on")
+
+    def before(n: int, line: str) -> None:
+        if line.startswith("ALIVE"):
+            n_signs.append(n)
+            if len(n_signs) % 3:                        # two of three
+                rig.board.faults[n] = "lost_reply"
+    rig.board.before = before
+    rig.pass_time(20)
+    assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == s
 
 
 def test_a_timer_that_nobody_can_be_sure_of_switches_nothing_on(make_rig):

@@ -6,6 +6,7 @@ the supply at an address that no real instrument can have, the fixture with the 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
 import time
 
@@ -48,6 +49,8 @@ def _use_them(seconds: float) -> None:
             reading = psu.read_output("CH1")
             if reading.output_on is False:
                 print("CH1 is off: somebody has stopped this script, or switched it off", flush=True)
+                with contextlib.suppress(DsoError):         # (whoever has stopped it may have the board by now)
+                    fixture.set("dut_power", "off")
                 return
             print(f"CH1: {reading.voltage_v or 0:.3f} V, {reading.current_a or 0:.3f} A", flush=True)
         psu.set_output("CH1", False)

@@ -105,7 +105,6 @@ class BoardWorker(QObject):
         self._has_control = False
         self._numbers = itertools.count(1)
         self._made_safe = 0                             # the number of the last "All safe"
-        self._let_go_at = float("-inf")                 # when control was given back last
         self._profile: IoProfile | None = None          # what is in force
         self._look: IoClient | None = None
         self._has_said, self._incarnation = 0, ""       # the last message that was passed on, and of which service that is
@@ -192,13 +191,12 @@ class BoardWorker(QObject):
         for thread in all_safe:
             thread.join()
 
-    def everything_safe(self, me_pid: int) -> list[SafeStateResult]:
+    def everything_safe(self) -> list[SafeStateResult]:
         """Every output to its safe value, now, on the caller's thread. Nothing if another program controls the board by
         now: then "All safe" would be a Safe State, which takes it away from that one."""
         client = self._connect(start=True)
         try:
-            view = client.view()
-            return [] if view.controller is not None and view.controller_pid != me_pid else client.all_safe()
+            return client.all_safe(unless_another=True)
         finally:
             _close(client)
 
@@ -339,7 +337,7 @@ class BoardWorker(QObject):
         client = self._connected()
         if number < self._made_safe:                    # (from here on the service sees to that)
             raise DsoError("not done: everything was made safe after that click")
-        with client.decided(max(clicked, self._let_go_at)):
+        with client.decided(clicked):
             return do(client)
 
     def _see_whether_control_is_needed(self, *, for_a_change: bool = False) -> None:
@@ -365,7 +363,6 @@ class BoardWorker(QObject):
     def _end_control(self) -> None:
         client, self._changes = self._changes, None
         _close(client)
-        self._let_go_at = steady()
         self._tell_control(False)
 
     def _drop(self) -> None:
@@ -392,8 +389,11 @@ class BoardWorker(QObject):
     def _leave_the_board(self, *, for_good: bool = False) -> None:
         """End both connections and close the port, now. Unless `for_good`, it is connected again at once. Refused, and
         nothing has ended, while something is not at its safe value or another program uses the board."""
-        if self._changes is not None and all(map(_is_safe, self._changes.view().outputs)):
-            self._end_control()
+        try:
+            if self._changes is not None and all(map(_is_safe, self._changes.view().outputs)):
+                self._end_control()
+        except ServiceGone:                                 # (then nobody holds the port)
+            self._drop()
         with self._looking:
             look = self._look
             if look is not None:

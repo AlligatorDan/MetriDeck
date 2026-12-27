@@ -43,6 +43,7 @@ class OutputState:
     found_on: bool = False
     waits: bool = False                 # it is still on on purpose, until the supplies are off
     typed: bool = False                 # nobody has asked for a value since a person has typed something
+    is_new: bool = False                # and it has not said the same twice in a row since: what counts is how it is found
     by_hand: bool = False               # that was while the port was lent (`Loan`): its timer may not run, either
     returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
@@ -76,7 +77,7 @@ class OutputState:
         again, should it say that it still is."""
         self.told_safe = self.told_safe and not (self.held or self.owed)
         self.held, self.owed, self.accepted, self.expected = True, False, False, None
-        self.by, self.told, self.typed = by, False, True
+        self.by, self.told, self.typed, self.is_new = by, False, True, self.spec.readback
         self.forget_reading()
         self.away_since, self.moves_until = at if self.spec.readback else None, at + self.spec.settle_ms / 1000
         self.returned.clear()
@@ -87,7 +88,8 @@ class OutputState:
         return self.typed and self.held and self.safe_streak >= 2 and self.spec.same(self.expected, self.spec.safe)
 
     def is_so_then(self) -> None:
-        """What it said last counts as what was asked for, and not what it said before."""
+        """What it said last counts as what was asked for, and not what it said before: a line that it printed before it had
+        moved may be read after it should have."""
         if self.reading is not None:
             self.expected, self.differs = self.reading.value, 0
             self.safe_streak = 1 if self.spec.same(self.expected, self.spec.safe) else -1
@@ -102,6 +104,11 @@ class OutputState:
             self.safe_streak = max(self.safe_streak, 0) + 1
         else:
             self.safe_streak = min(self.safe_streak, 0) - 1
+        if self.is_new and not self.owed and value is not None and self.expected is not None:
+            self.is_new = not self.spec.same(value, self.expected)
+            if self.is_new:
+                self.is_so_then()
+                return
         if self.expected is None and self.held:
             self.expected = value
         fits = self.spec.same(value, self.expected) if self.expected is not None else value is not None or not self.held
@@ -113,7 +120,7 @@ class OutputState:
         it says so: on a serial cable, that may be the late answer about another channel. The one to a command is not."""
         done = self.told_safe and (self.safe_streak >= 2 if self.spec.readback else self.accepted)
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
-            self.held = self.owed = self.by_hand = False
+            self.held = self.owed = self.by_hand = self.is_new = False
             self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)
 
     def forget_reading(self) -> None:

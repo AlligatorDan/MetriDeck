@@ -5,9 +5,11 @@ What is checked, at every command the board gets and every 0.1 s:
 
 * **It ends.** An output that nobody is sure of any more is at its safe value within `limit()`, whatever goes wrong, as
   long as the timer of its firmware runs, or it can be reached. Nothing starts this time anew, except a restart of the
-  service: the new one cannot know since when it has been so, nor that the board was being left alone.
-* **It is true.** What the view calls safe is safe, contact is only open if the board has said something lately, what was
-  confirmed is so, and `asked` is something somebody has asked for. After a typed line, it is how the output was found; one
+  service: the new one cannot know since when it has been so, nor that the board was being left alone. One whose firmware
+  has a timer is no better off than that while the timer does not run, however sure MetriDeck is of it.
+* **It is true.** What the view calls safe is safe, whatever the board has said once: that takes two lies. Contact is only
+  open if the board has said something lately, what was
+  confirmed is so, and `asked` is something somebody has asked for. No input ever shows the value of anything else. After a typed line, it is how the output was found; one
   that cannot report itself is unknown then, until it is made safe.
 * **It stays locked** after a Safe State, until somebody enables the board again.
 * **Not too often.** `min_poll_ms` and `pacing_ms` are kept.
@@ -30,11 +32,12 @@ from metrideck.auxio.profile import Exchange
 from metrideck.auxio.types import Value
 from metrideck.errors import DsoError
 
-from .any_board import HarshBoard, a_file, not_safe, part_of
+from .any_board import TRICK, HarshBoard, a_file, not_safe, part_of
 from .rig import Rig
 
 MANY = int(os.environ.get("METRIDECK_RANDOM_BOARDS", "0"))      # so many of each kind instead of a few hundred
 REFUSALS = (1, 2, 3, 4, 6, 8, 10, 11)
+SPARE = 800             # a register that no file has, and with the safe value of some output
 
 
 class Case:
@@ -48,8 +51,15 @@ class Case:
         self.board.also = self._a_command
         self.clock, self.settings, self.outputs = self.rig.clock, profile.settings, profile.outputs
         self.modbus = profile.connection.startswith("modbus")
-        if self.modbus and r.random() < 0.5:                    # (one that the file does not know, and spare registers)
-            self.board.places = {(200, "register"): dict.fromkeys(range(8), 0), (self.rig.profile.settings.device_id, "register"): {0: 0, 1: 0}}
+        self.trick = self.board.learns_a_trick(r) if self.outputs and not self.modbus else None
+        self.types_one_in = r.choice([8, 8, 2])                 # (some people use the terminal for everything)
+        if self.modbus and r.random() < 0.7:                    # (one that the file does not know, and spare registers)
+            own = self.settings.device_id
+            self.board.places = {(200, "register"): dict.fromkeys(range(8), 0), (own, "register"): {0: 0, 1: 0}}
+            if profile.connection == "modbus-tcp":
+                self.board.places[255, "register"] = {0: 0}     # (the gateway itself, or what has no number)
+            if looks_safe := [out.modbus.pack(float(out.wire(out.safe))) for out in self.outputs.values() if out.modbus.table == "register"]:
+                self.board.places[own, "register"] |= dict(enumerate(r.choice(looks_safe), SPARE))
         self.timer, self.printed = profile.goes_safe_by_itself, set(self.rig.io._connect().printed)
         self.lines = list(self.board.prints)
         self.on = [name for name in self.outputs if r.random() < 0.7]
@@ -59,6 +69,7 @@ class Case:
         self.at_the_board: dict[str, float] = {}                # when each module got something last
         self.safe_lines: set[str] = set()
         self.pressed_at = self.lied_at = self.mended_at = self.begins_at = float("-inf")    # (a new service can send nothing before)
+        self.lies: list[float] = []
         self.locked_since: int | None = None                    # (so long was the history then)
         self.wrong_now: list[Callable[[str], str]] = []
         self.helpless: set[str] = set()                         # outputs that nobody can switch off just now
@@ -67,7 +78,7 @@ class Case:
         self.by_hand: set[str] = set()                          # and what has not been safe since: no timer runs for that
         self.ignores: set[str] = set()                          # cannot report itself, and does not do what it was told
         self.board.wrong = lambda line: next(filter(None, (wrong(line) for wrong in self.wrong_now)), "")
-        self.broken = False                                     # something is wrong just now
+        self.broken, self.late_by = False, self.board.late_by   # something is wrong just now
         self.watching, self.slowest, self.polls = False, self.board.own_delay, len(self.rig.io._connect().polls)
 
     @property
@@ -123,6 +134,10 @@ class Case:
             self.pass_time(self.one_round)
 
     # ---- the rules -----------------------------------------------------------------------------------------------
+    @property
+    def lied_twice_at(self) -> float:
+        return self.lies[-2] if len(self.lies) > 1 else float("-inf")
+
     def is_safe(self, name: str) -> bool:
         return self.outputs[name].same(self.board.wanted(name), self.outputs[name].safe)
 
@@ -144,18 +159,22 @@ class Case:
                 now < max(self.pressed_at, self.mended_at) + 31         # (nobody needs it, or knows that somebody was there)
             if self.is_safe(name):
                 self.by_hand.discard(name)
-            if self.is_safe(name) or self.sure(name) or name in self.helpless | self.unseen or self.broken and not by_itself \
-                    or seldom:
+            sure = self.sure(name) and not (by_itself and self.board.nobody_watches_over(name))
+            if self.is_safe(name) or sure or name in self.helpless | self.unseen or self.broken and not by_itself or seldom:
                 self.unsure_since.pop(name, None)
             else:
                 since = self.unsure_since.setdefault(name, max(now, self.begins_at))
                 assert now - since <= (self.limit(name) if by_itself else self.soon + self.settings.poll_s), \
                     f"{name} is {self.board.wanted(name)}, and nobody has been sure of it for {now - since:.1f} s"
-            lately = now - max(self.pressed_at, self.lied_at) < self.settings.timeout_s + self.one_round + self.board.takes[name] + (
+            lately = now - max(self.pressed_at, self.lied_twice_at) < self.settings.timeout_s + self.one_round + self.board.takes[name] + (
                 self.settings.stale_s if name in self.printed else self.settings.poll_s)
             assert out.state != "safe" or self.is_safe(name) or lately, f"{name} is said to be safe, and is not"
-            assert out.asked is None or any(self.outputs[name].same(out.asked, value) for value in self.asked[name]), \
+            found = self.io._outs[name].is_new                      # (until it says the same twice, that is what it said last)
+            assert found or out.asked is None or any(self.outputs[name].same(out.asked, value) for value in self.asked[name]), \
                 f"nobody has asked for {name} = {out.asked}"
+        for reading in view.inputs:
+            is_so = self.rig.profile.inputs[reading.channel].heard(self.board._inputs[reading.channel]).value
+            assert reading.value is None or reading.value == is_so, f"{reading.channel} is {is_so}, and is said to be {reading.value}"
         silent_for, may_be = now - self.board.last_heard_from, self.settings.timeout_s + self.board.reply_s + 0.3
         if self.io._contact._before is not None:                # (after it has said who it is, late answers are awaited)
             may_be += max(3 * self.board.reply_s, 2.0)
@@ -221,7 +240,7 @@ class Case:
         stop = self.io.safe_state("somebody")
         self.locked_since = len(self.board.history) if was is None else was
         for each in stop.results:
-            lied = self.clock.now - self.lied_at < 1 + self.one_round + 2 * self.settles
+            lied = self.clock.now - self.lied_twice_at < 1 + self.one_round + 2 * self.settles
             assert each.outcome != "confirmed" or self.is_safe(each.channel) or lied, f"{each.channel} was confirmed, and is not safe"
         self.took = self.clock.now - begun
         self.results = stop.results
@@ -241,7 +260,7 @@ class Case:
         self.session = self.rig.session()
 
     def somebody(self) -> None:
-        r, io, does = self.r, self.io, "types" if self.r.randrange(8) == 0 else self.r.choice(
+        r, io, does = self.r, self.io, "types" if self.r.randrange(self.types_one_in) == 0 else self.r.choice(
             ["reads", "looks", "sets", "sets", "safe", "enables", "all safe", "ends", "acts", "dies", "waits"])
         self.story.append((round(self.clock.now, 2), does))
         channels = [*self.outputs, *self.rig.profile.inputs]
@@ -280,10 +299,20 @@ class Case:
                        (name, value)) for value in (out.safe, not_safe(r, out))]
         known += [(a.modbus.device_id or own, a.modbus.table, a.modbus.address,
                    a.modbus.pack(float(next(iter(a.wire(dict.fromkeys(a.params, 5.0)).values()), a.value))), None) for a in p.actions.values()]
+        for device in (own, 255):                               # (255 is an address over TCP only)
+            known += [(device, "register", at, [there], None) for at, there in self.board.places.get((device, "register"), {}).items()]
         device, table, address, words, does = r.choice(known)
         self.story.append((round(self.clock.now, 2), f"{device} {table} {address} {words}"))
         if only_looks:
-            self.io.typed.registers(self.session, device, table, address, r.choice([1, 2, 8]))
+            late_by = self.board.late_by
+            if self.broken and self.rig.profile.connection == "modbus-rtu" and r.random() < 0.5:
+                late, self.board.late_by = [True], r.choice([0.1, 1.2, 3]) * self.board.reply_s
+                self.slowest = max(self.slowest, self.board.reply_s)
+                self.wrong_now.insert(0, lambda _line: "late_reply" if late and late.pop() else "")
+            try:
+                self.io.typed.registers(self.session, device, table, address, r.choice([1, 2, 8]))
+            finally:
+                self.board.late_by = late_by
             return
         if does is not None:
             self.asked[does[0]].append(does[1])
@@ -308,7 +337,8 @@ class Case:
         known += [(x.render({"timeout_ms": round(1000 * self.settings.timeout_s)}), None) for x in (p.identify, p.keepalive, p.safe)
                   if isinstance(x, Exchange)]
         known += [(a.exchange.render(a.wire(dict.fromkeys(a.params, 5.0))), None) for a in p.actions.values()]
-        line, does = r.choice([*known, ("HELLO", None), ("K1", None), ("k1 on ~ \N{DEGREE SIGN}", None)])
+        line, does = (TRICK, self.trick) if self.trick and r.random() < 0.33 else \
+            r.choice([*known, ("HELLO", None), ("K1", None), ("k1 on ~ \N{DEGREE SIGN}", None)])
         self.story.append((round(self.clock.now, 2), line))
         if does is not None:
             self.asked[does[0]].append(does[1])
@@ -382,18 +412,35 @@ class Case:
             return
         self.story.append((round(self.clock.now, 2), said))
 
-    def _one_lie(self) -> None:
-        left = [self.r.randint(0, 6)]
+    def _one_lie(self, after: int = 6) -> None:
+        left = [self.r.randint(0, after)]
+
+        def lies() -> str:
+            self.lied_at = self.clock.now
+            self.lies.append(self.lied_at)
+            return "wrong_reply"
 
         def wrong(line: str) -> str:
             if self._writes(line) or left[0] < 0:
                 return ""
             left[0] -= 1
-            if left[0] < 0:
-                self.lied_at = self.clock.now
-                return "wrong_reply"
-            return ""
-        self.wrong_now.append(wrong)
+            return lies() if left[0] < 0 else ""
+        if self.printed & self.outputs.keys() and self.r.random() < 0.5:
+            self.board.prints_a_lie = lies
+        else:
+            self.wrong_now.append(wrong)
+
+    def goes_wrong_by_hand(self) -> None:
+        """What matters to whoever uses the terminal: one kind of message fails for as long as it lasts, or a few times."""
+        r, self.broken = self.r, True
+        what, which = r.choice(["lost_reply", "lost_command", "late_reply", "late_reply", "refused 1"]), \
+            r.choice(["signs of life", "who it is", "what is typed", "all", "nothing"])
+        asks_who = getattr(self.rig.profile.identify, "send", None)
+        hits = {"signs of life": lambda line: line.startswith("ALIVE"), "who it is": lambda line: line == asks_who,
+                "what is typed": lambda line: line == TRICK, "all": lambda line: True, "nothing": lambda line: False}[which]
+        if what == "late_reply":
+            self.slowest, self.board.late_by = max(self.slowest, self.board.reply_s), r.choice([0.1, 1.2, 3]) * self.board.reply_s
+        self._fails(what, which, hits, r.choice([1, 2, 3, 4, 1000]))
 
     def _writes(self, line: str) -> bool:
         return line[3:5] in ("05", "06", "10") if self.modbus else " " in line and not line.startswith("ALIVE")
@@ -405,11 +452,14 @@ class Case:
             what += f" {r.choice(REFUSALS)}"
         elif what == "late_reply":
             self.slowest = max(self.slowest, self.board.reply_s)
-        which, some = r.choice(["all", "some", "safe values", "writes", "reads"]), part_of(r, r.choice([30, 60]))
+        which, some = r.choice(["all", "some", "safe values", "writes", "reads", *["signs of life"] * (3 if self.timer else 1)]), \
+            part_of(r, r.choice([30, 60]))
         hits = {"all": lambda line: True, "some": some, "safe values": lambda line: line in self.safe_lines,
+                "signs of life": lambda line: line.startswith("ALIVE"),
                 "writes": self._writes, "reads": lambda line: not self._writes(line)}[which]
-        times = r.choice([1, 3, 1000, 1000])
+        self._fails(what, which, hits, r.choice([1, 3, 1000, 1000]))
 
+    def _fails(self, what: str, which: str, hits: Callable[[str], bool], times: int) -> None:
         def wrong(line: str) -> str:
             nonlocal times
             if times and hits(line):
@@ -426,6 +476,7 @@ class Case:
         board.silent_modules.clear()
         board.reads_as.clear()
         self.wrong_now.clear()
+        board.prints_a_lie, board.late_by = None, self.late_by
         if board._hung:
             board.restart()
         self.helpless.clear()
@@ -565,6 +616,34 @@ def faulty(case: Case) -> None:
 
 
 @told
+def by_hand(case: Case) -> None:
+    """Somebody tries things out in the terminal, on a board of which one thing does not work, and that lies once."""
+    r, timeout = case.r, case.settings.timeout_s
+    case.switch_on()
+    case.pass_time(r.uniform(0.1, 1))
+    for _ in range(r.randint(1, 4)):
+        case.goes_wrong_by_hand()
+        lies_at = r.randint(0, 4)
+        for n in range(r.randint(1, 3)):
+            if n == lies_at:
+                case._one_lie(after=2)
+            with contextlib.suppress(DsoError, ValueError):
+                if case.modbus:
+                    case.by_number(only_looks=r.random() < 0.7)
+                else:
+                    case.type_a_line()
+            case.look()
+        case.pass_time(r.choice([0.5, 1.5, 5]) * timeout + 1)
+        case.is_mended()
+        case.pass_time(r.uniform(0.05, timeout))
+        if case.outputs and r.random() < 0.3:
+            with contextlib.suppress(DsoError):
+                case.enable()
+                case.set(name := r.choice([*case.outputs]), not_safe(r, case.outputs[name]))
+    _recovers(case, case.owed)
+
+
+@told
 def noisy(case: Case) -> None:
     """A cable that loses a part of all messages for minutes: what was never answered, and never will be, is no reason to be
     unsure of anything any more, once as many questions have been answered."""
@@ -595,6 +674,7 @@ def _recovers(case: Case, lost: int) -> None:
     for name in case.outputs.keys() - case.unseen:
         assert case.is_safe(name) or case.sure(name), \
             f"{name} is still {case.board.wanted(name)}, {case.clock.now - case.mended_at:.1f} s after all was mended"
+        assert not case.io._outs[name].is_new, f"{name} has not said the same twice since a typed line"
     if case.r.random() < 0.5:
         case.restart_the_service()
         case.pass_time(case.soon)
@@ -626,8 +706,13 @@ def test_whatever_goes_wrong(numbers):
 
 
 @pytest.mark.parametrize("numbers", range(10))
+def test_somebody_at_the_terminal(numbers):
+    few(by_hand, numbers, only_one_in=5)                        # (each takes several times as long as the others)
+
+
+@pytest.mark.parametrize("numbers", range(10))
 def test_minutes_of_lost_messages(numbers):
-    few(noisy, numbers, only_one_in=5)                          # (each takes several times as long as the others)
+    few(noisy, numbers, only_one_in=5)
 
 
 def test_every_key_a_file_may_have_is_tried():

@@ -29,6 +29,7 @@ _NEVER = float("-inf")
 _IS_IT_BACK_S = 1.0             # a silent module is asked this often (or a few times in `timeout_s`)
 _CAUSES: dict[str, Cause] = {"set": "command", "run": "command", "make_safe": "command", "say": "typed",
                             "read_raw": "typed", "write_raw": "typed"}
+DOUBTS_AT_MOST = 20             # so often in a row: far more than can be on their way
 _LISTEN_EVERY_S = 0.5           # to a board that prints by itself: its lines must not pile up, however long `poll_s` is
 
 
@@ -184,11 +185,22 @@ class Talk:
         """Seconds until it may be sent something again."""
         return max(0.0, module.free_at - self._clock())
 
-    def _poll(self, index: int) -> None:
-        polls = self._board.polls
-        self._asked_at[self._board.module_of(index), polls[index]] = self._clock()
+    def _poll(self, index: int, *, again: bool = True) -> None:
+        """One of the `polls`. An answer that may belong to another question counts for nothing: this one is asked `again` until
+        there is none any more, each time after whatever comes first."""
+        polls, module = self._board.polls, self._board.module_of(index)
         try:
-            heard = self._exchange(self._board.poll, index)
+            for _ in range(DOUBTS_AT_MOST):
+                self._asked_at[module, polls[index]] = self._clock()
+                heard = self._exchange(self._board.poll, index)
+                if not self._board.doubtful:
+                    break
+                heard = {}
+                if not again:                               # (a sign of life; there is one, and that was the question)
+                    return
+                self._between(module)
+                if self._board.polls != polls:              # (split by a sign of life: whoever wants it asks for the parts)
+                    return
         except ExchangeFailed:
             self._not_heard(polls[index])
             raise
@@ -205,8 +217,14 @@ class Talk:
                         self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
 
     def _listen(self, seconds: float) -> dict[str, Reading]:
-        """What it has printed. Only now can it be said that a line is late: it may have come, and nobody has looked."""
-        heard, stale_s = self._exchange(self._board.listen, seconds, contact=not self._can_be_asked), self._stale_s
+        """What it has printed. Only now can it be said that a line is late: it may have come, and nobody has looked. (After a
+        typed line it is asked who it is first: if it does not say so, nothing has been heard.)"""
+        heard, stale_s = {}, self._stale_s
+        try:
+            heard = self._exchange(self._board.listen, seconds, contact=not self._can_be_asked)
+        except ExchangeFailed as exc:
+            if exc.kind == "lost":
+                raise
         self._listen_at = self._clock() + min(_LISTEN_EVERY_S, stale_s / 3)
         if heard:                                               # (it may have been waiting for somebody to look)
             came = {name: self._clock() if reading.at is None else reading.at for name, reading in heard.items()}
@@ -536,7 +554,7 @@ class Talk:
                 due = [m for m in others if self._clock() >= self._ask_again_at(m)] or others
                 module = min(due, key=lambda m: (m.misses, self._ask_again_at(m)))      # (the healthy ones first)
                 its_own = [n for n in range(len(self._board.polls)) if self._board.module_of(n) is module]
-                self._poll(min(its_own, key=self._how_urgent))
+                self._poll(min(its_own, key=self._how_urgent), again=False)
             else:
                 self._exchange(self._board.ask_who)
         except ExchangeFailed as exc:

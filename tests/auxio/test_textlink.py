@@ -333,6 +333,41 @@ def test_one_without_a_name_that_never_stops_talking_is_not_waited_for(make_link
     assert link.time.now < 5.0
 
 
+class OnlyBlankLines:
+    """Line ends and spaces, always more of them. `clock`: reading them takes no time, or a little."""
+
+    def __init__(self, clock: VirtualClock, takes_s: float) -> None:
+        self.clock, self.takes_s, self.reads = clock, takes_s, 0
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    def read(self, timeout: float) -> bytes:
+        self.reads += 1
+        assert self.reads < 5000, "it never stops listening"
+        self.clock.now += self.takes_s
+        return b"\r\n  \n" * 4
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("takes_s", [0.0, 0.001])
+def test_blank_lines_without_end_do_not_hold_it_up_either(takes_s):
+    clock = VirtualClock()
+    link = TextLink(profile(reply_timeout_ms=100), lambda: OnlyBlankLines(clock, takes_s), clock=clock, sleep=clock.sleep)
+    link._stream, link._in_step = OnlyBlankLines(clock, takes_s), True
+    begun = clock.now
+    assert link._line(clock.now) is None                # (what has come already)
+    assert clock.now - begun < 0.1
+    if takes_s:
+        with pytest.raises(ExchangeFailed, match="no reply"):
+            link.set("dut_power", "off")
+        with pytest.raises(ExchangeFailed, match="did not say who it is"):
+            link.open(lambda: 0.5)
+        assert clock.now - begun < 1.5
+
+
 def test_an_answer_that_has_come_in_time_is_found_after_a_pause_of_the_pc(link):
     """...behind whatever else the board has said meanwhile."""
     read = link.scripted.read

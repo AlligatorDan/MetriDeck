@@ -69,7 +69,7 @@ def test_errors_are_what_they_were(io, window):
         window.registers(7, "register", 0, 1)
     with pytest.raises(DsoError, match="count must be a whole number, not 1.5"):
         window._ask("io_registers", device=1, table="register", address=0, count=1.5)
-    for words in (None, "1", [1.5]):
+    for words in (None, "1", [1.5], [True]):
         with pytest.raises(DsoError, match="a list of whole numbers"):
             window._ask("io_write_register", device=1, table="coil", address=0, words=words, decided_at=window._when_decided())
     window.safe_state()

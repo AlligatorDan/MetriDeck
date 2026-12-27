@@ -107,7 +107,7 @@ class IoController(Watch):
                 if s is None:
                     return []
                 s.keep = s.keep and not even_if_kept
-                self._access.end(s)
+                self._access.end(s, clean=clean)
                 if not self._answers_for_locked(s):     # (then it waits for nobody else's work)
                     self._access.close(s)
                     self._unused_since = self._clock()
@@ -359,7 +359,7 @@ class IoController(Watch):
             with self._lock:
                 self._check_last_moment_locked(s, decided, out.name)
                 out.held, out.owed, out.expected, out.by, out.told = True, False, value, s, False
-                out.accepted = out.told_safe = out.typed = False
+                out.accepted = out.told_safe = out.typed = out.is_new = False
                 out.moves_until = self._clock() + spec.settle_ms / 1000
                 out.returned.clear()
             sent.append(True)
@@ -454,16 +454,16 @@ class IoController(Watch):
                 raise exc if exc.kind == "refused" or not sent else uncertain(exc) from exc
         return self._call(s, work)
 
-    def all_safe(self, session: str) -> list[SafeStateResult]:
+    def all_safe(self, session: str, *, unless_another: bool = False) -> list[SafeStateResult]:
         """Every output to its safe value, without a lock. What this program has asked for by another connection until now
         is not done any more, and does not hold it up. If another program is in control, that is only to be had as a Safe
-        State: otherwise it would be a way to take the board over."""
+        State: otherwise it would be a way to take the board over. (Or `unless_another`: nothing is done then.)"""
         s = self._session(session)
         self.loan.end(f"{s.name} needs the port")
 
         def work() -> list[SafeStateResult]:
             if self._access.by_another(s):
-                return list(self.safe_state(s.name).results)
+                return [] if unless_another else list(self.safe_state(s.name).results)
             return self._make_safe(self._outs.values())
         if self._access.by_another(s):          # (at once, whatever that one is doing)
             return work()
@@ -473,11 +473,11 @@ class IoController(Watch):
         with self._note.saved_afterwards():
             return self._call(s, work, urgent=urgent)
 
-    def check_timer(self, session: str, seconds: float) -> dict[str, Reading]:
+    def check_timer(self, session: str, seconds: float, *, decided_at: float | None = None) -> dict[str, Reading]:
         """Say nothing at all to the board for so long, and then what every channel reads: has its firmware gone safe by
         itself? An output only has a value if it has said the same twice in a row since. Everything is made safe
         afterwards. A Safe State cuts it short."""
-        s, decided = self._may_change(session, None)
+        s, decided = self._may_change(session, decided_at)
 
         def work() -> dict[str, Reading]:
             self._take_control(s, decided)
@@ -487,7 +487,9 @@ class IoController(Watch):
                 self._pause(seconds)
             finally:
                 with self._lock:                # no sign of life before the outputs have been read
-                    self._silence, self._contact.alive_at = False, self._clock()
+                    self._silence = False
+                    self._contact.forget_its_timer()
+                    self._contact.alive_at = self._clock()
                     self._forget_the_outputs()
                     self._contact.answered()
                     for module in self._board.modules:

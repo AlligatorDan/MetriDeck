@@ -261,6 +261,22 @@ def test_a_script_that_takes_the_board_meanwhile_is_not_disturbed(desk, ended_sc
     assert desk.warned == []
 
 
+def test_not_even_if_it_takes_it_at_the_last_moment(desk, ended_script, as_process, io, monkeypatch):  # noqa: F811
+    """Everything safe would be a Safe State then: it would lock the script out."""
+    ended_script()
+    real, scripts = io_worker.IoClient.all_safe, []
+
+    def all_safe(client, **kw):
+        with as_process(PID + 1):
+            scripts.append(io.client("next_test.py"))
+        scripts[0].set("fan", 60)
+        return real(client, **kw)
+    monkeypatch.setattr(io_worker.IoClient, "all_safe", all_safe)
+    desk.closes(YES)
+    assert desk.outputs == {"dut_power": "on", "fan": 60.0} and not io.io.view().latched
+    scripts[0].set("fan", 70)
+
+
 # ---- one that cannot report itself ---------------------------------------------------------------------------------------
 @pytest.fixture
 def blind(make_desk, make_io):  # noqa: F811

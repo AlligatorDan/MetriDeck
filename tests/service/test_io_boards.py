@@ -16,7 +16,7 @@ from metrideck.auxio.contact import steady
 
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import (ControlDenied, DsoError, ExchangeFailed, Interrupted, SafeStateLatched, ServiceGone,
-                              VerificationFailed)
+                              VerificationFailed, StaleDecision)
 from metrideck.pytest_plugin import _make_board_safe, _open_board
 from metrideck.service import app, boards
 
@@ -393,6 +393,14 @@ def test_every_call_of_a_program(io):
     for seconds in (-1, float("nan"), "long", 1e9):
         with pytest.raises(DsoError, match="seconds"):
             c.check_timer(seconds)
+
+
+def test_checking_its_timer_is_decided_at_some_time_too(io):
+    """And another connection of the same program has made everything safe since."""
+    c, before = io.client(), steady()
+    io.client().all_safe()
+    with pytest.raises(StaleDecision), c.decided(before):
+        c.check_timer(0.1)
 
 
 def test_the_time_of_a_decision_is_when_the_program_took_it(io):

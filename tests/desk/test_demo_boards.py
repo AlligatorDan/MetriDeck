@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
+from metrideck import open_instrument  # noqa: E402
 from metrideck.auxio.files import take_in  # noqa: E402
 from metrideck.auxio.profile import io_profile_from_text  # noqa: E402
 from metrideck.desk import demo, demo_boards, demo_script  # noqa: E402
@@ -190,6 +192,17 @@ def test_the_script_switches_the_relay_too_and_the_supply_off_first(owner, comma
         assert board()["dut_power"] == "off" and not is_on(SUPPLY, "CH1")
     assert commands.index("K1 1") < commands.index("OUTPut CH1,ON")
     assert commands.index("OUTPut CH1,OFF", commands.index("OUTPut CH1,ON")) < commands.index("K1 0", commands.index("K1 1"))
+
+
+def test_the_relay_goes_off_too_if_somebody_switches_ch1_off(owner, qtbot, capsys):  # noqa: F811
+    with demo.session():
+        script = threading.Thread(target=demo_script._use_them, args=(30.0,))
+        script.start()
+        qtbot.waitUntil(lambda: is_on(SUPPLY, "CH1"), timeout=10000)
+        with open_instrument(demo.SIMULATED_SUPPLY) as psu:
+            psu.safe_state()
+        script.join(10)
+        assert not script.is_alive() and "CH1 is off" in capsys.readouterr().out and board()["dut_power"] == "off"
 
 
 def test_stopping_it_from_the_tab_switches_the_supply_off_first(commands, tab, window, qtbot):  # noqa: F811

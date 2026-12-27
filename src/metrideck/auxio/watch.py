@@ -5,6 +5,8 @@
 * One reply may be wrong, two in a row are not (`_compare`).
 * After an interruption, however short, everything is looked at once (`_look_whether_all_is_as_it_was`).
 * No answer for `timeout_s`: contact is lost (`_check_contact_locked`).
+* Something is on, and the board has confirmed no sign of life for `timeout_s`, although it answers everything else: its timer
+  may not run, so nothing may stay on (`_check_its_timer_locked`).
 * An output that nobody is sure of, for whatever reason: everything is made safe, and if that does not work from here, the
   timer of the firmware is left to run out (`_look_who_is_unsure_locked`)."""
 from __future__ import annotations
@@ -68,6 +70,7 @@ class Watch(Talk):
             return
         if self._contact.overdue() and self._contact.up and not self._can_be_asked:
             self._contact.answered()                    # nobody can tell
+        self._check_its_timer_locked()
         if not self._contact.overdue() and not self._look_who_is_unsure_locked():
             return
         self._doubt_what_nobody_has_heard_locked()
@@ -79,6 +82,15 @@ class Watch(Talk):
         self._looked_after = False
         self._forget_the_outputs()
         self._contact.lose(self._needed_locked())
+
+    def _check_its_timer_locked(self) -> None:
+        """What is on must go off by itself if this PC fails. A board that has started that timer, and does not any more, has
+        been told otherwise by a typed line, or is broken."""
+        timeout = self._contact.timeout
+        if self._signals and self._looked_after and self._contact.in_order and not self._only_looks \
+                and self._contact.unconfirmed_for >= timeout and not self._contact.overdue() \
+                and any(out.held and not out.owed for out in self._outs.values()):
+            self._start_from_safe_locked(f"the board has not confirmed a sign of life for {timeout:g} s, so its timer may not run")
 
     def _look_who_is_unsure_locked(self) -> bool:
         """The rule for whatever may go wrong with an output that was moved away from its safe value. If nobody has been

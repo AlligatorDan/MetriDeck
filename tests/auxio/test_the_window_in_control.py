@@ -128,6 +128,96 @@ def test_nor_is_it_known_whether_another_one_is_the_same_program(rig):
     assert rig.board.outputs["dut_power"] == "on"
 
 
+def test_unless_another_one_is_in_control(rig):
+    """Whoever only wants to leave nothing on behind: then it is not this program's, and there is no Safe State."""
+    window, script = rig.session(**WINDOW), rig.session("ripple_test.py", pid=5)
+    assert [r.outcome for r in rig.io.all_safe(window, unless_another=True)] == ["confirmed", "confirmed"]
+    rig.io.set(script, "dut_power", "on")
+    assert rig.io.all_safe(window, unless_another=True) == []
+    assert rig.board.outputs["dut_power"] == "on" and rig.io.view().controller == script and not rig.io.view().latched
+
+
+def test_also_if_that_one_was_quicker(rig, monkeypatch):
+    window, script = rig.session(**WINDOW), rig.session("ripple_test.py", pid=5)
+    call = rig.io._call
+
+    def late(s, work, **kw):
+        if s.name == "MetriDeck":
+            rig.io.set(script, "dut_power", "on")
+        return call(s, work, **kw)
+    monkeypatch.setattr(rig.io, "_call", late)
+    assert rig.io.all_safe(window, unless_another=True) == []
+    assert rig.board.outputs["dut_power"] == "on" and not rig.io.view().latched
+
+
+# ---- what was decided before ---------------------------------------------------------------------------------------------
+def switches_on(rig, session: str, decided_at: float) -> bool:
+    try:
+        rig.io.set(session, "dut_power", "on", decided_at=decided_at)
+    except StaleDecision:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_a_program_that_opens_the_board_anew_may_do_what_it_has_decided_before(rig, clean):
+    """It has let go of the board by itself, and nothing has changed because of that. (Unless it ended badly.)"""
+    window = rig.session(**WINDOW)
+    rig.io.run(window, "move", {"steps": 5})
+    clicked = rig.clock.now
+    rig.clock.sleep(0.1)
+    rig.io.end_session(window, clean=clean)
+    rig.clock.sleep(0.1)
+    assert switches_on(rig, rig.session(**WINDOW), clicked) is clean
+
+
+def test_no_other_one_may(rig):
+    window = rig.session(**WINDOW)
+    rig.io.run(window, "move", {"steps": 5})
+    decided = rig.clock.now
+    rig.clock.sleep(0.1)
+    rig.io.end_session(window, clean=True)
+    assert not switches_on(rig, rig.session("ripple_test.py", pid=5), decided)
+    assert not switches_on(rig, rig.session("without a process number"), decided)
+
+
+@pytest.mark.parametrize("happens", ["a script", "a Safe State"])
+def test_nor_what_it_has_decided_before_somebody_else_had_the_board(rig, happens):
+    clicked = rig.clock.now
+    rig.clock.sleep(0.1)
+    other = rig.session("ripple_test.py", pid=5)
+    if happens == "a script":
+        rig.io.run(other, "move", {"steps": 5})
+    else:
+        rig.io.rearm(other, rig.io.safe_state("bench").revision)
+    rig.io.end_session(other, clean=True)
+    window = rig.session(**WINDOW)
+    rig.io.run(window, "move", {"steps": 5})
+    rig.io.end_session(window, clean=True)
+    assert not switches_on(rig, rig.session(**WINDOW), clicked)
+
+
+def test_two_programs_without_a_process_number_are_two(rig):
+    first = rig.session("one")
+    rig.io.run(first, "move", {"steps": 5})
+    decided = rig.clock.now
+    rig.clock.sleep(0.1)
+    rig.io.end_session(first, clean=True)
+    assert not switches_on(rig, rig.session("two"), decided)
+
+
+def test_the_check_of_its_timer_is_a_change_like_any_other(rig):
+    window, again = rig.session(**WINDOW), rig.session(**WINDOW)
+    rig.io.set(window, "dut_power", "on")
+    decided = rig.clock.now
+    rig.clock.sleep(0.1)
+    rig.io.all_safe(again)
+    sent = len(rig.board.received)
+    with pytest.raises(StaleDecision):
+        rig.io.check_timer(window, 0.2, decided_at=decided)
+    assert len(rig.board.received) == sent and rig.io.check_timer(window, 0.2, decided_at=rig.clock.now)["dut_power"].value == "off"
+
+
 def test_it_does_not_wait_for_a_slow_change(threaded):
     outputs = described()["outputs"]
     outputs["fan"]["settle_ms"] = 3000

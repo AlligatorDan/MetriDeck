@@ -43,7 +43,8 @@ class Access:
         self.revision = int(latch["revision"]) if latch else secrets.randbelow(2 ** 48)
         self.why = ""                           # what the last program to lose control was told
         self.over = ""                          # why nothing is changed any more, by anybody
-        self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control
+        self._changed_at = float("-inf")        # the last Safe State, `rearm` or end of a program's control: for everybody
+        self._let_go: tuple[float, int] = (float("-inf"), 0)    # it was given up then: for all but this process (0: for all)
 
     def open(self, name: str, pid: int, keep: bool, only_safe: str = "", window: bool = False) -> Session:
         s = Session(f"{self._prefix}-{next(self._ids)}", name, pid, keep, only_safe, window=window)
@@ -74,7 +75,8 @@ class Access:
                                "go on.")
         if c is not None and c is not s and not (soon and c.over):
             raise ControlDenied(self._controlled_by(c))
-        if decided < max(self._changed_at, s.not_before):
+        let_go_at, by = self._let_go
+        if decided < max(self._changed_at, s.not_before) or decided < let_go_at and not (by and by == s.pid):
             raise StaleDecision(f"{self._board}: this was decided before a Safe State or a change of control: look again")
 
     def _controlled_by(self, c: Session) -> str:
@@ -111,12 +113,16 @@ class Access:
             self.controller.ended, self.controller = why, None
             self.why = f"{why[0].upper()}{why[1:]}."
 
-    def end(self, s: Session) -> None:
+    def end(self, s: Session, *, clean: bool = True) -> None:
         """The program has ended by itself: nothing it still asks for is done. `close` follows, once its outputs are seen
-        to; until then nobody else gets control."""
+        to; until then nobody else gets control. After a `clean` end the board is as this program knows it: if it opens the
+        board again, what it has decided meanwhile still holds."""
         s.over = True
-        if self.controller is s:
-            self._changed_at = self._clock()
+        if self.controller is not s:
+            return
+        if self._let_go[1] != s.pid:            # (that end counts for this process, too)
+            self._changed_at = max(self._changed_at, self._let_go[0])
+        self._let_go = self._clock(), s.pid if clean else 0
 
     def close(self, s: Session) -> None:
         self.sessions.pop(s.id, None)

@@ -39,9 +39,9 @@ class LeftOn:
         self._left, self._not_safe, self._to_look_at = {}, {}, {}
         self._begin([threading.Thread(target=self._look, args=(boards, me_pid, first), daemon=True)] if boards else [])
 
-    def make_safe(self, boards: Mapping[str, BoardWorker], me_pid: int) -> None:
+    def make_safe(self, boards: Mapping[str, BoardWorker]) -> None:
         """Those that have something left on, side by side. (Not daemons: MetriDeck does not end before they are through.)"""
-        self._begin([threading.Thread(target=self._make_safe, args=(ident, boards[ident], me_pid))
+        self._begin([threading.Thread(target=self._make_safe, args=(ident, boards[ident]))
                      for ident in self._left if ident in boards])
 
     def _begin(self, threads: list[threading.Thread]) -> None:
@@ -79,10 +79,10 @@ class LeftOn:
                     for ident in configs}
         self._left = {ident: outputs for ident, outputs in left.items() if outputs}
 
-    def _make_safe(self, ident: str, worker: BoardWorker, me_pid: int) -> None:
+    def _make_safe(self, ident: str, worker: BoardWorker) -> None:
         left = self._left[ident]
         try:
-            results = [BenchResult(ident, r.channel, r.outcome, r.detail) for r in worker.everything_safe(me_pid)]
+            results = [BenchResult(ident, r.channel, r.outcome, r.detail) for r in worker.everything_safe()]
         except (DsoError, OSError) as exc:
             results = [BenchResult(ident, name, "failed", str(exc)) for name in left]
         self._not_safe[ident] = [result_text(r, board=True) for r in results if r.outcome == "failed"]

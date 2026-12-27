@@ -54,7 +54,7 @@ class Contact:
         self._sent_at: float | None = None  # the last message that may have started its timer
         self._ran_out: float | None = None  # its timer has, then: it was left alone for long enough
         self._tries = 0
-        self._timer_from = _NEVER
+        self._timer_from, self._forgotten_at = _NEVER, clock()
 
     @property
     def open(self) -> bool:
@@ -78,7 +78,7 @@ class Contact:
         self._before = self.last_good, self.lost_since
         self.up, self.last_good, self.lost_since = True, self._clock(), None
         self.in_order = self.heard = False
-        self.alive_at = self._timer_from = _NEVER           # (it may have restarted)
+        self.forget_its_timer()                             # (it may have restarted)
 
     def is_in_order(self) -> None:
         self.in_order = self.up
@@ -124,7 +124,12 @@ class Contact:
 
     def forget_its_timer(self) -> None:
         """Nobody knows any more whether it runs: the next sign of life is due at once."""
-        self.alive_at = self._timer_from = _NEVER
+        self.alive_at, self._timer_from, self._forgotten_at = _NEVER, _NEVER, self._clock()
+
+    @property
+    def unconfirmed_for(self) -> float:
+        """Seconds since the last sign of life that the board has confirmed, or since nobody knows any more."""
+        return self._clock() - max(self._timer_from, self._forgotten_at)
 
     def timer_runs(self, part: float = 1.0) -> bool:
         """The timer of its firmware runs for certain: the last sign of life that the board confirmed is less than (this

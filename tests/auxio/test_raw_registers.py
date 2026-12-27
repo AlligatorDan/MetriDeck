@@ -71,6 +71,14 @@ def test_the_last_column_with_everything_a_file_can_have():
     assert in_the_file(p, 1, "register", 9, [0]) == "move"
 
 
+def test_a_channel_with_the_name_of_something_else():
+    data = described(MODULE)
+    data["inputs"]["identify"] = {"register": 50, "type": "int16", "scale": 0.1, "unit": "V"}
+    p = profile(MODULE, inputs=data["inputs"])
+    assert in_the_file(p, 1, "register", 40, [1234]) == "identify"
+    assert in_the_file(p, 1, "register", 50, [1234]) == "identify = 123.4 V"
+
+
 @pytest.mark.parametrize("value, type, order, words", [
     ("400", "uint16", "big", [400]), ("-1", "int16", "big", [0xFFFF]), ("65535", "uint16", "little", [0xFFFF]),
     ("65538", "uint32", "big", [1, 2]), ("65538", "uint32", "little", [2, 1]), ("-2", "int32", "big", [0xFFFF, 0xFFFE]),

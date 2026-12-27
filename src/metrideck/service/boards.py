@@ -310,12 +310,12 @@ class Boards:
         seconds = _number(h, "seconds")
         if seconds is None or not 0 < seconds <= _LONGEST_SILENCE_S:
             raise DsoError(f"the silence must be more than 0 and at most {_LONGEST_SILENCE_S:.0f} seconds")
-        readings = io.check_timer(session, seconds)
+        readings = io.check_timer(session, seconds, decided_at=_decided(h))
         return {"ok": True, "readings": {name: to_wire(r) for name, r in readings.items()}}, b""
 
-    def _all_safe(self, conn: Any, _h: dict, _payload: bytes):
+    def _all_safe(self, conn: Any, h: dict, _payload: bytes):
         io, session = self._of(conn)
-        return {"ok": True, "results": to_wire(io.all_safe(session))}, b""
+        return {"ok": True, "results": to_wire(io.all_safe(session, unless_another=h.get("unless_another") is True))}, b""
 
     def _safe_state(self, conn: Any, _h: dict, _payload: bytes):
         io, _session = self._of(conn)
@@ -424,7 +424,7 @@ def _word(h: dict, key: str) -> str:
 
 def _words(h: dict) -> list[int]:
     words = h.get("words")
-    if not isinstance(words, list) or not all(isinstance(word, int) for word in words):
+    if not isinstance(words, list) or not all(isinstance(word, int) and not isinstance(word, bool) for word in words):
         raise DsoError("what is to be written is a list of whole numbers (words)")
     return words
 

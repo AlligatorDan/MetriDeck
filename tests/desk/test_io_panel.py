@@ -125,6 +125,16 @@ def answers(panel: IoPanel, result=None, error: str = "", held: bool = False) ->
     panel.show_done(Done(len(panel.worker.what), panel.worker.what[-1], result, error, held))
 
 
+def test_a_safe_value_that_is_not_confirmed_does_not_look_like_one_that_is(io_panel):
+    """Read once, or while the board answers for it that it was switched on: nobody may rely on that."""
+    now, row = view(io_panel.profile), io_panel.outputs["dut_power"]
+    for state, words in (("safe", ""), ("unknown", "not confirmed"), ("away", "not confirmed"), ("safe", "")):
+        outputs = tuple(dataclasses.replace(out, state=state) if out.channel == "dut_power" else out for out in now.outputs)
+        io_panel.show_view(dataclasses.replace(now, outputs=outputs))
+        assert row.reading.text() == "off" and row.away.text() == words and row.away.isVisible() is bool(words)
+        assert io_panel.outputs["fan"].away.text() == ""
+
+
 def marked(row) -> list[str]:
     return [b.text() for b in seen(row, QPushButton) if b.isChecked()]
 

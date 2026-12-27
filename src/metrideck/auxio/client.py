@@ -144,11 +144,13 @@ class IoClient:
     def check_timer(self, seconds: float) -> dict[str, Reading]:
         """Silence for so long, and then what every channel reads. Everything is made safe afterwards."""
         more_s = seconds if isinstance(seconds, (int, float)) and 0 < seconds < 1e6 else 0.0
-        return readings_from(self._ask("io_check_timer", seconds=seconds, more_s=more_s)["readings"])
+        return readings_from(self._ask("io_check_timer", seconds=seconds, more_s=more_s,
+                                       decided_at=self._when_decided())["readings"])
 
     # ---- making safe ------------------------------------------------------------------------------------------
-    def all_safe(self) -> list[SafeStateResult]:
-        return list(results_from(self._ask("io_all_safe")["results"]))
+    def all_safe(self, *, unless_another: bool = False) -> list[SafeStateResult]:
+        """If another program is in control, that is a Safe State, or `unless_another`: nothing at all."""
+        return list(results_from(self._ask("io_all_safe", unless_another=unless_another)["results"]))
 
     def safe_state(self) -> IoStop:
         """Everything safe, and locked until `rearm`. It does not wait for anything else this program is doing: it goes on

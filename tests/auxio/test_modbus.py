@@ -172,9 +172,9 @@ class Linked(ModbusLink):
 
 @pytest.fixture
 def make_link():
-    def make(text: str = MODBUS, *, min_poll_ms: float = 0, first: bytes = READ_K1, **changes) -> Linked:
+    def make(text: str = MODBUS, *, min_poll_ms: float = 0, first: bytes = READ_K1, says: bytes = b"", **changes) -> Linked:
         link = Linked(profile(text, min_poll_ms=min_poll_ms, **changes))
-        link.says(first, (0.01, coils(0)))
+        link.says(first, (0.01, says or coils(0)))
         link.open()
         link.sent.clear()
         return link
@@ -386,7 +386,7 @@ def test_a_late_reply_is_not_taken_for_the_answer_to_another_question(make_link,
 @pytest.mark.parametrize("late", [1.25, 1.7, 2.6, 4.0])
 def test_a_module_that_is_always_too_slow_is_asked_at_its_own_pace(make_link, late):
     """It works through all it is asked, one after the other. That it is behind also shows in its answers to other
-    questions; and what it says must not be older and older. Only the first answer can be misread: nobody knows yet."""
+    questions; and what it says must not be older and older. The first answer can be misread, but it is known to be in doubt."""
     link = make_link(outputs=TWO, inputs={"door": {"discrete_input": 0}, "level": {"input_register": 0}})
     asked = {name: rtu(1, bytes([function, *at, 0, 1])) for name, function, at in (
         ("door", 2, (0, 0)), ("level", 4, (0, 0)))}
@@ -403,12 +403,13 @@ def test_a_module_that_is_always_too_slow_is_asked_at_its_own_pace(make_link, la
     link.trace = count
     for n in range(120):
         with contextlib.suppress(ExchangeFailed):
-            wrong += sum(reading.value != right[name] for name, reading in link.poll(n % len(link.polls)).items())
+            readings = link.poll(n % len(link.polls))
+            wrong += not link.doubtful and sum(reading.value != right[name] for name, reading in readings.items())
         link.time.sleep(0.05)
         if n % 40 == 39:
             with contextlib.suppress(ExchangeFailed):
                 link.set("dut_power", "on")
-    assert wrong <= (late > 1.5) and most <= 6
+    assert not wrong and most <= 6
 
 
 def test_a_module_that_was_too_slow_and_is_quick_again():

@@ -235,9 +235,13 @@ class BoardLink(Protocol):
     nothing that is heard is older than that. In a Modbus module, coils and registers that its file does not know can be read
     and written (`read_raw`, `write_raw`), also in one that is none of `modules` (`module_at`).
 
+    `doubtful`: what the last question brought (`poll`, `read_raw`) may be the late answer to another one: it says nothing, and
+    has to be asked again. Each such answer brings the end of that nearer.
+
     `is_behind`: a module that answers may still answer a command from long ago, too, as far as anybody knows; then one that
     looks like it is in doubt. Each question that is answered brings the end of that nearer."""
 
+    doubtful: bool
     is_behind: bool
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may put two in the place of one instead
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one

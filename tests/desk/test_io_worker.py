@@ -434,6 +434,29 @@ def test_a_click_from_before_somebodys_safe_state_is_not_carried_out(io, make_wi
     assert "look again" in w.what_became_of(number).error and "K1 1" not in io.board.received
 
 
+@pytest.mark.parametrize("what", ["a Safe State", "the board has restarted"])
+def test_nor_one_from_before_control_was_taken_away(window, io, script, what):  # noqa: F811
+    """While something else was still under way: when the window notices, it opens the board anew, and that does not make the
+    click any newer."""
+    window.switches_on()
+    under_way, goes_on = threading.Event(), threading.Event()
+    slow = window.worker.ask("slow", lambda _d: (under_way.set(), goes_on.wait(10)))
+    assert under_way.wait(5)
+    number = window.worker.ask("dut_power", ON)
+    time.sleep(0.05)
+    if what == "a Safe State":
+        bench = script("bench")
+        bench.rearm(bench.safe_state().revision)
+    else:
+        io.board.change("dut_power", "off")
+        wait_until(lambda: io.io.view().controller is None and not io.io.on_record(), timeout=5)
+    sent = io.board.received.count("K1 1")
+    goes_on.set()
+    assert window.what_became_of(slow).error == "" and "look again" in window.what_became_of(number).error
+    assert io.board.received.count("K1 1") == sent and io.board.outputs["dut_power"] == "off"
+    window.switches_on()                                    # (a new click)
+
+
 def test_a_click_while_the_window_lets_go_counts(io, make_window, monkeypatch):  # noqa: F811
     pause, close = Pause(), IoClient.close
 
@@ -614,6 +637,15 @@ def test_letting_go_while_there_is_no_contact_with_the_service(window, io):  # n
     io.start()
     time.sleep(1.5)
     assert len(window.described) == 1
+
+
+def test_letting_go_just_as_the_connection_that_makes_changes_is_lost(window, io):  # noqa: F811
+    window.looks()
+    window.switches_on()
+    window.worker._changes.abort()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off" and not io.io.on_record(), timeout=5)
+    assert window.what_became_of(window.worker.let_go()).error == ""
+    wait_until(lambda: ports(io) == 0, timeout=5)
 
 
 # ---- its description file ------------------------------------------------------------------------------------------

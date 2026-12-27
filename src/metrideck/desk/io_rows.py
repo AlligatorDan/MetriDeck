@@ -264,8 +264,9 @@ class OutputRow(_Sends):
             self.bar.show_value(value if isinstance(value, float) else None)
         for name, side in self.sides.items():
             side.setChecked(name == value)
-        away = out is not None and not is_at_its_safe_value(out) and not self.spec.same(value, self.spec.safe)
-        self.away.setText(f"safe: {with_unit(self.spec.safe, unit)}" if away else "")
+        away = out is not None and not is_at_its_safe_value(out)
+        reads_safe = value is not None and self.spec.same(value, self.spec.safe)     # (once, or although it was switched on)
+        self.away.setText("" if not away else "not confirmed" if reads_safe else f"safe: {with_unit(self.spec.safe, unit)}")
         self.away.setVisible(away)
 
     def apply_theme(self, dark: bool) -> None:

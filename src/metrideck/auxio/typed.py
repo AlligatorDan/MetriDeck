@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, Any
 
 from ..errors import ExchangeFailed, Interrupted
 from .address import Table
+from .modbus import IN_DOUBT
 from .profile import IoProfile
 from .registers import check_place, check_words
+from .talk import DOUBTS_AT_MOST
 from .types import uncertain
 
 if TYPE_CHECKING:
@@ -42,16 +44,20 @@ class Typed:
                           lambda last_moment: io._exchange(io._board.say, text, last_moment))
 
     def registers(self, session: str, device: int, table: Table, address: int, count: int) -> list[int]:
-        """What stands there, asked once. The module need not be in the file: if it does not answer, that is no fault of the
-        others."""
+        """What stands there, asked once, unless the answer may belong to another question. The module need not be in the file:
+        if it does not answer, that is no fault of the others."""
         io = self._io
         check_place(io.profile, device, table, address, count)
         s = io._session(session)
 
         def work() -> list[int]:
             io._get_ready()
-            io._between(io._board.module_at(device))
-            return io._exchange(io._board.read_raw, device, table, address, count)
+            for _ in range(DOUBTS_AT_MOST):
+                io._between(io._board.module_at(device))
+                words = io._exchange(io._board.read_raw, device, table, address, count)
+                if not io._board.doubtful:
+                    return words
+            raise ExchangeFailed(IN_DOUBT, kind="garbled", wanted=f"read {table} {address}")
         return io._call(s, work)
 
     def write_register(self, session: str, device: int, table: Table, address: int, words: list[int], *,
@@ -133,6 +139,9 @@ class Typed:
             with io._lock:                      # (one of the two answers was wrong, or it is still on its way)
                 for out in others:
                     out.is_so_then()
+        with io._lock:
+            for out in outs:                    # (one that changes all the time is as it was last, if it has said anything)
+                out.is_new = out.is_new and out.silent
         io._compare()
 
 
