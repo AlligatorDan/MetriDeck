@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Signal  # noqa: E402
-from PySide6.QtWidgets import QWidget  # noqa: E402
+from PySide6.QtWidgets import QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk import colours  # noqa: E402
 from metrideck.desk.config import DeskConfig  # noqa: E402
@@ -20,9 +20,11 @@ from metrideck.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORK
 from metrideck.desk.library import Library  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
+from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
 from metrideck.desk.instruments_page import LIST_WIDTH  # noqa: E402
 
+from .looks import seen  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 
 FLUKE = InstrumentConfig("fluke123", "fluke123", "COM6")
@@ -625,9 +627,23 @@ def test_sidebar_is_wide_enough_and_every_row_says_its_full_name(make_page):
     assert LIST_WIDTH >= 205
     lst = page.widget.instrument_list
     rows = [(row, ident) for row, ident in enumerate(lst.ids()) if ident not in (BENCH, None)]
-    assert rows
+    assert rows and lst.item(lst.ids().index(None)).toolTip() == "Add an instrument to the list"
     for row, _ident in rows:                                 # before any status has arrived, too
         assert lst.item(row).toolTip().startswith(lst.item(row).text())
+
+
+def test_a_long_name_is_cut_off_and_its_tooltip_says_all_of_it(make_page, board_files):
+    """As on the other tabs: else one board pushes the button at the end of the strip out of sight."""
+    name = "The fixture on the left-hand side of the second bench in the calibration room"
+    text = (board_files / "bench-fixture.yaml").read_text("utf-8")
+    (board_files / "bench-fixture.yaml").write_text(text.replace("Bench fixture (Mega)", name), "utf-8")
+    REGISTRY.reload()
+    page = make_page(InstrumentConfig("fixture", "bench-fixture", "COM7"))
+    chips = page.widget.instrument_list
+    row = chips.ids().index("fixture")
+    chip = next(b for b in seen(chips, QPushButton) if b.text().startswith("The fixture on the left"))
+    assert chip.text().endswith("… · COM7 ↗") and len(chip.text()) < 50
+    assert chips.item(row).toolTip().startswith(f"{name} · COM7 (I/O tab)")
 
 
 def test_an_io_board_is_in_the_list_and_is_no_meter(make_page, board_files):

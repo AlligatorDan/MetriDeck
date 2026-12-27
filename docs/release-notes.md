@@ -1,8 +1,8 @@
 # MetriDeck release notes
 
-## Next: v0.5.0 — I/O boards, and one Safe State for the whole bench
+## Next: v0.5.0 — I/O boards, one Safe State for the whole bench, and two new tabs
 
-Not released yet. Still to come before the release: the check on real boards, and the part in the desktop app.
+Not released yet. Still to come before the release: the check on a real board.
 
 **Tested with simulators only.** No microcontroller, Raspberry Pi or Modbus module has been on the bench yet, and neither has a supply or load (see `v0.4.0`).
 
@@ -15,12 +15,26 @@ Not released yet. Still to come before the release: the check on real boards, an
 - **`metrideck io status|set|read|run|safe|rearm|errors|check|try`,** `open_instrument("fixture")` in Python, and `instrument("fixture")` in `pytest`. Every file gives a simulated board for `--fake`. `metrideck status` shows who controls each board and what is not at its safe value.
 - **`metrideck safe`,** and `metrideck.bench_safe_state()`: every supply, load and fan off at once, and the relays after them, 2 s later at the latest ([order and limits](guides/bench-io.md#one-safe-state-for-the-whole-bench)).
 
+- **An I/O tab in the desktop** for checking a setup and finding faults: switches, input fields and readouts for one board at a time, buttons for its commands, and a test of the finished board. Beside them a terminal shows every message and sends what you type; for a Modbus module it reads and writes registers. **Open a port…** does the same without a description file ([guide](guides/bench-io.md#in-the-desktop)).
+- **A Supplies & Loads tab:** every supply and load on one page, with its controls and readouts. The panels are no longer in **Meters**.
+- **Wait for a script, or stop it:** if a script controls what you want to change, a popup asks. A stopped script has everything it had on switched off, supplies and loads first, and gets an error at its next command.
+- **A Safe State button** at the top right, on every tab: `metrideck safe` with one click.
+- **Supplies, loads and I/O boards in the Log,** in the desktop and with `metrideck log`. For the named values of a board there is a trigger of its own, `fixture:lid is open:bookmark`.
+- **The demo** (`metrideck --demo`) has a supply, a load and two boards, and a script that uses them.
+
 ### Changed
 
 - **When a script fails,** its supplies and loads go off before the relays on its I/O boards, so that a relay does not open under load. The same holds for programs that still run when the service stops.
 - **When the service stops, supplies and loads are switched off side by side** instead of one after the other. As before, one that a program left on on purpose stays on. I/O boards always go safe then, and a relay may open under load. So `metrideck service --stop` refuses while a supply or load would stay on and an I/O board is connected, and the tray icon asks first: run `metrideck safe` before, or insist with `--force`.
 - **`metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]`** clears the note that a supply, load or board may still be on, once you have looked. Until now, one that was no longer in the instrument list stayed on record for good.
 - Serial I/O boards need `pyserial`: `pip install "metrideck[io]"`. Boards on the network need nothing extra.
+- **Ask to release and Override** in the status bar are for scopes and meters only. For a supply, load or board the popup takes their place. `override()` stays in Python.
+- **Tabs have new numbers:** `Ctrl+3` is Supplies & Loads, `Ctrl+4` I/O, and the Log is `Ctrl+5` now.
+
+### Fixed
+
+- **With a real supply, load or SCPI meter in the instrument list, the background service ended right after its start** if the desktop packages were installed (in `v0.4.0`). Every program then lost its connection. The tray icon did not know these models.
+- A periodic waveform of a log (`--waveform-every`) is no longer lost when its first reading is from a supply, a load or a SCPI meter: the scope or ScopeMeter among its readings gives it.
 
 ## v0.4.0 — Output control for power supplies and loads, and captures that are not lost
 

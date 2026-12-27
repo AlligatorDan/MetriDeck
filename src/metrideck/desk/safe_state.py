@@ -41,7 +41,7 @@ class SafeStateButton(QPushButton):
         super().__init__(_TEXT)
         self.ask = ask
         self._running = 0
-        self.setStyleSheet(colours.danger_button())
+        self.setStyleSheet(colours.danger_button("3px 14px"))       # (the row of the tabs gives it no more height)
         self.setToolTip("Switch off every supply and load, and put every I/O board at its safe values, whoever controls them. "
                         "At once, without a question.")
         self.setFocusPolicy(Qt.TabFocus)        # a click leaves the cursor in the field where somebody is typing

@@ -9,8 +9,9 @@
 1. **Scope-First Canvas:** The active measurement surface (oscilloscope plot, live digital readout, or bench overview) owns the full left-hand workspace (`stretch = 1`). Configuration controls live in a collapsible right-hand inspector (`360 px` max starting width) that can be hidden with one click (`Hide controls` / `Show controls`) for edge-to-edge viewing.
 2. **Data-Model Split ([ADR 001](adr/001-meter-workspace.md)):**
    - **Waveforms** owns bench oscilloscopes and the **All instruments** (`BenchView`) overview. Selecting a ScopeMeter in Waveforms borrows its single live panel from Meters rather than duplicating controls or workers.
-   - **Meters** owns the live watch deck (`MeterWatchDeck`), ScopeMeter digital/DMM views, and OpenLCR sweep/batch workflows.
-   - **Log**, **Analyse**, **Report**, and **Library** consume shared captures, logs, sweeps, and batches from both tabs.
+   - **Meters** owns the live watch deck (`MeterWatchDeck`), ScopeMeter digital/DMM views, SCPI bench DMMs, and OpenLCR sweep/batch workflows.
+   - **Supplies & Loads** owns every panel of a power supply or electronic load, and **I/O** owns the I/O boards with their terminal (see 4.7).
+   - **Log**, **Analyse**, **Report**, and **Library** consume shared readings, captures, logs, sweeps, and batches from all of them.
 3. **Cross-Scope Uniformity:** Switching between a Hantek DSO2D15, a Fluke 190-202, or a future Siglent HD / Rigol DHO scope keeps the exact same spatial muscle memory: top instrument pill strip → acquisition action bar (`Capture` / `Live` / `Depth` / `Hide controls`) → wide waveform canvas + quick-stats footer → right-hand channel/trigger inspector cards.
 4. **Zero Spreadsheet Chrome for Instrument Readouts:** Key-value instrument readouts and secondary settings must match the visual style of option selections (muted form labels on the left, rounded recessed value pills on the right inside elevated cards)—never raw Excel-like gridlines or harsh spreadsheet headers.
 5. **1280×800 Baseline Fit Budget:** Every primary view (Waveforms, Meters with deck collapsed, BenchView with two populated lanes, Analyse, Library, Log, Report) must fit a `1280×800` window cleanly with zero horizontal scrollbars in control columns and zero clipped footer labels.
@@ -59,8 +60,8 @@ Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py)
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Menu bar (File · Capture · Analyse · View · Help)                       │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ Tab Bar: Waveforms | Meters | Log | Analyse | Report | Library          │
-│          ^^^^^^^^^ (2 px bottom accent underline on active tab)         │
+│ Waveforms|Meters|Supplies & Loads|I/O|Log|Analyse|Report|Library [Safe] │
+│ ^^^^^^^^^ (2 px accent underline on the active tab)     Safe State ┘     │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Active Tab Workspace                                                    │
 ├─────────────────────────────────────────────────────────────────────────┤
@@ -148,9 +149,9 @@ When implementing upcoming roadmap phases, preserve these patterns:
 - **Phase 3A (Siglent HD / Rigol DHO Scopes & YAML SCPI Profiles):**
   - Register new scope panels into `InstrumentsPage` so they appear automatically as pills in the top horizontal `InstrumentList` strip and lanes in `BenchView`.
   - Reuse `setup_form.split()`, `setup_form.make_controls_toggle()`, `setup_form.titled(..., accent="ch1".."ch4")`, `WaveformView`, and `CaptureMeta` so a 4-channel Siglent/Rigol scope shares the exact same chrome as Hantek and Fluke.
-  - YAML SCPI DMMs / PSUs belong in **Meters** (with watch-deck tiles + elevated control cards using the same option-pill grammar).
-- **Phase 3B (Auxiliary Bench I/O — `MBP v1` / Modbus):**
-  - Surface live sensor readings (`degC`, `V`, `A`, `RPM`), relay states, and PWM duty using the existing watch-deck tile cards and option-pill key-value cards; show explicit `fault_open` / `fault_range` / `SAFE` states using `colours.style("red"|"amber", dark)`.
+  - YAML SCPI DMMs belong in **Meters** (with watch-deck tiles + elevated control cards using the same option-pill grammar), supplies and loads in **Supplies & Loads**.
+- **Phase 3B (Auxiliary Bench I/O):**
+  - Done with 4.7. A new kind of channel gets a row like the others, never a widget of another look. A value and a fault are never shown together, and what nobody knows is `UNKNOWN`, not the last value.
 - **Phase 4 (Run Tab — Test Workflows & Live Monitor):**
   - Follow the same asymmetric split: live step list + active trace/sweep preview + Aux I/O guard strip on the left (`stretch = 1`), UUT metadata / limits / emergency **Safe-Stop** controls on the right, and a primary blue **Run Plan** CTA.
 

@@ -418,9 +418,8 @@ class LogWorker(QObject):
                                f"(configured: {', '.join(configured) or 'none'}); "
                                f"metrideck instruments add {model} COMx")
             if self._connector(config.model) is None:
-                desc = get_model(config.model)
-                shown = desc.display_name if desc is not None else config.model
-                raise DsoError(f"the log cannot read {ident} ({shown}): only the Hantek and a Fluke ScopeMeter")
+                raise DsoError(f"the log cannot read {ident}: nothing here knows the model {config.model} (is its description "
+                               "file missing?)")
             ep = config.endpoint
             if not ep:
                 raise DsoError(f"{ident} has no serial port or address in the instrument list: metrideck "

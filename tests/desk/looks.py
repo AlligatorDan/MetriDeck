@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QLabel, QPushButton, QToolButton, QWidget
 
 from metrideck.desk.rows import OneLine
+from metrideck.desk.strip import StripFrame
 
 
 def seen(widget: QWidget, kind: type) -> list:
@@ -35,17 +36,25 @@ def closes(qtbot, win: QWidget) -> None:
     qtbot.waitUntil(win.close, timeout=20000)
 
 
+def in_strip(widget: QWidget) -> bool:
+    """In the row of instruments at the top of a tab, which scrolls sideways once it is full."""
+    while widget is not None and not isinstance(widget, StripFrame):
+        widget = widget.parentWidget()
+    return widget is not None
+
+
 def cut(widget: QWidget) -> list[str]:
     """What cannot be read in full, not even as a tooltip, or does not fit in `widget`."""
     bad = []
     for w in (w for kind in (QLabel, QAbstractButton, QAbstractSpinBox, QComboBox) for w in seen(widget, kind)):
-        if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)):
+        text = w.currentText() if isinstance(w, QComboBox) else w.text()
+        if isinstance(w.parentWidget(), (QAbstractSpinBox, QComboBox)) or not text:
             continue
         shrinks = isinstance(w, QLabel) and w.wordWrap() or isinstance(w, OneLine) and w.full in (w.text(), w.toolTip())
-        needs = w.minimumSizeHint() if shrinks else w.sizeHint()
+        needs = (w.fontMetrics().size(0, text) if isinstance(w, QToolButton) else       # (without a frame: a sign, no more)
+                 w.minimumSizeHint() if shrinks else w.sizeHint())
         right = w.mapTo(widget, QPoint(w.width(), 0)).x()
-        if w.width() < needs.width() or w.height() < needs.height() or right > widget.width():
-            text = w.text() if hasattr(w, "text") else w.currentText()
+        if w.width() < needs.width() or w.height() < needs.height() or right > widget.width() and not in_strip(w):
             bad.append(f"{type(w).__name__} {text!r}: {w.width()}x{w.height()} at {right}, needs {needs.width()}x"
                        f"{needs.height()}")
     return bad

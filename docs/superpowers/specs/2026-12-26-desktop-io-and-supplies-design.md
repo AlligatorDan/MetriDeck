@@ -1,7 +1,7 @@
 # I/O boards, supplies and loads in the desktop: design
 
-Date: 2026-12-26. Status: **approved by the owner on 2026-12-26; not built yet.** It is built by this
-[plan](../plans/2026-12-26-desktop-io-and-supplies.md). Roadmap: Phase 3B, [P3.5], `v0.5.0`. It continues [auxiliary I/O and its controller](2026-12-23-aux-io-controller-design.md), whose steps 1 to 3 are
+Date: 2026-12-26. Status: **approved by the owner on 2026-12-26, and built the same day** by this
+[plan](../plans/2026-12-26-desktop-io-and-supplies.md); not released yet. Roadmap: Phase 3B, [P3.5], `v0.5.0`. It continues [auxiliary I/O and its controller](2026-12-23-aux-io-controller-design.md), whose steps 1 to 3 are
 in `main`, and replaces what that document says about the desktop.
 
 ## In short

@@ -108,9 +108,9 @@ def blend(fg: str, bg: str, alpha: float) -> str:
     return "#" + "".join(f"{round(b[i] + (f[i] - b[i]) * alpha):02x}" for i in range(3))
 
 
-def danger_button() -> str:
+def danger_button(padding: str = "6px 14px") -> str:
     """The stylesheet of a button that switches off or stops something: the same in both themes."""
     return ("QPushButton { background: #c93b3b; color: #ffffff; border: 1px solid #a82d2d; border-radius: 6px; "
-            "padding: 6px 14px; font-weight: 600; }"
+            f"padding: {padding}; font-weight: 600; }}"
             "QPushButton:hover { background: #dc4646; }"
             "QPushButton:pressed { background: #a82d2d; }")

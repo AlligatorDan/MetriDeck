@@ -2,6 +2,7 @@
 
 * **Status:** Accepted
 * **Date:** 2026-12-13
+* **Amended:** 2026-12-26 ([Section 7](#7-amendment-two-more-tabs-2026-12-26)): tabs of their own for supplies and loads, and for I/O boards.
 * **Phase Gate:** Phase 1 deliverable **P1.4** — mandatory prerequisite before any Phase 2 UI implementation.
 * **Roadmap Reference:** [MetriDeck Strategic Roadmap](../metrideck-strategic-roadmap.md) (Section 2 Invariant #2 & Section 4 Phase 1 / Phase 2).
 
@@ -155,3 +156,20 @@ Per Architectural Invariant #1, **Waveforms** and **Meters** are strictly presen
   * Reject any PR that leaves or re-introduces `FlukePanel` or meter/LCR widgets inside **Waveforms** (`CaptureTab`).
   * Reject any PR that duplicates **Log**, **Analyse**, **Library**, or **Report** logic inside **Meters** instead of emitting shared `CaptureRecord` / log / group artifacts.
   * Verify `python tools/verify_release_artifacts.py --dist dist` continues to pass its PySide6-free headless checks as new **Meters** core modules are added.
+
+---
+
+## 7. Amendment: Two More Tabs (2026-12-26)
+
+The owner asked for a tab for power supplies and electronic loads, and one for I/O boards ([design](../superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md)). There are eight top-level tabs now:
+
+```
+Waveforms | Meters | Supplies & Loads | I/O | Log | Analyse | Report | Library
+```
+
+* **What decides where an instrument belongs is still its data model, and now also whether it is switched.** Scopes and meters are looked at; supplies, loads and boards switch something, so what counts there is who is in control, what is on, and how it becomes safe.
+* **Supplies & Loads** has every panel of a supply or load, all on one page. The panels moved there from **Meters** (Phase 3A had put them there). **Meters** keeps the scalar meters.
+* **I/O** shows one board at a time, with its messages beside it.
+* **Zero duplication (Invariant #2) holds for both:** each panel is in one tab only. The watch deck in **Meters** can still show readings of a supply or load as tiles, and the **Log** records them, as with every instrument.
+* **Eight tabs instead of six** is the price. The labels are short, `Ctrl+1` to `Ctrl+8` go by the order of the tabs, and all eight fit into a window 1280 px wide beside the **Safe State** button, which is in the corner of the tab bar so that it is in sight on every tab.
+* **Headless first (Invariant #1):** the rules are in `metrideck.outputs`, `metrideck.auxio` and `metrideck.service`, without `PySide6`. Only the desktop can stop a script, send a typed line or write a register by its number, because a person has to be there for that.

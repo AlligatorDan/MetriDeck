@@ -16,6 +16,7 @@ from metrideck.datalog import LogDefinition, ReadingRef, TriggerRule  # noqa: E4
 from metrideck.desk import colours  # noqa: E402
 from metrideck.desk.log_worker import LogWorker  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 
 from auxio.rig import MODBUS  # noqa: E402
 from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
@@ -70,6 +71,13 @@ def test_the_service_sees_who_that_is(qtbot, worker, io, tmp_path):  # noqa: F81
 def test_a_name_that_is_not_in_the_file_ends_it_before_it_begins(qtbot, worker, io, tmp_path):  # noqa: F811
     reason, lines = logged(qtbot, worker, tmp_path, definition("fixture:lid", 3, "fixture:lid is ajar"))
     assert (reason, lines) == ("failed: fixture:lid is ajar: it can be closed or open", []) and not (tmp_path / "logs").exists()
+
+
+def test_one_whose_description_file_is_gone(qtbot, worker, tmp_path, monkeypatch):
+    monkeypatch.setattr("metrideck.desk.log_worker.load_instruments", lambda: [InstrumentConfig("fixture", "gone-board", "COM77")])
+    reason, lines = logged(qtbot, worker, tmp_path, definition("fixture:lid", 3))
+    assert lines == [] and reason == "failed: the log cannot read fixture: nothing here knows the model gone-board (is its " \
+                                     "description file missing?)"
 
 
 def test_stop_while_the_board_is_being_opened(qtbot, worker, io, tmp_path):  # noqa: F811
@@ -305,8 +313,6 @@ def test_a_new_file_is_what_counts_from_then_on(qtbot, make_window, io, connecte
 
 
 def test_the_options_of_a_board_count(make_window, io):  # noqa: F811
-    from metrideck.instruments.registry import InstrumentConfig
-
     win = make_window()
     slow = InstrumentConfig("fixture", "bench-fixture", "COM7", options=(("poll_s", 5),))
     win.io_page.set_instruments([])
@@ -316,8 +322,6 @@ def test_the_options_of_a_board_count(make_window, io):  # noqa: F811
 
 def test_options_that_do_not_fit_the_file_any_more(make_window, io):  # noqa: F811
     """The tab says why the board cannot be used; it is shown as its file has it."""
-    from metrideck.instruments.registry import InstrumentConfig
-
     win = make_window()
     win.io_page.set_instruments([])
     win.io_page.set_instruments([InstrumentConfig("fixture", "bench-fixture", "COM7", options=(("poll_s", -5),))])

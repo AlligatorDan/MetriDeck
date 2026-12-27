@@ -51,6 +51,8 @@ metrideck io check pi dut_power=on fan=40
 
 During the 4 s of silence in `io check` the LED has to go off.
 
+Or in the desktop: **I/O**, **+ Add board…**, **From a file…**, then choose the `.yaml` file and the port. **Check board…** (in the head of the board) does the same as `io check`: tick `dut_power` and `fan`, click **Start** and watch the LED. **Copy result** gives rows for the guide's table.
+
 Then, for the table at the end of the guide:
 
 - **Service killed.** Switch the LED on (`metrideck io set mega dut_power on`), then end the service hard (in PowerShell: `Stop-Process -Force -Id (Get-Content "$env:LOCALAPPDATA\MetriDeck\service\service.json" | ConvertFrom-Json).pid`), not with `metrideck service --stop`, which makes everything safe first. The LED has to go off by itself, 1.5 to 2 s later (the last sign of life may be half a second old). **Watch it before the next `metrideck` command:** that one starts the service again, which opens the port and restarts the Mega.

@@ -4,14 +4,14 @@
     python tools/desk_screenshots.py
 
 The window is the real `MainWindow`; what it talks to is `metrideck.desk.demo.session()` - the same in-process
-fake service `metrideck --demo` uses, with its own simulated scope, its own simulated Fluke 123, its own
+fake service `metrideck --demo` uses, with its own simulated instruments and I/O boards, its own
 instrument list and its own folders. `demo_root` is pointed at a temporary folder (as tests/desk/test_demo.py
 does), so no real instrument is opened and the owner's %LOCALAPPDATA%\\MetriDeck Demo, Documents\\MetriDeck
 and %APPDATA%\\MetriDeck are left alone.
 
 Each picture is the widget drawn to a PNG with `QWidget.grab()` - the pixels a person would see, without a
 screen grab - so run it after changing the desk UI and look at the files: they are the screenshots README.md
-shows. Nothing is staged or committed here; the three names are the ones README.md links.
+and docs/guides/bench-io.md show. Nothing is staged or committed here.
 
 Qt's offscreen platform has no system font database, so offscreen it would draw every glyph as an empty box:
 `_use_windows_fonts` registers the faces MetriDeck uses from `C:\\Windows\\Fonts` and makes Segoe UI the
@@ -34,6 +34,8 @@ OUT = ROOT / "docs" / "images"
 LIST_SHOT = "metrideck-demo-instruments.png"      # the instrument list and the Fluke 123 panel
 BENCH_SHOT = "metrideck-demo-capture-all.png"     # All instruments after a Capture all
 ADD_SHOT = "metrideck-demo-add-instrument.png"    # the Add instrument dialog
+IO_SHOT = "metrideck-demo-io.png"                 # the I/O tab: a board with an output on, and its terminal
+SUPPLIES_SHOT = "metrideck-demo-supplies.png"     # the Supplies & Loads tab, with a supply and a load on
 NOT_READ = "settings not read"
 
 
@@ -45,7 +47,8 @@ def _use_windows_fonts(app) -> None:
         return
     fonts = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Fonts"
     faces = ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf",         # MetriDeck's UI font
-             "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf")         # and its fixed font
+             "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf",         # its fixed font
+             "seguisym.ttf")                                                        # and signs that neither has
     added = [face for face in faces
              if (fonts / face).is_file() and QFontDatabase.addApplicationFont(str(fonts / face)) >= 0]
     if not added:
@@ -84,6 +87,46 @@ def _shoot(widget, name: str) -> Path:
         raise RuntimeError(f"could not write {path}")
     print(f"{path.relative_to(ROOT)}: {image.width()} x {image.height()} px, {len(colours)} colours sampled")
     return path
+
+
+def _shoot_what_is_switched(app, win) -> None:
+    """The two tabs that switch something. Afterwards everything is off again: closing the window would ask otherwise."""
+    from metrideck.desk import demo
+
+    win.resize(1280, 800)
+    win.tabs.setCurrentWidget(win.supplies_page)
+    psu, load = (win.supplies_page.panels[name] for name in (demo.SIMULATED_SUPPLY.id, demo.SIMULATED_LOAD.id))
+    _wait(app, lambda: psu._psu_controls["CH1"]["toggle"].isEnabled() and load._load_toggle_btn.isEnabled(),
+          "the supply and the load to be read")
+    psu._psu_controls["CH1"]["toggle"].click()
+    load._load_toggle_btn.click()
+    _wait(app, lambda: psu.outputs_left_on() == ["CH1 is ON"] and load.outputs_left_on(), "the supply and the load to be on")
+    until = time.monotonic() + 2.5                          # (the readouts after that)
+    _wait(app, lambda: time.monotonic() > until, "the readouts")
+    win.statusBar().clearMessage()                          # (what the pictures before this one have left there)
+    _shoot(win, SUPPLIES_SHOT)
+    load._load_off_btn.click()
+    psu._psu_controls["CH1"]["off"].click()
+    _wait(app, lambda: not win.supplies_page.outputs_left_on(unconfirmed=False), "the supply and the load to be off")
+
+    page = win.io_page
+    win.tabs.setCurrentWidget(page)
+    page.select(demo.SIMULATED_FIXTURE.id)
+    board = page.panels[demo.SIMULATED_FIXTURE.id]
+    relay, fan = board.outputs["dut_power"], board.outputs["fan"]
+    _wait(app, lambda: board.state()[0] == "green" and relay.may_send(), "the board to be connected")
+    relay.sides["on"].click()
+    _wait(app, lambda: relay.reading.text() == "on", "the relay to be on")
+    fan.field.setText("55")
+    fan._set()
+    _wait(app, lambda: fan.reading.text().startswith("55"), "the fan to run")
+    board.terminal.field.setText("STATUS?")
+    board.terminal.send_button.click()
+    until = time.monotonic() + 1.5
+    _wait(app, lambda: time.monotonic() > until, "the answer to the typed line")
+    _shoot(win, IO_SHOT)
+    board.safe_button.click()
+    _wait(app, lambda: relay.reading.text() == "off" and fan.reading.text().startswith("100"), "the board to be safe")
 
 
 def main() -> int:
@@ -153,7 +196,8 @@ def main() -> int:
                 _wait(app, lambda: not bench.running() and bench.manifest is not None,
                       "Capture all to finish", timeout_s=120.0)
                 page.select(BENCH)              # the lanes show what their panels captured
-                capturable = [ident for ident in bench.lanes if ident != demo.SIMULATED_LCR.id]
+                scalar = {demo.SIMULATED_LCR.id, demo.SIMULATED_SUPPLY.id, demo.SIMULATED_LOAD.id}
+                capturable = [ident for ident in bench.lanes if ident not in scalar]
                 _wait(app, lambda: all(bench.lanes[ident].shown is not None for ident in capturable),
                       "every waveform lane to have a capture to show")
                 _wait(app, lambda: "M1" in hantek.view.math_traces(), "M1 to be computed on the demo Hantek")
@@ -172,10 +216,11 @@ def main() -> int:
                       and not win.meters_page.capture_in_progress()
                       and not win.capture_tab.capture_in_progress(), "the captures to be saved")
                 dialog.close()
-                win.close()
+                _shoot_what_is_switched(app, win)
+                _wait(app, win.close, "the window to close")
         finally:
             demo.demo_root = real_demo_root
-    print(f"three screenshots in {OUT}")
+    print(f"five screenshots in {OUT}")
     return 0
 
 

@@ -32,7 +32,7 @@ from .bench_view import BenchView
 from .io_page import is_board
 from .scpi_scope_panel import ScpiScopePanel
 from .status import StatusView, instrument_view, view
-from .strip import StripFrame, chip_style, dot
+from .strip import StripFrame, chip_style, chip_text, dot
 from .supplies_page import is_supply
 
 BENCH = "*bench*"                 # the selection that means "show every instrument"; no registry id has a *
@@ -81,6 +81,7 @@ class InstrumentList(StripFrame):
         self._opens_here = False
         self._ident = HANTEK.id
         self._entries: list[tuple[str | None, str, QPushButton, _StripItemShim]] = []
+        self._short: dict[str, str] = {}                # what stands on the chip, if the label is too long for one
         self._current_row = -1
 
     def count(self) -> int:
@@ -109,12 +110,13 @@ class InstrumentList(StripFrame):
     def set_instruments(self, items: list[InstrumentConfig]) -> None:
         """Rebuild the Waveforms top strip chips: 'All instruments', every configured instrument, and '+ Add instrument…'."""
         wanted: dict[str, str] = {BENCH: BENCH_LABEL, HANTEK.id: MODELS[HANTEK.model].display_name}
+        self._short = {}
         meter_ids: set[str] = set()
         scope_meter_ids: set[str] = set()
         for config in items:
             if config.id != HANTEK.id:
                 desc = get_model(config.model)
-                wanted[config.id] = " · ".join(filter(None, (desc.display_name if desc else config.model, config.endpoint)))
+                self._short[config.id], wanted[config.id] = chip_text(desc.display_name if desc else config.model, config.endpoint)
                 if InstrumentsPage._is_meter(config.model) or is_board(config.model):
                     meter_ids.add(config.id)
                     if config.model in PROFILES:
@@ -197,7 +199,7 @@ class InstrumentList(StripFrame):
             if ident is None:
                 btn.setIcon(QIcon())
                 btn.setText(label)
-                btn.setToolTip("Add a meter to the instrument list")
+                btn.setToolTip("Add an instrument to the list")
                 continue
             if ident == BENCH:
                 btn.setIcon(QIcon())
@@ -206,7 +208,7 @@ class InstrumentList(StripFrame):
                 continue
             shown = self._views.get(ident)
             jumps = self._jumps(ident)
-            btn.setText(f"{label} ↗" if jumps else label)
+            btn.setText(self._short.get(ident, label) + (" ↗" if jumps else ""))
             suffix = f" ({self._tab_of.get(ident, 'Meters')} tab)" if jumps else ""
             if shown is None:
                 btn.setIcon(QIcon(dot("green", self._dark)))
