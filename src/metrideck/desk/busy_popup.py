@@ -30,7 +30,8 @@ _WHAT_IS_HAPPENING = ("Its supplies and loads go off first, then its boards go t
                       "If an instrument does not answer, this takes about half a minute.")
 _TOO_OLD = ("The MetriDeck service that is running is older than this window and cannot stop a program. It ends by itself "
             "once no program uses it.")
-_NOT_DONE = {"a check": "The check was not started"}         # (what else would be called a change to something)
+_NOT_DONE = {"a check": "The check was not started", "the line": "The line was not sent",
+             "the register": "The register was not written"}    # (what else would be called a change to something)
 COMMAND = "the command "                                    # ... and its name
 
 

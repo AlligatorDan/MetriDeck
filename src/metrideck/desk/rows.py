@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QWidget
 from . import colours
 
 READOUT = "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12pt; font-weight: 700;"
+_LEAST_SIDE = 47            # pixels
 # a value that is so: (fill, text) in the light and in the dark theme
 _MARKED = {"on": {False: (colours.LIVE_FILL, "#ffffff"), True: (colours.LIVE_FILL, "#ffffff")},
            "off": {False: ("#d5dbe6", "#181c24"), True: ("#414959", "#ffffff")}}
@@ -35,7 +36,7 @@ def side_style(kind: str, dark: bool, *, first: bool, last: bool) -> str:
                                                                      (last, ("top-right", "bottom-right"))) if at
                        for edge in edges)
     return (f"QPushButton {{ background: {fill}; color: {colours.muted(dark)}; padding: 4px 0px; "
-            f"border: 1px solid {border}; border-radius: 0px; {corners} {'' if last else 'border-right: none; '}min-width: 46px; }}"
+            f"border: 1px solid {border}; border-radius: 0px; {corners} {'' if last else 'border-right: none; '}}}"
             f"QPushButton:hover {{ color: {over}; }}"
             f"QPushButton:disabled {{ color: {not_now}; }}"
             f"QPushButton:checked {{ background: {marked}; color: {text}; font-weight: 700; }}"
@@ -68,6 +69,10 @@ class Side(QPushButton):
         self.setProperty("side", which)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        """(And never narrower than that, so no word is ever cut.)"""
+        return (super().sizeHint() + QSize(14, 0)).expandedTo(QSize(_LEAST_SIDE, 0))
 
     def nextCheckState(self) -> None:  # noqa: N802 - Qt's name
         pass

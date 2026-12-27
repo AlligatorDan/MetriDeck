@@ -1,4 +1,4 @@
-"""One I/O board in the I/O tab: its head, a card each for its outputs, inputs and commands, and its last error.
+"""One I/O board in the I/O tab: its head, a card each for its outputs, inputs and commands, the terminal, and its last error.
 
 What it shows is what the board says (`show_view`), five times a second while the tab is open, and never what was only
 clicked. What somebody clicks goes to the board's worker (`io_worker.py`), whose answer comes back in `show_done`."""
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -36,6 +37,7 @@ from . import colours
 from .busy_popup import COMMAND, WaitingNote, result_text
 from .io_check import CheckDialog
 from .io_rows import CommandRow, InputRow, OutputRow
+from .io_terminal import Terminal
 from .io_worker import BoardWorker, Done
 from .notice import Notice, see_through
 from .rows import OneLine, shortened
@@ -44,6 +46,8 @@ from .status import NOT_CONNECTED, board_view
 CONNECTING = "connecting…"
 _NOTHING_KNOWN = "SOME OUTPUTS MAY NOT BE AT THEIR SAFE VALUES"
 _TITLE = 40                 # so many letters of the board's name
+_SIDE_BY_SIDE_FROM = 980    # pixels: in a narrower window the terminal stands below the controls
+_TERMINAL_KEEPS = 480       # pixels, however much the rows need
 
 
 def open_file(path: object) -> str:
@@ -83,6 +87,8 @@ class IoPanel(QWidget):
         self._answers: dict[int, Callable[[Done], None]] = {}
         self._newest: dict[str, int] = {}           # the last click on each output
         self._shown: tuple | None = None
+        self._needs, self._shared = 0, (0, 0)       # pixels for the rows; how the width is shared between them and the terminal
+        self._dragged = False                       # somebody has decided about that
         self._dark = True
         self._build()
         self.apply_theme(True)
@@ -151,6 +157,19 @@ class IoPanel(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setWidget(content)
         see_through(self.scroll)
+        self.terminal = Terminal(None, name=self.config.id)
+        self.terminal.line.connect(self._type)
+        self.terminal.read.connect(self._read_registers)
+        self.terminal.write.connect(self._write_register)
+        self.split = QSplitter(Qt.Horizontal)
+        self.split.setHandleWidth(10)
+        self.split.setChildrenCollapsible(False)
+        self.split.setStyleSheet("QSplitter::handle { background: transparent; }")
+        self.split.splitterMoved.connect(self._has_dragged)
+        for at, side in enumerate((self.scroll, self.terminal)):
+            self.split.addWidget(side)
+            self.split.setStretchFactor(at, 1)
+        self.split.setSizes([1000, 1000])
 
         self.last_error = OneLine()
         self.errors_button = QPushButton("All errors…")
@@ -169,7 +188,7 @@ class IoPanel(QWidget):
         whole.addWidget(self._changed)
         whole.addWidget(self.reason)
         whole.addWidget(self.note)
-        whole.addWidget(self.scroll, 1)
+        whole.addWidget(self.split, 1)
         whole.addWidget(self._foot)
 
     @property
@@ -190,8 +209,10 @@ class IoPanel(QWidget):
                         "stays on if this PC fails")
         for button in (self.check_button, self.safe_button):
             button.setVisible(bool(profile.outputs))
+        self.terminal.use(profile)
         self._drop_the_check_window()                           # (it asks for the outputs of the old one)
         self._build_cards(profile)
+        self._needs = 0
         self.apply_theme(self._dark)
         self._show_everything()
 
@@ -231,18 +252,22 @@ class IoPanel(QWidget):
             return board_view(self._view, self._me_pid)
         return board_view(self._published, self._me_pid)
 
-    def why_not(self) -> str:
-        """Why nothing can be changed just now; "" if it can."""
+    def why_not_ask(self) -> str:
+        """Why the board cannot even be asked anything just now; "" if it can."""
         if self._fenced:
             return "MetriDeck is closing"
         if self._unusable:
             return "the board cannot be used"
         if self._view is None or self._view.contact == "closed":
             return "the board is not connected"
+        return "the board is being checked" if self.check_window is not None and self.check_window.running else ""
+
+    def why_not(self) -> str:
+        """Why nothing can be changed just now; "" if it can."""
+        if (why_not := self.why_not_ask()) or self._view is None:
+            return why_not
         if self._view.contact == "lost":
             return "there is no contact with the board"
-        if self.check_window is not None and self.check_window.running:
-            return "the board is being checked"
         return "the board is locked: enable it again first" if self._view.latched else ""
 
     def set_looking(self, on: bool) -> None:
@@ -265,6 +290,7 @@ class IoPanel(QWidget):
 
     @Slot(object)
     def show_watched(self, got: Watched) -> None:
+        self.terminal.add(got.messages, got.missed)
         if self._looking and not self._disconnected:            # (else it was on its way)
             self.show_view(got.view)
 
@@ -289,6 +315,7 @@ class IoPanel(QWidget):
         for name, row in self.inputs.items():
             row.show_reading(read.get(name))
         self._show_state()
+        self._share_the_width()
 
     def _show_state(self) -> None:
         """All but the values. (Only if something of it has changed: this comes five times a second.)"""
@@ -307,6 +334,7 @@ class IoPanel(QWidget):
         self.reason.setVisible(bool(reason))
         for row in (*self.outputs.values(), *self.commands.values()):
             row.allow(why_not)
+        self.terminal.allow(why_not, self.why_not_ask())
         self.check_button.setEnabled(not why_not)
         if self.check_window is not None:
             self.check_window.allow(why_not)
@@ -356,6 +384,21 @@ class IoPanel(QWidget):
     def _has_run(self, name: str, done: Done) -> None:
         if name in self.commands:
             self.commands[name].is_done(None if done.error else done.result or {}, "" if done.held else done.error)
+
+    def _type(self, text: str) -> None:
+        self.changing.emit()
+        self._ask(self.worker.type_line(text), lambda done: self.terminal.line_is_done(
+            text, not done.error or done.uncertain, "" if done.held else done.error))
+
+    def _read_registers(self, device: int, table: str, address: int, count: int) -> None:
+        self._ask(self.worker.read_registers(device, table, address, count), lambda done: (
+            self.terminal.registers.read_failed(done.error) if done.error else
+            self.terminal.registers.show_words(device, table, address, done.result)))
+
+    def _write_register(self, device: int, table: str, address: int, words: list[int]) -> None:
+        self.changing.emit()
+        self._ask(self.worker.write_register(device, table, address, words), lambda done:
+                  self.terminal.registers.write_is_done(not done.error, "" if done.held else done.error))
 
     def _make_safe(self) -> None:
         self._ask(self.worker.make_safe(lock=False), self._is_safe)
@@ -465,7 +508,31 @@ class IoPanel(QWidget):
             self.errors_window = ErrorsWindow(self.title, self)
         self.errors_window.show_errors(done.result)
 
-    # ---- its colours -------------------------------------------------------------------------------------------
+    # ---- its looks ---------------------------------------------------------------------------------------------
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        way = Qt.Horizontal if self.width() >= _SIDE_BY_SIDE_FROM else Qt.Vertical
+        if way != self.split.orientation():
+            self._dragged, self._shared = False, (0, 0)
+            self.split.setOrientation(way)
+            self.split.setSizes([1000, 1000])
+        self._share_the_width()
+
+    def _has_dragged(self, _to: int, _which: int) -> None:
+        self._dragged = True
+
+    def _share_the_width(self) -> None:
+        """Halves, or if the rows need more, that, as long as the messages can still be read."""
+        if self._dragged or self.split.orientation() != Qt.Horizontal:
+            return
+        self._needs = max(self._needs, self.scroll.widget().minimumSizeHint().width()
+                          + self.scroll.verticalScrollBar().sizeHint().width())     # (never less again: it is not to jump)
+        both = self.width() - self.split.handleWidth()
+        rows = max(both // 2, min(self._needs, both - _TERMINAL_KEEPS))
+        if (rows, both) != self._shared:
+            self._shared = rows, both
+            self.split.setSizes([rows, both - rows])
+
     def apply_theme(self, dark: bool) -> None:
         if bool(dark) != self._dark and self.check_window is not None and not self.check_window.running:
             self._drop_the_check_window()                       # (it is made with the colours of the theme)
@@ -477,6 +544,7 @@ class IoPanel(QWidget):
         self.safe_button.setStyleSheet(colours.danger_button())
         self._changed_label.setStyleSheet(colours.style("amber", self._dark) + " font-weight: 600;")
         self.note.apply_theme(self._dark)
+        self.terminal.apply_theme(self._dark)
         for row in (*self.outputs.values(), *self.inputs.values(), *self.commands.values()):
             row.apply_theme(self._dark)
         self._show_state()

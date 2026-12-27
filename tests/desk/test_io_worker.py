@@ -20,7 +20,7 @@ from metrideck.desk import io_worker  # noqa: E402
 from metrideck.desk.io_worker import BoardWorker, Done  # noqa: E402
 from metrideck.errors import ControlDenied, DsoError  # noqa: E402
 
-from auxio.rig import described  # noqa: E402
+from auxio.rig import MODBUS, described  # noqa: E402
 from outputs.rig import Pause  # noqa: E402
 from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
@@ -214,6 +214,14 @@ def test_what_has_failed_is_said_and_the_next_one_works(window, io):  # noqa: F8
     assert window.does("fan", lambda d: d.set("fan", 50)).result == 50.0
 
 
+def test_what_may_have_been_done_all_the_same_is_said_so(window, io):  # noqa: F811
+    io.board.before = lambda _n, sent: io.board.unplug(1.0) if sent == "FAN 40" else None
+    assert window.does("fan", lambda d: d.set("fan", 40)).uncertain
+    io.board.refuses["FAN 50"] = "out of range"
+    done = window.what_became_of(window.worker.type_line("FAN 50"), timeout=10)
+    assert not done.uncertain
+
+
 def test_a_mistake_in_the_program_does_not_end_its_thread(window):
     assert "division" in window.does("fan", lambda d: 1 / 0).error
     assert window.does("fan", lambda d: d.set("fan", 50)).result == 50.0
@@ -327,6 +335,20 @@ def test_all_safe_waits_for_nothing_and_what_was_asked_before_is_not_done(make_i
     assert rig.board.outputs == SAFE and rig.board.received.count("K1 1") == ons and not rig.io.view().latched
     w.lets_go()
     w.switches_on()                                             # (and a click after that counts)
+
+
+def test_but_registers_are_read_all_the_same(make_io, make_window):  # noqa: F811
+    """That is no change."""
+    rig = make_io(MODBUS)
+    w = make_window(rig)
+    pause = holds_up(rig, "01 05 00 00 FF 00")
+    w.worker.ask("dut_power", ON)
+    assert pause.inside.wait(5)
+    number = w.worker.read_registers(1, "register", 4, 1)
+    safe = w.worker.make_safe(lock=False)
+    pause.go.set()
+    assert w.what_became_of(safe, timeout=10).error == ""
+    assert w.what_became_of(number, timeout=10) == Done(number, "the registers", [0])
 
 
 def test_nor_what_was_clicked_while_the_window_was_only_connecting(io, make_window):  # noqa: F811

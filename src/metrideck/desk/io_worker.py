@@ -24,6 +24,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
+from ..auxio.address import Table
 from ..auxio.client import IoClient
 from ..auxio.contact import steady
 from ..auxio.driver import IoDriver
@@ -31,13 +32,14 @@ from ..auxio.files import as_it_is_now, file_has_changed
 from ..auxio.profile import IoProfile
 from ..auxio.types import OutputView
 from ..drivers.protocols import SafeStateResult
-from ..errors import ControlDenied, DsoError, ServiceGone
+from ..errors import ControlDenied, DsoError, ServiceGone, UncertainExecution
 from ..instruments.registry import InstrumentConfig
 from ..service import launch
 
 log = logging.getLogger("metrideck.desk")
 
 NAME = "MetriDeck"                      # who the window is said to be
+LINE, REGISTER = "the line", "the register"     # what `type_line` and `write_register` are called in `Done.what`
 NO_SERVICE = "The MetriDeck service is not running or cannot be reached. The board is connected again as soon as it can be."
 _EVERY_S = 0.2                          # so often it looks
 _AGAIN_S = 1.0                          # ... it tries to connect again, and sees whether it can let go of the board
@@ -46,13 +48,15 @@ _FILE_S = 1.0                           # ... it looks at the description file
 
 @dataclass(frozen=True)
 class Done:
-    """What became of something that was asked for. `held`: it was refused because another program controls the board."""
+    """What became of something that was asked for. `held`: it was refused because another program controls the board.
+    `uncertain`: it may have been done all the same."""
 
     number: int
     what: str
     result: Any = None
     error: str = ""
     held: bool = False
+    uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,7 @@ class BoardWorker(QObject):
         self._let_go_at = float("-inf")                 # when control was given back last
         self._profile: IoProfile | None = None          # what is in force
         self._look: IoClient | None = None
+        self._has_said, self._incarnation = 0, ""       # the last message that was passed on, and of which service that is
         self._looking = threading.Lock()                # a question of that connection is under way
         self._changes: IoClient | None = None           # only its own thread uses it
         self._threads = [threading.Thread(target=self._keep_looking, name=f"{config.id}-looks", daemon=True),
@@ -122,8 +127,23 @@ class BoardWorker(QObject):
 
     def ask(self, what: str, fn: Callable[[IoDriver], Any]) -> int:
         """`fn` with the board, after what was asked for before. The number comes back in `done`."""
+        return self._add_change(what, lambda client: fn(
+            IoDriver(client.profile, client, instrument_id=self.config.id, where=self.config.endpoint)))
+
+    def type_line(self, text: str) -> int:
+        """A line that a person has typed, sent once. (What comes back is among the messages.)"""
+        return self._add_change(LINE, lambda client: client.type_line(text))
+
+    def write_register(self, device: int, table: Table, address: int, words: list[int]) -> int:
+        return self._add_change(REGISTER, lambda client: client.write_register(device, table, address, words))
+
+    def read_registers(self, device: int, table: Table, address: int, count: int) -> int:
+        """No change: it needs no control, and an "All safe" since that click does not matter."""
+        return self._add("the registers", lambda _number: self._connected().registers(device, table, address, count))
+
+    def _add_change(self, what: str, do: Callable[[IoClient], Any]) -> int:
         clicked = steady()
-        return self._add(what, lambda number: self._change(number, fn, clicked))
+        return self._add(what, lambda number: self._change(number, do, clicked))
 
     def let_go(self) -> int:
         """Close the port at once, until `connect_again`. Refused while something is not at its safe value, or another
@@ -224,13 +244,15 @@ class BoardWorker(QObject):
             self._cond.notify_all()
         try:
             self._say(self.described, client.profile)
-            after = 0
             while True:
                 with self._looking:
                     if not self._is_to_look() or self._look is not client:      # (or it is to be connected anew)
                         return
-                    got = client.watch(after)
-                after = got.messages[-1].number if got.messages else after
+                    got = client.watch(self._has_said)
+                    if got.view.incarnation != self._incarnation:               # (its messages are numbered from 1 again)
+                        self._incarnation = got.view.incarnation
+                        got = client.watch(0)
+                self._has_said = got.messages[-1].number if got.messages else self._has_said
                 self._say(self.seen, got)
                 with self._cond:
                     self._cond.wait_for(lambda: not self._is_to_look() or self._look is not client, _EVERY_S)
@@ -298,20 +320,24 @@ class BoardWorker(QObject):
             done = Done(job.number, job.what, job.do(job.number))
         except Exception as exc:  # noqa: BLE001 - it is said
             done = Done(job.number, job.what, None, _words(exc),
-                        held=isinstance(exc, ControlDenied) and self._another_program_has_it())
+                        held=isinstance(exc, ControlDenied) and self._another_program_has_it(),
+                        uncertain=isinstance(exc, UncertainExecution))
         self._say(self.done, done)
 
-    def _change(self, number: int, fn: Callable[[IoDriver], Any], clicked: float) -> Any:
+    def _connected(self) -> IoClient:
         if self._disconnected:
             raise DsoError(f"not done: {self.config.id} is disconnected")
         self._see_whether_control_is_needed(for_a_change=True)
         if self._changes is None:
             self._changes = self._connect(start=True)
+        return self._changes
+
+    def _change(self, number: int, do: Callable[[IoClient], Any], clicked: float) -> Any:
+        client = self._connected()
         if number < self._made_safe:                    # (from here on the service sees to that)
             raise DsoError("not done: everything was made safe after that click")
-        client = self._changes
         with client.decided(max(clicked, self._let_go_at)):
-            return fn(IoDriver(client.profile, client, instrument_id=self.config.id, where=self.config.endpoint))
+            return do(client)
 
     def _see_whether_control_is_needed(self, *, for_a_change: bool = False) -> None:
         """Let go of the board once everything is safe and nothing more is to be done; and if control was taken away, for

@@ -19,6 +19,7 @@ from metrideck.auxio.profile import load_io_profile  # noqa: E402
 from metrideck.auxio.types import ErrorEntry, IoView, Lock, OutputView, Reading, Watched  # noqa: E402
 from metrideck.desk import colours  # noqa: E402
 from metrideck.desk.io_panel import IoPanel  # noqa: E402
+from metrideck.desk.io_terminal import WARNING  # noqa: E402
 from metrideck.desk.io_worker import Done  # noqa: E402
 from metrideck.drivers.protocols import SafeStateResult  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
@@ -129,7 +130,7 @@ def marked(row) -> list[str]:
 
 
 def boxes(panel: IoPanel) -> list[str]:
-    return [box.title() for box in seen(panel, QGroupBox)]
+    return [box.title() for box in seen(panel.scroll, QGroupBox)]
 
 
 def with_modes(*names: str) -> dict:
@@ -477,7 +478,7 @@ def test_there_is_a_card_for_each_kind_and_no_empty_one(make_panel):
     only = make_panel(outputs=None, keepalive=None, actions=None,
                       reads=[{"send": "STATUS?", "reply": "T={t_board} LID={lid}"}])
     assert boxes(only) == ["Inputs"]
-    assert "safe" not in says(only) and "All safe" not in buttons(only)      # (there is nothing that could be)
+    assert "safe" not in says(only).replace(WARNING, "") and "All safe" not in buttons(only)     # (there is nothing that could be)
 
 
 def test_fifty_channels_are_scrolled_and_the_head_stays(make_panel):

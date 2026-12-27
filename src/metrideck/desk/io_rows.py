@@ -6,13 +6,13 @@ import time
 from collections.abc import Callable, Mapping
 from functools import partial
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from ..auxio.profile import Action, Channel, Output
 from ..auxio.types import OutputView, Reading, Value, shown
 from . import colours
-from .rows import BAR_WIDTH, READOUT, Bar, Column, Side, bar_colour, row_style, side_style
+from .rows import BAR_WIDTH, READOUT, Bar, Column, OneLine, Side, bar_colour, row_style, side_style
 from .setup_form import NoWheelCombo
 
 SIDE_BY_SIDE = 4                # so many values get a button each; more of them are in a list
@@ -35,6 +35,12 @@ def _limits(channel: Channel) -> str:
 
 
 # ---- what somebody enters ------------------------------------------------------------------------------------------
+class _Choice(NoWheelCombo):
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        """As wide as a field, and as its longest name."""
+        return self.sizeHint().expandedTo(QSize(_FIELD_WIDTH, 0))
+
+
 class Entry(QWidget):
     """A field for a number, or a list of names. Nothing is sent by typing or choosing: `entered` is the Enter key."""
 
@@ -50,15 +56,15 @@ class Entry(QWidget):
         self.box: QLineEdit | NoWheelCombo
         if channel.values is None:
             self.box = QLineEdit()
+            self.box.setMinimumWidth(_FIELD_WIDTH)
             self.box.setPlaceholderText(_limits(channel))
             self.box.setAlignment(Qt.AlignRight)
             self.box.returnPressed.connect(self.entered)
         else:
-            self.box = NoWheelCombo()
+            self.box = _Choice()
             self.box.addItems(list(channel.values))
             self.box.setPlaceholderText("Choose…")
             self.box.setCurrentIndex(-1)
-        self.box.setMinimumWidth(_FIELD_WIDTH)
         self.box.setMaximumWidth(2 * _FIELD_WIDTH)
         self.box.setAccessibleName(f"{channel.name} to set")
         row.addWidget(self.box)
@@ -185,9 +191,8 @@ class OutputRow(_Sends):
         self._wanted: Value | None = None               # asked for, and no answer yet
         self.reading = _Readout("UNKNOWN", channels)
         self.bar = None if spec.values is not None else Bar(spec.min, spec.max)
-        self.away, self.pending = QLabel(), QLabel()
-        for label in (self.away, self.pending):
-            label.setTextFormat(Qt.PlainText)
+        self.away, self.pending = QLabel(), OneLine()
+        self.away.setTextFormat(Qt.PlainText)
         self.sides: dict[str, Side] = {}
         self.entry: Entry | None = None
         self.line.addWidget(self.reading)
@@ -239,7 +244,7 @@ class OutputRow(_Sends):
         self._show_what_is_pending()
 
     def _show_what_is_pending(self) -> None:
-        self.pending.setText("" if self._wanted is None else f"setting {with_unit(self._wanted, self.spec.unit)}…")
+        self.pending.say("" if self._wanted is None else f"setting {with_unit(self._wanted, self.spec.unit)}…")
         self.pending.setVisible(self._wanted is not None)
 
     # ---- what is so --------------------------------------------------------------------------------------------
