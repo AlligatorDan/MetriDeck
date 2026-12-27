@@ -685,32 +685,32 @@ def _recovers(case: Case, lost: int) -> None:
 
 
 def few(kind: Callable[[int], None], numbers: int, *, only_one_in: int = 1) -> None:
-    each = max(20, MANY // 10) // only_one_in
+    each = max(1, max(10, MANY // 20) // only_one_in)
     for number in range(each * numbers, each * numbers + each):
         kind(number)
 
 
-@pytest.mark.parametrize("numbers", range(10))
+@pytest.mark.parametrize("numbers", range(20))
 def test_a_healthy_board_does_all_it_is_told(numbers):
     few(healthy, numbers)
 
 
-@pytest.mark.parametrize("numbers", range(10))
+@pytest.mark.parametrize("numbers", range(20))
 def test_one_bad_answer_is_nothing(numbers):
     few(bears_it, numbers)
 
 
-@pytest.mark.parametrize("numbers", range(10))
+@pytest.mark.parametrize("numbers", range(20))
 def test_whatever_goes_wrong(numbers):
     few(faulty, numbers)
 
 
-@pytest.mark.parametrize("numbers", range(10))
+@pytest.mark.parametrize("numbers", range(20))
 def test_somebody_at_the_terminal(numbers):
     few(by_hand, numbers, only_one_in=5)                        # (each takes several times as long as the others)
 
 
-@pytest.mark.parametrize("numbers", range(10))
+@pytest.mark.parametrize("numbers", range(20))
 def test_minutes_of_lost_messages(numbers):
     few(noisy, numbers, only_one_in=5)
 

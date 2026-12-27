@@ -1123,8 +1123,8 @@ class ScpiInstrumentPanel(QWidget):
         self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}, what))
         if what:
             self.changing.emit()
+        self._paint_outputs()           # paint before starting the worker so an adopted view cannot beat it
         self._pump_queue()
-        self._paint_outputs()
 
     @property
     def _switching(self) -> dict[str, str]:

@@ -17,7 +17,7 @@ jobs:
   test:
     name: Test & verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,7 @@ jobs:
       # --timeout ends a stuck run and names the test, unless that test holds Python's GIL: then only
       # faulthandler can still print where it is, and only the step's own limit ends it
       - name: Run non-hardware test suite
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: python -m pytest -n auto --dist loadscope --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
 
       - name: Run simulator board-test examples
@@ -83,7 +83,7 @@ jobs:
     # the time, so more of its tests run at once than there are cores
     name: ${{ matrix.tests.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -121,14 +121,14 @@ jobs:
           python -m pip install -e ".[plot,gui,fluke,parquet,dev]"
 
       - name: Run them
-        timeout-minutes: 25                     # (the I/O boards take 16 of them on Windows)
-        run: python -m pytest -n ${{ matrix.tests.workers }} --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 ${{ matrix.tests.folder }}
+        timeout-minutes: 40                     # (the I/O boards take ~22-26 min on CI runners)
+        run: python -m pytest -n ${{ matrix.tests.workers }} --dist worksteal --timeout=300 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=360 ${{ matrix.tests.folder }}
 
   fault-model:
     # every fault at every exchange with a supply or load: the suite above does a tenth of them
     name: Output engine fault model
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 55
 
     steps:
       - name: Checkout repository
@@ -157,7 +157,7 @@ jobs:
     # runs the Arduino sketches of tools/io_boards against MetriDeck, compiled for the PC
     name: Random I/O boards
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository

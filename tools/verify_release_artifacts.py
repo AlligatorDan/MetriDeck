@@ -405,12 +405,14 @@ def exercise(win):
         assert str(venv_dir) not in diag
         assert "FAKE0001" not in diag
 
-        # 3. Verify ADR-001 Waveforms / Meters workspace split and capture simulated waveform in demo mode
-        assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
-            "Waveforms", "Meters", "Log", "Analyse", "Report", "Library"
+        # 3. Verify ADR-001 eight-tab workspace split and capture simulated waveform in demo mode
+        assert [win.tabs.tabText(i).replace("&&", "&") for i in range(win.tabs.count())] == [
+            "Waveforms", "Meters", "Supplies & Loads", "I/O", "Log", "Analyse", "Report", "Library"
         ]
         assert set(win.instruments_page.panels) == set(["hantek"])
         assert set(["fluke123", "fluke199c", "openlcr"]) <= set(win.meters_page.panels)
+        assert set(["spd3303x", "sdl1020x"]) <= set(win.supplies_page.panels)
+        assert set(["fixture", "relays"]) <= set(win.io_page.panels)
         capture = win.capture_tab
         saved = []
         capture.capture_saved.connect(saved.append)
