@@ -1,5 +1,6 @@
 """The tray icon and the dark theme (Qt offscreen; skipped without PySide6)."""
 import gc
+import logging
 import os
 import threading
 import time
@@ -14,8 +15,12 @@ pytest.importorskip("pytestqt")
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.fake import FakeTransport  # noqa: E402
 from metrideck.instruments.registry import HANTEK  # noqa: E402
+from metrideck.outputs.client import OutputClient  # noqa: E402
+from metrideck.outputs.sim import SimInstrument  # noqa: E402
+from metrideck.service import tray as tray_module  # noqa: E402
 from metrideck.service.theme import apply_dark  # noqa: E402
 from metrideck.service.tray import ServiceTray  # noqa: E402
 
@@ -204,7 +209,6 @@ def test_tray_app_path_collects_garbage_on_the_gui_thread(qtbot, monkeypatch):
     monkeypatch.setattr(QApplication, "exec", fake_exec)
     stopped = []
     service = SimpleNamespace(stop=lambda: stopped.append(True))
-    import logging
     assert service_app._run_tray(service, logging.getLogger("test")) is True
     assert seen["gc_enabled"] is False
     assert seen["collected_on"] == "MainThread"
@@ -312,6 +316,77 @@ def test_tray_follows_a_reload(qtbot, metered):
         del registry[1]
         service.reload_instruments()
         shows(qtbot, tray, "green", "Scope free")             # only the Hantek: as it always was
+    finally:
+        tray.close()
+
+
+@pytest.fixture
+def described(make_io):  # noqa: F811
+    """A board and a supply, as their description files have them: neither is in MetriDeck's own table of models."""
+    return make_io(power={"psu1": SimInstrument(REGISTRY.get("siglent-spd3303x").profile)})
+
+
+def test_tray_with_instruments_that_have_a_description_file(qtbot, described):
+    """(Without the name it needs, the tray icon could not be made, and the service ended as soon as it had begun.)"""
+    tray = ServiceTray(described.service, QApplication.instance())
+    hantek, supply, board = "Hantek DSO2D15: free", "Siglent SPD3303X-E (PSU) (tcp://127.0.0.1:5025)", "Bench fixture (Mega) (COM7)"
+    try:
+        shows(qtbot, tray, "green", hantek, f"{supply}: free", f"{board}: free")
+        psu = OutputClient.connect(described.endpoint, "psu1", name="charger.py")
+        psu.apply("CH1", volts=5.0, amps=0.5, on=True)
+        shows(qtbot, tray, "amber", hantek, f"{supply}: controlled by charger.py (PID {os.getpid()})", f"{board}: free")
+        script = described.client("fans.py")
+        script.set("dut_power", "on")
+        shows(qtbot, tray, "amber", hantek, f"{supply}: controlled by charger.py (PID {os.getpid()})",
+              f"{board}: controlled by fans.py (PID {os.getpid()})")
+        psu.close()
+        script.close()
+        described.board.unplug()
+        qtbot.waitUntil(lambda: tray.color_name() == "red" and f"{board}: error: " in tray.tooltip(), timeout=10000)
+    finally:
+        tray.close()
+
+
+def test_tray_with_a_model_that_nobody_knows_any_more(qtbot, metered, monkeypatch):
+    """Its file has been taken away, for example. It is still listed, and the service still has it."""
+    service, _bench, _client, _ = metered
+    status = service.status_v2()
+    status["instruments"]["fluke123"]["model"] = "gone"
+    monkeypatch.setattr(service, "status_v2", lambda: status)
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        shows(qtbot, tray, "green", "Hantek DSO2D15: free", "gone (COM6): free", "Fluke 123 (COM7): free")
+    finally:
+        tray.close()
+
+
+@pytest.mark.parametrize("at", ["__init__", "_show"])
+def test_the_service_goes_on_without_its_tray_icon(qtbot, metered, monkeypatch, caplog, at):
+    """Whatever is wrong with the icon, the instruments need the service."""
+    from metrideck.service import app as service_app
+
+    service, _bench, _client, _ = metered
+
+    def broken(*_args):
+        raise RuntimeError("no icon today")
+    monkeypatch.setattr(ServiceTray, at, broken)
+    with caplog.at_level("ERROR"):
+        assert service_app._run_tray(service, logging.getLogger("test")) is False
+    assert not service.is_stopped() and "no icon today" in caplog.text and gc.isenabled()
+    service._changed()                                      # (nobody listens any more who is not there)
+
+
+def test_a_change_that_the_icon_cannot_show_is_logged(qtbot, metered, monkeypatch, caplog):
+    service, _bench, _client, _ = metered
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(tray_module, "_summary", lambda _status: 1 / 0)
+            with caplog.at_level("ERROR"):
+                service._changed()
+                qtbot.waitUntil(lambda: "ZeroDivisionError" in caplog.text, timeout=3000)
+        service._changed()
+        shows(qtbot, tray, "green", "Hantek DSO2D15: free", "Fluke 123 (COM6): free", "Fluke 123 (COM7): free")
     finally:
         tray.close()
 

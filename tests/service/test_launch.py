@@ -16,8 +16,10 @@ from metrideck.fake import FakeTransport
 from metrideck.instruments.fluke import Fluke123
 from metrideck.instruments.registry import add_instrument, remove_instrument
 from metrideck.service import app, launch
-from metrideck.service.endpoint import Endpoint, try_lock_file, unlock_file, write_endpoint
+from metrideck.service.endpoint import Endpoint, process_alive, try_lock_file, unlock_file, write_endpoint
 from metrideck.transport import VisaTransport
+
+from auxio.rig import TEXT
 
 from .conftest import call, raw_client, wait_until
 
@@ -35,6 +37,32 @@ def test_stale_endpoint_ignored(spawn_env):
     ep = launch.ensure_service()
     assert ep != stale and ep.port != 1
     assert launch.find_service() == ep
+
+
+def test_as_a_person_has_it_with_its_tray_icon_and_one_of_everything(spawn_env, monkeypatch):
+    """The real command line, no simulation: until somebody asks for an instrument, the service opens none. (Those that have
+    a description file once ended it as soon as it had begun, and only the tray icon knew why.)"""
+    pytest.importorskip("PySide6")
+    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "--idle-minutes 1")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(spawn_env / "profiles"))
+    (spawn_env / "profiles").mkdir()
+    (spawn_env / "profiles" / "board.yaml").write_text(TEXT, "utf-8")
+    listed = {"fluke123": ("fluke123", None, "COM98"), "openlcr": ("openlcr", None, "COM99"),
+              "psu": ("siglent-spd3303x", "tcp://192.0.2.10:5025", None), "load": ("siglent-sdl1020x", "tcp://192.0.2.11:5025", None),
+              "board": ("bench-fixture", None, "COM97"), "gone": ("nobody-knows-it", None, "COM96")}
+    (spawn_env / "instruments.json").write_text(json.dumps({"format": 1, "instruments": [
+        {"id": ident, "model": model, **({"address": address} if address else {"port": port})}
+        for ident, (model, address, port) in listed.items()]}), "utf-8")
+    ep = launch.start_service()
+    log = spawn_env / "service.log"
+    for _ in range(10):                                     # (its icon is there one second after it has begun)
+        time.sleep(0.2)
+        status = launch.fetch_status(ep, 5.0, protocol=2)
+        assert status is not None and process_alive(ep.pid), log.read_text("utf-8")
+    assert set(listed) - {"gone"} <= set(status["instruments"]) and status["usb"] != "open"
+    assert {entry.get("state") for entry in status["instruments"].values()} <= {None, "closed"}
+    assert "ERROR" not in log.read_text("utf-8")
 
 
 def test_open_starts_service_and_connects(spawn_env):

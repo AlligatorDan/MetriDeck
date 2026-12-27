@@ -3,6 +3,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import platformdirs
 import pytest
 
 from metrideck.desk import config, library, trash
@@ -11,6 +12,7 @@ from metrideck.desk.library import Library, safe_name
 
 from .conftest import make_capture
 
+_REAL_DOCUMENTS_PATH = platformdirs.user_documents_path
 _REAL_DOCUMENTS_DIR = config.documents_dir      # the desk conftest points it at a temp folder in tests
 
 
@@ -164,7 +166,8 @@ def test_delete_uses_recycle_bin(tmp_path, monkeypatch):
     assert calls == [[rec.npz, rec.sidecar]]
 
 
-def test_documents_dir_resolves_a_real_folder():
+def test_documents_dir_resolves_a_real_folder(monkeypatch):
+    monkeypatch.setattr(platformdirs, "user_documents_path", _REAL_DOCUMENTS_PATH)     # (nothing is written there)
     path = _REAL_DOCUMENTS_DIR()
     assert path.is_absolute()
     if os.name == "nt":

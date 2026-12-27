@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -154,7 +155,8 @@ def _stop(force: bool) -> int:
 
 
 def _run_tray(service, log) -> bool:
-    """Run the Qt event loop with the tray icon until the service stops. False: no tray (PySide6 missing)."""
+    """Run the Qt event loop with the tray icon until the service stops. False: no tray (PySide6 is missing, or there is
+    something wrong with it), and the service goes on without."""
     try:
         from PySide6.QtWidgets import QApplication
 
@@ -166,7 +168,19 @@ def _run_tray(service, log) -> bool:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
     gc_timer = collect_garbage_on_gui_thread(app)   # Qt objects are only destroyed on this (the GUI) thread
-    tray = ServiceTray(service, app)
+    try:
+        tray = ServiceTray(service, app)
+    except Exception:  # noqa: BLE001
+        log.exception("running without the tray icon")
+    else:
+        return _run_with(tray, app, gc_timer, service)
+    gc_timer.stop()
+    gc.collect()                                    # (what there is of it, here)
+    gc.enable()
+    return False
+
+
+def _run_with(tray, app, gc_timer, service) -> bool:
     tray.stopped.connect(app.quit)
     try:
         app.exec()
