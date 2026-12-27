@@ -518,7 +518,7 @@ def test_an_open_probe_is_a_fault(instrument):
 
 ## In the desktop
 
-The **I/O** tab shows one board at a time: its outputs, inputs and commands on the left, and beside them a terminal with every message. It is made for trying out a new board and for finding out why one does not work. To see it without any hardware, start `metrideck --demo`.
+The **I/O** tab shows one board at a time: its outputs, inputs and commands on the left, and beside them a terminal with every message. It is made for trying out a new board and for finding out why one does not work. To see it without any hardware, start `metrideck --demo`. For a full walkthrough covering both the **Supplies & Loads** (`Ctrl+3`) and **I/O** (`Ctrl+4`) tabs, the bench-wide **Safe State** button, script popups, and logging, see [Desktop Supplies, I/O & Safe State](desktop-supplies-io-and-safe-state.md).
 
 ![The I/O tab with a simulated board: outputs, inputs and commands on the left, the terminal on the right](../images/metrideck-demo-io.png)
 
