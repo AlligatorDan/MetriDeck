@@ -1,40 +1,52 @@
 # MetriDeck release notes
 
-## Next: v0.5.0 — I/O boards, one Safe State for the whole bench, and two new tabs
+## v0.5.0 — I/O boards, one Safe State for the whole bench, and two new tabs
 
-Not released yet. Still to come before the release: the check on a real board.
+Built on `v0.4.0`. MetriDeck now controls relays, fans, probes and switches on custom microcontroller/Pi boards and Modbus RTU/TCP modules under the same single-controller and Safe State rules as power supplies and electronic loads, adds dedicated **Supplies & Loads** and **I/O** tabs with a live terminal and Modbus register inspector, and adds a bench-wide **Safe State** button and `metrideck safe` command.
 
-The CLI and service were checked on a USB-only Mega 2560 (text and Modbus RTU) and Nucleo-F446RE (text). Both reported their safe values after four seconds of silence. External loads, desktop hardware controls, the Pi, supplies and electronic loads remain unverified. See the [bench results](guides/bench-io.md#checked-on-the-bench).
+**Hardware verification status:** The CLI and service were checked on a USB-only Arduino Mega 2560 (text and Modbus RTU) and STM32 Nucleo-F446RE (text) on 2026-12-26. Both reported their safe values after four seconds of silence. External loads, desktop hardware controls, the Raspberry Pi Zero, power supplies and electronic loads remain simulator-tested only. See the [bench results](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/guides/bench-io.md#checked-on-the-bench). Software cannot guarantee that an output is off: use a hardware cut-off for anything that could cause harm.
+
+### Before you update
+
+- **Stop the old service:** close MetriDeck and your scripts, update, then run `metrideck service --stop`. (If you used `METRIDECK_SERVICE_EXTRA_ARGS=--no-tray` as a `v0.4.0` workaround for the tray crash fixed below, you can remove it after updating.)
+- **Serial I/O boards need `pyserial`:** install with `pip install "metrideck[io]"` (or `pip install "metrideck[gui,io]"` for the desktop app). Network/TCP boards need nothing extra.
+- **Tab shortcuts shifted:** `Ctrl+3` is now **Supplies & Loads**, `Ctrl+4` is **I/O**, and `Ctrl+5` is **Log**.
 
 ### New
 
-- **Relays, fans, probes and switches on your own board.** An Arduino, an STM32, a Raspberry Pi or anything else that answers lines of text over USB, serial or the network, with firmware you write yourself. A small YAML file says what to send, how to read the answer, and which value of each output is safe. The guide is [I/O boards](guides/bench-io.md).
+- **Relays, fans, probes and switches on your own board.** An Arduino, an STM32, a Raspberry Pi or anything else that answers lines of text over USB, serial or the network, with firmware you write yourself. A small YAML file says what to send, how to read the answer, and which value of each output is safe. See [I/O boards](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/guides/bench-io.md).
 - **Modbus RTU and TCP modules** in the same way: you give the connection, the device id and the addresses, and MetriDeck does the rest and says in plain words what went wrong. Several modules on one cable are one board. `min_poll_ms` is for modules that cannot be asked often: the shortest time between two messages to one, 100 ms unless you say otherwise.
 - **The rules of supplies and loads hold for these boards, too:** only through the service, one program in control of the whole board, everything back at its safe value when a script crashes, and a Safe State that stays locked until somebody runs `metrideck io rearm`.
 - **Loss of contact:** after `timeout_s` (2 s unless you say otherwise) everything is to be safe. If the board has a timer for that, MetriDeck keeps it going and `io check` tests it. If not, MetriDeck always says "Stays on if this PC fails".
 - **`metrideck io status|set|read|run|safe|rearm|errors|check|try`,** `open_instrument("fixture")` in Python, and `instrument("fixture")` in `pytest`. Every file gives a simulated board for `--fake`. `metrideck status` shows who controls each board and what is not at its safe value.
-- **`metrideck safe`,** and `metrideck.bench_safe_state()`: every supply, load and fan off at once, and the relays after them, 2 s later at the latest ([order and limits](guides/bench-io.md#one-safe-state-for-the-whole-bench)).
-
-- **An I/O tab in the desktop** for checking a setup and finding faults: switches, input fields and readouts for one board at a time, buttons for its commands, and a test of the finished board. Beside them a terminal shows every message and sends what you type; for a Modbus module it reads and writes registers. **Open a port…** does the same without a description file ([guide](guides/bench-io.md#in-the-desktop)).
-- **A Supplies & Loads tab:** every supply and load on one page, with its controls and readouts. The panels are no longer in **Meters**.
-- **Wait for a script, or stop it:** if a script controls what you want to change, a popup asks. A stopped script has everything it had on switched off, supplies and loads first, and gets an error at its next command.
-- **A Safe State button** at the top right, on every tab: `metrideck safe` with one click.
-- **Supplies, loads and I/O boards in the Log,** in the desktop and with `metrideck log`. For the named values of a board there is a trigger of its own, `fixture:lid is open:bookmark`.
-- **The demo** (`metrideck --demo`) has a supply, a load and two boards, and a script that uses them.
+- **`metrideck safe`,** and `metrideck.bench_safe_state()`: every supply, load and fan off at once, and the relays after them, 2 s later at the latest ([order and limits](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/guides/bench-io.md#one-safe-state-for-the-whole-bench)).
+- **An I/O tab in the desktop (`Ctrl+4`)** for checking a setup and finding faults: switches, input fields and readouts for one board at a time, buttons for its commands, and **Check board…** for testing the finished board. Beside them a terminal shows every message and sends what you type; for a Modbus module it reads and writes registers. **Open a port…** does the same without a description file. See [Desktop Supplies, I/O & Safe State](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/guides/desktop-supplies-io-and-safe-state.md) and [In the desktop](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/guides/bench-io.md#in-the-desktop).
+- **A Supplies & Loads tab (`Ctrl+3`):** every supply and load on one page, with its controls and readouts. The panels are no longer in **Meters** (watch-deck tiles in **Meters** can still show their readings).
+- **Wait for a script, or stop it:** if a script controls what you want to change, a popup asks whether to wait or to stop it. A stopped script has everything it had on switched off, supplies and loads first, and gets an error at its next command without killing its process.
+- **A Safe State button** at the top right, on every tab: `metrideck safe` with one click, followed by a result window listing anything that may still be on and per-instrument **Enable again** buttons.
+- **Supplies, loads and I/O boards in the Log (`Ctrl+5`),** in the desktop and with `metrideck log`. For the named values of a board there is a trigger of its own, `fixture:lid is open:bookmark`.
+- **The demo** (`metrideck --demo`) includes a simulated supply, an electronic load, a text fixture board, a Modbus relay module, and a **Demo script** button to try **Wait / Stop the script** live.
 
 ### Changed
 
 - **When a script fails,** its supplies and loads go off before the relays on its I/O boards, so that a relay does not open under load. The same holds for programs that still run when the service stops.
 - **When the service stops, supplies and loads are switched off side by side** instead of one after the other. As before, one that a program left on on purpose stays on. I/O boards always go safe then, and a relay may open under load. So `metrideck service --stop` refuses while a supply or load would stay on and an I/O board is connected, and the tray icon asks first: run `metrideck safe` before, or insist with `--force`.
 - **`metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]`** clears the note that a supply, load or board may still be on, once you have looked. Until now, one that was no longer in the instrument list stayed on record for good.
-- Serial I/O boards need `pyserial`: `pip install "metrideck[io]"`. Boards on the network need nothing extra.
 - **Ask to release and Override** in the status bar are for scopes and meters only. For a supply, load or board the popup takes their place. `override()` stays in Python.
-- **Tabs have new numbers:** `Ctrl+3` is Supplies & Loads, `Ctrl+4` I/O, and the Log is `Ctrl+5` now.
 
 ### Fixed
 
 - **With a real supply, load or SCPI meter in the instrument list, the background service ended right after its start** if the desktop packages were installed (in `v0.4.0`). Every program then lost its connection. The tray icon did not know these models.
 - A periodic waveform of a log (`--waveform-every`) is no longer lost when its first reading is from a supply, a load or a SCPI meter: the scope or ScopeMeter among its readings gives it.
+
+### Known limitations
+
+- **Older blocking dialogs** (such as **Delete capture**) hold up the **Safe State** button while open; dismiss the dialog or run `metrideck safe` in a terminal window. Popups from the new tabs do not block it.
+- **Typed terminal lines bypass description-file limits**, and MetriDeck cannot make safe hardware that is not described in the file.
+- **Modbus RTU serial lines carry no transaction IDs**, so replies arriving more than ten times `reply_timeout_ms` late can still be misread; set `reply_timeout_ms` for the slowest module on the cable.
+- **Hardware checks open:** desktop tabs, bench-wide Safe State on real hardware, external loads/relays, timed cable/service cuts, Raspberry Pi Zero, supplies, and electronic loads have only run on simulators so far.
+
+All known gaps are listed in [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.0/docs/known-issues.md).
 
 ## v0.4.0 — Output control for power supplies and loads, and captures that are not lost
 

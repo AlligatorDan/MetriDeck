@@ -1,7 +1,7 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.4.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.5.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR`) on Windows 11 (x64).
 
 ---
@@ -122,7 +122,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 4. Phased Execution Roadmap
 
-### Where Things Stand (2026-12-26)
+### Where Things Stand (2026-12-27)
 
 | Phase | Version | Status |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ Every PR or feature implementation must enforce these nine rules:
 | 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Completed |
 | 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | ✅ Completed, on simulators and sample files only |
 | 3A follow-up: output control for supplies & loads | `v0.4.0` | ✅ Completed, on simulators only |
-| 3B: Auxiliary bench I/O | `v0.5.0` | 🔨 In progress |
+| 3B: Auxiliary bench I/O | `v0.5.0` | ✅ Completed (USB CLI readback on Mega & Nucleo; desktop & external-load checks open) |
 | 4: Test workflows, live monitoring & reports | `v0.6.0` | Planned |
 | 5: Bus decoders, handoff exports & MCP | `v0.7.0` | Planned |
 
@@ -227,10 +227,10 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — 🔨 In Progress
+### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — ✅ Completed
 **Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
 
-**Where it stands (2026-12-26):** both parts are built and pass on simulators. The first one is merged: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). The desktop part ([P3.5]) is on a branch of its own. `v0.5.0` is released once both are merged and **at least one** real board has passed its [check](#where-things-stand-2026-12-26).
+**Status:** Complete on `main` (released as `v0.5.0`). Both parts are merged: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)), plus the desktop **Supplies & Loads** and **I/O** tabs ([desktop guide](guides/desktop-supplies-io-and-safe-state.md)). USB-only CLI readback passed on the Arduino Mega 2560 (text and Modbus RTU) and STM32 Nucleo-F446RE (text); external loads, desktop hardware controls, and the Pi Zero remain on the open [bench-check list](#where-things-stand-2026-12-27).
 
 **Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
 

@@ -2,9 +2,9 @@
 
 Open gaps in what is already committed, for whoever picks them up. Remove an entry in the commit that fixes it. Ideas for new features are in [planned-features.md](planned-features.md).
 
-The entries below apply to `v0.4.0`, and those about I/O boards and the new tabs to `v0.5.0`, which is not released yet. K1 to K15 are from the review of 2026-12-19. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the new output engine, tested with simulators only.
+The entries below apply to `v0.5.0`. K1 to K15 are from the review of 2026-12-19. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the output engine, tested with simulators only. The I/O board entries (K31 on) are from the auxiliary I/O controller and desktop tabs.
 
-**In `v0.4.0` only, corrected for `v0.5.0`:** with a real supply, load or SCPI meter in the instrument list, the background service ends right after its start if the desktop packages are installed, because its tray icon does not know the model. Programs then say `lost connection to the scope service`, and `service.log` says nothing. Until `v0.5.0` start the service without the icon: set the environment variable `METRIDECK_SERVICE_EXTRA_ARGS` to `--no-tray` (in PowerShell `setx METRIDECK_SERVICE_EXTRA_ARGS "--no-tray"`, then open a new window). Simulated instruments are not affected.
+**In `v0.4.0` only (fixed in `v0.5.0`):** with a real supply, load or SCPI meter in the instrument list, the background service ended right after its start if the desktop packages were installed, because its tray icon did not know the model. Programs then said `lost connection to the scope service`, and `service.log` said nothing. On `v0.4.0`, start the service without the icon: set the environment variable `METRIDECK_SERVICE_EXTRA_ARGS` to `--no-tray` (in PowerShell `setx METRIDECK_SERVICE_EXTRA_ARGS "--no-tray"`, then open a new window). Simulated instruments were not affected.
 
 ## Imports
 
@@ -61,8 +61,6 @@ The entries below apply to `v0.4.0`, and those about I/O boards and the new tabs
 | K30 | If a write is cut short by an error that is not from the connection, that connection is closed politely, and the command may still be delivered | An ON that was given up could then switch on, inside the 3 s in which MetriDeck expects that. No way to get there was found: a connection that fails throws away what it has not delivered | Found by reading the code |
 
 ## I/O boards
-
-Not in any release yet: they come with `v0.5.0`.
 
 | # | Gap | What happens | Basis |
 | --- | --- | --- | --- |
