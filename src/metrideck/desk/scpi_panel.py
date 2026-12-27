@@ -2,8 +2,9 @@
 
 Follows `docs/design-system.md`:
 - Elevated surface cards (`#232730` dark / `#ffffff` light) with 1px hairline borders
-- Primary blue CTA (`capture_style(dark)`) for Read / Apply actions
-- Prominent danger `All Outputs OFF (Safe State)` button for `power_stimulus` and `electronic_load`
+- Primary blue CTA (`capture_style(dark)`) for a meter's Read
+- A supply or load is one card: in its head Read and the danger button `All outputs OFF (Safe State)`, then one row for
+  each output (`row_of`). Whatever a row says, what it measures and its settings stay in the same columns.
 - All transport I/O runs off the GUI thread on `QThreadPool.globalInstance()`, serialized through a
   priority queue so Safe State and user commands are NEVER dropped by background polling, guarded by
   a per-panel lock so `shutdown()` never races or leaks a socket/COM port, and marshaled back to the
@@ -23,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -34,7 +36,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
-    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -46,7 +48,7 @@ from PySide6.QtWidgets import (
 from ..drivers.loader import REGISTRY
 from ..drivers.protocols import Measurement, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile, ScpiProfileDriver, make_fake_profile_driver
-from ..errors import ControlEnded, SafeStateError, StaleDecision
+from ..errors import ControlDenied, ControlEnded, SafeStateError, StaleDecision
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig, normal_endpoint
 from ..outputs.driver import OutputDriver
@@ -54,8 +56,10 @@ from ..outputs.engine import Auth, EngineStatus, OutputView
 from ..outputs.wire import status_from
 from ..units import format_eng
 from . import colours
+from .busy_popup import WaitingNote
 from .capture_tab import capture_style
 from .engine_tracker import EngineTracker
+from .rows import READOUT, Column, Side, bar_colour, row_style, side_style
 from .status import instrument_view
 
 log = logging.getLogger(__name__)
@@ -71,6 +75,9 @@ def urgent_pool() -> QThreadPool:
         _URGENT_POOL = QThreadPool()
         _URGENT_POOL.setMaxThreadCount(4)
     return _URGENT_POOL
+
+
+_BOX_WIDTH = 104        # of a setting: the same in every row
 _LOAD_UNIT_SUFFIX: dict[str, str] = {"CC": " A", "CV": " V", "CR": " Ω", "CP": " W"}
 
 
@@ -85,21 +92,6 @@ def _needs_word(v: OutputView) -> bool:
     somebody still answers for it or the OFF is not confirmed (as after a Safe State): a person has to look."""
     return (v.needs_word() and v.last_command is False and not v.uncertain
             and (v.responsible is not None or v.needs_off))
-
-
-def _override_text(result: Any, who: str) -> str:
-    """What an override did, output by output: control only follows once all of it is confirmed off."""
-    said = {"confirmed": "switched off", "unconfirmed": "sent OFF (look at it, then click Confirm OFF)",
-            "failed": "may still be ON"}
-    parts = [f"{r.channel} {said.get(r.outcome, r.outcome)}" for r in getattr(result, "results", ())]
-    done = "; ".join(parts)
-    if getattr(result, "granted", True):
-        return f"taken from {who}" + (f": {done}" if done else "")
-    still = ", ".join(getattr(result, "open", ()))
-    if not still:
-        return f"NOT taken from {who}: {getattr(result, 'why', '') or 'look again'}" + (f"; {done}" if done else "")
-    return (f"NOT taken from {who}: {done or 'nothing could be switched off'}. {still} must be confirmed off "
-            "first; until then nobody can change it")
 
 
 def _who(v: OutputView) -> str:
@@ -164,6 +156,12 @@ class _Output:
         return v is not None and not self.stale and (v.state == "on" or (not v.reportable and v.last_command is True))
 
     @property
+    def shown_off(self) -> bool:
+        """Only what the instrument has said itself: an OFF that was sent is no proof."""
+        v = self.view
+        return v is not None and not self.stale and v.reportable and v.state == "off"
+
+    @property
     def left_on(self) -> str | None:
         """"is ON", "may be ON", "OFF sent, not confirmed" or None. What was never on as far as anybody knows is not
         reported."""
@@ -193,6 +191,7 @@ class _Op:
     on_done: Callable[[Any, str], None]
     switching: dict[str, str] = dataclasses.field(default_factory=dict)     # outputs it may switch on, and how to
                                                                             # show them until it has ended
+    what: str = ""                                                          # what a change changes, in words
 
 
 _NOT_PRESSED = object()     # (the button was not pressed: the click came from the keyboard's focus, or from code)
@@ -218,6 +217,10 @@ def _not_offered(what: str) -> str:
             "is not offered (OFF is)")
 
 
+def _called(ch: str) -> str:
+    return "the input" if ch == LOAD_INPUT else ch
+
+
 def _format_value(value: float | None, unit: str | None) -> str:
     if value is None:
         return "–"
@@ -234,6 +237,40 @@ def _show_value(spin: QDoubleSpinBox, value: float) -> None:
     spin.blockSignals(True)
     spin.setValue(value)
     spin.blockSignals(False)
+
+
+class _Readout(QWidget):
+    """Volts, amps and watts, each in a column of its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        self.labels = tuple(Column("–", f"-888.8 m{unit}") for unit in "VAW")
+        for label in self.labels:
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label.setStyleSheet(READOUT)
+            row.addWidget(label)
+
+    def show_values(self, *texts: str) -> None:
+        for label, text in zip(self.labels, texts, strict=True):
+            label.setText(text)
+
+    def text(self) -> str:
+        return "   ".join(label.text() for label in self.labels)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Row:
+    """What every output's row has, of a supply or a load."""
+
+    frame: QFrame
+    title: QLabel
+    state: QLabel
+    off: Side
+    on: Side
+    confirm: QPushButton
 
 
 class _Gesture(QObject):
@@ -328,7 +365,9 @@ class ScpiInstrumentPanel(QWidget):
 
     readings_updated = Signal(dict)  # {reading_key: (value, unit)}
     message = Signal(str)
-    saves_finished = Signal()        # emitted when the last in-flight task finishes (used by MetersPage disposal)
+    busy = Signal(str)               # another program controls it, so this change (`CH1`, `the input`) was not sent
+    changing = Signal()              # a person's change goes out
+    saves_finished = Signal()        # emitted when the last in-flight task finishes (so that a page can let go of it)
 
     def __init__(
         self,
@@ -350,6 +389,7 @@ class ScpiInstrumentPanel(QWidget):
         self._in_flight_count = 0
         self._closed = False
         self._status_text = ""
+        self._no_reading = ""               # why the last reading failed, as said and shown; "" once one arrives
         self._last_summary = "idle"
         self._pending_safe_state = False   # clicked, waiting for the operation in flight
         self._safe_state_running = False   # handed to the thread pool, result not delivered yet
@@ -367,6 +407,7 @@ class ScpiInstrumentPanel(QWidget):
         self._unsure: set[str] = set()     # (GUI thread) an OFF was asked for and did not get there, as far as
                                            # anybody knows: "may be ON" until it is seen off
         self._poll_was_active = False
+        self._refused = False               # the operation that has just ended was refused: nothing was sent
         self._assessing = 0
         self._unassessed = False            # the last look before closing failed: nothing it did not see is clear
         # which engine (run of the service) the panel is talking to: what it may show and decide on (under
@@ -377,7 +418,7 @@ class ScpiInstrumentPanel(QWidget):
         self._painted: EngineStatus | None = None
         self._painted_outputs: dict[str, _Output] = {}  # ... and its outputs
         self._unread: set[str] = set()      # (GUI) its last read failed: what it measured before is not now's
-        self._painted_controller: tuple[str, int, str, str] | None = None
+        self._painted_controller: str | None = None
         self._confirmable: dict[str, tuple[int, str]] = {}
         self._pressed: dict[str, Any] = {}
         self._gestures: dict[str, _Gesture] = {}
@@ -399,6 +440,8 @@ class ScpiInstrumentPanel(QWidget):
         self._primary_buttons: list[QPushButton] = []
         self._danger_buttons: list[QPushButton] = []
         self._pill_buttons: list[QPushButton] = []
+        self._rows: dict[str, _Row] = {}
+        self._muted_labels: list[QLabel] = []
 
         # Scalar meter widgets
         self._selected_field: str = ""
@@ -411,6 +454,7 @@ class ScpiInstrumentPanel(QWidget):
 
         # Power supply widgets: ch -> dict of widgets
         self._psu_controls: dict[str, dict[str, Any]] = {}
+        self.note: WaitingNote | None = None
         self.safe_state_button: QPushButton | None = None
         self.rearm_button: QPushButton | None = None
         self._latch_label: QLabel | None = None
@@ -419,10 +463,10 @@ class ScpiInstrumentPanel(QWidget):
         # Electronic load widgets
         self._load_mode_combo: QComboBox | None = None
         self._load_level_spin: QDoubleSpinBox | None = None
-        self._load_readout_label: QLabel | None = None
+        self._load_readout_label: _Readout | None = None
         self._load_state_label: QLabel | None = None
+        self._load_apply_btn: QPushButton | None = None
         self._load_toggle_btn: QPushButton | None = None
-        self._load_confirm_btn: QPushButton | None = None
         self._load_off_btn: QPushButton | None = None
         self._load_edited: set[str] = set()     # "mode", "level": the person's, not the load's own
         self._load_rev = 0                  # counts the person's edits of mode and level (see `_edited`)
@@ -436,19 +480,47 @@ class ScpiInstrumentPanel(QWidget):
     # ---- UI construction -------------------------------------------------------------------------
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(8)
+        header = self._build_head()
+        self._reason_label = QLabel("")
+        self._reason_label.setWordWrap(True)
+        self._reason_label.setVisible(False)
+        if self._capabilities & {"power_stimulus", "electronic_load"}:
+            root.setContentsMargins(0, 0, 0, 0)
+            self._build_output_card(root, header)
+            return
+        root.setContentsMargins(10, 8, 10, 8)
+        root.addLayout(header)
+        root.addWidget(self._reason_label)
 
+        body_wrap = QWidget()
+        body = QVBoxLayout(body_wrap)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(10)
+        if "scalar_meter" in self._capabilities:
+            self._build_meter_section(body)
+        body.addStretch(1)
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body_wrap)
+        root.addWidget(scroll, 1)
+
+    def _build_head(self) -> QHBoxLayout:
+        """For a supply or load without its name, which is the title of its card."""
         header = QHBoxLayout()
         header.setSpacing(8)
-        self._title_label = QLabel(self._display_name)
-        self._title_label.setStyleSheet("font-size: 13pt; font-weight: 600;")
-        header.addWidget(self._title_label)
-
         ep_text = "Simulated" if self._fake else (self.config.endpoint or "Not configured")
-        self._endpoint_badge = QLabel(ep_text)
-        self._endpoint_badge.setObjectName("scpiBadge")
-        header.addWidget(self._endpoint_badge)
+        if self._outputs:           # what popups and messages call it, and what tells two of one model apart
+            self._endpoint_label = QLabel(f"{self.config.id} · {ep_text}")
+            self._muted_labels.append(self._endpoint_label)
+        else:
+            title = QLabel(self._display_name)
+            title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+            header.addWidget(title)
+            self._endpoint_label = QLabel(ep_text)
+            self._endpoint_label.setObjectName("scpiBadge")
+        header.addWidget(self._endpoint_label)
 
         if self._untested:
             self._untested_badge = QLabel("protocol-compatible (untested)")
@@ -460,30 +532,7 @@ class ScpiInstrumentPanel(QWidget):
         header.addStretch(1)
         self._status_label = QLabel("Ready")
         header.addWidget(self._status_label)
-        root.addLayout(header)
-
-        scroll = QScrollArea(self)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidgetResizable(True)
-        body_wrap = QWidget()
-        body = QVBoxLayout(body_wrap)
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(10)
-
-        if "power_stimulus" in self._capabilities:
-            self._build_psu_section(body)
-        if "electronic_load" in self._capabilities:
-            self._build_load_section(body)
-        if (
-            "scalar_meter" in self._capabilities
-            and "power_stimulus" not in self._capabilities
-            and "electronic_load" not in self._capabilities
-        ):
-            self._build_meter_section(body)
-
-        body.addStretch(1)
-        scroll.setWidget(body_wrap)
-        root.addWidget(scroll, 1)
+        return header
 
     def _make_card(self) -> QFrame:
         card = QFrame()
@@ -557,111 +606,154 @@ class ScpiInstrumentPanel(QWidget):
 
         parent_layout.addWidget(card)
 
-    def _build_psu_section(self, parent_layout: QVBoxLayout) -> None:
-        channels = self._profile.channels if (self._profile and self._profile.channels) else ("CH1",)
-        limits = self._profile.limits if self._profile else {}
-        for ch in channels:
-            ch_lim = limits.get(ch) or limits.get("default") or {}
-            v_max = float(ch_lim.get("v_max", 60.0))
-            i_max = float(ch_lim.get("i_max", 10.0))
-
-            card = self._make_card()
-            grid = QGridLayout(card)
-            grid.setContentsMargins(14, 12, 14, 12)
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(8)
-
-            ch_title = QLabel(ch)
-            ch_title.setStyleSheet("font-size: 11pt; font-weight: 600;")
-            state_label = QLabel("UNKNOWN")
-            readout_label = QLabel("– V   – A   – W")
-            readout_label.setStyleSheet(
-                "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 14pt; font-weight: 700;"
-            )
-
-            grid.addWidget(ch_title, 0, 0)
-            grid.addWidget(state_label, 0, 1)
-            grid.addWidget(readout_label, 0, 2, 1, 4)
-
-            v_spin = QDoubleSpinBox()
-            v_spin.setRange(0.0, v_max)
-            v_spin.setDecimals(3)
-            v_spin.setSingleStep(0.1)
-            v_spin.setSuffix(" V")
-            v_spin.setValue(min(5.0, v_max))
-
-            i_spin = QDoubleSpinBox()
-            i_spin.setRange(0.0, i_max)
-            i_spin.setDecimals(3)
-            i_spin.setSingleStep(0.05)
-            i_spin.setSuffix(" A")
-            i_spin.setValue(min(0.5, i_max))
-
-            apply_btn = QPushButton("Apply")
-            apply_btn.setCursor(Qt.PointingHandCursor)
-            apply_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_apply(c))
-            self._on_press(apply_btn, f"apply:{ch}", self._decided)
-            self._primary_buttons.append(apply_btn)
-
-            toggle_btn = QPushButton("Output ON")
-            toggle_btn.setCheckable(True)
-            toggle_btn.setCursor(Qt.PointingHandCursor)
-            toggle_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
-            self._on_press(toggle_btn, f"on:{ch}", lambda c=ch: self._on_token(c))
-            self._pill_buttons.append(toggle_btn)
-
-            off_btn = QPushButton("Output OFF")
-            off_btn.setCursor(Qt.PointingHandCursor)
-            off_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, False))
-            self._pill_buttons.append(off_btn)
-
-            read_btn = QPushButton("Read")
-            read_btn.setCursor(Qt.PointingHandCursor)
-            read_btn.clicked.connect(lambda _=False, c=ch: self.request_psu_read(c))
-            self._pill_buttons.append(read_btn)
-
-            grid.addWidget(QLabel("Voltage"), 1, 0)
-            grid.addWidget(v_spin, 1, 1)
-            grid.addWidget(QLabel("Current"), 1, 2)
-            grid.addWidget(i_spin, 1, 3)
-            grid.addWidget(apply_btn, 1, 4)
-            grid.addWidget(toggle_btn, 1, 5)
-            grid.addWidget(off_btn, 1, 6)
-            grid.addWidget(read_btn, 1, 7)
-            confirm_btn = self._confirm_button(ch)
-            grid.addWidget(confirm_btn, 1, 8)
-
-            self._psu_controls[ch] = {
-                "state": state_label,
-                "readout": readout_label,
-                "v_spin": v_spin,
-                "i_spin": i_spin,
-                "apply": apply_btn,
-                "toggle": toggle_btn,
-                "off": off_btn,
-                "read": read_btn,
-                "confirm": confirm_btn,
-                "edited": set(),        # "v_spin", "i_spin": the person's, not the supply's own settings
-                "rev": {"v_spin": 0, "i_spin": 0},  # counts the person's edits: an Apply settles only its own
-                "known": False,         # the supply's own have been read
-            }
-            for name, spin in (("v_spin", v_spin), ("i_spin", i_spin)):
-                _on_edit(spin, lambda c=ch, n=name: self._edited(self._psu_controls[c], n))
-            parent_layout.addWidget(card)
-
-        for ch in self._profile.switch_only_channels if self._profile else ():
-            self._build_switch_only_card(ch, parent_layout)
-
-        safe_row = QHBoxLayout()
-        safe_row.addStretch(1)
-        self.safe_state_button = QPushButton("All Outputs OFF (Safe State)")
-        self.safe_state_button.setMinimumHeight(34)
-        self.safe_state_button.setCursor(Qt.PointingHandCursor)
+    def _build_output_card(self, root: QVBoxLayout, header: QHBoxLayout) -> None:
+        """A supply or load: its head, then a row for each output."""
+        load = "electronic_load" in self._capabilities
+        self.read_button = QPushButton("Read")
+        self.read_button.clicked.connect(lambda: self.request_load_read() if load else self.request_psu_read())
+        self.safe_state_button = QPushButton("Input OFF (Safe State)" if load else "All outputs OFF (Safe State)")
         self.safe_state_button.clicked.connect(self.request_safe_state)
         self._danger_buttons.append(self.safe_state_button)
-        safe_row.addWidget(self.safe_state_button)
-        parent_layout.addLayout(safe_row)
-        self._build_latch_row(parent_layout)
+        for button in (self.read_button, self.safe_state_button):
+            button.setCursor(Qt.PointingHandCursor)
+            header.addWidget(button)
+
+        self.card = QGroupBox(self._display_name)
+        body = QVBoxLayout(self.card)
+        body.setContentsMargins(10, 4, 10, 4)
+        body.setSpacing(6)
+        body.addLayout(header)
+        body.addWidget(self._reason_label)
+        self.note = WaitingNote()
+        body.addWidget(self.note)
+        self._build_latch_row(body)
+        if load:
+            self._build_load_row(body)
+        else:
+            for ch in self._profile.channels if (self._profile and self._profile.channels) else ("CH1",):
+                self._build_supply_row(ch, body)
+            for ch in self._profile.switch_only_channels if self._profile else ():
+                self._build_switch_only_row(ch, body)
+        root.addWidget(self.card)
+
+    def row_of(self, channel: str) -> QWidget:
+        """The row of one output (`LOAD_INPUT` for a load)."""
+        return self._rows[channel].frame
+
+    def _start_row(self, ch: str, name: str, switch: Callable[[bool], None], parent_layout: QVBoxLayout,
+                   *middle: QWidget) -> tuple[_Row, QHBoxLayout]:
+        """What every row begins with, and the layout for the rest: its name, its state, OFF and ON side by side,
+        `middle`, and Confirm OFF where it moves nothing when it comes and goes."""
+        frame = QFrame()
+        frame.setObjectName("scpiRow")
+        line = QHBoxLayout(frame)
+        line.setContentsMargins(10, 4, 0, 4)
+        line.setSpacing(10)
+        title = Column(name, "CH1", "Load")
+        state = Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", "UNKNOWN (was OFF at 00:00:00)")
+        off, on = Side("OFF", "off"), Side("ON", "on")
+        for button in (off, on):
+            button.setAccessibleName(f"{name} {button.text()}")
+        off.clicked.connect(lambda: switch(False))
+        on.clicked.connect(lambda: switch(True))
+        self._on_press(on, f"on:{ch}", lambda: self._on_token(ch))
+        sides = QHBoxLayout()
+        sides.setSpacing(0)
+        sides.addWidget(off)
+        sides.addWidget(on)
+        confirm = self._confirm_button(ch)
+        line.addWidget(title)
+        line.addWidget(state)
+        line.addLayout(sides)
+        for widget in (*middle, confirm):
+            line.addWidget(widget)
+        line.addStretch(1)
+        self._rows[ch] = row = _Row(frame, title, state, off, on, confirm)
+        parent_layout.addWidget(frame)
+        return row, line
+
+    def _apply_button(self, ch: str, apply: Callable[[], None]) -> QPushButton:
+        button = QPushButton("Apply")
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda: apply())
+        self._on_press(button, f"apply:{ch}", self._decided)
+        return button
+
+    def _add_settings(self, line: QHBoxLayout, *widgets: QWidget) -> None:
+        label = QLabel("Set")
+        self._muted_labels.append(label)
+        for widget in (label, *widgets):
+            line.addWidget(widget)
+
+    @staticmethod
+    def _setting(name: str, unit: str, most: float, start: float, step: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, most)
+        spin.setDecimals(3)
+        spin.setSingleStep(step)
+        spin.setSuffix(f" {unit}")
+        spin.setValue(min(start, most))
+        spin.setMinimumWidth(_BOX_WIDTH)
+        spin.setAccessibleName(name)
+        spin.setToolTip(name)
+        return spin
+
+    def _build_supply_row(self, ch: str, parent_layout: QVBoxLayout) -> None:
+        limits = self._profile.limits if self._profile else {}
+        most = limits.get(ch) or limits.get("default") or {}
+        readout = _Readout()
+        row, line = self._start_row(ch, ch, lambda on: self.request_psu_output(ch, on), parent_layout, readout)
+        v_spin = self._setting(f"{ch} voltage to set", "V", float(most.get("v_max", 60.0)), 5.0, 0.1)
+        i_spin = self._setting(f"{ch} current to set", "A", float(most.get("i_max", 10.0)), 0.5, 0.05)
+        apply_btn = self._apply_button(ch, lambda: self.request_psu_apply(ch))
+        self._add_settings(line, v_spin, i_spin, apply_btn)
+        self._psu_controls[ch] = {
+            "state": row.state,
+            "readout": readout,
+            "v_spin": v_spin,
+            "i_spin": i_spin,
+            "apply": apply_btn,
+            "toggle": row.on,
+            "off": row.off,
+            "confirm": row.confirm,
+            "edited": set(),        # "v_spin", "i_spin": the person's, not the supply's own settings
+            "rev": {"v_spin": 0, "i_spin": 0},  # counts the person's edits: an Apply settles only its own
+            "known": False,         # the supply's own have been read
+        }
+        for name, spin in (("v_spin", v_spin), ("i_spin", i_spin)):
+            _on_edit(spin, lambda n=name: self._edited(self._psu_controls[ch], n))
+
+    def _build_switch_only_row(self, ch: str, parent_layout: QVBoxLayout) -> None:
+        note = QLabel("cannot report itself")
+        note.setToolTip("The supply can switch this output, but does not say what it does.")
+        self._muted_labels.append(note)
+        row, _line = self._start_row(ch, ch, lambda on: self.request_psu_output(ch, on), parent_layout, note)
+        self._psu_controls[ch] = {"state": row.state, "toggle": row.on, "off": row.off, "confirm": row.confirm}
+
+    def _build_load_row(self, parent_layout: QVBoxLayout) -> None:
+        self._load_readout_label = _Readout()
+        row, line = self._start_row(LOAD_INPUT, "Load", self.request_load_toggle, parent_layout,
+                                    self._load_readout_label)
+        self._load_state_label, self._load_off_btn, self._load_toggle_btn = row.state, row.off, row.on
+
+        self._load_mode_combo = QComboBox()
+        modes = list(self._profile.modes.keys()) if (self._profile and self._profile.modes) else ["CC", "CV", "CR", "CP"]
+        self._load_mode_combo.addItems(modes)
+        self._load_mode_combo.setMinimumWidth(_BOX_WIDTH)
+        self._load_mode_combo.setAccessibleName("Load mode")
+        self._load_mode_combo.setToolTip("Load mode")
+        self._load_level_spin = QDoubleSpinBox()
+        self._load_level_spin.setDecimals(3)
+        self._load_level_spin.setMinimumWidth(_BOX_WIDTH)
+        self._load_level_spin.setAccessibleName("Load level to set")
+        self._load_level_spin.setToolTip("Load level to set")
+        self._load_mode_combo.currentTextChanged.connect(self._sync_load_spinbox_limits)
+        self._sync_load_spinbox_limits()
+        self._load_level_spin.setValue(min(0.5, self._load_level_spin.maximum()))
+        _on_edit(self._load_level_spin, self._load_level_edited)
+        self._load_mode_combo.currentTextChanged.connect(self._on_load_mode_chosen)
+        self._load_apply_btn = self._apply_button(LOAD_INPUT, self.request_load_apply)
+        self._add_settings(line, self._load_mode_combo, self._load_level_spin, self._load_apply_btn)
 
     def _build_latch_row(self, parent_layout: QVBoxLayout) -> None:
         """Who controls it, and after a Safe State the way back."""
@@ -677,7 +769,6 @@ class ScpiInstrumentPanel(QWidget):
         self.rearm_button.setToolTip("After a Safe State nothing is switched on or changed until this is clicked.")
         self.rearm_button.clicked.connect(self.request_rearm)
         self._on_press(self.rearm_button, "rearm", self._rearm_token)
-        self._pill_buttons.append(self.rearm_button)
         row.addWidget(self._latch_label, 1)
         row.addWidget(self.rearm_button)
         for widget in (self._latch_label, self.rearm_button):
@@ -692,108 +783,7 @@ class ScpiInstrumentPanel(QWidget):
         confirm.clicked.connect(lambda _=False, c=ch: self.request_confirm_off(c))
         self._on_press(confirm, f"confirm:{ch}", lambda c=ch: self._confirmable.get(c))
         confirm.setVisible(False)
-        self._pill_buttons.append(confirm)
         return confirm
-
-    def _build_switch_only_card(self, ch: str, parent_layout: QVBoxLayout) -> None:
-        card = self._make_card()
-        row = QHBoxLayout(card)
-        row.setContentsMargins(14, 12, 14, 12)
-        row.setSpacing(10)
-        title = QLabel(ch)
-        title.setStyleSheet("font-size: 11pt; font-weight: 600;")
-        state = QLabel("UNKNOWN")
-        note = QLabel("Can only be switched: the supply does not report it")
-        toggle = QPushButton("Output ON")
-        toggle.setCheckable(True)
-        toggle.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, True))
-        self._on_press(toggle, f"on:{ch}", lambda c=ch: self._on_token(c))
-        off = QPushButton("Output OFF")
-        off.clicked.connect(lambda _=False, c=ch: self.request_psu_output(c, False))
-        for widget in (title, state, note):
-            row.addWidget(widget)
-        row.addStretch(1)
-        for button in (toggle, off):
-            button.setCursor(Qt.PointingHandCursor)
-            self._pill_buttons.append(button)
-            row.addWidget(button)
-        confirm = self._confirm_button(ch)
-        row.addWidget(confirm)
-        self._psu_controls[ch] = {"state": state, "toggle": toggle, "off": off, "confirm": confirm}
-        parent_layout.addWidget(card)
-
-    def _build_load_section(self, parent_layout: QVBoxLayout) -> None:
-        card = self._make_card()
-        grid = QGridLayout(card)
-        grid.setContentsMargins(14, 12, 14, 12)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-
-        self._load_state_label = QLabel("INPUT UNKNOWN")
-        self._load_readout_label = QLabel("– V   – A   – W")
-        self._load_readout_label.setStyleSheet(
-            "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 16pt; font-weight: 700;"
-        )
-        grid.addWidget(QLabel("Electronic Load"), 0, 0)
-        grid.addWidget(self._load_state_label, 0, 1)
-        grid.addWidget(self._load_readout_label, 0, 2, 1, 4)
-
-        self._load_mode_combo = QComboBox()
-        modes = list(self._profile.modes.keys()) if (self._profile and self._profile.modes) else ["CC", "CV", "CR", "CP"]
-        self._load_mode_combo.addItems(modes)
-        self._load_level_spin = QDoubleSpinBox()
-        self._load_level_spin.setDecimals(3)
-        self._load_mode_combo.currentTextChanged.connect(self._sync_load_spinbox_limits)
-        self._sync_load_spinbox_limits()
-        self._load_level_spin.setValue(min(0.5, self._load_level_spin.maximum()))
-        _on_edit(self._load_level_spin, self._load_level_edited)
-        self._load_mode_combo.currentTextChanged.connect(self._on_load_mode_chosen)
-
-        apply_btn = QPushButton("Apply")
-        apply_btn.setCursor(Qt.PointingHandCursor)
-        apply_btn.clicked.connect(self.request_load_apply)
-        self._on_press(apply_btn, f"apply:{LOAD_INPUT}", self._decided)
-        self._primary_buttons.append(apply_btn)
-
-        self._load_toggle_btn = QPushButton("Input ON")
-        self._load_toggle_btn.setCheckable(True)
-        self._load_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self._load_toggle_btn.clicked.connect(lambda _=False: self.request_load_toggle(True))
-        self._on_press(self._load_toggle_btn, f"on:{LOAD_INPUT}", lambda: self._on_token(LOAD_INPUT))
-        self._pill_buttons.append(self._load_toggle_btn)
-
-        self._load_off_btn = QPushButton("Input OFF")
-        self._load_off_btn.setCursor(Qt.PointingHandCursor)
-        self._load_off_btn.clicked.connect(lambda _=False: self.request_load_toggle(False))
-        self._pill_buttons.append(self._load_off_btn)
-
-        read_btn = QPushButton("Read")
-        read_btn.setCursor(Qt.PointingHandCursor)
-        read_btn.clicked.connect(self.request_load_read)
-        self._pill_buttons.append(read_btn)
-
-        grid.addWidget(QLabel("Mode"), 1, 0)
-        grid.addWidget(self._load_mode_combo, 1, 1)
-        grid.addWidget(QLabel("Level"), 1, 2)
-        grid.addWidget(self._load_level_spin, 1, 3)
-        grid.addWidget(apply_btn, 1, 4)
-        grid.addWidget(self._load_toggle_btn, 1, 5)
-        grid.addWidget(self._load_off_btn, 1, 6)
-        grid.addWidget(read_btn, 1, 7)
-        self._load_confirm_btn = self._confirm_button(LOAD_INPUT)
-        grid.addWidget(self._load_confirm_btn, 1, 8)
-        parent_layout.addWidget(card)
-
-        safe_row = QHBoxLayout()
-        safe_row.addStretch(1)
-        self.safe_state_button = QPushButton("Input OFF (Safe State)")
-        self.safe_state_button.setMinimumHeight(34)
-        self.safe_state_button.setCursor(Qt.PointingHandCursor)
-        self.safe_state_button.clicked.connect(self.request_safe_state)
-        self._danger_buttons.append(self.safe_state_button)
-        safe_row.addWidget(self.safe_state_button)
-        parent_layout.addLayout(safe_row)
-        self._build_latch_row(parent_layout)
 
     @Slot()
     def _sync_load_spinbox_limits(self) -> None:
@@ -880,6 +870,7 @@ class ScpiInstrumentPanel(QWidget):
     def _run_with_driver(self, kind: str, op: Callable[[Any], Any]) -> Any:
         """On a worker thread. Whatever happens, the panel then shows what the engine knows now."""
         switching_off = kind in ("off", "assess")       # these still run once the panel is closed
+        self._refused = False
         with self._driver_lock:
             drv = None
             skipped = False
@@ -893,7 +884,11 @@ class ScpiInstrumentPanel(QWidget):
                 if self._pending_safe_state and not switching_off:
                     raise RuntimeError("cancelled by safe state")
                 return op(drv)
+            except ControlDenied:
+                self._refused = True
+                raise
             except (ControlEnded, StaleDecision) as exc:
+                self._refused = True
                 why = getattr(exc, "why", None) or str(exc).split(", which ended")[0].split(" (")[0]
                 raise RuntimeError(f"not done: {why}. It changed since you clicked: look at what it shows now, "
                                    "then click again") from exc
@@ -957,11 +952,6 @@ class ScpiInstrumentPanel(QWidget):
         with self._adopt_lock:
             self._tracker.look_failed()
             self._mark_stale_locked()
-
-    @property
-    def _own_view(self) -> EngineStatus | None:
-        """The panel's own newest look (publications aside)."""
-        return self._tracker.own
 
     def _adopt(self, view: EngineStatus, covered: dict[str, int]) -> bool:
         """The panel's own look saw `view`, having started when `covered` had been published: shown, unless
@@ -1046,6 +1036,16 @@ class ScpiInstrumentPanel(QWidget):
             epoch = self._rebase[(incarnation, epoch)]
         return {"auth": Auth(drv.session, epoch), "renew": True}
 
+    def _is_busy(self, ch: str) -> bool:
+        """(GUI) True, and said: another program controls it, as shown. A change is not even tried."""
+        if self._painted_controller is None:
+            return False
+        self._pressed.pop(f"on:{ch}", None)
+        self._pressed.pop(f"apply:{ch}", None)
+        self.busy.emit(_called(ch))
+        self._paint_outputs()
+        return True
+
     def _needs_look(self) -> bool:
         """True (and it reads): nothing current is shown, so there is nothing to decide on yet."""
         if (self._tracker.state == "verified" and self._status is not None
@@ -1109,8 +1109,9 @@ class ScpiInstrumentPanel(QWidget):
         on_done: Callable[[Any, str], None],
         *,
         switching: dict[str, str] | None = None,
+        what: str = "",
     ) -> None:
-        """`kind` and `switching` as in `_Op`. While closing (`fence`), only an OFF and a look go in."""
+        """`kind`, `switching` and `what` as in `_Op`. While closing (`fence`), only an OFF and a look go in."""
         if self._closed:
             return
         if self._fenced and kind not in ("off", "assess"):
@@ -1119,7 +1120,9 @@ class ScpiInstrumentPanel(QWidget):
         if kind == "poll":
             if self._pending_safe_state or self._busy or any(queued.kind == "poll" for queued in self._op_queue):
                 return
-        self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}))
+        self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}, what))
+        if what:
+            self.changing.emit()
         self._pump_queue()
         self._paint_outputs()
 
@@ -1153,7 +1156,8 @@ class ScpiInstrumentPanel(QWidget):
             return
 
         self._busy = True
-        self._status_label.setText("Working…")
+        if self._running is None or self._running.kind != "poll":       # (it reads by itself all the time)
+            self._status_label.setText("Working…")
         self._start_task(fn, on_done, self._on_task_finished, pool=urgent_pool() if self._safe_state_running else None)
 
     def _start_task(self, fn: Callable[[], Any], on_done: Callable[[Any, str], None], finished: Any, *,
@@ -1244,12 +1248,17 @@ class ScpiInstrumentPanel(QWidget):
                 self.saves_finished.emit()
             return
 
-        if error:
+        if error and ended is not None and ended.what and self._refused and self._painted_controller is not None:
+            self._show_status()
+            self.busy.emit(ended.what)                  # the service said so before the status did
+        elif error:
             self._status_label.setText("Error")
-            if not was_safe_state:
-                self.message.emit(f"{self._display_name}: {error}")
+            if not was_safe_state and not (ended.kind == "poll" and error == self._no_reading):
+                self.message.emit(f"{self._display_name}: {error}")     # not once a second
         else:
-            self._status_label.setText("Connected" if not self._fake else "Simulated")
+            self._show_status()
+        if ended is not None and ended.kind in ("poll", "read"):
+            self._say_no_reading(error)
 
         if was_safe_state:
             self._on_safe_state_done(result or [], error, record)    # its record error too
@@ -1260,6 +1269,12 @@ class ScpiInstrumentPanel(QWidget):
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
         self._pump_queue()
+
+    def _say_no_reading(self, why: str) -> None:
+        """What is shown may be out of date, and why, for as long as that lasts."""
+        self._no_reading = why
+        self._reason_label.setText(why)
+        self._reason_label.setVisible(bool(why))
 
     # ---- meter actions ---------------------------------------------------------------------------
     def _select_meter_field(self, field: str) -> None:
@@ -1318,42 +1333,31 @@ class ScpiInstrumentPanel(QWidget):
         may_change = not latched and not self._fenced
         for ch, out in outputs.items():
             text = switching.get(ch, out.text)
-            if ch == LOAD_INPUT and self._load_state_label is not None:
-                label, button, text = self._load_state_label, self._load_toggle_btn, f"INPUT {text}"
-                confirm = self._load_confirm_btn
-            elif ch in self._psu_controls:
-                ctrl = self._psu_controls[ch]
-                label, button, confirm = ctrl["state"], ctrl["toggle"], ctrl.get("confirm")
-                if "apply" in ctrl:
-                    ctrl["apply"].setEnabled(may_change)
-                if "v_spin" in ctrl:
-                    self._paint_settings(ctrl, out)
-                if "readout" in ctrl:
-                    ctrl["readout"].setText(self._readout(ch, out))
-            else:
+            row, ctrl = self._rows.get(ch), self._psu_controls.get(ch, {})
+            if row is None:
                 continue
-            label.setText(text)
-            label.setToolTip("The instrument has not answered yet." if ch in switching else out.tip)
-            if button is not None:
-                checkable = out.view is None or out.view.on_checkable
-                button.blockSignals(True)
-                button.setChecked(out.shown_on)
-                button.setEnabled(may_change and checkable)
-                button.setToolTip("" if checkable else
-                                  _not_offered("The load" if ch == LOAD_INPUT else ch) + ".")
-                button.blockSignals(False)
-            if confirm is not None:
-                wanted = out.view is not None and not out.stale and _needs_word(out.view) and bool(out.incarnation)
-                confirm.setVisible(wanted)
-                if wanted:          # what a click is about: what is shown now, not what the worker knows by then
-                    self._confirmable[ch] = (out.view.off_generation, out.incarnation)
-                else:
-                    self._confirmable.pop(ch, None)
+            if "v_spin" in ctrl:
+                ctrl["apply"].setEnabled(may_change)
+                self._paint_settings(ctrl, out)
+                ctrl["readout"].show_values(*self._readout(ch, out))
+            row.state.setText(text)
+            row.state.setToolTip("The instrument has not answered yet." if ch in switching else out.tip)
+            checkable = out.view is None or out.view.on_checkable
+            row.on.setChecked(out.shown_on)
+            row.on.setEnabled(may_change and checkable)
+            row.on.setToolTip("" if checkable else _not_offered("The load" if ch == LOAD_INPUT else ch) + ".")
+            row.off.setChecked(out.shown_off and ch not in switching)
+            wanted = out.view is not None and not out.stale and _needs_word(out.view) and bool(out.incarnation)
+            row.confirm.setVisible(wanted)
+            if wanted:          # what a click is about: what is shown now, not what the worker knows by then
+                self._confirmable[ch] = (out.view.off_generation, out.incarnation)
+            else:
+                self._confirmable.pop(ch, None)
         if self._load_mode_combo is not None:
             self._load_mode_combo.setEnabled(may_change)
+            self._load_apply_btn.setEnabled(may_change)
             self._paint_load_settings(outputs.get(LOAD_INPUT))
-        if self._load_readout_label is not None and LOAD_INPUT in outputs:
-            self._load_readout_label.setText(self._readout(LOAD_INPUT, outputs[LOAD_INPUT]))
+            self._load_readout_label.show_values(*self._readout(LOAD_INPUT, outputs.get(LOAD_INPUT)))
         self._paint_control(status, latched)
 
     def _measured(self, ch: str, out: "_Output | None") -> tuple[float | None, float | None, float | None]:
@@ -1367,9 +1371,8 @@ class ScpiInstrumentPanel(QWidget):
             power = view.v_meas * view.i_meas
         return view.v_meas, view.i_meas, power
 
-    def _readout(self, ch: str, out: "_Output | None") -> str:
-        v, i, w = self._measured(ch, out)
-        return f"{_format_value(v, 'V')}   {_format_value(i, 'A')}   {_format_value(w, 'W')}"
+    def _readout(self, ch: str, out: "_Output | None") -> list[str]:
+        return [_format_value(value, unit) for value, unit in zip(self._measured(ch, out), "VAW", strict=True)]
 
     @staticmethod
     def _paint_settings(ctrl: dict[str, Any], out: "_Output") -> None:
@@ -1418,8 +1421,8 @@ class ScpiInstrumentPanel(QWidget):
         self.rearm_button.setEnabled(bool(status) and not status.pending_stops and not self._fenced)
         other = self._painted_controller = self._controller_of(status)
         self._control_label.setText(
-            "" if other is None else f"Controlled by {other[2]}: MetriDeck can read it and switch it off, but not "
-                                     "change it until that program lets go (or Override takes it).")
+            "" if other is None else f"Controlled by {other}. You can read it and switch it off. Click to change "
+                                     "something, and you are asked whether to wait or to stop that program.")
         self._control_label.setVisible(other is not None)
 
     @property
@@ -1467,7 +1470,7 @@ class ScpiInstrumentPanel(QWidget):
     def _switch(self, ch: str, on: bool, op: Callable[[OutputDriver], Any],
                 on_done: Callable[[Any, str], None]) -> None:
         if on:
-            self._enqueue("change", op, on_done, switching={ch: "SWITCHING ON…"})
+            self._enqueue("change", op, on_done, switching={ch: "SWITCHING ON…"}, what=_called(ch))
         else:
             self._enqueue("off", op, on_done)
 
@@ -1480,7 +1483,7 @@ class ScpiInstrumentPanel(QWidget):
             self.message.emit(f"{self._display_name}: nothing to apply on {ch}: change the voltage or the current "
                               "first.")
             return
-        if self._needs_look():
+        if self._is_busy(ch) or self._needs_look():
             return
         decided = self._held(f"apply:{ch}", self._decided())
         if decided is _CHANGED:
@@ -1497,10 +1500,12 @@ class ScpiInstrumentPanel(QWidget):
                 self._paint_outputs()       # what it has now, in the boxes no longer typed over
             self._on_psu_done(ch, result, error)
 
-        self._enqueue("change", _do, done)
+        self._enqueue("change", _do, done, what=_called(ch))
 
     def request_psu_output(self, ch: str, enabled: bool) -> None:
         measured = "readout" in self._psu_controls[ch]
+        if enabled and self._is_busy(ch):
+            return
         if enabled and self._needs_look():
             self._paint_outputs()               # the button goes back: nothing was switched
             return
@@ -1643,6 +1648,8 @@ class ScpiInstrumentPanel(QWidget):
         if not self._load_edited:
             self.message.emit(f"{self._display_name}: nothing to apply: change the mode or the level first.")
             return
+        if self._is_busy(LOAD_INPUT):
+            return
         if "mode" in self._load_edited and "level" not in self._load_edited:
             self.message.emit(f"{self._display_name}: enter the level for {mode} too, then click Apply again.")
             return
@@ -1675,9 +1682,12 @@ class ScpiInstrumentPanel(QWidget):
         # a live load may go off for this and on again
         view = self._outputs.get(LOAD_INPUT, _Output()).view
         off = view is not None and view.state == "off"
-        self._enqueue("change", _do, done, switching={} if off else {LOAD_INPUT: "CHANGING…"})
+        self._enqueue("change", _do, done, switching={} if off else {LOAD_INPUT: "CHANGING…"},
+                      what=_called(LOAD_INPUT))
 
     def request_load_toggle(self, checked: bool) -> None:
+        if checked and self._is_busy(LOAD_INPUT):
+            return
         if checked and self._needs_look():
             self._paint_outputs()
             return
@@ -1800,9 +1810,17 @@ class ScpiInstrumentPanel(QWidget):
     def request_rearm(self) -> None:
         """Enable it again after the Safe State the panel shows (refused if there has been another since)."""
         token = self._held("rearm", self._rearm_token())
-        if token is None or token is _CHANGED:
-            return
-        revision, incarnation = token
+        if token is not None and token is not _CHANGED:
+            self.enable_again(*token)
+
+    def enable_again(self, revision: int, incarnation: str | None = None) -> None:
+        """After the Safe State with this number, which is the one that somebody has seen."""
+        def rearm(drv: Any) -> None:
+            try:
+                drv.rearm(revision, incarnation=incarnation)
+            except StaleDecision as exc:
+                raise StaleDecision(f"{self.config.id}: there has been another Safe State since, or its service was "
+                                    "restarted: look again before you enable it") from exc
 
         def done(_result: Any, error: str) -> None:
             if not error:
@@ -1811,27 +1829,20 @@ class ScpiInstrumentPanel(QWidget):
                     f"; {', '.join(waiting)} cannot report {'itself' if len(waiting) == 1 else 'themselves'}: look, "
                     "then click Confirm OFF before anything is switched on" if waiting else ""))
 
-        self._enqueue("change", lambda drv: drv.rearm(revision, incarnation=incarnation), done)
+        self._enqueue("change", rearm, done)
 
     # ---- the program that controls or holds the instrument ------------------------------------------
-    def _controller_of(self, view: EngineStatus | None) -> tuple[str, int, str, str] | None:
-        """(session, epoch, "name (PID n)", incarnation) of another program in control in `view`; None: nobody
-        else."""
-        if view is None or view.controller is None or view.controller in self._sessions:
+    def _controller_of(self, view: EngineStatus | None) -> str | None:
+        """"name (PID n)" of another program in control in `view`; None: nobody else. (A session of this window that
+        the panel does not know: another window had stopped this one, and the service gave its connection a new
+        session.)"""
+        if view is None or view.controller is None or view.controller in self._sessions \
+                or view.controller_pid == os.getpid():
             return None
-        who = f"{view.controller_name} (PID {view.controller_pid})" if view.controller_pid else \
-            str(view.controller_name)
-        return view.controller, view.epoch, who, view.incarnation
+        return f"{view.controller_name} (PID {view.controller_pid})" if view.controller_pid else str(view.controller_name)
 
     def ask_release(self) -> None:
-        if self._profile is not None and self._outputs:
-            other = self._painted_controller
-            self.message.emit(f"{self._display_name}: " + (
-                "no other program controls it" if other is None else
-                f"{other[2]} controls it, and a script cannot be asked to let go. Override takes it over: what "
-                "it switched on is switched off first."))
-            return
-
+        """Of a meter. (A supply or load is waited for, or its program stopped: `busy_popup.py`.)"""
         def done(result: Any, error: str) -> None:
             if error:
                 self.message.emit(f"{self._display_name}: {error}")
@@ -1843,57 +1854,8 @@ class ScpiInstrumentPanel(QWidget):
 
         self._aside(self._ask_release_now, done)
 
-    @property
-    def has_outputs(self) -> bool:
-        """A supply or load: Override is about the program in control of its outputs."""
-        return self._profile is not None and bool(self._outputs)
-
-    def _override_target(self) -> tuple[str, int, str, str] | None:
-        """(GUI) The other program in control as painted, if the panel's own last look saw it too; else None,
-        and said why."""
-        other = self._painted_controller        # the one the label names
-        own = self._controller_of(self._own_view)
-        if self._own_view is None or (other is None) != (own is None) or (
-                other is not None and (other[0], other[3]) != (own[0], own[3])):
-            # the program shown in control is not the one the panel's own last look saw: look again
-            self.message.emit(f"{self._display_name}: look at it first (Read), then Override")
-            self._read_everything()
-            return None
-        if other is None:
-            self.message.emit(f"{self._display_name}: no other program controls it")
-            return None
-        return other
-
-    def override_question(self) -> tuple[tuple[str, int, str, str], str] | None:
-        """(GUI) What to ask before an Override, and the program it is about (pass it back to `override`). None:
-        there is nothing to ask (and it said why)."""
-        other = self._override_target()
-        if other is None:
-            return None
-        return other, f"Take control from {other[2]}? The outputs it has switched on go off first."
-
-    def override(self, asked: tuple[str, int, str, str] | None = None) -> None:
-        """`asked`: the program the person was asked about (`override_question`); if the one in control is not
-        that one any more, as painted now (another program, engine or epoch), nothing is done."""
-        if self.has_outputs:
-            other = self._override_target()
-            if other is None:
-                return
-            if asked is not None and asked != other:
-                self.message.emit(f"{self._display_name}: what you were asked about changed while you answered "
-                                  f"({asked[2]} then, {other[2]} now): nothing was done. Look at it, then Override "
-                                  "again")
-                return
-            controller, epoch, who, incarnation = other
-
-            def taken(result: Any, error: str) -> None:
-                if not error:
-                    self.message.emit(f"{self._display_name}: {_override_text(result, who)}")
-
-            self._enqueue("change", lambda drv: drv.override(expected_controller=controller, expected_epoch=epoch,
-                                                             incarnation=incarnation), taken)
-            return
-
+    def override(self) -> None:
+        """Of a meter, as `ask_release`."""
         def done(ended: Any, error: str) -> None:
             if error:
                 self.message.emit(f"{self._display_name}: {error}")
@@ -2018,6 +1980,10 @@ class ScpiInstrumentPanel(QWidget):
         else:
             self.request_read(kind="poll")
 
+    def _show_status(self) -> None:
+        """What the service says about it, once nothing is under way."""
+        self._status_label.setText(self._status_text or ("Simulated" if self._fake else "Connected"))
+
     def capture_in_progress(self) -> bool:
         return False
 
@@ -2107,6 +2073,7 @@ class ScpiInstrumentPanel(QWidget):
         pill_bg = "#262b35" if dark else "#f2f4f8"
         pill_fg = "#d7dce6" if dark else "#222733"
         pill_border = "#3a4050" if dark else "#cfd5df"
+        not_now = "#5b6475" if dark else "#aab2bf"      # the text of a button that does nothing now
         pill_checked_bg = "#242d3e" if dark else "#e8f1fc"
         pill_checked_border = "#3b82f6" if dark else "#1f6fbf"
 
@@ -2114,14 +2081,19 @@ class ScpiInstrumentPanel(QWidget):
             card.setStyleSheet(
                 f"#scpiCard {{ background-color: {card_bg}; border: 1px solid {card_border}; border-radius: 7px; }}"
             )
-        self._endpoint_badge.setStyleSheet(
-            f"background: {badge_bg}; color: {badge_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
-        )
+        if self._endpoint_label not in self._muted_labels:
+            self._endpoint_label.setStyleSheet(
+                f"background: {badge_bg}; color: {badge_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
+            )
         if self._untested_badge is not None:
             self._untested_badge.setStyleSheet(
                 f"background: {warn_bg}; color: {warn_fg}; border-radius: 4px; padding: 2px 7px; font-size: 9pt;"
             )
-        self._status_label.setStyleSheet(f"color: {colours.muted(dark)};")
+        for label in (self._status_label, *self._muted_labels):
+            label.setStyleSheet(f"color: {colours.muted(dark)};")
+        self._reason_label.setStyleSheet(colours.style("red", dark))
+        if self.note is not None:
+            self.note.apply_theme(dark)
 
         for btn in self._primary_buttons:
             btn.setStyleSheet(capture_style(dark))
@@ -2129,13 +2101,16 @@ class ScpiInstrumentPanel(QWidget):
             btn.setStyleSheet(
                 f"QPushButton {{ background: {pill_bg}; color: {pill_fg}; border: 1px solid {pill_border}; "
                 f"border-radius: 5px; padding: 4px 10px; }}"
+                f"QPushButton:disabled {{ color: {not_now}; }}"
                 f"QPushButton:checked {{ background: {pill_checked_bg}; border: 1px solid {pill_checked_border}; "
                 f"font-weight: 600; }}"
             )
+        for ch, row in self._rows.items():
+            channel = ch.lower() if ch in self._psu_controls else None      # (in the colour it has on a scope)
+            bar = colours.trace(channel, dark) if channel else bar_colour(dark)
+            row.frame.setStyleSheet(row_style("scpiRow", bar))
+            row.title.setStyleSheet(f"font-size: 11pt; font-weight: 600; {colours.style(channel, dark)}")
+            row.off.setStyleSheet(side_style("off", dark, first=True, last=False))
+            row.on.setStyleSheet(side_style("on", dark, first=False, last=True))
         for btn in self._danger_buttons:
-            btn.setStyleSheet(
-                "QPushButton { background: #c93b3b; color: #ffffff; border: 1px solid #a82d2d; "
-                "border-radius: 6px; padding: 6px 14px; font-weight: 600; }"
-                "QPushButton:hover { background: #dc4646; }"
-                "QPushButton:pressed { background: #a82d2d; }"
-            )
+            btn.setStyleSheet(colours.danger_button())

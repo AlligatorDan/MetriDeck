@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,80 @@ def test_who_only_looked_leaves_nothing_behind(rig):
     assert rig.io.end_session(b, clean=False) == [] and rig.board.outputs["dut_power"] == "on"
     with pytest.raises(DsoError, match="ended"):
         rig.io.read(b, "fan")
+
+
+def test_a_program_ends_once_and_whoever_asks_again_hears_the_same(rig):
+    s, looked = rig.session("A"), rig.session("B")
+    rig.io.set(s, "dut_power", "on")
+    made = rig.io.end_session(s, clean=False)
+    assert {r.channel: r.outcome for r in made} == {"dut_power": "confirmed", "fan": "confirmed"}
+    assert rig.io.end_session(s, clean=False) == made and rig.io.end_session(s, clean=True) == made
+    assert rig.io.end_session(looked, clean=False) == rig.io.end_session(looked, clean=False) == []
+    assert rig.io.end_session("nobody", clean=False) == []
+
+
+def test_an_end_that_fails_fails_for_whoever_asks_again_too(rig, monkeypatch):
+    s, failed = rig.session("A"), Future()
+    rig.io.set(s, "dut_power", "on")
+    failed.set_exception(DsoError("the board is closed"))
+    monkeypatch.setattr(rig.io._worker, "submit", lambda *args, **kw: failed)
+    for _ in range(2):
+        with pytest.raises(DsoError, match="the board is closed"):
+            rig.io.end_session(s, clean=False)
+
+
+def test_not_every_end_is_remembered_for_ever(rig, monkeypatch):
+    monkeypatch.setattr(controller, "_ENDS_KEPT", 3)
+    for _ in range(8):
+        s = rig.session()
+        rig.io.set(s, "dut_power", "on")
+        made = rig.io.end_session(s, clean=False)
+    assert len(rig.io._ends) <= 4 and rig.io.end_session(s, clean=False) == made
+
+
+def test_what_a_program_keeps_on_is_named_if_it_was_to_go_safe_and_did_not(rig):
+    """It wants its outputs left on whatever happens; but this one it has switched off, and the board does not do it."""
+    s = rig.session("A", keep_outputs_on=True)
+    for output, value in (("dut_power", "on"), ("fan", 40)):
+        rig.io.acknowledge(s, rig.io.set(s, output, value).serial)
+    rig.board.before = lambda n, _line: rig.board.faults.update({n: "ignored"})
+    with pytest.raises(VerificationFailed):
+        rig.io.set(s, "dut_power", "off")
+    assert [(r.channel, r.outcome) for r in rig.io.end_session(s, clean=False)] == [("dut_power", "failed")]
+    assert rig.board.outputs["fan"] == 40
+
+
+@pytest.mark.parametrize("lost_by", ["contact", "a Safe State"])
+@pytest.mark.parametrize("keep", [False, True])
+def test_one_that_has_lost_control_still_answers_for_what_it_has_switched_on(make_rig, lost_by, keep):
+    rig = make_rig(timer=False)
+    s, other = rig.session("A", keep_outputs_on=keep, pid=7), rig.session("B", pid=8)
+    rig.io.set(s, "dut_power", "on")
+    rig.board.unplug()
+    if lost_by == "contact":
+        rig.pass_time(6)
+        assert rig.io.view().contact == "lost"
+    else:
+        rig.io.safe_state("somebody")
+    assert rig.io.view().controller is None and rig.board.outputs["dut_power"] == "on"
+    assert rig.io.answering(7) == [s] and rig.io.answering(8) == []
+    assert rig.io.what_is_away(s) == ["dut_power"] and rig.io.what_is_away(other) == []
+    assert rig.io.end_session(other, clean=False) == []
+    assert ("dut_power", "failed") in [(r.channel, r.outcome) for r in rig.io.end_session(s, clean=False)]
+    rig.board.plug_in()
+    rig.pass_time(10)
+    assert rig.board.outputs["dut_power"] == "off" and rig.io.answering(7) == []
+
+
+def test_what_a_program_answers_for_is_the_whole_board_while_it_is_in_control(rig):
+    s, other = rig.session("A", pid=7), rig.session("B", pid=8)
+    assert rig.io.answering(7) == [] and rig.io.what_is_away(s) == []
+    for output, value in (("dut_power", "on"), ("fan", 40)):
+        rig.io.acknowledge(s, rig.io.set(s, output, value).serial)
+    assert rig.io.answering(7) == [s] and rig.io.what_is_away(s) == rig.io.what_is_away() == ["dut_power", "fan"]
+    assert rig.io.what_is_away(other) == []
+    rig.io.end_session(s, clean=True)                           # left on on purpose
+    assert rig.io.answering(7) == [s] and rig.io.end_session(s, clean=False) == []
 
 
 # ---- what counts as confirmed ----------------------------------------------------------------------------------

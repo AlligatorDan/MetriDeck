@@ -180,11 +180,12 @@ jobs:
           METRIDECK_RANDOM_BOARDS: "1000"          # (about a quarter of an hour)
         run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_any_board.py --timeout=900 --timeout-method=thread
 
-      - name: The programs for real boards, and stopping the service, in real time
+      - name: The programs for real boards, and stopping the service or a script, in real time
         env:
           METRIDECK_RANDOM_STOPS: "400"
+          METRIDECK_RANDOM_PROGRAM_STOPS: "400"
           METRIDECK_RANDOM_CABLES: "10"
-        run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_programs_and_faults.py tests/service/test_stop_at_any_time.py --timeout=900 --timeout-method=thread
+        run: python -m pytest -n auto -p no:pytest-qt tests/auxio/test_programs_and_faults.py tests/service/test_stop_at_any_time.py tests/service/test_stop_a_program_at_any_time.py --timeout=900 --timeout-method=thread
 
   windows-bundle:
     name: Windows standalone bundle

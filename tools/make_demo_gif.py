@@ -1,4 +1,5 @@
-"""Generate MetriDeck's ~25-second overview walkthrough GIF into docs/images, offscreen from demo mode.
+"""Generate MetriDeck's ~25-second overview walkthrough GIF into docs/images, offscreen from demo mode, and two of its scenes
+as pictures of their own.
 
     set QT_QPA_PLATFORM=offscreen
     python tools/make_demo_gif.py [--dump-frames path/to/dir]
@@ -23,6 +24,8 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 OUT_PATH = ROOT / "docs" / "images" / "metrideck-demo-walkthrough.gif"
+CAPTURE_SHOT = "metrideck-demo-capture.png"     # the Waveforms tab with a capture
+GLITCH_SHOT = "metrideck-demo-glitch.png"       # the Analyse tab, zoomed in on the pulse that was found
 WIN_W, WIN_H = 1280, 800
 SCALE_W, SCALE_H = 1040, 650
 BANNER_H = 44
@@ -212,13 +215,15 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _pump(app)
                 snap(win, 0, "Scope-First Canvas: CH1 + M1 math & quick stats", 2400)
+                win.grab().save(str(OUT_PATH.parent / CAPTURE_SHOT))
 
                 page = win.instruments_page
                 page.select(BENCH)
                 bench = page.bench_page
                 bench.capture_button.click()
                 _wait(app, lambda: not bench.running() and bench.manifest is not None, "Capture all to finish", timeout_s=90.0)
-                capturable = [ident for ident in bench.lanes if ident != demo.SIMULATED_LCR.id]
+                scalar = {demo.SIMULATED_LCR.id, demo.SIMULATED_SUPPLY.id, demo.SIMULATED_LOAD.id}
+                capturable = [ident for ident in bench.lanes if ident not in scalar]
                 _wait(
                     app,
                     lambda: all(bench.lanes[ident].shown is not None for ident in capturable),
@@ -326,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                 analyse._on_cell(0, 0)
                 _pump(app, rounds=12)
                 snap(win, 3, "Click event row -> zoom to 10 us pulse", 2200)
+                win.grab().save(str(OUT_PATH.parent / GLITCH_SHOT))
 
                 # ---- Scene 5: Report tab -> Export Excel workbook ----
                 win.tabs.setCurrentWidget(win.report_tab)

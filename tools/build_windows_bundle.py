@@ -115,6 +115,8 @@ EXCLUDED_MODULES = (
 HIDDEN_IMPORTS = (
     "metrideck.cli",
     "metrideck.desk",
+    "metrideck.desk.demo",
+    "metrideck.desk.demo_script",
     "metrideck.desk.launch",
     "metrideck.desk.window",
     "metrideck.service.app",
@@ -375,6 +377,7 @@ def _isolated_env(sandbox: Path) -> dict[str, str]:
     env["METRIDECK_SERVICE_DIR"] = str(svc_dir)
     env["METRIDECK_DESK_CONFIG"] = str(roaming_app / "MetriDeck" / "metrideck.json")
     env["METRIDECK_INSTRUMENTS"] = str(roaming_app / "MetriDeck" / "instruments.json")
+    env["METRIDECK_PROFILES_DIR"] = str(roaming_app / "MetriDeck" / "profiles")
     env["METRIDECK_DEMO_DIR"] = str(local_app / "MetriDeck Demo")
     env["QT_QPA_PLATFORM"] = "offscreen"
     return env
@@ -523,6 +526,7 @@ def _verify_bundle(zip_path: Path, version: str) -> None:
             query_env = dict(demo_env)
             query_env["METRIDECK_SERVICE_DIR"] = str(svc_file.parent)
             query_env["METRIDECK_INSTRUMENTS"] = str(demo_dir / "instruments.json")
+            query_env["METRIDECK_PROFILES_DIR"] = str(demo_dir / "profiles")
             demo_info = _run([str(cli_exe), "--json", "info"], cwd=workdir, env=query_env)
             demo_model = json.loads(demo_info.stdout).get("identity", {}).get("model")
             if demo_model != "DSO2D15":
@@ -530,8 +534,12 @@ def _verify_bundle(zip_path: Path, version: str) -> None:
 
             demo_inst = _run([str(cli_exe), "--json", "instruments", "list"], cwd=workdir, env=query_env)
             inst_ids = {entry["id"] for entry in json.loads(demo_inst.stdout)}
-            if not {"hantek", "fluke123"}.issubset(inst_ids):
-                raise AssertionError(f"Expected hantek + fluke123 in frozen demo instruments, got: {inst_ids}")
+            if not {"hantek", "fluke123", "fixture", "spd3303x"}.issubset(inst_ids):
+                raise AssertionError(f"Expected hantek, fluke123, fixture and spd3303x in frozen demo instruments, got: {inst_ids}")
+
+            script = _run([str(cli_exe), "demo-script", "--seconds", "1"], cwd=workdir, env=query_env)
+            if "dut_power is on, and CH1 at 5 V" not in script.stdout or "CH1:" not in script.stdout:
+                raise AssertionError(f"Unexpected output of the frozen demo script: {script.stdout!r}")
         finally:
             if demo_proc.poll() is None:
                 demo_proc.terminate()
@@ -540,7 +548,7 @@ def _verify_bundle(zip_path: Path, version: str) -> None:
                 except subprocess.TimeoutExpired:
                     demo_proc.kill()
                     demo_proc.wait(timeout=5)
-        print("[ok] frozen MetriDeck.exe --demo GUI boot and simulated hantek + fluke123 service passed")
+        print("[ok] frozen MetriDeck.exe --demo GUI, simulated instruments and fixture + supply script passed")
 
 
 def build_bundle(outdir: Path, *, keep_stage: bool = False, verify: bool = False) -> Path:

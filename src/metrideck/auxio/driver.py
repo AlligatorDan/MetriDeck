@@ -11,6 +11,7 @@ from typing import Any
 
 from ..drivers.protocols import SafeStateResult
 from ..errors import ControlDenied, DsoError, SafeStateError, SafeStateLatched
+from ..names import program_name
 from .client import IoClient
 from .controller import IoController
 from .link import open_link
@@ -95,7 +96,11 @@ class IoDriver:
 
     def status(self, *, refresh: bool = True) -> IoView:
         """Everything about the board. `refresh`: it is asked first; otherwise what is known already."""
-        return self._backend.refresh() if refresh else self._backend.view()
+        return self._backend.refresh() if refresh else self.view()
+
+    def view(self) -> IoView:
+        """What is known already: the board is not asked."""
+        return self._backend.view()
 
     def errors(self) -> list[ErrorEntry]:
         """What went wrong with the board lately, the newest last."""
@@ -183,7 +188,7 @@ def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: boo
     board also the settings of its file. (`timeout_ms` is for other instruments: a board's file says how long to wait.)"""
     options = dict(options or {})
     keep = str(options.get("keep_outputs_on", False)).strip().casefold() in ("1", "true", "yes", "on")
-    name = name or "python"
+    name = name or program_name()
     if fake:
         profile, clock = profile.with_options(options), VirtualClock()
         sim = SimBoard(profile, clock=clock)

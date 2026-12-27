@@ -72,6 +72,48 @@ def test_a_late_answer_is_not_taken_for_the_next_one(link):
     assert link.sent == ["K1 1", "ID?", "K1 0"]
 
 
+def test_who_are_you_waits_for_its_own_reply_after_a_late_answer(link):
+    """If ID? was queued behind the late answer, give it `reply_timeout_ms` once that late answer finishes."""
+    link.board["K1 1"] = [(0.9, b"OK\r\n")]                                     # arrives 0.4 s into ID?'s 0.5 s wait
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.set("dut_power", "on")
+    link.board["ID?"] = [(0.2, b"bench-fixture\r\n")]                           # 0.2 s after the late OK (0.6 s after ID?)
+    link.board["K1 0"] = [(0.01, b"OK\r\n")]
+    link.set("dut_power", "off")
+    assert link.sent == ["K1 1", "ID?", "K1 0"]
+
+
+def test_extra_who_are_you_reply_after_getting_in_step_is_still_skipped(make_link):
+    """When ID? was asked twice and only the first answered before _get_in_step returned, the second is not a reading."""
+    link = make_link(reply_timeout_ms=100, reads=[{"send": "T0?", "reply": "{t_board}"}, {"send": "T1?", "reply": "{lid}"}],
+                     outputs={}, inputs={"t_board": {}, "lid": {}})
+    link.open()
+    link.board["T0?"] = []
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.poll(0)
+    # Two ID? attempts: first times out with a late reply, second answers right after; a second "bench-fixture" arrives during T0?.
+    link.board["ID?"] = [(0.25, b"bench-fixture\r\n")]
+    with pytest.raises(ExchangeFailed, match="the board no longer answers"):
+        link.poll(0)
+    link.time.sleep(0.1)
+    link.board["ID?"] = [(0.14, b"bench-fixture\r\n")]                          # first arrives at +0.05, second arrives during T0?
+    link.board["T0?"] = [(0.01, b"25\r\n")]
+    link.board["T1?"] = [(0.01, b"50\r\n")]
+    assert link.poll(0)["t_board"].value == 25.0
+    assert link.poll(1)["lid"].value == 50.0
+
+
+def test_bare_channel_reply_does_not_swallow_garbled_line(make_link):
+    """A reply template `{t_board}` with no framing must not accept garbage and shift later replies."""
+    link = make_link(reply_timeout_ms=100, reads=[{"send": "T0?", "reply": "{t_board}"}, {"send": "T1?", "reply": "{lid}"}],
+                     outputs={}, inputs={"t_board": {}, "lid": {}})
+    link.open()
+    link.board["T0?"] = [(0.01, b"~any-\r\n25\r\n")]
+    link.board["T1?"] = [(0.01, b"50\r\n")]
+    assert link.poll(0)["t_board"].value == 25.0
+    assert link.poll(1)["lid"].value == 50.0
+
+
 def test_an_answer_that_comes_between_two_commands_is_nobodys(link):
     link.scripted.prints(0.1, b"OK\r\n")
     link.time.sleep(1.0)
@@ -276,3 +318,107 @@ def test_the_last_moment_is_right_before_the_command(make_link, change):
     assert seen[0][0] == link.sent == ["ID?"] and seen[0][1] >= 0.1
     change(link, lambda: None)
     assert len(link.sent) == 2                          # it is still in step
+
+
+# ---- one that never stops talking ------------------------------------------------------------------------------------
+class Flood:
+    """From now on the board prints without end, and answers nothing."""
+
+    def __init__(self, link: Linked, *, line: str = "[D] {n}", then=lambda _n: None) -> None:
+        self.link, self.line, self.then, self.reads, self.lines = link, line, then, 0, 0
+        link.scripted.read, link.scripted.write = self.read, lambda _data: None
+
+    def read(self, _timeout: float) -> bytes:
+        self.reads += 1
+        assert self.reads < 5000, "it never stops listening"
+        self.then(self.reads)
+        self.link.time.now += 0.01
+        first, self.lines = self.lines, self.lines + 5
+        return "".join(self.line.format(n=n) + "\n" for n in range(first, self.lines)).encode()
+
+
+def test_a_board_that_never_stops_talking_has_no_answer_in_time(link):
+    Flood(link)
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match=r"no reply that fits within 0.5 s, only '\[D\] \d+'") as e:
+        link.set("dut_power", "on")
+    assert link.time.now - before < 0.7 and e.value.kind == "garbled"
+    assert e.value.received.count("[D]") == 5                   # what it has said last (the rest is not kept)
+    before = link.time.now
+    with pytest.raises(ExchangeFailed, match="no longer answers"):
+        link.set("dut_power", "on")
+    assert link.time.now - before < 0.7
+
+
+def test_connecting_to_one_that_never_stops_talking_ends_in_time(make_link):
+    link = make_link()
+    Flood(link)
+    with pytest.raises(InstrumentMismatch, match="another board answers here"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 3.5
+
+
+def test_connecting_to_one_that_never_stops_talking_can_be_given_up(make_link):
+    link = make_link()
+    Flood(link, then=lambda n: link.give_up() if n == 20 else None)
+    with pytest.raises(ExchangeFailed, match="closed while it was being connected"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 0.3
+
+
+def test_one_without_a_name_that_never_stops_talking_is_not_waited_for(make_link):
+    link = make_link(outputs=None, actions=None, identify=None, keepalive=None, inputs={"t_board": {}},
+                     reads=[{"send": "T?", "reply": "T={t_board}"}])
+    Flood(link)
+    with pytest.raises(ExchangeFailed, match="does not answer within 3 s"):
+        link.open(lambda: 3.0)
+    assert link.time.now < 5.0
+
+
+class OnlyBlankLines:
+    """Line ends and spaces, always more of them. `clock`: reading them takes no time, or a little."""
+
+    def __init__(self, clock: VirtualClock, takes_s: float) -> None:
+        self.clock, self.takes_s, self.reads = clock, takes_s, 0
+
+    def write(self, data: bytes) -> None:
+        pass
+
+    def read(self, timeout: float) -> bytes:
+        self.reads += 1
+        assert self.reads < 5000, "it never stops listening"
+        self.clock.now += self.takes_s
+        return b"\r\n  \n" * 4
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("takes_s", [0.0, 0.001])
+def test_blank_lines_without_end_do_not_hold_it_up_either(takes_s):
+    clock = VirtualClock()
+    link = TextLink(profile(reply_timeout_ms=100), lambda: OnlyBlankLines(clock, takes_s), clock=clock, sleep=clock.sleep)
+    link._stream, link._in_step = OnlyBlankLines(clock, takes_s), True
+    begun = clock.now
+    assert link._line(clock.now) is None                # (what has come already)
+    assert clock.now - begun < 0.1
+    if takes_s:
+        with pytest.raises(ExchangeFailed, match="no reply"):
+            link.set("dut_power", "off")
+        with pytest.raises(ExchangeFailed, match="did not say who it is"):
+            link.open(lambda: 0.5)
+        assert clock.now - begun < 1.5
+
+
+def test_an_answer_that_has_come_in_time_is_found_after_a_pause_of_the_pc(link):
+    """...behind whatever else the board has said meanwhile."""
+    read = link.scripted.read
+
+    def late(timeout: float) -> bytes:
+        link.time.now += 3.0
+        link.scripted.read = read
+        return b"[D] a line\n" * 300 + b"OK\n"
+    link.scripted.read = late
+    link._in_step = True
+    link._hear_what_has_come = lambda: None
+    link.set("dut_power", "on")

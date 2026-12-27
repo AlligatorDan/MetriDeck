@@ -325,6 +325,9 @@ class RemoteTransport:
                         else:                           # in the queue: the service takes us out of it
                             self._drop_socket()         # interrupted: nothing the connection itself ended on
                         raise
+            for key in ("session", "urgent_key"):   # it has another one: somebody had stopped this program, and allowed it again
+                if key in reply:
+                    self.hello_reply[key] = reply[key]
             try:
                 raise_for(reply)
             except Preempted as e:
@@ -631,6 +634,8 @@ class RemoteScpiTransport:
         wait_s: float | None = None,
         on_wait: Callable[[dict], None] | None = None,
         expect: dict[str, str | None] | None = None,
+        cancel: threading.Event | None = None,
+        on_socket: Callable[[socket.socket], None] | None = None,
     ) -> "RemoteScpiTransport":
         remote = RemoteTransport.connect(
             endpoint,
@@ -643,6 +648,8 @@ class RemoteScpiTransport:
             on_wait=on_wait,
             timeout_ms=timeout_ms,
             expect=expect,
+            cancel=cancel,
+            on_socket=on_socket,
         )
         return cls(remote, instrument_id=instrument_id, timeout_ms=timeout_ms)
 

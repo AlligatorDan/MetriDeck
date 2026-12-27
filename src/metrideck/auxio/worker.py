@@ -120,6 +120,14 @@ def is_true(condition: Callable[[], bool]) -> bool:
         return False
 
 
+def pass_on(to: Future, done: Future) -> None:
+    """What has become of one is what becomes of the other."""
+    if (error := done.exception()) is not None:
+        to.set_exception(error)
+    else:
+        to.set_result(done.result())
+
+
 def _carry_out(work: Callable[[], Any], done: Future) -> None:
     try:
         done.set_result(work())

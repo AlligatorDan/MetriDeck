@@ -6,10 +6,11 @@ import math
 import numbers
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from ..auxio.profile import CAPABILITY as IO
 from ..desk.config import atomic_write_text
 from ..instruments.models import MODELS, all_models
 from ..instruments.registry import load_instruments
@@ -19,8 +20,9 @@ PRESET_FORMAT = 1
 _TRIGGER_NUM = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _TRIGGER_OUTSIDE_RE = re.compile(rf"^(?P<ref>.+?)\s+outside\s+(?P<low>{_TRIGGER_NUM})\s*\.\.\s*(?P<high>{_TRIGGER_NUM})$")
 _TRIGGER_CMP_RE = re.compile(rf"^(?P<ref>.+?)\s*(?P<op>[<>])\s*(?P<thresh>{_TRIGGER_NUM})$")
+_TRIGGER_IS_RE = re.compile(r"^(?P<ref>\S+)\s+is\s+(?P<value>.+)$")
 _TRIGGER_ACTION_RE = re.compile(r"(?::|->)(bookmark|capture|both)(?::([a-z0-9][a-z0-9-]{0,31}))?$")
-_TRIGGER_OPS = ("gt", "lt", "outside")
+_TRIGGER_OPS = ("gt", "lt", "outside", "is")
 _TRIGGER_ACTIONS = ("bookmark", "capture", "both")
 
 
@@ -59,23 +61,34 @@ class ReadingRef:
 
 @dataclass(frozen=True)
 class TriggerRule:
-    """A threshold rule evaluated on each logged reading to emit a bookmark and/or waveform capture."""
+    """A threshold rule evaluated on each logged reading to emit a bookmark and/or waveform capture.
+
+    `is`: a channel of an I/O board whose values have names (`value`). They are logged as numbers, and which one that is
+    says the board's description file: `LogDefinition.with_places` puts it into `threshold`. Until then it matches nothing."""
 
     reading: ReadingRef
-    op: Literal["gt", "lt", "outside"]
-    threshold: float
+    op: Literal["gt", "lt", "outside", "is"]
+    threshold: float | None = None
     threshold_high: float | None = None
     action: Literal["bookmark", "capture", "both"] = "both"
     capture_instrument: str | None = None
     cooldown_rows: int = 0
     label: str = ""
+    value: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.reading, ReadingRef):
             raise ValueError(f"reading must be a ReadingRef, not {self.reading!r}")
         if self.op not in _TRIGGER_OPS:
             raise ValueError(f"op must be one of {_TRIGGER_OPS}, not {self.op!r}")
-        threshold = _finite_number(self.threshold, "threshold")
+        if self.op == "is":
+            if not isinstance(self.value, str) or not self.value.strip():
+                raise ValueError(f"value must be the name of a value when op is 'is', not {self.value!r}")
+        elif self.value is not None:
+            raise ValueError("value must be None unless op is 'is'")
+        threshold = None if self.op == "is" and self.threshold is None else _finite_number(self.threshold, "threshold")
+        if self.op == "is" and threshold is not None and (threshold < 0 or not threshold.is_integer()):
+            raise ValueError(f"threshold is the place of {self.value!r} when op is 'is', not {self.threshold!r}")
         if self.op == "outside":
             if self.threshold_high is None:
                 raise ValueError("threshold_high is required when op is 'outside'")
@@ -105,6 +118,8 @@ class TriggerRule:
         number = float(value)
         if not math.isfinite(number):
             return False
+        if self.op == "is":
+            return number == self.threshold
         if self.op == "gt":
             return number > self.threshold
         if self.op == "lt":
@@ -113,11 +128,26 @@ class TriggerRule:
 
     def describe(self) -> str:
         """Human-readable condition summary."""
+        if self.op == "is":
+            return f"{self.reading} is {self.value}"
         if self.op == "gt":
             return f"{self.reading} > {self.threshold:g}"
         if self.op == "lt":
             return f"{self.reading} < {self.threshold:g}"
         return f"{self.reading} outside {self.threshold:g}..{self.threshold_high:g}"
+
+    def with_places(self, places: Mapping[str, int]) -> "TriggerRule":
+        """See `LogDefinition.with_places`. `places`: of the names that its reading can have; empty for numbers."""
+        if self.op != "is":
+            if places:
+                raise ValueError(f'{self.describe()}: its values have names: use "is" ({", ".join(places)})')
+            return self
+        if not places:
+            raise ValueError(f"{self.describe()}: its values are numbers: use >, < or outside")
+        for name, place in places.items():
+            if name.casefold() == str(self.value).strip().casefold():
+                return replace(self, value=name, threshold=place)
+        raise ValueError(f"{self.describe()}: it can be {' or '.join(places)}")
 
     def to_json(self) -> dict:
         return {
@@ -129,6 +159,7 @@ class TriggerRule:
             "capture_instrument": self.capture_instrument,
             "cooldown_rows": self.cooldown_rows,
             "label": self.label,
+            **({"value": self.value} if self.op == "is" else {}),       # (else as versions before 0.5 wrote it)
         }
 
     @classmethod
@@ -143,19 +174,21 @@ class TriggerRule:
             return cls(
                 reading=reading,
                 op=data["op"],
-                threshold=data["threshold"],
+                threshold=data.get("threshold"),
                 threshold_high=data.get("threshold_high"),
                 action=data.get("action", "both"),
                 capture_instrument=data.get("capture_instrument"),
                 cooldown_rows=data.get("cooldown_rows", 0),
                 label=label,
+                value=data.get("value"),
             )
         except (KeyError, TypeError) as e:
             raise ValueError(f"not a trigger rule: {e}") from e
 
     @classmethod
     def parse(cls, expr: str) -> "TriggerRule":
-        """Parse a CLI expression such as 'fluke123:A.main<3.1' or 'fluke123:A.main outside 3.1..3.5'."""
+        """Parse a CLI expression such as 'fluke123:A.main<3.1', 'fluke123:A.main outside 3.1..3.5' or
+        'fixture:lid is open'."""
         if not isinstance(expr, str):
             raise ValueError(f"trigger expression must be a string, not {expr!r}")
         text = expr.strip()
@@ -168,6 +201,11 @@ class TriggerRule:
             action = action_match.group(1)  # type: ignore[assignment]
             capture_instrument = action_match.group(2)
             text = text[:action_match.start()].strip()
+
+        is_match = _TRIGGER_IS_RE.fullmatch(text)               # (first: a name may look like one of the others)
+        if is_match:
+            return cls(reading=ReadingRef.parse(is_match.group("ref")), op="is", value=is_match.group("value"), action=action,
+                       capture_instrument=capture_instrument)
 
         outside_match = _TRIGGER_OUTSIDE_RE.fullmatch(text)
         if outside_match:
@@ -217,6 +255,12 @@ class LogDefinition:
         object.__setattr__(self, "duration_s", duration_s)
         object.__setattr__(self, "max_rows", max_rows)
         object.__setattr__(self, "waveform_every", waveform_every)
+
+    def with_places(self, places: Mapping[ReadingRef, Mapping[str, int]]) -> "LogDefinition":
+        """The same, with the number for each name that a trigger waits for. `places`: of every reading whose values have
+        names, the numbers they are logged as, by the description of the board that is in use. Raises ValueError for a name
+        there is not, "is" for a number, and the others for a name."""
+        return replace(self, triggers=tuple(rule.with_places(places.get(rule.reading) or {}) for rule in self.triggers))
 
     # ---- JSON (presets, the sidecar, the runner's messages) ------------------------------------------
 
@@ -298,21 +342,6 @@ def _check_triggers(triggers: tuple[TriggerRule, ...], readings: set[ReadingRef]
     for rule in triggers:
         if not isinstance(rule, TriggerRule):
             raise ValueError(f"triggers entries must be TriggerRule instances, not {rule!r}")
-        if rule.op not in _TRIGGER_OPS:
-            raise ValueError(f"op must be one of {_TRIGGER_OPS}, not {rule.op!r}")
-        threshold = _finite_number(rule.threshold, "threshold")
-        if rule.op == "outside":
-            if rule.threshold_high is None:
-                raise ValueError("threshold_high is required when op is 'outside'")
-            threshold_high = _finite_number(rule.threshold_high, "threshold_high")
-            if threshold_high <= threshold:
-                raise ValueError(f"threshold_high ({threshold_high}) must be greater than threshold ({threshold})")
-        elif rule.threshold_high is not None:
-            raise ValueError("threshold_high must be None unless op is 'outside'")
-        if rule.action not in _TRIGGER_ACTIONS:
-            raise ValueError(f"action must be one of {_TRIGGER_ACTIONS}, not {rule.action!r}")
-        if isinstance(rule.cooldown_rows, bool) or not isinstance(rule.cooldown_rows, int) or rule.cooldown_rows < 0:
-            raise ValueError(f"cooldown_rows must be an integer >= 0, not {rule.cooldown_rows!r}")
         if rule.reading not in readings:
             raise ValueError(f"trigger reading {rule.reading} is not among the logged readings")
         if models is not None and rule.capture_instrument is not None and rule.capture_instrument in models:
@@ -336,6 +365,9 @@ def _check_readings_against_models(readings: tuple[ReadingRef, ...],
                                    models: Mapping[str, str] | None = None) -> None:
     """Each reading must be one its instrument's model offers (`MODELS[...].readings`).
 
+    The channels of an I/O board are not looked at here: its file may have changed since this program has read it. They are
+    checked by the description that is in force, as soon as the board is open (`runner.with_the_names_known`).
+
     `models` is the answer to "which model is this instrument?" from a caller that has just resolved it - the
     instrument list first, then what the running service reports. An instrument it names is checked against
     that model and guessed at in no way at all, which is how a service slot whose id is not its model id
@@ -357,8 +389,8 @@ def _check_readings_against_models(readings: tuple[ReadingRef, ...],
             model = registry.get(ref.instrument) or (ref.instrument if ref.instrument in known_models else None)
         if model is None or model not in known_models:
             continue                              # nothing known about this instrument: nothing to check
-        if "aux_io" in known_models[model].capabilities:
-            raise ValueError(f"{ref}: the channels of an I/O board cannot be logged yet")
+        if IO in known_models[model].capabilities:
+            continue
         if ref.reading not in known_models[model].readings:
             raise ValueError(f"{ref.reading!r} is not a reading of {model} "
                              f"({known_models[model].display_name}); its readings are: "

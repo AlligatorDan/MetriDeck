@@ -19,6 +19,7 @@ from typing import Any
 from ..drivers.protocols import LoadReading, Measurement, OutputState, PowerReading, SafeStateResult
 from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
+from ..names import program_name
 from .client import NOW, OneEnd, OutputClient, SeenViews, left_open
 from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, StopResult
 from .profile import compiled
@@ -291,7 +292,7 @@ class OutputDriver:
         """Settings for logging and library metadata (from one look at the instrument)."""
         out: dict[str, str] = {"Model": self.profile.display_name}
         try:
-            status = self.status(measure=True)
+            status = self.status(measure=False)
         except DsoError:
             return out
         for o in status.outputs:
@@ -535,7 +536,7 @@ def open_output_driver(profile: ScpiProfile, endpoint: str | None = None, *, fak
     opts = dict(options or {})
     keep = _truthy(opts.get("keep_outputs_on", False))
     cls = SupplyDriver if profile.archetype == SUPPLY else LoadDriver
-    name = name or "python"
+    name = name or program_name()
     if fake:
         sim = SimInstrument(profile)
         clock = _VirtualClock()
@@ -561,6 +562,10 @@ def open_output_driver(profile: ScpiProfile, endpoint: str | None = None, *, fak
     expect = {"model": profile.id, "endpoint": registered}
 
     def remote() -> OutputClient:
+        if opening := opts.get("_log_connection"):
+            return OutputClient.connect(opening.require(instrument_id, expect), instrument_id, name=opening.name,
+                                        kind=opening.kind, timeout_ms=int(opts.get("timeout_ms", timeout_ms)),
+                                        keep_outputs_on=keep, expect=expect, **opening.tracking())
         launch.ensure_service()
         found = launch.service_entry(instrument_id, model=profile.id, endpoint=registered)
         if found is None:

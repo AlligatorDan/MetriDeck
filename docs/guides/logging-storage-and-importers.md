@@ -2,7 +2,7 @@
 
 ## 1. Multi-instrument logging (`metrideck log`)
 
-`metrideck log` records synchronized rows into a CSV from one or more instruments (scopes, Fluke ScopeMeters, SCPI DMMs, OpenLCR) until it reaches a duration/row limit or you press Ctrl-C. [I/O boards](bench-io.md) cannot be recorded yet.
+`metrideck log` records synchronized rows into a CSV from one or more instruments (scopes, Fluke ScopeMeters, SCPI DMMs, OpenLCR, power supplies, electronic loads and [I/O boards](bench-io.md)) until it reaches a duration/row limit or you press Ctrl-C.
 
 - Instruments are chosen by `--read` (not `-i`), and each instrument is held only for one row so MetriDeck, another CLI, or a script keeps sharing the bench.
 - Logs always run through the background service (`--direct` is refused). Definitions (readings, cadence `>= 0.2 s`, stop conditions) are validated before touching hardware.
@@ -13,21 +13,32 @@ metrideck log --read fluke123:A.main --every 0.5 --rows 500 --name "Bench warm-u
 metrideck log --read hantek:ch1.freq --read hantek:ch2.vpp --every 2 --waveform-every 60
 metrideck log --read fluke123:A.main --every 5 --save-preset bench.json
 metrideck log --preset bench.json --duration 2h
+metrideck log --read fixture:t_board --read spd3303x:CH1.current --every 1 --trigger "fixture:lid is open:bookmark"
 metrideck --json log --read fluke123:A.main --every 5 --rows 20    # JSONL rows on stdout
 ```
 
 | Option | What it does |
 | --- | --- |
-| `--read INSTR:READING` | Reading to log (`hantek:ch1.freq`, `fluke123:A.main`, `openlcr:primary`, `my-dmm:primary`); repeat for more |
+| `--read INSTR:READING` | Reading to log (`hantek:ch1.freq`, `fluke123:A.main`, `openlcr:primary`, `my-dmm:primary`, `spd3303x:CH1.current` of a supply, `sdl1020x:power` of a load, `fixture:t_board` of an I/O board); repeat for more |
 | `--every S` | Requested seconds between rows (default `1`, min `0.2`) |
 | `--duration 2h\|90m\|30s` | Stop after this long; no new row starts after the deadline |
 | `--rows N` | Stop after `N` rows (with `--duration`, whichever comes first) |
-| `--waveform-every N` | Also capture a waveform every N rows, into the Library, filed under the log. One instrument supplies it: the **first instrument the log's readings name**, so a scope-plus-meter log captures the scope unless its meter reading is listed first. If that instrument cannot be had, that row's waveform is skipped and the journal says so |
-| `--trigger EXPR` | Cross-instrument correlation rule (repeatable), e.g. `fluke123:A.main>5.0:both:hantek` or `openlcr:primary<90e-6:bookmark`; bookmarks rows in `.events.jsonl` and/or triggers synchronized scope captures into the log's Library group |
+| `--waveform-every N` | Also capture a waveform every N rows, into the Library, filed under the log. One instrument supplies it: the **first instrument in the log's readings that has waveforms**, so a scope-plus-meter log captures the scope unless its ScopeMeter reading is listed first. LCR meters, supplies, loads and I/O boards are passed over. If that instrument cannot be had, that row's waveform is skipped and the journal says so |
+| `--trigger EXPR` | Cross-instrument correlation rule (repeatable), e.g. `fluke123:A.main>5.0:both:hantek` or `openlcr:primary<90e-6:bookmark`; for a named value of an I/O board `fixture:lid is open:bookmark`; bookmarks rows in `.events.jsonl` and/or triggers synchronized scope captures into the log's Library group |
 | `--parquet` | Also write an Apache Parquet file alongside the CSV with embedded sidecar metadata (`pip install "metrideck[parquet]"`) |
 | `--name NAME` | Log name used in file stems (default `log`) |
 | `--out DIR` | Output directory (defaults to desk `logs_dir`, usually `Documents\MetriDeck\logs`) |
 | `--preset FILE` / `--save-preset FILE` | Load or save a reusable log definition (CLI options override preset values) |
+
+### I/O boards in a log
+
+Every output and input of a board is a reading, under its name in the description file. A log takes no control: it records what the service knows, also while a script switches the outputs, and asks the board for nothing more.
+
+- **How old a value can be:** the service asks the board every `poll_s` (1 s unless its file says otherwise). A log with shorter intervals repeats values; for faster ones set a smaller `poll_s`.
+- **Named values are numbers in the CSV,** and the head of the column says what they mean: `fixture.lid [closed=0 open=1]`. The Log tab and the text output of the command show the names.
+- **Triggers with `is`:** `fixture:lid is open:bookmark` fires in the row in which the value appears, not again while it stays. `>`, `<` and `outside` fire in every row in which they hold, as with other readings.
+- **An empty cell** has its reason in the journal: `fault: open` for a probe that is not connected, or that there is no contact with the board.
+- **An output that cannot report itself** (`readback: none`) is recorded as it was told last. The `.json` file says so.
 
 ### Output files (3 files per log)
 

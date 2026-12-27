@@ -191,10 +191,6 @@ class Panel:
         self.w.request_safe_state()
         self.settle()
 
-    def override(self) -> None:
-        self.w.override()
-        self.settle()
-
     def assess(self) -> None:
         self.w.assess()
         self.settle()

@@ -6,6 +6,7 @@ writing the description file: it asks and shows, and switches nothing.
 Exit codes as for the rest of `metrideck`: 0, or 2 for any error, a refused value and an output that may not be safe."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -14,12 +15,14 @@ from pathlib import Path
 
 import click
 
+from .auxio.check import check_board
 from .auxio.driver import IoDriver, open_io_driver, open_running_board
+from .auxio.journal import about, in_full, when
 from .auxio.link import open_link
 from .auxio.profile import IoProfile, load_io_profile
 from .auxio.sim import SimBoard, VirtualClock
 from .auxio.stream import open_stream
-from .auxio.types import BoardLink, ErrorEntry, IoView, OutputView, Reading, Value, shown
+from .auxio.types import BoardLink, IoView, OutputView, Reading, with_unit
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
@@ -84,10 +87,6 @@ def _open_to_look(ctx: click.Context, target: str, fake: bool) -> IoDriver:
         return running
 
 
-def _with_unit(value: Value | None, unit: str) -> str:
-    return f"{shown(value)} {unit}".rstrip()
-
-
 def _pairs(given: tuple[str, ...]) -> dict[str, str]:
     pairs = {}
     for text in given:
@@ -100,21 +99,16 @@ def _pairs(given: tuple[str, ...]) -> dict[str, str]:
     return pairs
 
 
-def _when(at: float) -> str:
-    today = time.strftime("%Y-%m-%d") == time.strftime("%Y-%m-%d", time.localtime(at))
-    return time.strftime("%H:%M:%S" if today else "%Y-%m-%d %H:%M:%S", time.localtime(at))
-
-
 # ---- looking ----------------------------------------------------------------------------------------------------
 def _output_line(out: OutputView, width: int) -> str:
     if out.state == "sent":
-        now = f"{_with_unit(out.asked, out.unit)} (told; it cannot report itself)"
+        now = f"{with_unit(out.asked, out.unit)} (told; it cannot report itself)"
     elif out.value is None:
-        now = "unknown" if out.asked is None else f"unknown (last told: {_with_unit(out.asked, out.unit)})"
+        now = "unknown" if out.asked is None else f"unknown (last told: {with_unit(out.asked, out.unit)})"
     else:
-        now = _with_unit(out.value, out.unit)
+        now = with_unit(out.value, out.unit)
     by = f"   set by {out.responsible}" if out.responsible else ""
-    return f"  {out.channel:<{width}}  {now:<12}  safe: {_with_unit(out.safe, out.unit)}{by}"
+    return f"  {out.channel:<{width}}  {now:<12}  safe: {with_unit(out.safe, out.unit)}{by}"
 
 
 def _status_lines(name: str, profile: IoProfile, where: str, view: IoView) -> list[str]:
@@ -132,14 +126,9 @@ def _status_lines(name: str, profile: IoProfile, where: str, view: IoView) -> li
         lines.append(view.note)
     if view.last_error is not None:
         many = "1 error" if view.error_count == 1 else f"{view.error_count} errors, the last"
-        lines.append(f"{many} at {_when(view.last_error.last_at)}: {_about(view.last_error)} "
+        lines.append(f"{many} at {when(view.last_error.last_at)}: {about(view.last_error)} "
                      f"(metrideck io errors {name})")
     return lines
-
-
-def _about(e: ErrorEntry) -> str:
-    return f"{e.wanted}: {e.why}" if e.wanted and e.wanted not in e.why else e.why
-
 
 
 @io.command()
@@ -181,15 +170,8 @@ def errors(ctx: click.Context, target: str, fake: bool) -> None:
     """What went wrong with the board lately: the last 100 errors, the newest at the bottom."""
     with _exit_codes(ctx), _open_to_look(ctx, target, fake) as drv:
         entries = drv.errors()
-        lines = []
-        for e in entries:
-            about = _about(e)
-            parts = [_when(e.last_at), about if e.channel in about else f"{e.channel}: {about}"]
-            parts += [f"[sent: {e.sent}]"] if e.sent else []
-            parts += [f"[received: {e.received}]"] if e.received else []
-            parts += [f"{e.count} times since {_when(e.at)}"] if e.count > 1 else []
-            lines.append("  ".join(parts))
-        _emit(ctx, {"instrument": target, "errors": to_wire(entries)}, "\n".join(lines) or f"{target}: no errors")
+        _emit(ctx, {"instrument": target, "errors": to_wire(entries)},
+              "\n".join(map(in_full, entries)) or f"{target}: no errors")
 
 
 # ---- changing ---------------------------------------------------------------------------------------------------
@@ -206,7 +188,7 @@ def set_(ctx: click.Context, target: str, output: str, value: str, fake: bool) -
         spec = drv.profile.outputs[output]
         told = "" if spec.readback else " (told; it cannot report itself)"
         _emit(ctx, {"instrument": target, "output": output, "value": found, "unit": spec.unit},
-              f"{target} {output}: {_with_unit(found, spec.unit)}{told}")
+              f"{target} {output}: {with_unit(found, spec.unit)}{told}")
 
 
 @io.command()
@@ -226,7 +208,7 @@ def run(ctx: click.Context, target: str, action: str, params: tuple[str, ...], f
 # ---- Safe State -------------------------------------------------------------------------------------------------
 def _safe_line(target: str, profile: IoProfile, r: SafeStateResult) -> str:
     out = profile.outputs.get(r.channel)
-    value = "safe" if out is None else _with_unit(out.safe, out.unit)
+    value = "safe" if out is None else with_unit(out.safe, out.unit)
     return f"{target} {r.channel}: " + {
         "confirmed": f"{value} (confirmed)",
         "unconfirmed": f"{value} was sent; it cannot report itself: look at it",
@@ -341,6 +323,8 @@ def _refuse_if_the_service_has_it(profile: IoProfile, endpoint: str) -> None:
             raise DsoError(f"{endpoint} is in use: the MetriDeck service has a connection to it open, as {name!r}. "
                            f"`metrideck io status {name}` shows it; the service lets go of it when it stops "
                            "(metrideck service --stop)")
+    if any(is_here(port) for port in (status or {}).get("terminals") or ()):
+        raise DsoError(f"{endpoint} is in use: the MetriDeck window has it open as a terminal")
 
 
 @io.command(name="try")
@@ -432,53 +416,9 @@ def check(ctx: click.Context, target: str, outputs: tuple[str, ...], fake: bool)
             if not _as_json(ctx):
                 click.echo(text)
 
-        view = drv.status()
-        say("\n".join(_status_lines(target, profile, drv.where, view)))
-        read_back = {}
-        for name, value in wanted.items():
-            spec = profile.outputs[name]
-            read_back[name] = drv.set(name, value)
-            reads = f"reads {_with_unit(read_back[name], spec.unit)}" if spec.readback else \
-                "it cannot report itself: look at it"
-            say(f"{name}: set to {_with_unit(value, spec.unit)}, {reads}")
-        timer, problems = _look_for_its_timer(drv, view, say)
-        to_confirm = [r.channel for r in drv.all_safe() if r.outcome == "unconfirmed"]
-        say(f"{', '.join(to_confirm)} was told its safe value and cannot report itself: look at it" if to_confirm
-            else "everything is at its safe value again")
+        say("\n".join(_status_lines(target, profile, drv.where, drv.status())))
+        result = check_board(drv, wanted, say)
         if _as_json(ctx):
-            click.echo(json.dumps({"instrument": target, "read_back": read_back, "goes_safe_by_itself": timer,
-                                   "to_confirm": to_confirm, "problems": problems}))
-        if problems:
-            raise DsoError("; ".join(problems))
-
-
-def _look_for_its_timer(drv: IoDriver, view: IoView, say: Callable[[str], None]) -> tuple[bool | None, list[str]]:
-    """Say nothing to the board for longer than its file allows, and see what its outputs then do. None: not seen."""
-    outs = {name: out for name, out in drv.profile.outputs.items() if out.readback}
-    before = {o.channel: o.value for o in drv.status(refresh=False).outputs}
-    away = [name for name, out in outs.items() if before[name] is not None and not out.same(before[name], out.safe)]
-    if not view.goes_safe_by_itself:
-        say("no `keepalive` in its file: what is on stays on if this PC fails")
-        return None, []
-    if not away:
-        say("whether it goes safe by itself was not looked at: name an output that can be read back, with a value that is "
-            "not its safe one")
-        return None, []
-    seconds = 1.5 * view.timeout_s + 1
-    say(f"no word to the board for {seconds:g} s ...")
-    after, problems = drv.check_timer(seconds), []
-    for name, out in outs.items():
-        now, safe_value = after[name], _with_unit(out.safe, out.unit)
-        if now.value is None:
-            problems.append(f"{name}: no value after the silence ({now})")
-        elif out.same(now.value, out.safe):
-            continue
-        elif name in away and out.same(now.value, before[name]):
-            problems.append(f"{name} did NOT go safe by itself: after {seconds:g} s without contact it still reads "
-                            f"{_with_unit(now.value, out.unit)}")
-        else:
-            problems.append(f"{name}: the board set it to {_with_unit(now.value, out.unit)}, the file says {safe_value}")
-    if not problems:
-        say(f"went safe by itself: {', '.join(away)}, within {seconds:g} s without contact (by its file: after "
-            f"{view.timeout_s:g} s)")
-    return not problems, problems
+            click.echo(json.dumps({"instrument": target, **dataclasses.asdict(result)}))
+        if result.problems:
+            raise DsoError("; ".join(result.problems))

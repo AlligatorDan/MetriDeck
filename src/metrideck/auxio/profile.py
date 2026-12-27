@@ -360,6 +360,11 @@ class IoProfile:
         return self.keepalive is not None
 
     @property
+    def is_asked(self) -> bool:
+        """Whether MetriDeck asks it for its values (every `poll_s`), and it does not only say them by itself."""
+        return self.connection.startswith("modbus") or any(x.send is not None for x in self.reads)
+
+    @property
     def takes_its_time_s(self) -> float:
         """What its file adds to the time in which everything is set, or read, once: the slowest output, and the pauses."""
         pauses = (len(self.outputs) + len(self.inputs)) * self.pause_s
@@ -380,6 +385,10 @@ class IoProfile:
 
     def channel(self, name: str) -> Channel:
         return self._find("channel", name, {**self.outputs, **self.inputs})
+
+    def places(self, channel: str) -> dict[str, int]:
+        """The number that each of its named values has in a log: its place in the file, from 0. Empty for a number."""
+        return {name: place for place, name in enumerate(self.channel(channel).values or ())}
 
     def action(self, name: str) -> Action:
         return self._find("action", name, self.actions)
@@ -403,7 +412,8 @@ class IoProfile:
     def to_model_description(self) -> ModelDescription:
         return ModelDescription(
             id=self.id, display_name=self.display_name, connection="tcp" if self.connection.endswith("tcp") else "serial",
-            channels=(*self.outputs, *self.inputs), captures=frozenset(), readings=(), actions=frozenset({"io"}),
+            channels=(*self.outputs, *self.inputs), captures=frozenset(), readings=(*self.outputs, *self.inputs),
+            actions=frozenset({"io"}),
             has_generator=False, decodable_setup=False, addable=True, capabilities=frozenset({CAPABILITY}))
 
 

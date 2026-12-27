@@ -1,7 +1,7 @@
 """Any board: a random description file that may use every key there is, and a simulated board that fits it and is as awkward
 as a real one. It answers slowly and in pieces, prints one line at a time, its outputs take their time, its clock is a
-little wrong, and it may start anew when it is connected. All of that is healthy. What goes wrong comes from outside
-(`HarshBoard.wrong`)."""
+little wrong, and it may start anew when it is connected. All of that is healthy, and so is a command that its file does not
+know (`TRICK`). What goes wrong comes from outside (`HarshBoard.wrong`)."""
 from __future__ import annotations
 
 import contextlib
@@ -15,6 +15,9 @@ from metrideck.auxio.profile import IoProfile, Output, parse_io_profile
 from metrideck.auxio.sim import SimBoard, SimStream
 from metrideck.auxio.types import Value
 from metrideck.errors import ExchangeFailed
+
+
+TRICK = "TRICK"
 
 
 # ---- any file --------------------------------------------------------------------------------------------------------
@@ -230,6 +233,26 @@ class HarshStream(SimStream):
             self._check()
 
 
+class _KnowsATrick:
+    """What the board speaks, and `TRICK`: that moves an output, and is answered with a line of the file in which everything
+    is safe."""
+
+    def __init__(self, language: Any, name: str, value: Value, says: Any) -> None:
+        self._language, self._name, self._value, self._says = language, name, value, says
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._language, name)
+
+    def do(self, board: HarshBoard, command: str, *, really: bool, wrong: bool) -> str | None:
+        if command != TRICK:
+            return self._language.do(board, command, really=really, wrong=wrong)
+        if really:
+            board.change(self._name, self._value)
+        outputs = board.profile.outputs
+        return "OK" if self._says is None else self._says.render(
+            {**board.texts(), **{name: out.wire(out.safe) for name, out in outputs.items()}})
+
+
 class HarshBoard(SimBoard):
     """`wrong(line)` says what goes wrong at a command: one of `FAULTS`, `refused` and a number, or nothing. (`breaks` is
     `cable`, but only for this connection.)"""
@@ -267,7 +290,16 @@ class HarshBoard(SimBoard):
         self.unheard: set[str] = set()                              # told in vain, and nobody can know: no reply, no reading,
         self._in_vain: set[str] = set()                             # and the board has said something else since
         self._moving: dict[str, tuple[float, Value]] = {}
+        self.prints_a_lie: Callable[[], None] | None = None         # in its next line; then this is called
         self._line = 0
+
+    def learns_a_trick(self, r: random.Random) -> tuple[str, Value]:
+        """`TRICK` does that from now on."""
+        name = r.choice([*self.profile.outputs])
+        value = not_safe(r, self.profile.outputs[name])
+        lines = [x.reply for x in self.profile.reads if x.reply is not None]
+        self.language = _KnowsATrick(self.language, name, value, r.choice(lines) if lines else None)
+        return name, value
 
     def fits(self, garbled: bytes) -> bool:
         """`{k1}` alone fits any line, also a garbled one: then the board has said something, if only nonsense."""
@@ -306,6 +338,11 @@ class HarshBoard(SimBoard):
             if self._outputs[name] == value:
                 del self._moving[name]
 
+    def nobody_watches_over(self, name: str) -> bool:
+        """It is away from its safe value, or on its way there, and no timer runs that would end that."""
+        _ = self.outputs
+        return self.timer and not self._hung and self.language.module(name) not in self._alive_until
+
     def wanted(self, name: str) -> Value:
         """What it does, or is about to do."""
         _ = self.outputs
@@ -340,6 +377,10 @@ class HarshBoard(SimBoard):
                     texts = self.texts()
                     lines = [self.prints[stream._line % len(self.prints)]] if self.apart else self.prints
                     stream._line += 1
+                    if self.prints_a_lie is not None and (lie := self.lie(tuple(name for reply in lines for name in reply.names))):
+                        texts |= lie
+                        self.prints_a_lie()
+                        self.prints_a_lie = None
                     stream.says(b"".join(reply.render(texts).encode("utf-8") + b"\r\n" for reply in lines), stream.prints_at)
                     if not stream.broken:
                         self.heard_from(stream.prints_at)
@@ -359,7 +400,9 @@ class HarshBoard(SimBoard):
         self.also(line)
         what, n = self.wrong(line), len(self.received)
         self.refuses.clear()
-        self.intact = what != "garbled_reply"
+        device = int(line[:2], 16) if self.profile.connection.startswith("modbus") else 0
+        another = bool(device) and device not in self.profile.devices       # (that it answers says nothing about the board)
+        self.intact = what != "garbled_reply" and not another
         if what == "breaks":
             self.received.append(line)
             stream.broken = True
@@ -368,7 +411,8 @@ class HarshBoard(SimBoard):
             self.refuses[line] = what.split()[1] if self.profile.connection.startswith("modbus") else "not now"
         elif what or isinstance(stream, HarshStream) and stream.is_behind():
             self.faults[n] = what or "lost_command"
-        self.unanswered += n in self.faults or self.clock() < self._silent_until
+        self.unanswered += n in self.faults or self.clock() < self._silent_until \
+            or another and not any(device == there for there, _table in self.places)
         super().take(line, stream, number)
         self._has_it_arrived(line)
 

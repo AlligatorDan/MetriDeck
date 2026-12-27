@@ -5,14 +5,13 @@ import contextlib
 import logging
 import math
 import socket
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ...errors import DsoError, ProtocolError, ScopeTimeout
+from ...names import program_name
 from .protocol import (
     BAUD,
     HIST_BEGIN,
@@ -362,7 +361,7 @@ class OpenLCR:
                 link = RemoteOpenLcrLink.connect(
                     ep,
                     target_id,
-                    name=name or Path(sys.argv[0]).stem or "python",
+                    name=name or program_name(),
                     kind=kind,
                     share=share,
                     wait_s=wait_s,

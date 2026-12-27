@@ -1,7 +1,10 @@
-"""The scope service's tray icon: green (free), amber (held), red (USB error / not connected, or a meter in
-error). With meters configured the tooltip has a line for each instrument."""
+"""The scope service's tray icon: green (free), amber (held), red (USB error / not connected, or an instrument in
+error). With more instruments than the Hantek the tooltip has a line for each.
+
+The service is there for the instruments, and goes on whatever is wrong with its icon."""
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -12,10 +15,12 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from ..desk.launch import apply_app_icon
-from ..instruments.models import MODELS
+from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK
 from .server import ScopeService
 from .theme import apply_dark
+
+log = logging.getLogger(__name__)
 
 _COLOURS = {"green": QColor(60, 180, 75), "amber": QColor(245, 166, 35), "red": QColor(220, 60, 60)}
 
@@ -36,28 +41,33 @@ def _summary(status: dict) -> tuple[str, str]:
     """The icon's colour and tooltip for a protocol-2 status: red if any instrument is in error, else amber if
     any is held, else green."""
     instruments = status["instruments"]
-    if len(instruments) == 1:                    # only the Hantek
+    problems = [f"{ident}: {error}" for ident, error in status.get("unusable", {}).items()]
+    problems.extend(f"{board['model']} ({board['endpoint']}): unconfirmed outputs {', '.join(board['outputs'])}"
+                    for board in status.get("io_left", ()))
+    if len(instruments) == 1 and not problems:                    # only the Hantek
         holder = status["holder"]
         if status["usb"] == "error":
             return "red", "Scope not connected"
         if holder is not None:
             return "amber", f"In use by {holder['name']} (PID {holder['pid']})"
         return "green", "Scope free"
-    lines, in_error, held = [], False, False
+    lines, in_error, held = problems, bool(problems), False
     for ident, entry in instruments.items():
         if ident == HANTEK.id:                   # its entry says how USB is, and gives no message
             name = MODELS[HANTEK.model].display_name
             error = "not connected" if entry["usb"] == "error" else None
         else:
-            name = f"{MODELS[entry['model']].display_name} ({entry['port']})"
+            model = get_model(entry["model"])        # (None: its description file is gone, or cannot be read)
+            name = f"{entry['model'] if model is None else model.display_name} ({entry['port']})"
             error = " ".join(str(entry["error"]).split()) if entry["state"] == "error" else None
         if error is not None:
             state, in_error = f"error: {error}", True
+        elif (view := entry.get("io") or entry.get("outputs") or {}).get("latched"):
+            state, held = "locked by Safe State", True
         elif entry["holder"] is not None:
             state, held = f"in use by {entry['holder']['name']} (PID {entry['holder']['pid']})", True
-        elif entry.get("controller") is not None:
-            state = f"controlled by {entry['controller']['name']} (PID {entry['controller']['pid']})"
-            held = True
+        elif view.get("controller") is not None:
+            state, held = f"controlled by {view['controller_name']} (PID {view['controller_pid']})", True
         else:
             state = "free"
         lines.append(f"{name}: {state}")
@@ -69,6 +79,7 @@ class ServiceTray(QObject):
     marshalled to the Qt thread by a signal; `stopped` fires (on the Qt thread) when the service ends."""
 
     _changed = Signal()
+    _look_failed = Signal(str)
     _looked = Signal(list)          # why it should perhaps not be stopped
     stopped = Signal()
 
@@ -97,8 +108,10 @@ class ServiceTray(QObject):
         self._color = "green"
         self._changed.connect(self.refresh)
         self._looked.connect(self._stop_or_ask)
+        self._look_failed.connect(self._could_not_check)
+        self._show()                            # (first of all: what cannot be shown at all has no icon, and no listener)
         self._remove_listener = service.add_change_listener(self._notify)   # service threads; queued to this thread
-        self.refresh()
+        self._notify()
         self._tray.show()
         self._watcher = threading.Thread(target=self._watch_stop, name="tray-stop-watch", daemon=True)
         self._watcher.start()
@@ -118,6 +131,12 @@ class ServiceTray(QObject):
 
     # ---- state ---------------------------------------------------------------------------
     def refresh(self) -> None:
+        try:
+            self._show()
+        except Exception:  # noqa: BLE001 - it stays as it was until the next change
+            log.exception("the tray icon cannot show how the service is")
+
+    def _show(self) -> None:
         st = self._service.status_v2()
         self._status = st
         colour, tip = _summary(st)
@@ -176,8 +195,19 @@ class ServiceTray(QObject):
             self._agreed = set()
             threading.Thread(target=self._look, name="tray-look", daemon=True).start()
 
+    def _could_not_check(self, error: str) -> None:
+        self._agreed = None
+        QMessageBox.warning(None, "Service still running", f"Could not check whether to stop the service: {error}")
+
     def _look(self) -> None:
-        clients, warning = self._service.why_not_stop()
+        try:
+            clients, warning = self._service.why_not_stop()
+        except Exception as exc:
+            log.exception("checking whether to stop the service")
+            with self._emit_lock:
+                if not self._closed:
+                    self._look_failed.emit(str(exc))
+            return
         why = [f"These programs are connected: {', '.join(clients)}."] if clients else []
         if warning:
             why.append(f"{warning} To switch everything off first, in the right order: metrideck safe.")

@@ -6,7 +6,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any, TypeVar
 
 from ..outputs.wire import checked_stop_from
-from .types import ErrorEntry, IoStop, IoView, OutputView, Reading, SetResult
+from .messages import Message
+from .types import ErrorEntry, IoStop, IoView, Lock, OutputView, Reading, SetResult, Watched
 
 IO_VERSION = 1
 CAPABILITY = f"auxio/{IO_VERSION}"
@@ -21,10 +22,11 @@ def _known(cls: type[T], d: Mapping[str, Any], **parts: Any) -> T:
 
 
 def view_from(d: Mapping[str, Any]) -> IoView:
-    last = d["last_error"]
+    last, lock = d["last_error"], d.get("lock")
     return _known(IoView, d, outputs=tuple(_known(OutputView, o) for o in d["outputs"]),
                   inputs=tuple(_known(Reading, r) for r in d["inputs"]), actions=tuple(d["actions"]),
-                  last_error=None if last is None else _known(ErrorEntry, last))
+                  last_error=None if last is None else _known(ErrorEntry, last),
+                  lock=None if lock is None else _known(Lock, lock))
 
 
 def set_from(d: Mapping[str, Any]) -> SetResult:
@@ -37,6 +39,10 @@ def readings_from(d: Mapping[str, Mapping[str, Any]]) -> dict[str, Reading]:
 
 def errors_from(items: Iterable[Mapping[str, Any]]) -> list[ErrorEntry]:
     return [_known(ErrorEntry, e) for e in items]
+
+
+def watched_from(d: Mapping[str, Any], messages: Iterable[Mapping[str, Any]]) -> Watched:
+    return Watched(view_from(d["view"]), tuple(_known(Message, m) for m in messages), int(d["missed"]))
 
 
 def stop_from(d: Any, outputs: list[str]) -> IoStop:

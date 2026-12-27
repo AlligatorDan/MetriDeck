@@ -5,10 +5,11 @@ import contextlib
 import logging
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 
+from ..errors import DsoError
 from .types import ErrorEntry
 
 log = logging.getLogger(__name__)
@@ -20,6 +21,26 @@ _WRITE_AGAIN_S = 10.0           # what could not be written is tried again so of
 
 def hms(at: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(at))
+
+
+def when(at: float) -> str:
+    """The time, and the date if that was not today."""
+    today = time.strftime("%Y-%m-%d") == time.strftime("%Y-%m-%d", time.localtime(at))
+    return hms(at) if today else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at))
+
+
+def about(e: ErrorEntry) -> str:
+    return f"{e.wanted}: {e.why}" if e.wanted and e.wanted not in e.why else e.why
+
+
+def in_full(e: ErrorEntry) -> str:
+    """One line for one error."""
+    what = about(e)
+    parts = [when(e.last_at), what if e.channel in what else f"{e.channel}: {what}"]
+    parts += [f"[sent: {e.sent}]"] if e.sent else []
+    parts += [f"[received: {e.received}]"] if e.received else []
+    parts += [f"{e.count} times since {when(e.at)}"] if e.count > 1 else []
+    return "  ".join(parts)
 
 
 class ErrorLog:
@@ -72,40 +93,70 @@ class BoardNote:
     """On disk before the first output leaves its safe value: which outputs may be away from it, and the lock of a Safe
     State. It only grows until everything is safe again, so that most changes need no disk."""
 
-    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None]],
+    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None, bool]],
                  write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None,
                  clock: Callable[[], float], *, threads: bool = True) -> None:
-        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already.
+        """`state()`: which outputs may be away, what the lock is, and whether they are away because of what somebody has typed
+        while the port was lent (`by_hand`), right now. `inherited`: what is on disk already.
         `threads`: False if nothing may go on beside the caller."""
         self._name, self._state, self._write, self._clock, self._threads = name, state, write, clock, threads
         self.records: list[dict] = list((inherited or {}).get("records") or [])
         self.latch: dict | None = (inherited or {}).get("latch") or None
-        self._disk = threading.Lock()
+        self._disk, self._lock = threading.Lock(), threading.Lock()
         self._again_at = float("-inf")
+        self._about_to: Counter[str] = Counter()
 
     @property
     def outputs(self) -> set[str]:
         return {name for record in self.records for name in record.get("outputs", ())}
 
-    def _records(self, away: Iterable[str]) -> list[dict]:
+    @property
+    def by_hand(self) -> bool:
+        return any(record.get("by_hand") for record in self.records)
+
+    def _records(self, away: Iterable[str], by_hand: bool) -> list[dict]:
         away = set(away)
         if not away:
             return []
-        if self.records and away <= self.outputs:
+        if self.records and away <= self.outputs and by_hand == self.by_hand:
             return self.records
         return [{"away": True, "since": self.records[0]["since"] if self.records else time.time(),
-                 "outputs": sorted(away | self.outputs)}]
+                 "outputs": sorted(away | self.outputs), **({"by_hand": True} if by_hand else {})}]
 
     def save(self) -> None:
         """May raise `OSError`: then the disk still says what it said."""
         with self._disk:
-            away, latch = self._state()
-            records = self._records(away)
+            away, latch, by_hand = self._state()
+            records = self._records(away, by_hand)
             if (records, latch) == (self.records, self.latch):
                 return
             if self._write is not None:
                 self._write(records, latch)
             self.records, self.latch = records, latch
+
+    @property
+    def about_to(self) -> set[str]:
+        """The outputs that somebody is about to move away from their safe values: for `state()`."""
+        with self._lock:
+            return {name for name, count in self._about_to.items() if count}
+
+    @contextlib.contextmanager
+    def on_record(self, outputs: Iterable[str], or_else: str) -> Iterator[None]:
+        """It is on disk that these may be away from their safe values, before anything in here can move them."""
+        names = list(outputs)
+        with self.saved_afterwards():
+            with self._lock:
+                self._about_to.update(names)
+            try:
+                try:
+                    self.save()
+                except OSError as exc:
+                    raise DsoError(f"{or_else}: the note on what may be away from its safe value cannot be written to disk "
+                                   f"({exc})") from exc
+                yield
+            finally:
+                with self._lock:
+                    self._about_to.subtract(names)
 
     @contextlib.contextmanager
     def saved_afterwards(self) -> Iterator[None]:
@@ -125,8 +176,8 @@ class BoardNote:
         """What has changed by itself, or could not be written before. Whoever calls this never waits for the disk."""
         if self._clock() < self._again_at or self._disk.locked():
             return
-        away, latch = self._state()
-        if (self._records(away), latch) != (self.records, self.latch):
+        away, latch, by_hand = self._state()
+        if (self._records(away, by_hand), latch) != (self.records, self.latch):
             self._again_at = self._clock() + _WRITE_AGAIN_S
             if self._threads:
                 threading.Thread(target=self._save_or_say, name=f"io-{self._name}-note", daemon=True).start()

@@ -12,6 +12,7 @@ import pytest
 
 import metrideck
 from metrideck.auxio import controller as controller_module
+from metrideck.auxio import files
 from metrideck.auxio.contact import steady
 from metrideck.drivers.loader import REGISTRY
 from metrideck.errors import DsoError, SafeStateError, SafeStateLatched
@@ -853,13 +854,14 @@ def slow(monkeypatch):
             if model in self.idents:
                 self.goes_on.wait(30)
     s = Slow()
-    text_of = boards_module._text_of
+    text_now = files.text_now
 
     def slowly(profile):
-        text = text_of(profile)
+        text = text_now(profile)
         s.wait(profile.id)
         return text
-    monkeypatch.setattr(boards_module, "_text_of", slowly)
+    for module in (files, boards_module):               # (the service asks for itself, and `as_it_is_now` does)
+        monkeypatch.setattr(module, "text_now", slowly)
     yield s
     s.goes_on.set()
 

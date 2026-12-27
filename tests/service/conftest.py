@@ -1,6 +1,7 @@
 """Fixtures for service tests: a ScopeService on a FakeTransport and a raw protocol client."""
 from __future__ import annotations
 
+import contextlib
 import socket
 import time
 
@@ -105,6 +106,47 @@ def make_io(make_service, tmp_path, monkeypatch, board_text):
 @pytest.fixture
 def io(make_io):
     return make_io()
+
+
+class Processes:
+    """`with as_process(4120):` connections that begin in there come from that process. The service takes it for a living
+    one until `as_process.ends(4120)`."""
+
+    def __init__(self, monkeypatch) -> None:
+        import os
+
+        from metrideck.service import client, server
+
+        self._pid: int | None = None
+        self._living: dict[int, int] = {}           # with a number for each that has had it
+        self._os, self._server = os, server
+        real_alive = server.process_alive
+        monkeypatch.setattr(client, "os", self)
+        monkeypatch.setattr(server, "process_alive", lambda pid: pid in self._living or real_alive(pid))
+
+    def __getattr__(self, name: str):
+        return getattr(self._os, name)
+
+    def getpid(self) -> int:
+        return self._os.getpid() if self._pid is None else self._pid
+
+    @contextlib.contextmanager
+    def __call__(self, pid: int):
+        if pid and pid != self._os.getpid():
+            self._living[pid] = 1
+        before, self._pid = self._pid, pid
+        try:
+            yield
+        finally:
+            self._pid = before
+
+    def ends(self, pid: int) -> None:
+        del self._living[pid]
+
+
+@pytest.fixture
+def as_process(monkeypatch):
+    return Processes(monkeypatch)
 
 
 def call(sock: socket.socket, header: dict, payload: bytes = b"", waits: list | None = None):

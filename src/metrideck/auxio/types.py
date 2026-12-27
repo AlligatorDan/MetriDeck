@@ -7,6 +7,8 @@ from typing import Any, Literal, Protocol
 
 from ..drivers.protocols import SafeStateResult
 from ..errors import ExchangeFailed, UncertainExecution
+from .address import Table
+from .messages import Message
 
 Value = str | float         # a name from the description file ("on"), or a number
 
@@ -16,6 +18,10 @@ def shown(value: Value | None) -> str:
     if value is None:
         return "-"
     return value if isinstance(value, str) else f"{value:g}"
+
+
+def with_unit(value: Value | None, unit: str) -> str:
+    return f"{shown(value)} {unit}".rstrip()
 
 
 def uncertain(exc: ExchangeFailed) -> UncertainExecution:
@@ -61,6 +67,7 @@ class OutputView:
     when: Literal["now", "after_power"] = "after_power"
     responsible: str | None = None      # the program that moved it away from safe
     responsible_pid: int = 0
+    on_record: bool = False             # MetriDeck has it down as away from safe, whoever moved it
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,14 @@ class ErrorEntry:
     why: str
     count: int
     last_at: float
+
+
+@dataclass(frozen=True)
+class Lock:
+    """The Safe State that has locked a board. `at`: time of day."""
+
+    by: str
+    at: float
 
 
 @dataclass(frozen=True)
@@ -100,6 +115,7 @@ class IoView:
     last_error: ErrorEntry | None
     error_count: int
     note: str
+    lock: Lock | None = None            # while it is `latched`
 
     def output(self, name: str) -> OutputView:
         for out in self.outputs:
@@ -126,6 +142,15 @@ class IoStop:
     by: str
     at: float
     record_error: str = ""
+
+
+@dataclass(frozen=True)
+class Watched:
+    """The view, and what has been said since the last question; `missed`: so many messages are no longer kept."""
+
+    view: IoView
+    messages: tuple[Message, ...]
+    missed: int
 
 
 @dataclass(eq=False)
@@ -203,17 +228,27 @@ class BoardLink(Protocol):
     `may_repeat` whether a question may be asked a second time, and `missed` gets a failure that is not raised: it is asked
     a second time, or these channels are read apart from now on. `is_there` is called at each answer, also one that is too
     late for its question. (Not if it only says who it is before it is asked something else: one that
-    can do no more than that is out of reach.)
+    can do no more than that is out of reach.) `trace` hears each message; `about` says what that one is for, or nothing if
+    it was not asked for.
+
+    A board that speaks text can be told something that its file does not know (`say`). `get_in_step` afterwards: from then on
+    nothing that is heard is older than that. In a Modbus module, coils and registers that its file does not know can be read
+    and written (`read_raw`, `write_raw`), also in one that is none of `modules` (`module_at`).
+
+    `doubtful`: what the last question brought (`poll`, `read_raw`) may be the late answer to another one: it says nothing, and
+    has to be asked again. Each such answer brings the end of that nearer.
 
     `is_behind`: a module that answers may still answer a command from long ago, too, as far as anybody knows; then one that
     looks like it is in doubt. Each question that is answered brings the end of that nearer."""
 
+    doubtful: bool
     is_behind: bool
     polls: tuple[tuple[str, ...], ...]          # what is read together; `poll` may put two in the place of one instead
     modules: tuple[Module, ...]                 # with several, each has at least one of the `polls`, if only an empty one
     printed: tuple[str, ...]                    # what the board says by itself
     sent_at: float
     trace: Callable[[str, str], None] | None
+    about: str
     hurry: Callable[[], bool]
     may_repeat: Callable[[], bool]
     missed: Callable[[ExchangeFailed], None]
@@ -230,6 +265,11 @@ class BoardLink(Protocol):
     def make_safe(self) -> bool: ...
     def run(self, action: str, params: dict[str, Value],
             last_moment: Callable[[], None] | None = None) -> dict[str, str]: ...
+    def say(self, line: str, last_moment: Callable[[], None]) -> list[str]: ...
+    def get_in_step(self) -> None: ...
+    def module_at(self, device: int) -> Module: ...
+    def read_raw(self, device: int, table: Table, address: int, count: int) -> list[int]: ...
+    def write_raw(self, device: int, table: Table, address: int, words: list[int], last_moment: Callable[[], None]) -> None: ...
     def keepalive(self, timeout_ms: int) -> None: ...
     def ask_who(self) -> None: ...
     def listen(self, timeout: float) -> dict[str, Reading]: ...

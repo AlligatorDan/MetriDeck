@@ -22,6 +22,14 @@ from metrideck.instruments.registry import InstrumentConfig
 
 # ---- Headless import purity & top-level API ------------------------------------------------------
 
+def test_log_uses_a_lan_scope_as_its_capture_source():
+    from types import SimpleNamespace
+    from metrideck.cli import _log_capture_instruments
+
+    rule = SimpleNamespace(action="capture", capture_instrument=None)
+    assert _log_capture_instruments(SimpleNamespace(triggers=[rule]), {"scope": SimpleNamespace(model="rigol-dho800")}) == {}
+
+
 def test_headless_core_import_never_loads_pyside6():
     code = (
         "import sys, metrideck, metrideck.drivers, metrideck.transport; "
@@ -565,16 +573,15 @@ def test_desk_scpi_panel_reports_a_safe_state_that_fails_after_closing(qtbot, sp
     assert any("relay refused" in m for m in messages)
 
 
-def test_desk_add_dialog_tcp_model_and_meters_page(qtbot, tmp_path, monkeypatch):
+def test_desk_add_dialog_tcp_model_and_supplies_page(qtbot, tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QThreadPool
 
     from metrideck.desk.add_instrument import AddInstrumentDialog
     from metrideck.desk.config import DeskConfig
-    from metrideck.desk.library import Library
-    from metrideck.desk.meters_page import MetersPage
     from metrideck.desk.scpi_panel import ScpiInstrumentPanel
+    from metrideck.desk.supplies_page import SuppliesPage
     from metrideck.instruments import registry
 
     monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
@@ -595,10 +602,9 @@ def test_desk_add_dialog_tcp_model_and_meters_page(qtbot, tmp_path, monkeypatch)
     loaded = registry.load_instruments()
     assert any(c.model == "siglent-spd3303x" and c.address == "tcp://192.168.1.77:5025" for c in loaded)
 
-    lib = Library(tmp_path / "lib")
-    cfg = DeskConfig(path=tmp_path / "desk.json", captures_dir=lib.dir, reports_dir=tmp_path / "reports")
-    page = MetersPage(lib, cfg, make_fluke_worker=lambda _c: None)
+    page = SuppliesPage(DeskConfig(path=tmp_path / "desk.json"))
     qtbot.addWidget(page)
+    page.set_instruments(loaded)
     assert "siglent-spd3303x" in page.panels
     assert isinstance(page.panels["siglent-spd3303x"], ScpiInstrumentPanel)
     page.shutdown()

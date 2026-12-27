@@ -10,20 +10,28 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import platformdirs
 
+from ..drivers.loader import REGISTRY
 from ..instruments.registry import HANTEK, InstrumentConfig, instruments_path
 from ..waveform import Capture, Trace
+from . import demo_script
 from .config import DeskConfig
+from .demo_boards import SimulatedBoards, write_files
 from .library import Library
 
-# The demo's instrument list, and the meters its own service simulates. The ports are labels only:
-# the demo service answers them with simulated hardware, and the demo's list is separate from the owner's.
+# The demo's instrument list: its own service simulates all of them. The ports and addresses are labels only (192.0.2.x
+# belongs to nobody), and the demo's list and its folder of descriptions are separate from the owner's.
 HANTEK_ENTRY = HANTEK
 SIMULATED_METER = InstrumentConfig("fluke123", "fluke123", "COM9")
 SIMULATED_199C = InstrumentConfig("fluke199c", "fluke199c", "COM10")
 SIMULATED_LCR = InstrumentConfig("openlcr", "openlcr", "COM11")
-DEMO_METERS = (SIMULATED_METER, SIMULATED_199C, SIMULATED_LCR)
+SIMULATED_SUPPLY = demo_script.SUPPLY
+SIMULATED_LOAD = InstrumentConfig("sdl1020x", "siglent-sdl1020x", address="tcp://192.0.2.11:5025")
+SIMULATED_FIXTURE = demo_script.FIXTURE
+SIMULATED_RELAYS = InstrumentConfig("relays", "demo-relays", "COM13")
+DEMO_INSTRUMENTS = (SIMULATED_METER, SIMULATED_199C, SIMULATED_LCR, SIMULATED_SUPPLY, SIMULATED_LOAD, SIMULATED_FIXTURE,
+                    SIMULATED_RELAYS)
 ENV_KEYS = ("METRIDECK_SERVICE_DIR", "METRIDECK_SERVICE_EXTRA_ARGS", "METRIDECK_DESK_CONFIG",
-            "METRIDECK_INSTRUMENTS")
+            "METRIDECK_INSTRUMENTS", "METRIDECK_PROFILES_DIR")
 
 
 def demo_root() -> Path:
@@ -47,9 +55,14 @@ def configure(root: Path, *, endpoint_dir: Path | None = None) -> DeskConfig:
     os.environ["METRIDECK_SERVICE_EXTRA_ARGS"] = "--fake --no-tray --idle-minutes 1"
     os.environ["METRIDECK_DESK_CONFIG"] = str(root / "desk.json")
     os.environ["METRIDECK_INSTRUMENTS"] = str(root / "instruments.json")
+    (root / "profiles").mkdir(exist_ok=True)
+    write_files(root / "profiles")
+    os.environ["METRIDECK_PROFILES_DIR"] = str(root / "profiles")
+    REGISTRY.reload()
     registry_path().write_text(json.dumps(
         {"format": 1, "instruments": [
-            {"id": meter.id, "model": meter.model, "port": meter.port} for meter in DEMO_METERS
+            {key: value for key in ("id", "model", "port", "address") if (value := getattr(config, key)) is not None}
+            for config in DEMO_INSTRUMENTS
         ]}, indent=2), encoding="utf-8")
     cfg = DeskConfig.load(root / "desk.json")
     cfg.captures_dir = root / "captures"
@@ -72,6 +85,8 @@ def session():
     from ..instruments.fluke.sim199c import fake_link as fake_199c_link
     from ..instruments.openlcr.fake import FakeLCRLink
     from ..instruments.registry import load_instruments
+    from ..outputs.sim import SimInstrument
+    from ..service.bare_port import open_no_port
     from ..service.server import ScopeService
 
     saved = {key: os.environ.get(key) for key in ENV_KEYS}
@@ -79,12 +94,21 @@ def session():
         endpoint_dir = Path(temp)
         root = demo_root()            # the demo's own folder, settled here: see `load_registry` below
         fake = FakeTransport()
+        supplies: dict[str, SimInstrument] = {}         # by id: one stays as it is while nobody is connected to it
+        boards = SimulatedBoards()
 
         def open_fake(resource, timeout):
             fake.closed = False
             return fake
 
-        def open_demo_meter(config: InstrumentConfig):
+        def open_simulated(config: InstrumentConfig):
+            described = REGISTRY.get(config.model)
+            if described is not None and described.io is not None:
+                return boards.connect(config)
+            if described is not None and described.model.capabilities & {"power_stimulus", "electronic_load"}:
+                if config.id not in supplies:
+                    supplies[config.id] = SimInstrument(described.profile)
+                return supplies[config.id].connect()
             if config.model == "openlcr":
                 return FakeLCRLink()
             if config.model in ("fluke199c", "fluke192c", "fluke196c", "fluke215c", "fluke225c"):
@@ -92,28 +116,35 @@ def session():
                 return fake_199c_link(auto_refuses_writes=True, manual_register=15)
             return fake_123_link()
 
+        def open_port(profile, endpoint: str, board: InstrumentConfig | None):
+            """For a terminal: of a simulated board only."""
+            return open_no_port(profile, endpoint, board) if board is None else boards.connect(board)
+
         # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started
         # with, and Add instrument in the demo would only work after a restart. `open_fluke_link` answers every
-        # meter with a simulated one, so a meter added in the demo is a meter the demo can actually use. The
+        # instrument with a simulated one, so whatever is added in the demo is something the demo can actually use. The
         # path is the one `configure` writes this list to, read here once: a reload happens later, by which
         # time `METRIDECK_INSTRUMENTS` may belong to something else entirely.
-        service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
-                               instruments=[HANTEK_ENTRY, *DEMO_METERS],
-                               open_fluke_link=open_demo_meter,
-                               load_registry=lambda: load_instruments(root / "instruments.json", strict=True))
+        service = None
         try:
-            cfg = configure(root, endpoint_dir=endpoint_dir)
+            cfg = configure(root, endpoint_dir=endpoint_dir)        # first: the service reads the descriptions
+            service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
+                                   instruments=[HANTEK_ENTRY, *DEMO_INSTRUMENTS],
+                                   open_fluke_link=open_simulated, open_port=open_port,
+                                   load_registry=lambda: load_instruments(root / "instruments.json", strict=True))
             service.start()
             yield cfg
         finally:
             try:
-                service.stop()
+                if service is not None:
+                    service.stop()
             finally:
                 for key, value in saved.items():
                     if value is None:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
+                REGISTRY.reload()
 
 
 def sample(library: Library):
@@ -128,6 +159,8 @@ def sample(library: Library):
 def install_controls(win) -> None:
     from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QToolBar
 
+    from .demo_bar import ScriptButton
+
     # the demo answers its own simulated meters, so Add instrument must not go looking for real ones
     win.instruments_page.set_demo(True)
     if hasattr(win, "meters_page"):
@@ -137,11 +170,13 @@ def install_controls(win) -> None:
     bar = QToolBar("Demo guide", win)
     bar.setMovable(False)
     win.addToolBar(bar)
-    guide = QLabel("Demo bench (Hantek + Fluke 123 + Fluke 199C + OpenLCR). Capture a frame in Waveforms, "
-                   "explore live readouts & sweeps in Meters, or open the glitch sample and export from Report.")
+    guide = QLabel("Everything here is simulated. Try Waveforms, Meters, Supplies & Loads and I/O, alone or beside the "
+                   "demo script, or export the glitch sample from Report.")
     guide.setWordWrap(True)
+    guide.setFixedHeight(2 * guide.fontMetrics().lineSpacing() + 4)     # (a tool bar would take six lines for it)
     guide.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     bar.addWidget(guide)
+    bar.addWidget(ScriptButton(win))
     button = QPushButton("Open glitch sample")
     bar.addWidget(button)
 

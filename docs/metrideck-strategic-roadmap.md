@@ -122,7 +122,7 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 4. Phased Execution Roadmap
 
-### Where Things Stand (2026-12-25)
+### Where Things Stand (2026-12-26)
 
 | Phase | Version | Status |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 * **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 * **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**.
-* **I/O boards** (no date: the owner cannot do it at present, 2026-12-25): an Arduino Mega, an STM32 Nucleo, and a Pi Zero, step by step after [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench). An LED in place of the relay is enough. Everything for it is ready:
+* **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26. External LED, interruption and Pi Zero checks remain. Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench). An LED in place of the relay is enough. Everything for it is ready:
   * As text boards (all three): `io try`, `instruments add` and `io status`; `io check`; whether it restarts when it is connected; the service killed; the board unplugged, or its network interrupted; the description file of another board.
   * As Modbus modules (the Mega over RTU, the Pi over TCP): the same, and an address that does not exist, a wrong `parity`, and a wrong `device_id`.
 
@@ -230,7 +230,7 @@ Every PR or feature implementation must enforce these nine rules:
 ### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — 🔨 In Progress
 **Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
 
-**Where it stands (2026-12-25):** the first part is built and passes on simulators: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). Open: the [check on the three real boards](#where-things-stand-2026-12-25), which has no date, then the desktop part ([P3.5]) with a plan of its own, then the release.
+**Where it stands (2026-12-26):** both parts are built and pass on simulators. The first one is merged: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)). The desktop part ([P3.5]) is on a branch of its own. `v0.5.0` is released once both are merged and **at least one** real board has passed its [check](#where-things-stand-2026-12-26).
 
 **Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
 
@@ -239,16 +239,15 @@ Every PR or feature implementation must enforce these nine rules:
 * **A Controller of Its Own** in the background service, not the output engine for supplies and loads. One program controls a whole board; others may read it and make it safe. In general the same safety rules ([output safety](design/output-safety.md)); the design lists each difference.
 * **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
 * **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest. The same order when a program fails, and for programs that still run when the service stops. Supplies and loads that were left on on purpose stay on at a stop; whoever stops the service is told first (K46).
-* **[P3.5] In the Desktop (second part, a plan of its own):** Built once the first part has been checked on the real boards, and before `v0.5.0` is released:
-  * An **I/O tab** with a card for each board: a control for each output, the inputs, buttons for actions, the last error, and what happens if the PC fails.
-  * A **tab for supplies and loads**, whose panels are in **Meters** today. They move there; no panel is in two tabs ([ADR 001](adr/001-meter-workspace.md), which needs an update for both tabs).
-  * Its channels in the **Log**, as columns and as triggers.
-  * A **Safe State** button for the whole bench.
-  * The service has to tell its listeners when something on a board changes. Today they hear only of programs that come and go; whoever wants the state of a board asks for it.
-  * Taking a board over from another program, and letting go of it while staying connected. Until then the way is a Safe State, then `metrideck io rearm`.
-* **Not in this phase:** firmware from MetriDeck, a protocol of our own, a MetriDeck program for the Pi, binary protocols other than Modbus ([planned features](planned-features.md)).
+* **[P3.5] In the Desktop (second part):** built on 2026-12-26 after this [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md) and [plan](superpowers/plans/2026-12-26-desktop-io-and-supplies.md). In short:
+  * An **I/O tab** for checking a setup and finding faults, one board at a time: controls for its outputs, its inputs, buttons for its commands, and beside them a terminal, or reading and writing registers for Modbus.
+  * A **tab for supplies and loads**, whose panels were in **Meters** before. No panel is in two tabs ([ADR 001](adr/001-meter-workspace.md)).
+  * **A popup when a script is using what you want to change:** wait, or stop the script.
+  * A **Safe State** button for the whole bench, in sight on every tab.
+  * The channels of a board in the **Log**, as columns and as triggers.
+* **Not in this phase:** an editor for description files, repeated reads and macros in the terminal, typed commands for supplies and loads, firmware from MetriDeck, a protocol of our own, a MetriDeck program for the Pi, binary protocols other than Modbus ([planned features](planned-features.md)).
 
-**Phase 3B Exit Criteria:** A text board over serial and one over TCP, and Modbus RTU and TCP, pass end-to-end tests through the background service, with safe values, loss of contact, and the bench-wide Safe State; and an Arduino Mega, an STM32 Nucleo, and a Pi Zero have passed `metrideck io check`.
+**Phase 3B Exit Criteria:** A text board over serial and one over TCP, and Modbus RTU and TCP, pass end-to-end tests through the background service, with safe values, loss of contact, and the bench-wide Safe State; the desktop part passes its tests; and at least one of the three real boards (Arduino Mega, STM32 Nucleo, Pi Zero) has passed `metrideck io check`. The other two stay on the list of open bench checks.
 
 ---
 

@@ -27,7 +27,7 @@ Small programs for an Arduino Mega, an STM32 Nucleo and a Raspberry Pi Zero, wit
 
 Without a Pi, `python tools/io_boards/text_board.py --simulate-pins --host 127.0.0.1` runs on any computer and prints what the LED would do.
 
-The Modbus programs are loaded in the same way: the folder `modbus_board` on the Mega, and `python3 modbus_board.py` on the Pi, where it listens on port 5021.
+The Mega RTU profile waits two seconds after opening USB. Keep this delay so the bootloader can finish before the first request. The Modbus programs are loaded in the same way: the folder `modbus_board` on the Mega, and `python3 modbus_board.py` on the Pi, where it listens on port 5021.
 
 ## The check
 
@@ -50,6 +50,8 @@ metrideck io check pi dut_power=on fan=40
 ```
 
 During the 4 s of silence in `io check` the LED has to go off.
+
+Or in the desktop: **I/O**, **+ Add board…**, **From a file…**, then choose the `.yaml` file and the port. **Check board…** (in the head of the board) does the same as `io check`: tick `dut_power` and `fan`, click **Start** and watch the LED. **Copy result** gives rows for the guide's table.
 
 Then, for the table at the end of the guide:
 

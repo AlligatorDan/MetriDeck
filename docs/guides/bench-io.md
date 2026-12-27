@@ -4,16 +4,14 @@ MetriDeck can switch and read whatever is wired to a microcontroller, a Raspberr
 
 What you get for it:
 
-- the same board in the command line, in Python and in `pytest`;
+- the same board in the desktop app, in the command line, in Python and in `pytest`, and its channels in the [log](logging-storage-and-importers.md);
 - every output back at its **safe value** when a script crashes, and on a Safe State;
 - a simulated board (`--fake`) from the same file, so that a test can be written before the hardware exists.
-
-Not there yet: the desktop app does not show these boards, and `metrideck log` does not record them ([planned](../planned-features.md)).
 
 > [!WARNING]
 > **This is not a safety device.** MetriDeck believes what the board says, and a relay contact can stick. For anything that could cause harm, use a hardware cut-off as well.
 
-**Contents:** [A board in ten minutes](#a-board-in-ten-minutes) · [The description file](#the-description-file) · [Modbus modules](#modbus-modules) · [What the firmware has to do](#what-the-firmware-has-to-do) · [What happens when something fails](#what-happens-when-something-fails) · [Commands, Python and pytest](#commands-python-and-pytest) · [The rules](#the-rules) · [When something does not work](#when-something-does-not-work) · [Checked on the bench](#checked-on-the-bench)
+**Contents:** [A board in ten minutes](#a-board-in-ten-minutes) · [The description file](#the-description-file) · [Modbus modules](#modbus-modules) · [What the firmware has to do](#what-the-firmware-has-to-do) · [What happens when something fails](#what-happens-when-something-fails) · [Commands, Python and pytest](#commands-python-and-pytest) · [In the desktop](#in-the-desktop) · [The rules](#the-rules) · [When something does not work](#when-something-does-not-work) · [Checked on the bench](#checked-on-the-bench)
 
 ---
 
@@ -112,6 +110,8 @@ metrideck io check fixture dut_power=on fan=40
 ```
 
 What it shows is that the board goes safe within that silence, not the exact moment. If you need to know whether `timeout_s` is kept, watch the output with a clock.
+
+All four steps can also be done with the mouse: see [In the desktop](#in-the-desktop).
 
 ---
 
@@ -516,13 +516,86 @@ def test_an_open_probe_is_a_fault(instrument):
 
 ---
 
+## In the desktop
+
+The **I/O** tab shows one board at a time: its outputs, inputs and commands on the left, and beside them a terminal with every message. It is made for trying out a new board and for finding out why one does not work. To see it without any hardware, start `metrideck --demo`. For a full walkthrough covering both the **Supplies & Loads** (`Ctrl+3`) and **I/O** (`Ctrl+4`) tabs, the bench-wide **Safe State** button, script popups, and logging, see [Desktop Supplies, I/O & Safe State](desktop-supplies-io-and-safe-state.md).
+
+![The I/O tab with a simulated board: outputs, inputs and commands on the left, the terminal on the right](../images/metrideck-demo-io.png)
+
+### Adding a board, and connecting it
+
+**+ Add board…** and then **From a file…** checks your description file, copies it into your profile folder and adds the board. If the file has a mistake, the window says what is wrong. The command line does the same with `metrideck instruments add`; options such as `timeout_s=5` can only be given there.
+
+The board that you choose at the top is connected, and stays so while the tab is open. **An Arduino usually restarts when it is connected.** If you go to another tab, the board is let go of after half a minute, unless one of its outputs is away from its safe value.
+
+**Disconnect** lets go of the port at once, for example to upload new firmware. It is refused while an output is away from its safe value, or while another program uses the board. After the upload click **Connect**.
+
+### Outputs, inputs and commands
+
+What stands there in large letters is what the board has said, never what was only clicked. **UNKNOWN** means that nobody can say, and `told on, cannot report itself` is an output with `readback: none`. An output that is away from its safe value shows that value in amber beside it.
+
+A number is sent only when you click **Set** or press Enter. What you have typed stays in the field while the readings change. If a change fails, the reason stands below its row.
+
+**All safe** sets every output to its safe value at once, whatever else is going on. The red **Safe State** button at the top right does what [`metrideck safe`](#one-safe-state-for-the-whole-bench) does, for the whole bench.
+
+### Who has the board
+
+The window is a program like any other. It is in control from your first change until every output is at its safe value again. Until then scripts can read the board, and not change it. If the window crashes, the board is made safe.
+
+If a **script** is in control and you want to change something, a popup asks:
+
+- **Wait until it is done.** The tab tells you when the board is free. What you clicked is not sent then: look at the board, and click again.
+- **Stop the script.** Its supplies and loads are switched off first, then its boards are made safe, also if it was opened with `keep_outputs_on`. It gets an error at its next command, and nothing it sends is carried out any more. Its process goes on, so `pytest` can still write its report. **Allow again** lets a notebook use the bench again.
+
+All safe, a Safe State and reading never need to ask.
+
+### The terminal
+
+```text
+12:04:31.204 > K1 1
+12:04:31.219 < OK
+12:04:40.880 > VERSION?                          typed
+12:04:40.897 ? v1.3 Dec 20                       not in the file
+```
+
+`>` was sent, `<` was understood, `?` fits nothing in the file, and `!` is an error. The service keeps the last 2,000 messages, so you also see what a script did before you opened the tab. **Hide routine polling** leaves out what MetriDeck asks by itself.
+
+**You can send any line.** After it MetriDeck asks the board who it is and reads every output again. What your line has switched on counts as switched on by the window: **All safe** puts it back, and so does the service if the window crashes. If your line changes something that is described in the file only later, or again and again, MetriDeck notices an output that nobody has set, and makes everything safe.
+
+> [!WARNING]
+> **The limits of the file do not hold for what you type, and nothing makes safe what the file does not describe.** `FAN 900` is sent as it stands. If your line switches on something that is not an output in the file, it stays on.
+
+**For a Modbus module** there are fields instead of a line. **Read** shows up to 125 registers or 2,000 coils by number, together with the number that manuals use and what your file makes of the value. **Write** changes registers and coils. The numbers are raw, without `scale` and `offset`. Reading is always possible, also while a script controls the module.
+
+### A board that does not say who it is
+
+With a wrong speed, other firmware or a swapped cable, the board does not answer `identify`, and MetriDeck sends it nothing else. To find out what is wrong, click **Terminal only…**: choose another speed or end of line, and type to it yourself. MetriDeck asks the board nothing meanwhile, and no script can use it. Everything that arrives is shown, also half a line. Bytes that are not text appear as `\x00`: a sign of a wrong speed.
+
+**MetriDeck does not know what you switch on that way, and makes nothing safe while the terminal is open.** If you have sent anything, every output is made safe after you have closed it, as soon as the board says who it is. **Terminal only…** is refused while MetriDeck itself needs the port, to make safe what a script has left on. And a Safe State takes the port back: the terminal then says that it was closed, and why.
+
+**Open a port…** does the same with any free COM port or network address, for text or Modbus, without a file. So you can try a new board before you describe it. If each line ends in `\r`, choose the end of line `\r\n`: that is what `println` of an Arduino sends.
+
+### Checking a finished board
+
+**Check board…** is `io check` with the mouse. Tick the outputs that may really be switched now, and click **Start**. You see each step, and at the end everything is made safe. **Copy result** gives rows for the table under [Checked on the bench](#checked-on-the-bench).
+
+### Changing the description file
+
+**Edit file** (in the menu **⋯**) opens it in your text editor. After you have saved it, the tab says that it has changed. **Use the new file** checks it, and connects again with it. All outputs have to be at their safe values, and no other program may use the board. If the file has a mistake, the old one stays in force, and you read what is wrong.
+
+### Closing the window
+
+MetriDeck asks about supplies and loads that may be on, including those controlled by a running script. It also asks about board outputs that may be away from their safe values. It skips boards controlled by another running program or window. **Yes** switches the listed supplies and loads off first, then makes the listed boards safe. If an output cannot report its state, check it before confirming. **No** closes without changing the outputs. **Cancel** keeps the window open.
+
+---
+
 ## One Safe State for the whole bench
 
 ```bash
 metrideck safe
 ```
 
-switches everything off that MetriDeck can switch off, whoever controls it, in this order:
+or the red **Safe State** button in the desktop switches everything off that MetriDeck can switch off, whoever controls it, in this order:
 
 1. **At once, side by side:** every supply and load off, and every output marked `when: now`, such as fans.
 2. **Then all other outputs of the boards,** as soon as every supply and load has given its result, but after 2 s at the latest. So a relay does not open under load if that can be avoided, and does not wait long for a supply that does not answer.
@@ -561,6 +634,7 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **Safe means that the safe value has been sent, and the board has said so twice in a row since.** An output that was to go on and still reads safe is sent its safe value too. If an output later reads something else, the safe value is sent again.
 - **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
+- **Only the MetriDeck window can send lines and write registers that are not in the file,** and only while it is in control. There is no such command in Python, `pytest` or the command line: put what a script needs into the file, as an output or an action.
 - **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
 - **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe.
 - **A board whose options do not fit its description file cannot be used.** `metrideck status` and `metrideck safe` say what is wrong. Correct the file, and the next command uses the board again and makes safe what it had left on. The service does not have to be restarted.
@@ -578,6 +652,9 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 | `no reply within 0.5 s` now and then | The firmware is busy (a `delay()`?), or `reply_timeout_ms` is too short. One answer that is late or lost costs nothing; if it happens all the time, your script loses control sooner or later |
 | `fixture cannot be used: ...` | An option of this board no longer fits its description file. Correct the file, or remove the board and add it again with other options. All other instruments go on working |
 | `nobody looks after it` from `metrideck safe` | A supply, load or board that may still be on is no longer in the instrument list. Add it again, or see [the last rule](#the-rules) if it has another port now |
+| `the MetriDeck window has its port open as a terminal` | Somebody has clicked **Terminal only…** in the desktop. Close that terminal |
+| `... is controlled by the MetriDeck window (dut_power is on)` | Click **All safe** in the I/O tab, or close MetriDeck |
+| `... was stopped from the MetriDeck window at ...` | Somebody has clicked **Stop the script**. Start the script again, or click **Allow again** in the desktop |
 | The first commands after connecting are lost, or its first line is taken for a value | The board restarts when it is connected and has no `identify`: set `boot_delay_ms: 2000` |
 | `... is in use` from `io try` | The service has the board. `metrideck service --stop` lets go of it |
 | `the board does not confirm the sign of life` | The board does not answer the line under `keepalive` as its file says. Nothing but safe values is sent until it does |
@@ -597,26 +674,28 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 
 ## Checked on the bench
 
-A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and it says there how each step is done. They are examples, not firmware that MetriDeck supports.
+A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) were written for this check, and the instructions there cover each step. These examples are for testing.
+
+On 2026-12-26, the command-line checks ran through an isolated Windows service on a USB-only Mega 2560 and Nucleo-F446RE. For each successful timer check, the board reported `on` and 40%, then `off` and 100% after four seconds of silence. This verifies firmware readback only. There was no external LED or load, and the exact switch-off time was not measured. The Mega RTU profile needed a two-second startup delay. Without it, repeated requests received no reply.
 
 | Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
 | --- | --- | --- | --- |
 | Connected by | USB | USB (ST-LINK) | network |
-| `io try`, `instruments add`, `io status` | not yet | not yet | not yet |
-| `io check fixture dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet | not yet |
+| `io try`, `instruments add`, `io status` | passed | passed | not yet |
+| `io check fixture dut_power=on fan=40`: timer check | passed by readback | passed by readback | not yet |
 | Restarts when it is connected | not yet | not yet | not yet |
 | Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet | not yet |
 | Network interrupted with the LED on: off after about 2 s | - | - | not yet |
 | Unplugged with the LED on, and plugged in again: reported, and safe | not yet | not yet | not yet |
-| The file of another board: refused, and only `ID?` is sent | not yet | not yet | not yet |
+| The file of another board: refused, and only `ID?` is sent | passed | passed | not yet |
 
 The same with Modbus:
 
 | Check | Arduino Mega (RTU, over USB) | Raspberry Pi Zero (TCP) |
 | --- | --- | --- |
-| `io try`, `instruments add`, `io status` | not yet | not yet |
-| `io check` with `dut_power=on fan=40`: the LED goes off during the silence | not yet | not yet |
-| An address that does not exist: said in words, with both messages in hex | not yet | not yet |
-| Another `parity` and another `device_id`: no answer | not yet | - |
+| `io try`, `instruments add`, `io status` | passed | not yet |
+| `io check` with `dut_power=on fan=40`: timer check | passed by readback | not yet |
+| An address that does not exist: said in words, with both messages in hex | passed, reply `01 83 02 C0 F1` | not yet |
+| Another `parity` and another `device_id`: no answer | passed for both | - |
 | Service killed with the LED on: off after about 2 s, by a clock | not yet | not yet |
 | Cable or network interrupted with the LED on: reported, and safe | not yet | not yet |

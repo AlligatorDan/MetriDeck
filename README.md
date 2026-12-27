@@ -1,17 +1,18 @@
 # MetriDeck
 
-**Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters**, **OpenLCR impedance bridges**, SCPI multimeters, programmable DC supplies/loads, synchronized logging, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
+**Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters**, **OpenLCR impedance bridges**, SCPI multimeters, programmable DC supplies/loads, relays and sensors on your own I/O boards, synchronized logging, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
 
 - **Multi-vendor oscilloscopes & zero-driver LAN support:** Drive **Hantek DSO2D15** over USB alongside zero-driver TCP/LXI drivers for **Siglent HD** (`SDS800X/1000X/3000X HD`) and **Rigol DHO** (`DHO800/900`), plus external capture importers (Rigol/Siglent/Tektronix/European CSV, Rigol `RG01`/`RG03` `.bin`, Tektronix `:WFM#003`, Siglent `WAVEDESC`, Teledyne LeCroy `.trc`).
 - **Modern Windows 11 & Linux Fluke ScopeMeter control:** Drive **Fluke 123**, **Fluke 199C**, and **Fluke 190-202 (Series II)** ScopeMeters (plus protocol-compatible siblings) without legacy Windows XP/7 FlukeView Forms — live readings, dedicated 4 mm DMM input, saved memory recall, TrendPlot downloads, monochrome & full-color `FBRLE2D` screenshots, and verified setup control.
 - **OpenLCR & declarative SCPI instruments:** Automate **FNIRSI LC1020E (OpenLCR)** 100 Hz–100 kHz impedance sweeps and PASS/FAIL component batching, plus declarative YAML SCPI profiles and Python entry-point plugins (`metrideck.drivers`) for bench DMMs, DC power supplies, and electronic loads.
 - **Careful with live outputs:** Supplies and loads go through one output engine in the background service. An output counts as OFF only once the instrument has confirmed it, what a crashed script switched on is switched off, and **Safe State** locks everything off until you re-enable it. Tested on simulators only so far.
+- **Your own I/O boards & bench-wide Safe State:** Relays, fans, probes and switches on an Arduino, an STM32, a Raspberry Pi or a Modbus RTU/TCP module, described in a short YAML file. The same safety rules hold, one red **Safe State** button (or `metrideck safe`) shuts down every supply, load and board in order, and the desktop has dedicated **Supplies & Loads** and **I/O** tabs with a live terminal and Modbus register inspector. [USB bench checks](docs/guides/bench-io.md#checked-on-the-bench) cover CLI readback on a Mega 2560 and Nucleo-F446RE.
 - **Headless-first & scalable:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports), pluggable **NPZ / Parquet / HDF5** capture storage with slice-on-read, cross-instrument correlation logging, and Windows + Linux CI.
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Import & Library -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.4.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
-- **Links:** [Release notes](docs/release-notes.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [ADR 001: Meter Workspace](docs/adr/001-meter-workspace.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
+- **Latest release:** `v0.5.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Links:** [Release notes](docs/release-notes.md) · [Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md) · [I/O Boards](docs/guides/bench-io.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
 
@@ -45,6 +46,7 @@ Built against published vendor SCPI/protocol specifications and verified against
 | **Fluke 124 / 125** | `fluke124`, `fluke125` | Optical Serial | Shares Fluke 120 serial protocol |
 | **Fluke 192C / 196C / 215C / 225C** | `fluke192c`, `fluke196c`, `fluke215c`, `fluke225c` | Optical Serial | Shares Fluke 190C protocol & TrendPlot guard |
 | **Fluke 190 Series II (4-ch)** | `fluke190` | Simulator only | 4-channel protocol support (`METRIDECK_FAKE_FLUKE190=4`); not addable until hardware-verified |
+| **Auxiliary I/O Boards** (Arduino, STM32, Raspberry Pi, Modbus RTU/TCP) | User YAML (`archetype: io`) | USB-Serial / RS-485 / TCP | USB-only CLI readback passed on Mega 2560 (text & Modbus RTU) and Nucleo-F446RE (text); external loads, Pi Zero & desktop hardware controls still open ([details](docs/guides/bench-io.md#checked-on-the-bench)) |
 
 ---
 
@@ -53,7 +55,7 @@ Built against published vendor SCPI/protocol specifications and verified against
 ### 1. Run immediately via `uvx` or `pipx`
 
 ```powershell
-# Full desktop demo (simulated Hantek scope, Fluke 123, Fluke 199C & OpenLCR)
+# Full desktop demo (simulated scope, meters, OpenLCR, supply, load & I/O boards)
 uvx --from "metrideck[gui]" metrideck --demo
 # Or with pipx:
 pipx run --spec "metrideck[gui]" metrideck --demo
@@ -77,6 +79,7 @@ python -m pip install metrideck                  # Headless CLI, Python API, pyt
 | --- | --- |
 | `[gui]` | PySide6 + pyqtgraph desktop app & system tray |
 | `[fluke]` | `pyserial` for Fluke ScopeMeters, OpenLCR, and serial SCPI instruments |
+| `[io]` | `pyserial` for I/O boards on a serial port (boards on the network need nothing extra) |
 | `[plot]` | `matplotlib` for CLI `--plot` and failed `pytest` PNG artifacts |
 | `[parquet]` | `pyarrow` for Apache Parquet capture & log storage (auto-used above 1M pts) |
 | `[hdf5]` | `h5py` for chunked HDF5 deep-capture storage with slice-on-read |
@@ -87,18 +90,24 @@ Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metri
 
 ## Desktop app overview
 
-MetriDeck splits bench instruments cleanly across six tabs ([ADR 001](docs/adr/001-meter-workspace.md)):
+MetriDeck has eight tabs ([ADR 001](docs/adr/001-meter-workspace.md)). The red **Safe State** button at the top right is in sight on all of them: it switches every supply, load and I/O board off in order (supplies, loads and fans first, relays after). See **[Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md)** for a full walkthrough.
 
-- **Waveforms:** Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**) with a Scope-First Canvas layout (top instrument pill strip, collapsible right-hand inspector, **+ Math** `M1`–`M4` channels, draggable **A**/**B** cursors, **Scope view / Fit signals**) plus **All instruments** for parallel **Capture all**.
-- **Meters:** Dedicated workspace for **Fluke ScopeMeters**, **OpenLCR**, and **SCPI bench DMMs** beneath a configurable **Live Watch Deck** (presets, adjustable columns, sparklines, **Live All**), saved memory recall, impedance sweeps, and component batch grading.
-- **Log:** Multi-instrument synchronized CSV/Parquet logging with **Correlation triggers** (`>`, `<`, `outside`) that bookmark events or trigger synchronized scope captures into one Library group.
-- **Analyse:** Run **Measurements**, **Statistics** (period jitter, widths, duty, histogram), **Find events** (pulses, gaps, runts, outside limits, period outliers), and **Spectrum** (peaks + THD) on saved or imported captures.
-- **Report:** Export formatted Excel workbooks (`.xlsx`) with **Summary**, **Chart data**, LCR sweep log-X charts, PASS/FAIL batch tables, and correlated logs (auto-capping raw CSV dumps above 500k points while linking full-resolution Parquet/HDF5 files).
-- **Library:** Manage captures, edit names/notes inline, open external `.npz`/`.parquet`/`.h5` captures (**Open capture…**), or import third-party scope files (**Import…**, `Ctrl+I`).
+- **Waveforms (`Ctrl+1`):** Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**) with a Scope-First Canvas layout (top instrument pill strip, collapsible right-hand inspector, **+ Math** `M1`–`M4` channels, draggable **A**/**B** cursors, **Scope view / Fit signals**) plus **All instruments** for parallel **Capture all**.
+- **Meters (`Ctrl+2`):** Dedicated workspace for **Fluke ScopeMeters**, **OpenLCR**, and **SCPI bench DMMs** beneath a configurable **Live Watch Deck** (presets, adjustable columns, sparklines, **Live All**, plus optional supply/load tiles), saved memory recall, impedance sweeps, and component batch grading.
+- **Supplies & Loads (`Ctrl+3`):** Every power supply and electronic load on one page, with its settings, readouts, switches, and **Confirm OFF** for unreportable channels. If a script controls the one you want to change, MetriDeck asks whether to wait for it or to stop it.
+- **I/O (`Ctrl+4`):** One of your [I/O boards](docs/guides/bench-io.md) at a time: switches, input fields and readouts for what its description file names, buttons for its commands, **Check board…** timeout verification, and a live terminal beside them (register/coil read & write for Modbus, plus **Open a port…** without a description file).
+- **Log (`Ctrl+5`):** Multi-instrument synchronized CSV/Parquet logging of scopes, meters, supplies, loads and I/O boards, with **Correlation triggers** (`>`, `<`, `outside`, and `is` for the named values of a board) that bookmark events or trigger synchronized scope captures into one Library group.
+- **Analyse (`Ctrl+6`):** Run **Measurements**, **Statistics** (period jitter, widths, duty, histogram), **Find events** (pulses, gaps, runts, outside limits, period outliers), and **Spectrum** (peaks + THD) on saved or imported captures.
+- **Report (`Ctrl+7`):** Export formatted Excel workbooks (`.xlsx`) with **Summary**, **Chart data**, LCR sweep log-X charts, PASS/FAIL batch tables, and correlated logs (auto-capping raw CSV dumps above 500k points while linking full-resolution Parquet/HDF5 files).
+- **Library (`Ctrl+8`):** Manage captures, edit names/notes inline, open external `.npz`/`.parquet`/`.h5` captures (**Open capture…**), or import third-party scope files (**Import…**, `Ctrl+I`).
 
 ![MetriDeck capturing a simulated waveform and zooming in on a 10 us glitch](docs/images/metrideck-demo-glitch.png)
 
 ![The Meters tab with the configurable live watch deck and Fluke 123 panel](docs/images/metrideck-demo-instruments.png)
+
+![The Supplies & Loads tab with a simulated supply and load: switches, readouts and settings](docs/images/metrideck-demo-supplies.png)
+
+![The I/O tab with a simulated board: its outputs, inputs and commands, and the terminal beside them](docs/images/metrideck-demo-io.png)
 
 ---
 
@@ -109,11 +118,12 @@ MetriDeck splits bench instruments cleanly across six tabs ([ADR 001](docs/adr/0
 metrideck --fake capture --out sim --format parquet
 metrideck find ch1 pulses width_lt=400u --from sim.parquet
 
-# SCPI drivers, bench DMMs, power supplies & external waveform import
+# SCPI drivers, bench DMMs, power supplies, I/O boards & external waveform import
 metrideck drivers list
 metrideck meter read owon-xdm1041 --fake
 metrideck psu set siglent-spd3303x --channel CH1 --voltage 5.0 --current 0.5 --on --fake
-metrideck psu safe siglent-spd3303x --fake         # every output off, with a result for each
+metrideck io set fixture dut_power on --fake       # control a YAML-described I/O board
+metrideck safe --fake                              # every supply, load & I/O board safe in order
 metrideck import bench_capture.wfm --name "3V3 Rail" --storage parquet
 ```
 
@@ -173,15 +183,16 @@ To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**
 
 | Guide / Document | Contents |
 | --- | --- |
+| **[Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md)** | The **Supplies & Loads** (`Ctrl+3`) and **I/O** (`Ctrl+4`) tabs, live terminal & Modbus registers, **Open a port…**, script **Wait / Stop**, bench-wide **Safe State**, logging boards, and safe closing |
+| **[I/O boards](docs/guides/bench-io.md)** | Relays, fans and sensors on your own Arduino, STM32, Raspberry Pi or Modbus module: the YAML description file, firmware timer contract, `metrideck io`, and USB bench results |
 | **[Writing Drivers & Plugins](docs/guides/writing-drivers-and-plugins.md)** | Declarative YAML SCPI profiles, quirk hooks, and Python `metrideck.drivers` plugins |
-| **[I/O boards](docs/guides/bench-io.md)** | Relays, fans and sensors on your own Arduino, STM32 or Raspberry Pi: the description file, what the firmware has to do, `metrideck io` |
 | **[CLI, Python API & `pytest` Reference](docs/guides/cli-and-python-api.md)** | Full CLI command table, `Scope`/LAN scope/storage/importer APIs, deep capture, errors, `pytest` fixtures |
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | What comes next, and the changelog for `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
 | **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
 | **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15 and Fluke 123 / 199C / 190-202 |
-| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (Phase 3B Aux I/O → Phase 4 Workflows) |
+| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (Phase 3B Aux I/O done → Phase 4 Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

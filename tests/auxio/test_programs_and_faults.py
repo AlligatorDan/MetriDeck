@@ -229,7 +229,7 @@ def many_faults(seed: int, bench: Bench) -> None:
             with contextlib.suppress(DsoError):
                 if bench.io.view().latched:
                     bench.io.rearm(s, bench.io.view().stop_revision)
-                what = r.choice(["on", "on", "off", "fan", "read", "safe", "new"])
+                what = r.choice(["on", "on", "off", "fan", "read", "safe", "new", "typed"])
                 if what in ("on", "off"):
                     bench.io.set(s, "dut_power", what)
                 elif what == "fan":
@@ -238,6 +238,13 @@ def many_faults(seed: int, bench: Bench) -> None:
                     bench.io.refresh(s)
                 elif what == "safe":
                     bench.io.safe_state("a test")
+                elif what == "typed":
+                    if "modbus" not in bench.io.profile.connection:
+                        bench.io.typed.line(s, r.choice(["K1 1", "K1 1", "K1 0", "STATUS?", "ID?", "what?"]))
+                    elif r.random() < 0.7:
+                        bench.io.typed.write_register(s, *r.choice([(1, "coil", 0, [1]), (1, "coil", 0, [0]), (7, "coil", 0, [1])]))
+                    else:
+                        bench.io.typed.registers(s, r.choice([1, 7]), "coil", 0, r.choice([1, 9]))
                 else:
                     bench.io.end_session(s, clean=r.random() < 0.5)
                     s = bench.io.open_session("script")

@@ -5,22 +5,28 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
+from ..auxio.journal import hms
+from ..auxio.types import IoView
+from ..auxio.wire import view_from
+
 SERVICE_DOWN = "scope service not running"
 SCOPE_DOWN = "scope not connected"
 NOT_AVAILABLE = "Not available"
 REMOVING = "Being removed"
 FREE = "Free"
+LOCKED = "Locked by a Safe State"
+NOT_CONNECTED = "not connected"
+_RECENT_S = 60.0                    # an error of a board counts as one for so long; after that it is only in its list
 
 
 @dataclass
 class StatusView:
-    color: Literal["green", "amber", "red"]
+    color: Literal["grey", "green", "amber", "red"]
     text: str
     holder: dict | None
     can_use_scope: bool
     reason: str | None                 # why scope controls are disabled (tooltip), None when usable
     settings_locked_by: str | None     # "<name> (PID <pid>)" of a share client other than MetriDeck
-    controller: dict | None = None     # another program that a supply or load obeys; reading it goes on
 
 
 def is_me(holder: dict | None, me_pid: int) -> bool:
@@ -61,6 +67,34 @@ def view(status: dict | None, me_pid: int) -> StatusView:
     return StatusView("amber", text, holder, usable, None if usable else f"waiting for {name}", locked)
 
 
+def board_of(public: dict | None) -> IoView | None:
+    """What the service publishes about an I/O board. None: nothing, or nothing that this version understands."""
+    try:
+        return view_from((public or {})["io"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def board_view(board: IoView | None, me_pid: int, unusable: str = "") -> tuple[str, str]:
+    """The dot of an I/O board, and the same in words. `unusable`: what is wrong with its description file."""
+    if unusable:
+        return "red", f"its description file cannot be used: {unusable}"
+    if board is None:
+        return "grey", NOT_CONNECTED
+    if board.contact == "lost":
+        return "red", "no contact" + (f" since {hms(board.lost_since)}" if board.lost_since else "")
+    if board.lock is not None:
+        return "amber", f"locked by the Safe State of {board.lock.by} at {hms(board.lock.at)}"
+    if board.contact == "closed":
+        return "grey", NOT_CONNECTED
+    if board.last_error is not None and abs(time.time() - board.last_error.last_at) < _RECENT_S:
+        return "amber", "has an error"
+    if board.controller is None or board.controller_pid == me_pid:
+        return "green", "connected"
+    name = "another MetriDeck window" if board.controller_name == "MetriDeck" else board.controller_name
+    return "green", f"connected, controlled by {name}"
+
+
 def instrument_view(public: dict | None, me_pid: int) -> StatusView:
     """One entry of a protocol-2 status's `instruments` dict, as the instrument list and a meter panel show
     it (None: no service, a service too old to publish it, or an instrument it does not have).
@@ -72,6 +106,8 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         return StatusView("red", NOT_AVAILABLE, None, False, NOT_AVAILABLE, None)
     if public.get("retiring"):
         return StatusView("amber", REMOVING, None, False, REMOVING, None)
+    if "io" in public:                              # (it can be read, whoever controls it)
+        return StatusView(*board_view(board_of(public), me_pid), None, True, None, None)
     if public.get("state") == "error":
         error = public.get("error") or "not connected"
         return StatusView("red", error, None, True, None, None)
@@ -85,11 +121,10 @@ def instrument_view(public: dict | None, me_pid: int) -> StatusView:
         usable = holder.get("kind") == "gui"
         return StatusView("amber", text, holder, usable, None if usable else f"waiting for {name}", None)
     outputs = public.get("outputs") if isinstance(public.get("outputs"), dict) else {}
-    controller = None
-    if outputs.get("controller") is not None:      # a supply or load: its output engine's controller
-        controller = {"name": outputs.get("controller_name") or "?", "pid": outputs.get("controller_pid") or "?",
-                      "session": outputs["controller"]}
-    if controller is not None and controller.get("pid") != me_pid:
-        return StatusView("amber", f"Controlled by {controller.get('name', '?')} (PID {controller.get('pid', '?')})",
-                          None, True, None, None, controller)
+    if outputs.get("controller") is not None and outputs.get("controller_pid") != me_pid:
+        # a supply or load that another program controls: reading it goes on
+        return StatusView("amber", f"Controlled by {outputs.get('controller_name') or '?'} "
+                                   f"(PID {outputs.get('controller_pid') or '?'})", None, True, None, None)
+    if outputs.get("latched"):
+        return StatusView("amber", LOCKED, None, True, None, None)
     return StatusView("green", FREE, None, True, None, None)

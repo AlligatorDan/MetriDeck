@@ -54,7 +54,7 @@ class Contact:
         self._sent_at: float | None = None  # the last message that may have started its timer
         self._ran_out: float | None = None  # its timer has, then: it was left alone for long enough
         self._tries = 0
-        self._timer_from = _NEVER
+        self._timer_from, self._forgotten_at = _NEVER, clock()
 
     @property
     def open(self) -> bool:
@@ -78,7 +78,9 @@ class Contact:
         self._before = self.last_good, self.lost_since
         self.up, self.last_good, self.lost_since = True, self._clock(), None
         self.in_order = self.heard = False
-        self.alive_at = self._timer_from = _NEVER           # (it may have restarted)
+        self.forget_its_timer()                             # (it may have restarted)
+        if self._before[0] is None:                        # first connection, or contact had been lost
+            self._forgotten_at = self.last_good
 
     def is_in_order(self) -> None:
         self.in_order = self.up
@@ -121,6 +123,17 @@ class Contact:
     def timer_started(self) -> None:
         """The board has confirmed the last sign of life."""
         self._timer_from = self.alive_at
+
+    def forget_its_timer(self) -> None:
+        """Nobody knows any more whether it runs: the next sign of life is due at once."""
+        # Reconnecting or typing again cannot buy another timeout without a confirmed sign of life.
+        self._forgotten_at = max(self._timer_from, self._forgotten_at)
+        self.alive_at = self._timer_from = _NEVER
+
+    @property
+    def unconfirmed_for(self) -> float:
+        """Seconds since the last sign of life that the board has confirmed, or since nobody knows any more."""
+        return self._clock() - max(self._timer_from, self._forgotten_at)
 
     def timer_runs(self, part: float = 1.0) -> bool:
         """The timer of its firmware runs for certain: the last sign of life that the board confirmed is less than (this
@@ -174,6 +187,11 @@ class Contact:
     def closed(self) -> None:
         """On purpose: nobody needs it."""
         self.last_good = self.lost_since = self._before = self._ran_out = None
+
+    def begins_anew(self) -> None:
+        """Somebody else has talked to the board: as when the service has just started."""
+        self.closed()
+        self._begun_at, self._sent_at, self.next_try, self._tries = self._clock(), None, _NEVER, 0
 
     def time_of_day(self, at: float) -> float:
         return time.time() - (self._clock() - at)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+import itertools
+import socket
 import sys
 
 import pytest
@@ -16,6 +18,70 @@ _REAL_PAUSE_TESTS = frozenset({
     "test_f123_setup.py",
     "test_recorder.py",
 })
+
+
+_NUMBERS = itertools.count()
+_NOBODYS_PORTS = ("/dev/pts/", "/dev/no-such-port")         # a test's own pair of ports; the name of none
+
+
+@pytest.fixture(scope="session")
+def _private(tmp_path_factory):
+    return tmp_path_factory.mktemp("private")
+
+
+def _tried_to_reach(what: str):
+    raise AssertionError(f"a test tried to reach {what}")
+
+
+@pytest.fixture(autouse=True)
+def _nothing_of_the_owner(request, _private, monkeypatch):
+    """No test sees the MetriDeck folders of whoever runs it, talks to their service, or opens a port, USB or the network.
+    A test that wants a folder names one of its own; without that it has an empty one, also if it unsets the variables. A
+    service process that is started by accident is a simulated one. (Tests against real instruments are another matter.)"""
+    if "hardware" in request.path.parts:
+        return
+    import platformdirs
+
+    home = _private / str(next(_NUMBERS))               # (made by whatever writes something there)
+    for name, path in {"METRIDECK_DEMO_DIR": "demo", "METRIDECK_SERVICE_DIR": "service", "METRIDECK_INSTRUMENTS": "instruments.json",
+                       "METRIDECK_DESK_CONFIG": "metrideck.json", "METRIDECK_PROFILES_DIR": "profiles"}.items():
+        monkeypatch.setenv(name, str(home / path))
+    monkeypatch.setenv("METRIDECK_SERVICE_EXTRA_ARGS", "--fake --no-tray --idle-minutes 1")
+    for name in ("user_data_path", "user_config_path", "user_documents_path"):
+        monkeypatch.setattr(platformdirs, name, lambda *_args, name=name, **_kw: home / name)
+
+    def check(address):
+        if address[0] not in ("127.0.0.1", "localhost", "::1"):
+            _tried_to_reach(f"{address[0]}:{address[1]}")
+
+    connects = socket.create_connection
+
+    def create_connection(address, *args, **kw):
+        check(address)
+        return connects(address, *args, **kw)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    for method in ("connect", "connect_ex"):
+        def local_only(sock, address, original=getattr(socket.socket, method)):
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                check(address)
+            return original(sock, address)
+        monkeypatch.setattr(socket.socket, method, local_only)
+    try:                                                # (where a package is missing, nothing can reach a port with it)
+        import pyvisa
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(pyvisa, "ResourceManager", lambda *_args, **_kw: _tried_to_reach("USB, or a VISA instrument"))
+    try:
+        from serial import Serial
+        from serial.tools import list_ports
+    except ImportError:
+        return
+    monkeypatch.setattr(list_ports, "comports", lambda *args, **kwargs: [])
+    opens = Serial.open
+    monkeypatch.setattr(Serial, "open", lambda port: opens(port) if str(port.port).startswith(_NOBODYS_PORTS) else
+                        _tried_to_reach(f"the port {port.port}"))
 
 
 @pytest.fixture(autouse=True)

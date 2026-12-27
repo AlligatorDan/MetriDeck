@@ -6,6 +6,8 @@ from metrideck.desk import demo
 from metrideck.desk.library import Library
 from metrideck.instruments.registry import load_instruments
 
+from .looks import closes
+
 
 def test_demo_isolation_and_sample(tmp_path, monkeypatch):
     monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(tmp_path / "real-service"))
@@ -46,7 +48,7 @@ def test_demo_has_its_own_instrument_list(tmp_path, monkeypatch):
     (tmp_path / "owner").mkdir()
     (tmp_path / "owner" / "instruments.json").write_text("{}", encoding="utf-8")
     with demo.session():
-        assert load_instruments() == [demo.HANTEK_ENTRY, *demo.DEMO_METERS]
+        assert load_instruments() == [demo.HANTEK_ENTRY, *demo.DEMO_INSTRUMENTS]
         assert Path(demo.registry_path()) == tmp_path / "demo" / "instruments.json"
     assert load_instruments() == [demo.HANTEK_ENTRY]
     assert (tmp_path / "owner" / "instruments.json").read_text(encoding="utf-8") == "{}"
@@ -81,7 +83,7 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
             assert [table.item(r, 1).text() for r in range(table.rowCount())] == ["Demo log"]
             assert table.item(0, 0).data(Qt.UserRole).startswith(str(tmp_path / "demo" / "logs"))
         finally:
-            win.close()
+            closes(qtbot, win)
     assert (tmp_path / "demo" / "logs").is_dir()
 
 
@@ -115,4 +117,4 @@ def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
             assert records[0].client == "Fluke 123"
             assert records[0].settings["Channel 1 label"] == "A"
         finally:
-            win.close()
+            closes(qtbot, win)

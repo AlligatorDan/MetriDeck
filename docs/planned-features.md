@@ -7,11 +7,9 @@
 | Acquisition presets | Save and reuse channel, trigger, timebase, and memory-depth settings. Preview changes before applying them, including any change to generator output. |
 | Reference-trace overlays | Align a known-good trace with a new capture at the trigger, label each trace, and toggle them independently. |
 | Shareable capture bundles | Move waveforms, notes, settings, and analysis results together. Keep existing NPZ captures readable. |
-| I/O tab in the desktop | See and switch the outputs, inputs, and actions of I/O boards in a tab of their own. Until then: the command line, Python, and `pytest`. |
-| I/O boards in the Log | Record temperatures and switch states of an I/O board as columns of a log, and use them as triggers. |
-| One Safe State button in the desktop | Do what `metrideck safe` does with one click: every supply, load, and I/O board. |
-| Supply and load tab in the desktop | See and control all power supplies and electronic loads in one tab. Until then each has its panel in **Meters**. |
 | Ready-made packages for I/O boards | Load matching firmware and a description file for common boards (Arduino, STM32, Raspberry Pi) instead of writing both yourself. |
+| More in the I/O tab | Edit a description file inside MetriDeck, read a register over and over, scan a cable for modules, record and repeat a series of commands, or set the options of a single board. Until then: **Edit file** opens the file in your text editor, **Read** asks once, and options are given with `metrideck instruments add`. |
+| Typed commands for supplies and loads | Send any SCPI command to a supply or load, as the terminal does for I/O boards. Until then only the queries of its profile, from Python. |
 | Other protocols for I/O boards | Describe boards that speak a binary protocol other than Modbus. Until then: text or Modbus. |
 | Keypress or footswitch for component batches | Record the next part without reaching for the mouse. |
 | ScopeRecord on the Fluke 199C | Capture 30,000 min/max pairs per input at slow timebases. The meter stops recording at any command, so MetriDeck would have to leave it alone meanwhile ([bench notes](hardware-notes.md)). |

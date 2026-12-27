@@ -34,6 +34,42 @@ from metrideck.fake import FakeTransport  # noqa: E402
 from .conftest import make_capture  # noqa: E402
 
 
+@pytest.mark.parametrize("model", ["owon-xdm1041", "rigol-dho800", "siglent-spd3303x"])
+def test_log_connections_use_the_service_and_can_be_cancelled(model, monkeypatch):
+    from metrideck.service import launch
+    from metrideck.service.client import RemoteTransport
+
+    event, calls = threading.Event(), []
+    tracking = {"cancel": event, "on_socket": calls.append}
+    monkeypatch.setattr(launch, "ensure_service", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(launch, "service_entry", lambda *args, **kw: (object(), {}))
+
+    def connect(*args, **kw):
+        calls.append(kw)
+        raise DsoError("stop here")
+    monkeypatch.setattr(RemoteTransport, "connect", connect)
+    connector = LogWorker()._connector(model)
+    with pytest.raises(DsoError, match="stop here"), connector(
+            ident="meter", port="COM9" if model == "owon-xdm1041" else "127.0.0.1:5025",
+            kind="gui", share=True, name="test log", **tracking):
+        pytest.fail("should not have connected")
+    assert calls[0] == tracking
+    assert calls[-1].items() >= {**tracking, "name": "test log", "kind": "gui", "share": True}.items()
+
+
+@pytest.mark.parametrize("model", ["owon-xdm1041", "rigol-dho800", "siglent-spd3303x"])
+def test_the_log_does_not_go_past_a_service_missing_the_instrument(model, monkeypatch):
+    from metrideck.service import launch
+
+    monkeypatch.setattr(launch, "ensure_service", lambda **kw: None)
+    monkeypatch.setattr(launch, "service_entry", lambda *args, **kw: None)
+    connector = LogWorker()._connector(model)
+    with pytest.raises(DsoError, match="does not have 'meter'"), connector(
+            ident="meter", port="COM9" if model == "owon-xdm1041" else "127.0.0.1:5025",
+            kind="gui", share=True, name="test log", cancel=None, on_socket=None):
+        pytest.fail("should not have connected")
+
+
 @pytest.fixture(autouse=True)
 def no_real_instruments(monkeypatch):
     """USB and the serial ports are refused, exactly as in `tests/datalog`: a log test that reaches them

@@ -28,6 +28,7 @@ from .capture_tab import capture_style
 from .library import capture_fingerprint
 from .plot import WaveformView
 from .status import StatusView, instrument_view, view
+from .supplies_page import is_supply
 
 BENCH_WAIT_S = 5.0                  # at most this long waiting for an instrument someone else is using
 CAPTURE_ALL = "Capture all"
@@ -226,11 +227,11 @@ class BenchView(QWidget):
 
     # ---- what the page tells us ---------------------------------------------------------------------
     def set_meter_panels(self, meter_panels: dict[str, object] | None) -> None:
-        """Bind the live meter-panel dictionary owned by `MetersPage`."""
+        """Bind the live panels of the other tabs (Meters, Supplies & Loads)."""
         self._meter_panels = meter_panels if meter_panels is not None else {}
 
     def _all_panels(self) -> dict[str, object]:
-        """Combined live panel mapping across Waveforms (scopes) and Meters."""
+        """Combined live panel mapping across Waveforms (scopes) and the other tabs."""
         if not self._meter_panels:
             return self.panels
         merged = dict(self._meter_panels)
@@ -272,7 +273,10 @@ class BenchView(QWidget):
                     if desc.channels:
                         lane.plot.set_channel_names({n: letter for n, letter in enumerate(desc.channels, start=1)})
                     if not desc.captures:
-                        lane.plot.set_empty_text("Scalar meter — open in Meters tab for live readout, sweeps & batches")
+                        lane.plot.set_empty_text(
+                            "Open it in the Supplies & Loads tab for its controls and readouts"
+                            if is_supply(config.model) else
+                            "Scalar meter — open in Meters tab for live readout, sweeps & batches")
                 lane.selected.connect(self.selected)
                 self.lanes[config.id] = lane
                 self._lane_layout.insertWidget(position, lane, 1)

@@ -90,6 +90,8 @@ def open_scope_transport(
         from ...service.client import RemoteScpiTransport
 
         expect = {"model": model, "endpoint": _registered_endpoint(endpoint, default_port)}
+        if opening := opts.get("_log_connection"):
+            return opening.scpi(instrument_id, expect, eff_timeout)
         found = launch.service_entry(instrument_id, **expect)
         if found is not None:
             return RemoteScpiTransport.connect(

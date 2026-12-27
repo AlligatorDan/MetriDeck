@@ -51,13 +51,14 @@ def test_the_python_of_the_guide_runs(board_files, capsys, monkeypatch):
     (board_files / "bench-fixture.yaml").write_text(whole_files()[0], "utf-8")
     asked = []                                                  # (never the real service of this PC)
     monkeypatch.setattr("metrideck.ask_the_service", lambda name: asked.append(name) or BenchStop())
+    monkeypatch.setattr("sys.argv", ["/bench/ripple_test.py"])
     scripts = [s for s in blocks("python") if "def test_" not in s]
     assert scripts
     for script in scripts:
         assert ('open_instrument("fixture")' in script) != ("metrideck.bench_safe_state()" in script)
         exec(compile(script.replace('open_instrument("fixture")', 'open_instrument("bench-fixture", fake=True)'),  # noqa: S102
                      str(GUIDE), "exec"), {})
-    assert "degC" in capsys.readouterr().out and asked == ["python"]
+    assert "degC" in capsys.readouterr().out and asked == ["ripple_test.py"]
 
 
 def test_the_pytest_example_of_the_guide_passes(pytester, board_files):

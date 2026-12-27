@@ -20,6 +20,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtWidgets import QFileDialog  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
 from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
@@ -29,6 +30,7 @@ from metrideck.desk.instruments_page import ADD_LABEL, InstrumentsPage  # noqa: 
 from metrideck.desk.library import Library  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
+from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 from metrideck.fake import FakeTransport  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
@@ -37,8 +39,10 @@ from metrideck.service import client as client_module  # noqa: E402
 from metrideck.service import launch  # noqa: E402
 from metrideck.service.client import RemoteTransport  # noqa: E402
 
+from auxio.rig import MODBUS, TEXT  # noqa: E402
 from service import test_slots  # noqa: E402
 from service.conftest import call, wait_until  # noqa: E402
+from .looks import press, says  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_instruments_page import StubCaptureTab  # noqa: E402
 from .test_window import StubWorker  # noqa: E402
@@ -626,6 +630,141 @@ def test_the_configured_list_shows_what_is_set_up_and_the_hantek_cannot_be_remov
     assert dialog.remove_button.isEnabled()
 
 
+def test_two_of_one_kind_can_be_told_apart_in_the_list(qtbot, registry_file):
+    registry_file(FLUKE, OTHER)
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    rows = [dialog.configured_list.item(row).text() for row in range(1, 3)]
+    assert rows[0].endswith("· COM6") and rows[1].endswith("· COM7 · fluke123-2")
+
+
+# ---- a name, and a board from its description file ------------------------------------------------------
+
+@pytest.fixture
+def profiles(tmp_path, monkeypatch):
+    """The profile folder of this test. (The dialog is opened after this.)"""
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(tmp_path / "profiles"))
+    REGISTRY.reload()
+    yield tmp_path / "profiles"
+    monkeypatch.delenv("METRIDECK_PROFILES_DIR")
+    REGISTRY.reload()
+
+
+@pytest.fixture
+def from_a_file(tmp_path, monkeypatch, qtbot):
+    """`from_a_file(dialog, text, name)`: somebody clicks **From a file…** and chooses one that says this."""
+    (tmp_path / "Downloads").mkdir()
+
+    def choose(dialog: AddInstrumentDialog, text: str = TEXT, name: str = "fixture.yaml"):
+        path = tmp_path / "Downloads" / name
+        path.write_text(text, "utf-8")
+        monkeypatch.setattr("metrideck.desk.add_instrument.QFileDialog.getOpenFileName", lambda *_a, **_k: (str(path), ""))
+        dialog.file_button.click()
+        picker = next(d for d in dialog.findChildren(QFileDialog) if d.isVisible())
+        assert not picker.isModal()
+        picker.selectFile(str(path))
+        picker.accept()
+        qtbot.waitUntil(lambda: not dialog.busy(), timeout=10000)
+        return path
+    return choose
+
+
+def models_in(dialog: AddInstrumentDialog) -> list[str]:
+    return [dialog.model_combo.itemData(row) for row in range(dialog.model_combo.count())]
+
+
+def test_a_board_is_added_from_its_file(qtbot, rig, make_page, profiles, from_a_file):
+    page = make_page(FLUKE, OTHER)
+    dialog = page.open_add_dialog()
+    assert "bench-fixture" not in models_in(dialog)
+    from_a_file(dialog)
+    assert (profiles / "fixture.yaml").read_text("utf-8") == TEXT
+    assert dialog.model_combo.currentData() == "bench-fixture" and models_in(dialog).count("bench-fixture") == 1
+    assert "Bench fixture (Mega)" in dialog.result_label.text() and "Add" in dialog.result_label.text()
+    dialog.port_combo.setCurrentText("COM9")
+    dialog.add_button.click()
+    wait_until(lambda: "bench-fixture" in rig.status()["instruments"], timeout=20)        # without a restart
+
+
+def test_a_file_with_a_mistake_is_not_taken(qtbot, profiles, registry_file, from_a_file):
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    before, told = models_in(dialog), []
+    dialog.message.connect(told.append)
+    from_a_file(dialog, TEXT.replace("safe: off", "safe: maybe"))
+    assert "maybe" in dialog.result_label.text() and dialog.result_label.text().startswith("Not used:") and told
+    assert not profiles.exists() and models_in(dialog) == before and not dialog.question.isVisible()
+
+
+def test_no_file_chosen(qtbot, profiles, registry_file, monkeypatch):
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    monkeypatch.setattr("metrideck.desk.add_instrument.QFileDialog.getOpenFileName", lambda *_a, **_k: ("", ""))
+    dialog.file_button.click()
+    dialog.findChild(QFileDialog).reject()
+    assert not dialog.busy() and dialog.result_label.text() == ""
+
+
+def test_a_file_that_would_be_replaced_is_asked_about_in_the_dialog(qtbot, profiles, registry_file, from_a_file):
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    from_a_file(dialog)
+    assert not dialog.question.isVisible()
+    new = TEXT.replace("Bench fixture (Mega)", "Fixture, new")
+    path = from_a_file(dialog, new)
+    assert dialog.question.isVisible() and str(profiles / "fixture.yaml") in says(dialog.question) and str(path) in \
+        says(dialog.question)
+    press(dialog.question, "Keep the old one")
+    assert not dialog.question.isVisible() and (profiles / "fixture.yaml").read_text("utf-8") == TEXT
+    from_a_file(dialog, new)
+    press(dialog.question, "Replace it")
+    qtbot.waitUntil(lambda: not dialog.busy(), timeout=10000)
+    assert (profiles / "fixture.yaml").read_text("utf-8") == new and not dialog.question.isVisible()
+    assert dialog.model_combo.currentText() == "Fixture, new" and models_in(dialog).count("bench-fixture") == 1
+
+
+def test_the_question_goes_with_the_next_file(qtbot, profiles, registry_file, from_a_file):
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    from_a_file(dialog)
+    from_a_file(dialog, TEXT.replace("(Mega)", "(Uno)"))
+    assert dialog.question.isVisible()
+    from_a_file(dialog, MODBUS, "relays.yaml")
+    assert not dialog.question.isVisible() and dialog.model_combo.currentData() == "relay-module"
+
+
+def test_the_name_is_empty_and_says_what_it_would_be(qtbot, profiles, registry_file, from_a_file):
+    registry_file(FLUKE, OTHER)
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    dialog.model_combo.setCurrentIndex(dialog.model_combo.findData("fluke123"))
+    assert dialog.name_edit.text() == "" and dialog.name_edit.placeholderText() == "fluke123-3"
+    from_a_file(dialog)
+    assert dialog.name_edit.placeholderText() == "bench-fixture"
+    press_add(dialog, "COM8", "bench-fixture")
+    qtbot.waitUntil(lambda: "bench-fixture" in dialog.configured_ids(), timeout=10000)
+    assert dialog.name_edit.placeholderText() == "bench-fixture-2"
+
+
+def test_a_name_of_ones_own(qtbot, registry_file):
+    registry_file(FLUKE)
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    dialog.name_edit.setText(" left ")
+    press_add(dialog, "COM8")
+    qtbot.waitUntil(lambda: "left" in dialog.configured_ids(), timeout=10000)
+    assert dialog.name_edit.text() == "", "the next one is another one"
+    dialog.name_edit.setText("right")
+    dialog.select_configured("left")
+    dialog.remove_button.click()
+    qtbot.waitUntil(lambda: "left" not in dialog.configured_ids(), timeout=10000)
+    assert dialog.name_edit.text() == "right"
+
+
+@pytest.mark.parametrize("name, words", [("left fixture", "a-z, 0-9 and '-'"), ("fluke123", "already used")])
+def test_a_name_that_is_not_possible(qtbot, registry_file, name, words):
+    registry_file(FLUKE)
+    dialog = build_dialog(qtbot, list_ports=lambda: [])
+    dialog.name_edit.setText(name)
+    press_add(dialog, "COM8")
+    qtbot.waitUntil(lambda: words in dialog.result_label.text(), timeout=10000)
+    assert name in dialog.result_label.text() and dialog.name_edit.text() == name
+    assert dialog.configured_ids() == [HANTEK.id, FLUKE.id]
+
+
 # ---- removing ----------------------------------------------------------------------------------------
 
 def test_remove_selected_instrument(qtbot, rig, make_page):
@@ -702,7 +841,7 @@ def test_the_demo_service_really_reloads_its_instruments(qtbot, tmp_path, monkey
 
     monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
     with demo.session():
-        assert registry.load_instruments() == [HANTEK, *demo.DEMO_METERS]
+        assert registry.load_instruments() == [HANTEK, *demo.DEMO_INSTRUMENTS]
         dialog = build_dialog(qtbot, demo=True, list_ports=lambda: ["COM6"])
         told: list[str] = []
         dialog.change_finished.connect(told.append)

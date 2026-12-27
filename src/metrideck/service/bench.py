@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..errors import DsoError, SafeStateError, ServiceGone
 from ..instruments.registry import load_instruments
@@ -25,8 +25,9 @@ if TYPE_CHECKING:
     from ..auxio.types import IoStop
     from ..outputs.engine import EngineStatus, OutputEngine, OutputView, StopResult
 
+K = TypeVar("K")
 FEATURE = "bench_safe"
-WITHIN_S = 30.0                         # for all of them together, except a slow board (`_more_s`)
+WITHIN_S = 30.0                         # for all of them together, except a slow board (`more_s`)
 _THERE_AND_BACK_S = 10.0                # and for a program that asks for it, so much more
 _LOOK_S = 1.0                           # before the service stops: so long it asks the supplies and loads what is on
 _ORDER = ("failed", "unconfirmed", "confirmed")
@@ -54,14 +55,14 @@ class BenchStop:
     record_errors: dict[str, str] = field(default_factory=dict)
 
     def and_failed(self, more: Iterable[BenchResult]) -> BenchStop:
-        return replace(self, results=_sorted([*more, *self.results]))
+        return replace(self, results=in_order([*more, *self.results]))
 
     def and_also(self, other: BenchStop) -> BenchStop:
-        return BenchStop(_sorted([*self.results, *other.results]), self.locked | other.locked,
+        return BenchStop(in_order([*self.results, *other.results]), self.locked | other.locked,
                          self.record_errors | other.record_errors)
 
 
-def _sorted(results: Iterable[BenchResult]) -> tuple[BenchResult, ...]:
+def in_order(results: Iterable[BenchResult]) -> tuple[BenchResult, ...]:
     return tuple(sorted(results, key=lambda r: _ORDER.index(r.outcome) if r.outcome in _ORDER else 0))
 
 
@@ -76,48 +77,58 @@ def what_to_do(left: Mapping[str, object]) -> str:
 
 
 # ---- in the service ---------------------------------------------------------------------------------------------
+def side_by_side(asked: Mapping[K, Callable[[], Any]], patience: Mapping[K, float], answers: dict[K, Any]) -> dict[K, Any]:
+    """All of these at once. `answers` fills up meanwhile with what each returns or raises. Returns those there are once
+    everything has answered, or its `patience` (s) is over."""
+    def ask(key: K, what: Callable[[], Any]) -> None:
+        try:
+            answers[key] = what()
+        except Exception as exc:  # noqa: BLE001 - that is its result
+            answers[key] = exc
+
+    threads = {key: threading.Thread(target=ask, args=(key, what), name="scope-service-off", daemon=True)
+               for key, what in asked.items()}
+    for thread in threads.values():
+        thread.start()
+    begun = time.monotonic()
+    for key, thread in threads.items():
+        thread.join(max(0.0, begun + patience[key] - time.monotonic()))
+    return dict(answers)
+
+
+def no_answer(answer: Any, patience: float) -> str:
+    """Why this answer of `side_by_side` is none. Empty: it is one."""
+    if answer is None:
+        return f"no answer within {patience:g} s; it is still being tried"
+    return (str(answer) or type(answer).__name__) if isinstance(answer, Exception) else ""
+
+
 def safe_bench(engines: Mapping[str, OutputEngine], boards: Mapping[str, IoController], *, by: str, pid: int,
                timeout: float = WITHIN_S) -> BenchStop:
     """Safe State for all of these, whoever controls them. None waits for another one, except as said above."""
     answers: dict[str, StopResult | IoStop | Exception] = {}
-
-    def ask(ident: str, safe_state: Callable[[], StopResult | IoStop]) -> None:
-        try:
-            answers[ident] = safe_state()
-        except Exception as exc:  # noqa: BLE001 - that is its result
-            answers[ident] = exc
-
     asked = {ident: partial(_switch_off, engine, by, pid) for ident, engine in engines.items()}
     asked |= {ident: partial(io.safe_state, by, power_off=lambda: engines.keys() <= answers.keys())
               for ident, io in boards.items()}
-    threads = [threading.Thread(target=ask, args=each, name=f"safe-{each[0]}", daemon=True) for each in asked.items()]
-    for thread in threads:
-        thread.start()
-    begun, patience = time.monotonic(), {ident: timeout + (_more_s(boards[ident]) if ident in boards else 0.0) for ident in asked}
-    for ident, thread in zip(asked, threads):
-        thread.join(max(0.0, begun + patience[ident] - time.monotonic()))
-    given, results = dict(answers), []
+    patience = {ident: timeout + (more_s(boards[ident]) if ident in boards else 0.0) for ident in asked}
+    given, results = side_by_side(asked, patience, answers), []
     for ident, instrument in {**engines, **boards}.items():
-        answer = given.get(ident)
-        if answer is None or isinstance(answer, Exception):
-            why = (f"no answer within {patience[ident]:g} s; it is still being tried" if answer is None else
-                   str(answer) or type(answer).__name__)
-            results += [BenchResult(ident, channel, "failed", why) for channel in instrument.profile.outputs]
-        else:
-            results += [BenchResult(ident, r.channel, r.outcome, r.detail) for r in answer.results]
+        why = no_answer(given.get(ident), patience[ident])
+        results += [BenchResult(ident, channel, "failed", why) for channel in instrument.profile.outputs] if why else \
+            [BenchResult(ident, r.channel, r.outcome, r.detail) for r in given[ident].results]
     kinds = {ident: "psu" if engine.profile.kind == "supply" else "load" for ident, engine in engines.items()}
-    return BenchStop(_sorted(results), {**kinds, **dict.fromkeys(boards, "io")},
+    return BenchStop(in_order(results), {**kinds, **dict.fromkeys(boards, "io")},
                      {ident: error for ident, answer in given.items() if (error := getattr(answer, "record_error", ""))})
 
 
-def _more_s(io: IoController) -> float:
+def more_s(io: IoController) -> float:
     """For a slow board: setting everything, and reading it twice, takes its file's time."""
     return 3 * io.profile.takes_its_time_s
 
 
 def takes_at_most(boards: Iterable[IoController]) -> float:
     """The answer to a Safe State of the bench is there within so many seconds."""
-    return WITHIN_S + max(map(_more_s, boards), default=0.0) + _THERE_AND_BACK_S
+    return WITHIN_S + max(map(more_s, boards), default=0.0) + _THERE_AND_BACK_S
 
 
 def _switch_off(engine: OutputEngine, by: str, pid: int) -> StopResult:
@@ -245,21 +256,21 @@ def ask_the_service(name: str) -> BenchStop:
 
 
 def _ask(endpoint, name: str) -> BenchStop:
-    stop = json.loads(_request(endpoint, name, {"op": "bench_safe"}, "has no Safe State for the whole bench. Use metrideck psu "
+    stop = json.loads(request(endpoint, name, {"op": "bench_safe"}, "has no Safe State for the whole bench. Use metrideck psu "
                                "safe NAME and metrideck load safe NAME now, then")[1])
     return BenchStop(tuple(BenchResult(**r) for r in stop["results"]), stop["locked"], stop["record_errors"])
 
 
-def _request(endpoint, name: str, request: dict, older: str) -> tuple[dict, bytes]:
-    """`older`: what to say if the running service does not know this."""
+def request(endpoint, name: str, header: dict, older: str, *, kind: str = "client", feature: str = FEATURE) -> tuple[dict, bytes]:
+    """One request, on a connection of its own. `older`: what to say if the running service does not know this (`feature`)."""
     from .client import RemoteTransport
 
-    remote = RemoteTransport.connect(endpoint, name=name, share=True, protocol=2, hello_deadline_s=WITHIN_S)
+    remote = RemoteTransport.connect(endpoint, name=name, kind=kind, share=True, protocol=2, hello_deadline_s=WITHIN_S)
     try:
-        if FEATURE not in remote.features:
+        if feature not in remote.features:
             raise DsoError(f"the running MetriDeck service is older than this program, and {older} restart it (metrideck "
                            "service --stop)")
-        return remote._request(request, waits=True, total_s=remote.hello_reply.get(
+        return remote._request(header, waits=True, total_s=remote.hello_reply.get(
             "bench_safe_within_s", WITHIN_S + _THERE_AND_BACK_S))
     finally:
         remote.close(total_s=1.0)
@@ -269,7 +280,7 @@ def forget(at: str, name: str, model: str | None = None) -> list[dict]:
     """A person has looked at what was left on there, by an instrument that is no longer in the list: it is off."""
     from . import launch
 
-    return _request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at, "model": model},
+    return request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at, "model": model},
                     "cannot do this:")[0]["forgotten"]
 
 

@@ -16,7 +16,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..auxio.contact import steady
 from ..auxio.controller import BOARDS_FILE, IoController
+from ..auxio.files import as_it_is_now, text_now
 from ..auxio.link import open_link
+from ..auxio.messages import Message
 from ..auxio.profile import IoProfile, fingerprint, io_profile_from_text
 from ..auxio.stream import Stream, open_stream
 from ..auxio.types import BoardLink
@@ -26,6 +28,7 @@ from ..instruments.registry import InstrumentConfig
 from ..outputs.records import ObligationStore, record_key
 from ..outputs.wire import to_wire
 from .broker import ClientInfo
+from .protocol import MAX_PAYLOAD
 
 if TYPE_CHECKING:
     from .slots import InstrumentSlot
@@ -43,16 +46,19 @@ class UnusableBoard(ValueError):
 
 class Boards:
     def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
-                 power_off_of: Callable[[int], Callable[[], bool]]) -> None:
+                 power_off_of: Callable[[int], Callable[[], bool]], on_change: Callable[[], None]) -> None:
         """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests).
-        `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off."""
+        `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off. `on_change`: a board
+        is not as it was."""
         self._folder, self._open_board, self._power_off_of = folder, open_board, power_off_of
+        self._on_change = _Aside(on_change)
         self._notes: ObligationStore | None = None
         self.ops = {
             "io_view": self._view, "io_refresh": self._refresh, "io_read": self._read, "io_errors": self._errors,
             "io_set": self._set, "io_told": self._told, "io_run": self._run, "io_check_timer": self._check_timer,
             "io_all_safe": self._all_safe, "io_safe_state": self._safe_state, "io_rearm": self._rearm,
-            "io_end": self._end, "io_describe": self._describe,
+            "io_end": self._end, "io_describe": self._describe, "io_watch": self._watch, "io_let_go": self._let_go,
+            "io_line": self._line, "io_registers": self._registers, "io_write_register": self._write_register,
         }
         self.left: list[dict] = []          # notes of boards that nobody looks after: see `look_for_what_is_left`
 
@@ -68,7 +74,7 @@ class Boards:
             return None
         profile = registration.io
         try:
-            profile = _as_it_is_now(profile)
+            profile = as_it_is_now(profile)
         except ValueError as exc:
             log.error("%s: its description file cannot be used any more, so what it said before counts: %s", config.id, exc)
         left = self.notes().load(record_key(config.model, config.endpoint)) or {}
@@ -98,7 +104,7 @@ class Boards:
         if registration is None or registration.io is None:
             return "its description file cannot be read"
         try:
-            _as_it_is_now(registration.io).with_options(config.options_dict)
+            as_it_is_now(registration.io).with_options(config.options_dict)
         except ValueError as exc:
             return str(exc)
         return ""
@@ -135,12 +141,12 @@ class Boards:
             notes.save_state(key, model=config.model, endpoint=config.endpoint, identity=None, latch=latch,
                              records=[{**r, "text": profile.text} for r in records])
         return IoController(profile, connect, instrument_id=config.id, on_state=write, inherited=notes.load(key),
-                            latch=latch)
+                            latch=latch, on_change=self._on_change)
 
     @staticmethod
     def what_its_file_says(slot: InstrumentSlot) -> str:
         """Now. Empty if it is gone."""
-        return _text_of(slot.board.profile) or ""
+        return text_now(slot.board.profile) or ""
 
     def after_a_change_of_its_file(self, slot: InstrumentSlot, text: str) -> IoController | None:
         """The description file is looked at whenever a program opens the board. If `text`, what it says now, is something
@@ -193,25 +199,27 @@ class Boards:
         if h.get("aux_io") != IO_VERSION:
             raise DsoError(f"{slot.config.id} is an I/O board, used through {CAPABILITY}, which this program does not "
                            "speak: update it to the MetriDeck version of the running service")
+        conn.io_urgent = bool(h.get("io_urgent"))
+        conn.io, conn.io_session = slot.board, self.open_session(conn, slot.board, slot, c)
+        return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
+
+    def open_session(self, conn: Any, io: IoController, slot: InstrumentSlot, c: ClientInfo) -> str:
         def on_wait() -> None:
             if _has_gone(conn):
                 self.gone(conn)
-        conn.io_urgent = bool(h.get("io_urgent"))
-        conn.io, conn.io_session = slot.board, slot.board.open_session(
-            c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on,
-            only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
-        return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
+        return io.open_session(c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on, window=c.kind == "gui",
+                               only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
 
     def gone(self, conn: Any) -> None:
-        """Its connection has ended. Without `io_end` before, the program has crashed."""
-        if conn.io_ended:
+        """Its connection has ended. Without `io_end` before, the program has crashed. (If somebody stops it just then, that
+        is what ends its session: also what it wanted to be left on goes safe.)"""
+        if not conn.goes():
             return
-        conn.io_ended = True
-        if conn.io_urgent:                                      # it was there for one Safe State
-            conn.io.end_session(conn.io_session, clean=True)
-            return
-        log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
         try:
+            if conn.io_urgent:                                  # it was there for one Safe State
+                conn.io.end_session(conn.io_session, clean=True)
+                return
+            log.info("%s (PID %s) ended without closing %s", conn.client.name, conn.client.pid, conn.io.instrument_id)
             for r in conn.io.end_session(conn.io_session, clean=False, power_off=self._power_off_of(conn.client.pid)):
                 log.info("%s %s after %s: %s %s", conn.io.instrument_id, r.channel, conn.client.name, r.outcome, r.detail)
         except DsoError as exc:                                 # the service is stopping, and has made it safe
@@ -222,13 +230,19 @@ class Boards:
     def _of(conn: Any) -> tuple[IoController, str]:
         if conn.io is None:
             raise DsoError("this connection is not to an I/O board")
-        if conn.io_ended:
+        if conn.ended:
             raise DsoError("this program has closed the board")
         return conn.io, conn.io_session
 
     def _view(self, conn: Any, _h: dict, _payload: bytes):
         io, _session = self._of(conn)
         return {"ok": True, "view": to_wire(io.view())}, b""
+
+    def _watch(self, conn: Any, h: dict, _payload: bytes):
+        """The view, and the messages after that number, as many as fit into one answer: the others come with the next."""
+        io, _session = self._of(conn)
+        messages, missed = io.messages.after(_whole(h, "after"))
+        return {"ok": True, "view": to_wire(io.view()), "missed": missed}, _what_fits(messages)
 
     def _describe(self, conn: Any, _h: dict, _payload: bytes):
         """The description that is in force: its file may say something else by now."""
@@ -266,17 +280,42 @@ class Boards:
             raise DsoError("the parameters of an action are names with values (params)")
         return {"ok": True, "values": io.run(session, _word(h, "action"), params, decided_at=_decided(h))}, b""
 
+    def _line(self, conn: Any, h: dict, _payload: bytes):
+        """What a person has typed. No script gets this: it would get around what the board's file allows."""
+        io, session = self._from_the_window(conn, "lines are typed")
+        said = io.typed.line(session, _word(h, "text"), decided_at=_decided(h))
+        return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, _what_fits(said)
+
+    def _from_the_window(self, conn: Any, what: str) -> tuple[IoController, str]:
+        of = self._of(conn)
+        if conn.client.kind != "gui":
+            raise DsoError(f"{what} in the MetriDeck window only")
+        return of
+
+    def _registers(self, conn: Any, h: dict, _payload: bytes):
+        """What stands in a Modbus module, by numbers. Anybody may look."""
+        io, session = self._of(conn)
+        words = io.typed.registers(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), _whole(h, "count"))
+        return {"ok": True}, json.dumps(words).encode("utf-8")
+
+    def _write_register(self, conn: Any, h: dict, _payload: bytes):
+        """The same goes for this as for a line: see `_line`."""
+        io, session = self._from_the_window(conn, "registers are written by hand")
+        io.typed.write_register(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), _words(h),
+                                decided_at=_decided(h))
+        return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, b""
+
     def _check_timer(self, conn: Any, h: dict, _payload: bytes):
         io, session = self._of(conn)
         seconds = _number(h, "seconds")
         if seconds is None or not 0 < seconds <= _LONGEST_SILENCE_S:
             raise DsoError(f"the silence must be more than 0 and at most {_LONGEST_SILENCE_S:.0f} seconds")
-        readings = io.check_timer(session, seconds)
+        readings = io.check_timer(session, seconds, decided_at=_decided(h))
         return {"ok": True, "readings": {name: to_wire(r) for name, r in readings.items()}}, b""
 
-    def _all_safe(self, conn: Any, _h: dict, _payload: bytes):
+    def _all_safe(self, conn: Any, h: dict, _payload: bytes):
         io, session = self._of(conn)
-        return {"ok": True, "results": to_wire(io.all_safe(session))}, b""
+        return {"ok": True, "results": to_wire(io.all_safe(session, unless_another=h.get("unless_another") is True))}, b""
 
     def _safe_state(self, conn: Any, _h: dict, _payload: bytes):
         io, _session = self._of(conn)
@@ -287,12 +326,55 @@ class Boards:
         io.rearm(session, _whole(h, "revision"))
         return _OK, b""
 
+    def _let_go(self, conn: Any, _h: dict, _payload: bytes):
+        io, session = self._of(conn)
+        io.let_go(session)
+        conn.goes()
+        return _OK, b""
+
     def _end(self, conn: Any, h: dict, _payload: bytes):
         """The program has ended by itself: well (`clean`), or because of an error."""
         io, session = self._of(conn)
-        conn.io_ended = True
+        conn.ends()
         results = io.end_session(session, clean=h.get("clean") is not False, power_off=self._power_off_of(conn.client.pid))
         return {"ok": True, "results": to_wire(results)}, b""
+
+
+class _Aside:
+    """Calls it on a thread of its own, one at a time, once for all that has come until then: whoever looks after a board
+    never waits for a lock of the service."""
+
+    def __init__(self, what: Callable[[], None]) -> None:
+        self._what, self._lock, self._is_new, self._runs = what, threading.Lock(), False, False
+
+    def __call__(self) -> None:
+        with self._lock:
+            self._is_new, runs, self._runs = True, self._runs, True
+        if not runs:
+            threading.Thread(target=self._run, name="scope-service-io-change", daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                self._is_new, self._runs = False, self._is_new
+                if not self._runs:
+                    return
+            try:
+                self._what()
+            except Exception:  # noqa: BLE001 - the next change is told all the same
+                log.exception("a change of an I/O board could not be told")
+
+
+def _what_fits(messages: Iterable[Message | str]) -> bytes:
+    """As many as half of the longest answer holds. (One message, or line, is never as long as that.)"""
+    parts, left = [], MAX_PAYLOAD // 2 - 2
+    for message in messages:
+        part = json.dumps(to_wire(message)).encode("utf-8")
+        left -= len(part) + 1
+        if left < 0:
+            break
+        parts.append(part)
+    return b"[" + b",".join(parts) + b"]"
 
 
 def make_safe_and_close(io: IoController, why: str, power_off: Callable[[], bool] | None = None) -> None:
@@ -319,25 +401,6 @@ def _has_gone(conn: Any) -> bool:
         return True
 
 
-def _as_it_is_now(profile: IoProfile) -> IoProfile:
-    """By its file, which may have been changed since this process has read it. `ValueError`: it cannot be used."""
-    text = _text_of(profile)
-    if text is None or text == profile.text:
-        return profile
-    now = io_profile_from_text(text, source=profile.source)
-    if now.id != profile.id:
-        raise ValueError(f"{profile.source} describes {now.id!r} now, and no longer {profile.id!r}")
-    return now
-
-
-def _text_of(profile: IoProfile) -> str | None:
-    """What its description file says now. None: it is gone, or there never was one."""
-    try:
-        return Path(profile.source).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-
-
 def _number(h: dict, key: str) -> float | None:
     value = h.get(key)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -357,6 +420,13 @@ def _word(h: dict, key: str) -> str:
     if not isinstance(value, str):
         raise DsoError(f"which {key}?")
     return value
+
+
+def _words(h: dict) -> list[int]:
+    words = h.get("words")
+    if not isinstance(words, list) or not all(isinstance(word, int) and not isinstance(word, bool) for word in words):
+        raise DsoError("what is to be written is a list of whole numbers (words)")
+    return words
 
 
 def _decided(h: dict) -> float:

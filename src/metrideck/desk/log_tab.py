@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -19,12 +20,15 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
                                QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from ..auxio.profile import CAPABILITY, IoProfile
 from ..datalog.definition import LogDefinition, ReadingRef, TriggerRule, validate
 from ..datalog.parquet import export_log_parquet, parquet_available
 from ..instruments.models import get_model
+from . import colours
 from .config import DeskConfig
 from .library import Library
 from .capture_tab import capture_style
+from .io_rows import unit_shown
 from .log_worker import LogWorker
 from .quantities import reading_label
 
@@ -44,7 +48,10 @@ DRAIN_MS = 100                        # at most ten looks at the log a second, h
 STOP_MANUAL, STOP_DURATION, STOP_ROWS, STOP_BOTH = range(4)
 STOP_CHOICES = ("Manual (until Stop)", "For a duration", "For a number of rows",
                 "Duration or rows, whichever comes first")
+PICKER_AT_LEAST = 140                 # pixels: the instruments' names, and four readings of each
 NO_WAVEFORM = "no waveforms"
+COMPARE = ((">", "gt"), ("<", "lt"), ("outside", "outside"))     # what a trigger can ask of a number
+IS = (("is", "is"),)                                              # ... and of a value that has a name
 
 
 def _number(value: float) -> str:
@@ -67,9 +74,11 @@ def _field_refusal(what: str, value: float | int, low: float, high: float, place
 
 
 def preset_refusals(definition: LogDefinition, connected: set[str],
-                    models: dict[str, str] | None = None) -> list[str]:
+                    models: dict[str, str] | None = None,
+                    places: Mapping[str, Mapping[str, int]] | None = None) -> list[str]:
     """Why the desk cannot log this preset as it stands, in words: every value its fields cannot hold, and
     every reading that names an instrument the service does not know. Empty means the desk can show all of it.
+    `places`: of every reading whose values have names, these (`IoProfile.places`).
 
     A preset is a thing the CLI, another person or last week's desk wrote, and `LogDefinition` allows more
     than these spin boxes do: any duration, any interval from 0.2 s. Loading one that does not fit and letting
@@ -98,6 +107,12 @@ def preset_refusals(definition: LogDefinition, connected: set[str],
                 desc = get_model(model) if model is not None else None
                 if desc is not None and not desc.captures:
                     out.append(f"trigger capture target {target!r} ({desc.display_name}) does not support waveform captures")
+    for rule in definition.triggers:
+        if str(rule.reading) in connected:
+            try:
+                rule.with_places((places or {}).get(str(rule.reading)) or {})
+            except ValueError as e:
+                out.append(str(e))
     return out
 
 
@@ -117,6 +132,8 @@ class LogTab(QWidget):
         # is the instrument a mixed log takes its waveforms from, and it survives the picker being rebuilt
         self._reading_order: list[str] = []
         self._instruments: list[tuple[str, str]] = []
+        self._boards: dict[str, IoProfile] = {}
+        self._places: dict[str, dict[str, int]] = {}    # of the readings whose values have names
         self._triggers: list[TriggerRule] = []
         self._last_csv_path: Path | None = None
         self._rows = 0
@@ -137,6 +154,7 @@ class LogTab(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.picker)
+        scroll.setMinimumHeight(PICKER_AT_LEAST)
         scroll.setMaximumHeight(220)
         self.picker_box = QGroupBox("Readings (from the instruments the service knows)")
         picker_row = QHBoxLayout(self.picker_box)
@@ -202,19 +220,30 @@ class LogTab(QWidget):
         schedule_row.addWidget(self.waveform_spin)
         schedule_row.addStretch(1)
 
+        self.age_label = QLabel()
+        self.age_label.setTextFormat(Qt.PlainText)
+        self.age_label.setWordWrap(True)
+        self.age_label.setStyleSheet(colours.style("muted", True))
+        self.age_label.hide()
+        self.interval_spin.valueChanged.connect(self._paint_age)
+
         controls = QVBoxLayout()
         controls.setSpacing(6)
         controls.addLayout(top_bar)
         controls.addLayout(schedule_row)
+        controls.addWidget(self.age_label)
 
         # ---- cross-instrument correlation triggers (P2.4) ----------------------------------------------
         self.triggers_box = QGroupBox("Correlation triggers (optional)")
         self.trigger_reading_combo = QComboBox()
         self.trigger_reading_combo.setToolTip("Reading to watch for threshold crossings")
+        self.trigger_reading_combo.currentIndexChanged.connect(self._offer_what_can_be_asked)
         self.trigger_op_combo = QComboBox()
-        for label, op in ((">", "gt"), ("<", "lt"), ("outside", "outside")):
+        for label, op in COMPARE:
             self.trigger_op_combo.addItem(label, op)
         self.trigger_op_combo.currentIndexChanged.connect(self._paint_trigger_fields)
+        self.trigger_value_combo = QComboBox()
+        self.trigger_value_combo.setToolTip("The names in the board's description file")
         self.trigger_threshold_edit = QLineEdit()
         self.trigger_threshold_edit.setPlaceholderText("Threshold (e.g. 5.0)")
         self.trigger_threshold_edit.setMaximumWidth(130)
@@ -239,6 +268,7 @@ class LogTab(QWidget):
         trig_row = QHBoxLayout()
         trig_row.addWidget(self.trigger_reading_combo, 2)
         trig_row.addWidget(self.trigger_op_combo)
+        trig_row.addWidget(self.trigger_value_combo)
         trig_row.addWidget(self.trigger_threshold_edit)
         trig_row.addWidget(self.trigger_high_edit)
         trig_row.addWidget(self.trigger_action_combo)
@@ -292,6 +322,7 @@ class LogTab(QWidget):
 
     def apply_theme(self, dark: bool) -> None:
         self.start_button.setStyleSheet(capture_style(dark))
+        self.age_label.setStyleSheet(colours.style("muted", dark))
 
     def use_worker(self, worker) -> None:
         """Listen to a log worker - this one, or another one in its place. Connections are made here and
@@ -306,19 +337,23 @@ class LogTab(QWidget):
 
     # ---- what can be logged ------------------------------------------------------------------------------
 
-    def set_instruments(self, instruments: list[tuple[str, str]]) -> None:
+    def set_instruments(self, instruments: list[tuple[str, str]],
+                        boards: Mapping[str, IoProfile] | None = None) -> None:
         """The instruments to offer readings for, as (id, model): what the service says it has. Every
-        reading comes from `MODELS[model].readings`, so the tab can only ask for what a model has."""
-        if instruments == self._instruments:
+        reading comes from `MODELS[model].readings`, so the tab can only ask for what a model has.
+        `boards`: the descriptions of the I/O boards among them. One without is not offered."""
+        boards = dict(boards or {})
+        if (instruments, boards) == (self._instruments, self._boards):
             return
-        self._instruments = list(instruments)
+        self._instruments, self._boards = list(instruments), boards
         checked = {key: box.isChecked() for key, box in self.reading_checks.items()}
         while self._picker_layout.count():
             item = self._picker_layout.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
-        self.reading_checks = {}
-        described = [(ident, get_model(model)) for ident, model in self._instruments]
+        self.reading_checks, self._places = {}, {}
+        described = [(ident, boards[ident] if ident in boards else self._with_readings(model))
+                     for ident, model in self._instruments]
         names = [description.display_name for _ident, description in described if description is not None]
         for column, (ident, description) in enumerate(described):
             if description is None:
@@ -328,20 +363,50 @@ class LogTab(QWidget):
             if names.count(header) > 1:
                 header = f"{header} ({ident})"
             self._picker_layout.addWidget(QLabel(header), 0, column)
-            for row, reading in enumerate(description.readings, start=1):
+            board = description if isinstance(description, IoProfile) else None
+            readings = description.readings if board is None else (*board.outputs, *board.inputs)
+            for row, reading in enumerate(readings, start=1):
                 key = f"{ident}:{reading}"        # the key is the reading's own name: presets and CSVs use it
                 box = QCheckBox(reading_label(reading))
+                if board is not None:
+                    self._describe(box, key, board, reading)
                 box.setChecked(checked.get(key, False))
+                box.toggled.connect(self._paint_age)
                 self._picker_layout.addWidget(box, row, column)
                 self.reading_checks[key] = box
         self._reading_order = [key for key in self._reading_order if key in self.reading_checks] + [
             key for key in self.reading_checks if key not in self._reading_order]
         self._refresh_trigger_combos()
         self._paint_picker()
+        self._paint_age()
+
+    @staticmethod
+    def _with_readings(model: str):
+        """The model's description; None for an I/O board, whose readings are in its file."""
+        description = get_model(model)
+        return None if description is None or CAPABILITY in description.capabilities else description
+
+    def _describe(self, box: QCheckBox, key: str, board: IoProfile, channel: str) -> None:
+        places, unit = board.places(channel), board.channel(channel).unit
+        if places:
+            self._places[key] = places
+            box.setToolTip("In the log: " + ", ".join(f"{name} = {place}" for name, place in places.items()))
+        elif unit:
+            box.setToolTip(f"In {unit_shown(unit)}")
+
+    def _paint_age(self, *_a) -> None:
+        """Which of the ticked boards are asked for their values less often than there is a row."""
+        ticked = {key.partition(":")[0] for key, box in self.reading_checks.items() if box.isChecked()}
+        old = [f"{ident}: its values can be {board.settings.poll_s:g} s old (poll_s in its file), so faster rows may repeat "
+               "the last one." for ident, board in self._boards.items()
+               if ident in ticked and board.is_asked and board.settings.poll_s > self.interval_spin.value()]
+        self.age_label.setText("\n".join(old))
+        self.age_label.setVisible(bool(old))
 
     def _refresh_trigger_combos(self) -> None:
         """Keep the trigger reading and capture-target dropdowns aligned with offered instruments."""
         prev_reading = self.trigger_reading_combo.currentData()
+        self.trigger_reading_combo.blockSignals(True)           # (one look at the end, not one for every item)
         self.trigger_reading_combo.clear()
         for key in self._reading_order:
             self.trigger_reading_combo.addItem(key, key)
@@ -349,6 +414,7 @@ class LogTab(QWidget):
             idx = self.trigger_reading_combo.findData(prev_reading)
             if idx >= 0:
                 self.trigger_reading_combo.setCurrentIndex(idx)
+        self.trigger_reading_combo.blockSignals(False)
 
         prev_target = self.trigger_target_combo.currentData()
         self.trigger_target_combo.clear()
@@ -361,6 +427,18 @@ class LogTab(QWidget):
             idx = self.trigger_target_combo.findData(prev_target)
             if idx >= 0:
                 self.trigger_target_combo.setCurrentIndex(idx)
+        self._offer_what_can_be_asked()
+
+    def _offer_what_can_be_asked(self, *_a) -> None:
+        """Of the chosen reading: "is" with its names, or the comparisons. What was chosen stays, if it can."""
+        names = list(self._places.get(self.trigger_reading_combo.currentData(), ()))
+        for combo, items in ((self.trigger_op_combo, IS if names else COMPARE),
+                             (self.trigger_value_combo, [(name, name) for name in names])):
+            before = combo.currentData()
+            combo.clear()
+            for label, data in items:
+                combo.addItem(label, data)
+            combo.setCurrentIndex(max(0, combo.findData(before)))
         self._paint_trigger_fields()
 
     def trigger_rules(self) -> tuple[TriggerRule, ...]:
@@ -371,6 +449,8 @@ class LogTab(QWidget):
         running = self.worker is not None and self.worker.is_logging()
         op = self.trigger_op_combo.currentData()
         action = self.trigger_action_combo.currentData()
+        self.trigger_value_combo.setVisible(op == "is")
+        self.trigger_threshold_edit.setVisible(op != "is")
         self.trigger_high_edit.setVisible(op == "outside")
         self.trigger_high_edit.setEnabled(not running and op == "outside")
         self.trigger_target_combo.setEnabled(not running and action in ("capture", "both"))
@@ -391,8 +471,9 @@ class LogTab(QWidget):
             self._say("Trigger: no reading available")
             return
         op = str(self.trigger_op_combo.currentData() or "gt")
+        value = self.trigger_value_combo.currentData() if op == "is" else None
         try:
-            threshold = float(self.trigger_threshold_edit.text().strip())
+            threshold = None if op == "is" else float(self.trigger_threshold_edit.text().strip())
         except ValueError:
             self._say("Trigger: enter a numeric threshold (e.g. 5.0 or 1e-4)")
             return
@@ -411,6 +492,7 @@ class LogTab(QWidget):
                 op=op,
                 threshold=threshold,
                 threshold_high=threshold_high,
+                value=value,
                 action=action,
                 capture_instrument=target,
             )
@@ -465,6 +547,7 @@ class LogTab(QWidget):
                              max_rows=max_rows, waveform_every=every, triggers=tuple(self._triggers))
         if self._instruments:
             validate(defn, models=dict(self._instruments))
+        defn.with_places({ref: self._places.get(str(ref), {}) for ref in refs})     # (the log looks up the numbers itself)
         return defn
 
     def _on_start(self) -> None:
@@ -528,7 +611,7 @@ class LogTab(QWidget):
         for widget in (self.name_edit, self.interval_spin, self.stop_combo, self.duration_spin,
                        self.rows_spin, self.waveform_spin, self.load_preset_button,
                        self.trigger_reading_combo, self.trigger_op_combo,
-                       self.trigger_threshold_edit, self.trigger_action_combo):
+                       self.trigger_threshold_edit, self.trigger_value_combo, self.trigger_action_combo):
             widget.setEnabled(not running)
         self.export_parquet_button.setEnabled(
             not running and self._last_csv_path is not None and self._last_csv_path.is_file()
@@ -605,8 +688,9 @@ class LogTab(QWidget):
             self.table.setHorizontalHeaderLabels(labels)
         r = self.table.rowCount()
         self.table.insertRow(r)
+        words = row.get("words") or {}
         cells = [str(row["row"]), row["time"][11:], *[
-            "" if value is None else f"{value:g}" for value in row["values"].values()]]
+            "" if value is None else words.get(column) or f"{value:g}" for column, value in row["values"].items()]]
         events: list[tuple[str, dict]] = []
         for ev in (row.get("events") or ()):
             if isinstance(ev, tuple) and len(ev) == 2 and isinstance(ev[1], dict):
@@ -625,6 +709,9 @@ class LogTab(QWidget):
                 if tip:
                     item.setToolTip(tip)
             self.table.setItem(r, c, item)
+            needs = max(self.table.horizontalHeader().sectionSizeHint(c), self.table.sizeHintForIndex(self.table.model().index(r, c)).width())
+            if needs > self.table.columnWidth(c):           # (it only grows, also if somebody has made it wider)
+                self.table.setColumnWidth(c, needs)
         if self.table.rowCount() > MAX_VIEW_ROWS:       # the CSV keeps every row; the view keeps the last
             self.table.removeRow(0)
 
@@ -696,7 +783,8 @@ class LogTab(QWidget):
         except (OSError, ValueError) as e:
             self._say(f"Could not load the preset: {e}")
             return
-        refusals = preset_refusals(definition, set(self.reading_checks), models=dict(self._instruments))
+        refusals = preset_refusals(definition, set(self.reading_checks), models=dict(self._instruments),
+                                   places=self._places)
         if refusals:
             # nothing is touched: a half-loaded preset is a log nobody wrote, and the tab would be showing
             # numbers that are not in the file the person just chose

@@ -4,13 +4,11 @@ from __future__ import annotations
 import logging
 import math
 import socket
-import sys
 import threading
 import time
 import functools
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Callable, Iterator, Literal
 
 import numpy as np
@@ -24,6 +22,7 @@ from .parsing import _close, _fmt, _friendly, _parse_source, _source_token, _to_
 from .scpi import canon
 from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preempted, ProtocolError, ScopeBusy,
                      ServiceGone, SettingMismatch)
+from .names import program_name
 from .transport import Transport, VisaTransport
 from .triggers import TriggerModes
 from .units import format_eng
@@ -762,7 +761,7 @@ class Scope:
                 check_cancel(cancel)
                 return cls(VisaTransport.open(resource, timeout_ms), strict=strict)
             try:
-                t = RemoteTransport.connect(ep, name=name or Path(sys.argv[0]).stem or "python", kind=kind,
+                t = RemoteTransport.connect(ep, name=name or program_name(), kind=kind,
                                             share=share, resource=resource, wait_s=wait_s,
                                             timeout_ms=timeout_ms, on_wait=on_wait, **watched)
             except DsoError as e:

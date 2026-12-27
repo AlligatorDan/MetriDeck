@@ -5,12 +5,14 @@
 * One reply may be wrong, two in a row are not (`_compare`).
 * After an interruption, however short, everything is looked at once (`_look_whether_all_is_as_it_was`).
 * No answer for `timeout_s`: contact is lost (`_check_contact_locked`).
+* Something is on, and the board has confirmed no sign of life for `timeout_s`, although it answers everything else: its timer
+  may not run, so nothing may stay on (`_check_its_timer_locked`).
 * An output that nobody is sure of, for whatever reason: everything is made safe, and if that does not work from here, the
   timer of the firmware is left to run out (`_look_who_is_unsure_locked`)."""
 from __future__ import annotations
 
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 
 from ..errors import ExchangeFailed
 from .access import Access
@@ -34,6 +36,33 @@ class Watch(Talk):
     def _make_owed_safe(self) -> None:
         raise NotImplementedError
 
+    def _close_locked(self) -> None:
+        """Nobody needs the connection any more: `_disconnect` follows."""
+        self._contact.closed()
+        self._looked_after = self._from_safe = False
+        self._forget_the_outputs()
+
+    def close_the_port(self, check: Callable[[], None], then: Callable[[], None]) -> None:
+        """At once. `check` raises if something speaks against it: then nothing has changed. `then` does what goes with it. Both
+        with the lock held."""
+        with self._lock:
+            self._check_open()
+            check()
+            self._leaving, link = True, self._link
+        if link is not None:
+            link.give_up()                      # (it may be asked who it is just now, in vain)
+
+        def work() -> None:
+            with self._lock:                    # (somebody may have opened it meanwhile)
+                check()
+                then()
+                self._close_locked()
+            self._disconnect()
+        try:
+            self._worker.call(work)
+        finally:
+            self._leaving = False
+
     # ---- contact, and the one rule -------------------------------------------------------------------------------
     def _check_contact_locked(self) -> None:
         """No answer for `timeout_s`: contact is lost, whoever notices it first."""
@@ -41,6 +70,7 @@ class Watch(Talk):
             return
         if self._contact.overdue() and self._contact.up and not self._can_be_asked:
             self._contact.answered()                    # nobody can tell
+        self._check_its_timer_locked()
         if not self._contact.overdue() and not self._look_who_is_unsure_locked():
             return
         self._doubt_what_nobody_has_heard_locked()
@@ -52,6 +82,15 @@ class Watch(Talk):
         self._looked_after = False
         self._forget_the_outputs()
         self._contact.lose(self._needed_locked())
+
+    def _check_its_timer_locked(self) -> None:
+        """What is on must go off by itself if this PC fails. A board that has started that timer, and does not any more, has
+        been told otherwise by a typed line, or is broken."""
+        timeout = self._contact.timeout
+        if self._signals and self._looked_after and self._contact.in_order and not self._only_looks \
+                and self._contact.unconfirmed_for >= timeout and not self._contact.overdue() \
+                and any(out.held and not out.owed for out in self._outs.values()):
+            self._start_from_safe_locked(f"the board has not confirmed a sign of life for {timeout:g} s, so its timer may not run")
 
     def _look_who_is_unsure_locked(self) -> bool:
         """The rule for whatever may go wrong with an output that was moved away from its safe value. If nobody has been
@@ -116,9 +155,10 @@ class Watch(Talk):
             since = self._since(module)
             return f"the output {out.name} is out of reach: {since[0].lower()}{since[1:]}"
         if out.differs:
-            return f"the output {out.name} reads {out.says()} although it was set to {out.with_unit(out.expected)}"
+            return f"the output {out.name} reads {out.says()}" + (
+                "" if out.expected is None else f" although it was set to {out.with_unit(out.expected)}")
         return f"the output {out.name} cannot be read any more" if out.unread_since is not None else \
-            f"after an interruption nobody knows whether {out.name} is still {out.with_unit(out.expected)}"
+            f"after an interruption nobody knows whether {_as_it_was(out)}"
 
     def _since(self, module: Module) -> str:
         return f"The module with device id {module.device} does not answer since " \
@@ -155,6 +195,15 @@ class Watch(Talk):
                     self._does_not_stay(out)
             elif out.differs:
                 return self._upset(self._why_unsure(out, self._board.module(out.name)))
+            elif out.is_safe_by_hand:
+                self._make_safe_by_itself([out])
+            elif out.is_new and out.name not in self._board.printed and not self._board.module(out.name).silent:
+                if self._clock() < out.moves_until:
+                    self._next_poll = min(self._next_poll, out.moves_until)
+                elif out.expected is not None and not out.silent and out.unread_since is None:
+                    self._next_poll = min(self._next_poll, self._clock())
+                else:
+                    self._next_poll = min(self._next_poll, self._clock() + self._contact.timeout / 4)
         return False
 
     def _does_not_stay(self, out: OutputState) -> None:
@@ -164,8 +213,7 @@ class Watch(Talk):
     def _look_whether_all_is_as_it_was(self) -> None:
         """After an interruption, however short: the board may have restarted. Unless every output says that it still is as
         it was set, everything is made safe."""
-        if blind := [f"{o.name} is still {o.with_unit(o.expected)}" for o in self._outs.values()
-                     if o.held and not o.owed and not o.spec.readback]:
+        if blind := [_as_it_was(o) for o in self._outs.values() if o.held and not o.owed and not o.spec.readback]:
             self._upset(f"after an interruption nobody knows whether {' and '.join(blind)}")
             return
         unclear = {o.name for o in self._outs.values() if o.spec.readback}
@@ -190,7 +238,10 @@ class Watch(Talk):
         """Is every output still as it was set? And what is to be safe is made so, before anything else is read."""
         if self._only_looks:
             return
-        if other := {o.name for o in self._outs.values() if o.differs == 1 and not o.owed and o.name not in self._board.printed}:
+        if other := {o.name for o in self._outs.values() if not o.owed and o.name not in self._board.printed
+                     and (o.differs == 1 or o.is_new and o.expected is not None and not o.silent
+                          and o.unread_since is None and not self._board.module(o.name).silent
+                          and self._clock() >= o.moves_until)}:
             try:
                 self._ask_for(other)                    # one reply may be wrong, and the next round may be far away
             except ExchangeFailed as exc:
@@ -199,3 +250,7 @@ class Watch(Talk):
         self._compare()
         if any(o.owed for o in self._outs.values()):
             self._make_owed_safe()
+
+
+def _as_it_was(out: OutputState) -> str:
+    return f"{out.name} is at its safe value" if out.expected is None else f"{out.name} is still {out.with_unit(out.expected)}"

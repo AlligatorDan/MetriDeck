@@ -49,6 +49,22 @@ def test_switching_on_needs_something_to_decide_on(spd, panel):
     assert spd.on()
 
 
+def test_the_status_stays_as_it_is_while_the_panel_reads_by_itself(spd, panel, monkeypatch):
+    """That happens once a second."""
+    panel.read()
+    panel.publish()
+    shown, label = [], panel.w._status_label
+    before, sets = label.text(), label.setText
+    monkeypatch.setattr(label, "setText", lambda text: (shown.append(text), sets(text)))
+    for _ in range(2):
+        panel.w._on_poll_tick()
+        panel.settle()
+    assert before not in ("Working…", "Ready") and set(shown) <= {before}
+    panel.w.request_psu_read()
+    panel.settle()
+    assert "Working…" in shown and label.text() == before
+
+
 def test_switching_on_is_shown_from_the_click(spd, panel):
     panel.read()
     on = spd.hold(ON1)
@@ -275,11 +291,11 @@ def _boxes(load) -> tuple[str, float]:
 
 def test_the_load_panel_shows_what_the_load_said(sdl, load):
     _load_is_in(sdl, "CR", on=True)
-    assert load.state() == "INPUT UNKNOWN"
+    assert load.state() == "UNKNOWN"
     load.read()
-    assert load.state() == "INPUT ON" and _boxes(load) == ("CR", 100.0) and load.left_on == ["the input is ON"]
+    assert load.state() == "ON" and _boxes(load) == ("CR", 100.0) and load.left_on == ["the input is ON"]
     load.click("off")
-    assert not sdl.on(LOAD_INPUT) and load.state() == "INPUT OFF"
+    assert not sdl.on(LOAD_INPUT) and load.state() == "OFF"
 
 
 def test_a_new_load_mode_needs_a_level_of_its_own(sdl, load):
@@ -444,24 +460,6 @@ def test_an_off_by_another_program_inside_the_panels_own_letting_go_still_makes_
     with pytest.raises((StaleDecision, ControlEnded)):
         drv.apply_output("CH1", on=True, **panel.w._as_decided(drv, decided))
     assert not spd.on("CH1"), "a click on the view from before the other program's OFF is not carried out"
-
-
-def test_override_takes_it_from_the_other_program(spd, panel):
-    spd.script().set_output("CH2", True)
-    panel.read()
-    assert "Controlled by python (PID 4120)" in panel.w._control_label.text()
-    panel.override()
-    assert not spd.on("CH2") and panel.said("taken from python (PID 4120)", "CH2")
-
-
-def test_an_override_whose_off_is_not_confirmed_says_it_was_not_taken(spd, panel):
-    """Control follows only once what the other program left on is confirmed off."""
-    spd.script().set_output("CH1", True)
-    panel.read()
-    spd.sim.ignore(OFF1, count=4)
-    panel.override()
-    assert spd.on("CH1") and panel.said("NOT taken from python (PID 4120)", "CH1 may still be ON"), panel.heard
-    assert not panel.said("python (PID 4120)", "switched off")
 
 
 # ---- what the service publishes ----------------------------------------------------------------------

@@ -5,6 +5,7 @@ import math
 import pytest
 
 from metrideck.datalog import LogDefinition, ReadingRef
+from metrideck.datalog.definition import validate
 
 
 def definition(**changes) -> LogDefinition:
@@ -111,6 +112,28 @@ def test_readings_of_a_configured_instrument_are_checked_against_its_model(monke
     assert definition(readings=(ReadingRef("meter1", "A.main"),)).readings          # fine
     with pytest.raises(ValueError, match="A.nope"):
         definition(readings=(ReadingRef("meter1", "A.nope"),))
+
+
+def test_the_channels_of_an_io_board_are_not_looked_up_in_a_file_that_may_be_old(monkeypatch, tmp_path):
+    """They are checked by the description in force, once the board is open."""
+    from auxio.rig import TEXT
+    from metrideck.drivers.loader import REGISTRY
+
+    (tmp_path / "profiles").mkdir()
+    (tmp_path / "profiles" / "fixture.yaml").write_text(TEXT, encoding="utf-8")
+    monkeypatch.setenv("METRIDECK_PROFILES_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    (tmp_path / "instruments.json").write_text('{"format": 1, "instruments": [{"id": "fixture", "model": "bench-fixture",'
+                                               ' "port": "COM7"}]}', encoding="utf-8")
+    REGISTRY.reload()
+    try:
+        assert REGISTRY.get("bench-fixture").model.readings == ("dut_power", "fan", "t_board", "lid")
+        for name in ("dut_power", "cover"):
+            assert definition(readings=(ReadingRef("fixture", name),)).readings
+            assert validate(definition(readings=(ReadingRef("fixture", name),)), models={"fixture": "bench-fixture"})
+    finally:
+        monkeypatch.delenv("METRIDECK_PROFILES_DIR")
+        REGISTRY.reload()
 
 
 # ---- presets ----------------------------------------------------------------------------------------------

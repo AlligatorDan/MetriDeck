@@ -14,7 +14,6 @@ import logging
 import math
 import os
 import socket
-import sys
 import tempfile
 import threading
 import time
@@ -28,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from ...errors import DisplayChanged, DsoError, FlukeError, FlukeRejected, ProtocolError, RecordingWouldStop, ScopeTimeout
+from ...names import program_name
 from ...waveform import Capture, Trace
 from .codec import (WAVEFORM_FRAMINGS, ReadingInfo, SampleBlock, SetupNode, TraceAdmin, decode_admin,
                     decode_epson, decode_fbrle2d, decode_samples, edit_setup, explain_error, parse_reading,
@@ -495,7 +495,7 @@ class FlukeScopeMeter:
             ep = launch.ensure_service(**watched)
             try:
                 link = ServiceFlukeLink.connect(
-                    ep, instrument, name=name or Path(sys.argv[0]).stem or "python", kind=kind, share=share,
+                    ep, instrument, name=name or program_name(), kind=kind, share=share,
                     wait_s=wait_s, on_wait=on_wait, expect_port=expect_port, cancel=cancel, on_socket=on_socket)
             except DsoError as e:
                 # the service may have idle-stopped between finding it and the hello: find/start it once more

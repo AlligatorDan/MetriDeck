@@ -10,6 +10,7 @@ from .profile import Output
 from .types import Module, OutputView, Reading, Value, shown
 
 RETURNS_AT_MOST, RETURNS_WITHIN_S = 3, 30.0     # so often one that does not stay safe is made safe again by itself
+_NEW_CHANGES_AT_MOST = 4                        # how many changing answers after a typed line before it counts as unstable
 
 
 @dataclass
@@ -42,6 +43,10 @@ class OutputState:
     let_go: bool = False
     found_on: bool = False
     waits: bool = False                 # it is still on on purpose, until the supplies are off
+    typed: bool = False                 # nobody has asked for a value since a person has typed something
+    is_new: bool = False                # and it has not said the same twice in a row since: what counts is how it is found
+    new_changes: int = 0                # how many times it changed while `is_new`
+    by_hand: bool = False               # that was while the port was lent (`Loan`): its timer may not run, either
     returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
     @property
@@ -63,6 +68,34 @@ class OutputState:
     def says(self) -> str:
         return "nothing" if self.reading is None else str(self.reading)
 
+    def in_words(self) -> str:
+        """How it is, as far as anybody knows."""
+        if self.spec.readback or self.expected is None:
+            return f"{self.name} is " + ("UNKNOWN" if self.silent else self.with_unit(self.reading.value))
+        return f"{self.name} was set to {self.with_unit(self.expected)}"
+
+    def may_be_anything(self, by: Session, at: float) -> None:
+        """A person has typed something for the board, and nobody knows what that does. If it was safe, it need not be told so
+        again, should it say that it still is."""
+        self.told_safe = self.told_safe and not (self.held or self.owed)
+        self.held, self.owed, self.accepted, self.expected = True, False, False, None
+        self.by, self.told, self.typed, self.is_new, self.new_changes = by, False, True, self.spec.readback, 0
+        self.forget_reading()
+        self.away_since, self.moves_until = at if self.spec.readback else None, at + self.spec.settle_ms / 1000
+        self.returned.clear()
+
+    @property
+    def is_safe_by_hand(self) -> bool:
+        """What was typed has made it safe, or it was not told so: that is what it says, twice in a row."""
+        return self.typed and self.held and self.safe_streak >= 2 and self.spec.same(self.expected, self.spec.safe)
+
+    def is_so_then(self) -> None:
+        """What it said last counts as what was asked for, and not what it said before: a line that it printed before it had
+        moved may be read after it should have."""
+        if self.reading is not None:
+            self.expected, self.differs = self.reading.value, 0
+            self.safe_streak = 1 if self.spec.same(self.expected, self.spec.safe) else -1
+
     def heard(self, reading: Reading) -> None:
         value, self.reading, self.unread_since, self.away_since = reading.value, reading, None, None
         if reading.at is not None and reading.at < self.moves_until:
@@ -73,9 +106,18 @@ class OutputState:
             self.safe_streak = max(self.safe_streak, 0) + 1
         else:
             self.safe_streak = min(self.safe_streak, 0) - 1
+        if self.is_new and not self.owed and value is not None and self.expected is not None:
+            self.is_new = not self.spec.same(value, self.expected)
+            if self.is_new:
+                self.new_changes += 1
+                if self.new_changes < _NEW_CHANGES_AT_MOST:
+                    self.is_so_then()
+                    return
+                self.is_new = False
         if self.expected is None and self.held:
             self.expected = value
-        self.differs = 0 if self.expected is None or self.spec.same(value, self.expected) else self.differs + 1
+        fits = self.spec.same(value, self.expected) if self.expected is not None else value is not None or not self.held
+        self.differs = 0 if fits else self.differs + 1
         self.settle()
 
     def settle(self) -> None:
@@ -83,7 +125,8 @@ class OutputState:
         it says so: on a serial cable, that may be the late answer about another channel. The one to a command is not."""
         done = self.told_safe and (self.safe_streak >= 2 if self.spec.readback else self.accepted)
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
-            self.held = self.owed = False
+            self.held = self.owed = self.by_hand = self.is_new = False
+            self.new_changes = 0
             self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)
 
     def forget_reading(self) -> None:
@@ -130,4 +173,4 @@ class OutputState:
             state = "safe" if self.safe_streak >= 2 else "unknown"
         by = self.by if self.held else None
         return OutputView(self.name, state, reading.value, self.expected, spec.safe, spec.unit, spec.when,
-                          by.name if by else None, by.pid if by else 0)
+                          by.name if by else None, by.pid if by else 0, self.held)
