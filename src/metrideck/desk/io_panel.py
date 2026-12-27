@@ -43,7 +43,7 @@ from .notice import Notice, see_through
 from .rows import OneLine, shortened
 from .status import NOT_CONNECTED, board_view
 
-CONNECTING = "connecting…"
+CONNECTING, TERMINAL_ONLY = "connecting…", "Terminal only…"
 _NOTHING_KNOWN = "SOME OUTPUTS MAY NOT BE AT THEIR SAFE VALUES"
 _TITLE = 40                 # so many letters of the board's name
 _SIDE_BY_SIDE_FROM = 980    # pixels: in a narrower window the terminal stands below the controls
@@ -63,6 +63,7 @@ class IoPanel(QWidget):
     busy = Signal(str)              # another program controls the board, so this change was not sent
     changing = Signal()             # a person's change goes out
     state_changed = Signal()        # `state()` is another one
+    terminal_only = Signal()        # somebody wants to use its port without its file (`io_port.py`)
     _checks = Signal(str)           # a step of a check, from the thread that does it
 
     def __init__(self, config: InstrumentConfig, worker: BoardWorker, parent: QWidget | None = None) -> None:
@@ -107,6 +108,9 @@ class IoPanel(QWidget):
         self.check_button = QPushButton("Check board…")
         self.check_button.setToolTip("Set the outputs you choose, read them back, and see whether the board goes safe by itself.")
         self.check_button.clicked.connect(self._open_check)
+        self.only_button = QPushButton(TERMINAL_ONLY)
+        self.only_button.setToolTip("Send it something although it does not say who it is, with another speed for example.")
+        self.only_button.clicked.connect(lambda: self.terminal_only.emit())
         self.safe_button = QPushButton("All safe")
         self.safe_button.setToolTip("Every output to its safe value, at once, whatever else is going on.")
         self.safe_button.clicked.connect(self._make_safe)
@@ -118,13 +122,14 @@ class IoPanel(QWidget):
         self.more_button.setEnabled(False)
         menu = QMenu(self.more_button)
         menu.addAction("Edit file").triggered.connect(lambda: self._edit_file())
+        menu.addAction(TERMINAL_ONLY).triggered.connect(lambda: self.terminal_only.emit())
         self.more_button.setMenu(menu)
         head = QHBoxLayout()
         head.setSpacing(8)
         head.addWidget(self._title)
         head.addWidget(self._address)
         head.addStretch(1)
-        for button in (self.enable_button, self.check_button, self.safe_button, self.connection_button,
+        for button in (self.enable_button, self.only_button, self.check_button, self.safe_button, self.connection_button,
                        self.more_button):
             button.setCursor(Qt.PointingHandCursor)
             head.addWidget(button)
@@ -341,6 +346,7 @@ class IoPanel(QWidget):
         self._changed.setVisible(self._file_has_changed and not self._disconnected)
         self.new_file_button.setEnabled(self.check_window is None or not self.check_window.running)
         self.enable_button.setVisible(bool(view and view.latched) or self.enable_button.isDown())
+        self.only_button.setVisible(bool(view and view.contact == "lost"))
         self.connection_button.setText("Connect" if self._disconnected else "Disconnect")
         self.connection_button.setToolTip("" if self._disconnected else
                                           "Close the port, so that another program can use it, to upload firmware for example.")

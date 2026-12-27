@@ -21,11 +21,12 @@ class InstrumentTab(QWidget):
     busy = Signal(str, str)                 # instrument, what somebody wanted to change: another program controls it
     selected = Signal(str)                  # somebody has chosen this one here
     add_requested = Signal()
+    more_requested = Signal()
 
-    def __init__(self, config: DeskConfig, programs: Busy | None, content: QWidget, *, empty: str, add: str,
+    def __init__(self, config: DeskConfig, programs: Busy | None, content: QWidget, *, empty: str, add: str, more: str = "",
                  parent: QWidget | None = None) -> None:
         """`programs`: the window's one `Busy`. `content`: where the panels are. `empty`: what is said without one; `add`:
-        what the button says that adds one."""
+        what the button says that adds one; `more`: a second button beside that one, if there is one."""
         super().__init__(parent)
         self.programs = programs or Busy()
         self.panels: dict[str, Any] = {}
@@ -36,9 +37,10 @@ class InstrumentTab(QWidget):
         self._open = False                      # the tab is showing
         self._content = content
 
-        self.strip = Strip(add)
+        self.strip = Strip(add, more)
         self.strip.selected.connect(self._choose)
         self.strip.add_requested.connect(self.add_requested)
+        self.strip.more_requested.connect(self.more_requested)
         self.empty = QWidget()
         self._empty_label = QLabel(empty)
         self._empty_label.setAlignment(Qt.AlignCenter)
@@ -47,6 +49,10 @@ class InstrumentTab(QWidget):
         button_row = QHBoxLayout()
         button_row.addStretch(1)
         button_row.addWidget(self.add_button)
+        if more:
+            self.more_button = QPushButton(more)
+            self.more_button.clicked.connect(lambda: self.more_requested.emit())
+            button_row.addWidget(self.more_button)
         button_row.addStretch(1)
         empty_layout = QVBoxLayout(self.empty)
         empty_layout.addStretch(1)
@@ -82,16 +88,21 @@ class InstrumentTab(QWidget):
         for ident, panel in self.panels.items():
             self.programs.show_on(panel.note, ident)
 
+    def _in_strip(self) -> dict[str, Any]:
+        """Whatever has a chip: `title`, `config.endpoint`, `apply_theme`."""
+        return self.panels
+
     def _show_what_there_is(self) -> None:
-        self.empty.setVisible(not self.panels)
-        self._content.setVisible(bool(self.panels))
-        self.strip.setVisible(bool(self.panels))
-        self.strip.set_items({ident: (panel.title, panel.config.endpoint) for ident, panel in self.panels.items()})
+        shown = self._in_strip()
+        self.empty.setVisible(not shown)
+        self._content.setVisible(bool(shown))
+        self.strip.setVisible(bool(shown))
+        self.strip.set_items({ident: (panel.title, panel.config.endpoint) for ident, panel in shown.items()})
         self.strip.select(self.current())
         self._show_states()
 
     def _show_states(self) -> None:
-        for ident in self.panels:
+        for ident in self._in_strip():
             self.strip.show_state(ident, *self.state_of(ident))
 
     def state_of(self, ident: str) -> tuple[str, str]:
@@ -101,7 +112,8 @@ class InstrumentTab(QWidget):
     # ---- the one that is meant -------------------------------------------------------------------------------
     def current(self) -> str | None:
         """What the status bar speaks of: the one selected last, or else the first."""
-        return self._selected if self._selected in self.panels else next(iter(self.panels), None)
+        shown = self._in_strip()
+        return self._selected if self._selected in shown else next(iter(shown), None)
 
     def select(self, ident: str) -> None:
         raise NotImplementedError
@@ -119,5 +131,5 @@ class InstrumentTab(QWidget):
         self._dark = bool(dark)
         self.strip.apply_theme(self._dark)
         self._empty_label.setStyleSheet(colours.style("muted", self._dark))
-        for panel in self.panels.values():
+        for panel in self._in_strip().values():
             panel.apply_theme(self._dark)

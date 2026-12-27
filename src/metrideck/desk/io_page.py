@@ -1,4 +1,4 @@
-"""The I/O tab: every I/O board, one at a time.
+"""The I/O tab: every I/O board, one at a time, and the ports that are open as terminals (`io_port.py`).
 
 The page owns their panels and workers. Which boards there are the window tells it (`set_instruments`), in the order of
 the instrument list. Only the board that is chosen is connected, and only while the tab is open; what is on there keeps the
@@ -8,26 +8,30 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from functools import partial
+from typing import Any
 
 from PySide6.QtCore import QCoreApplication, Qt, Signal, Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
 from ..auxio.files import LeftOut
-from ..auxio.profile import CAPABILITY
+from ..auxio.profile import CAPABILITY, IoProfile
 from ..drivers.loader import REGISTRY
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
+from ..service.bare_port import PortSettings
 from . import colours
 from .busy_popup import Busy
 from .config import DeskConfig
 from .instrument_tab import InstrumentTab
 from .io_closing import LeftOn
 from .io_panel import IoPanel, open_file
+from .io_port import OpenPortDialog, PortTerminal, PortWorker
 from .io_worker import BoardWorker
 from .status import board_of
 
 EMPTY = "No I/O board yet."
-ADD_LABEL = "+ Add board…"
+ADD_LABEL, OPEN_LABEL = "+ Add board…", "Open a port…"
 STOPS_WITHIN_S = 2.0            # all of them together
 
 
@@ -102,10 +106,14 @@ class IoPage(InstrumentTab):
                  make_worker: Callable[[InstrumentConfig], BoardWorker] | None = None,
                  parent: QWidget | None = None) -> None:
         """`programs`: the window's one `Busy`. `make_worker`: gives a board's worker, started."""
-        super().__init__(config, programs, QStackedWidget(), empty=EMPTY, add=ADD_LABEL, parent=parent)
-        self._make_worker = make_worker or _started
+        super().__init__(config, programs, QStackedWidget(), empty=EMPTY, add=ADD_LABEL, more=OPEN_LABEL, parent=parent)
+        self._config, self._make_worker = config, make_worker or _started
         self._closing: list[BoardWorker] = []       # of boards that were taken away: their threads have not ended yet
         self._looked_at: str | None = None
+        self.terminals: dict[str, PortTerminal] = {}        # by their names, which no instrument can have
+        self.port_window: OpenPortDialog | None = None
+        self._port_workers: list[PortWorker] = []           # of all ports whose threads have not ended yet
+        self.more_requested.connect(self._ask_for_a_port)
         self._left_on = LeftOn()
         self._said: tuple = ()
         self.left_out = LeftOutBar()
@@ -141,6 +149,7 @@ class IoPage(InstrumentTab):
         worker.done.connect(panel.show_done)
         worker.file_changed.connect(panel.show_file_changed)
         panel.state_changed.connect(self._state_has_changed)
+        panel.terminal_only.connect(partial(self._ask_for_the_port_of, config.id))
         self._tell(config.id, panel)
         self._content.addWidget(panel)
         return panel
@@ -165,9 +174,72 @@ class IoPage(InstrumentTab):
     def _let_go_of_the_closed(self) -> None:
         self._closing = [worker for worker in self._closing if not worker.shutdown(0)]
 
+    # ---- ports without a working description -----------------------------------------------------------------
+    def _in_strip(self) -> dict[str, Any]:
+        return {**self.panels, **self.terminals}
+
+    @Slot()
+    def _ask_for_a_port(self) -> None:
+        self._open_port_window(OpenPortDialog(self._config, self._new_terminal, parent=self))
+
+    def _ask_for_the_port_of(self, ident: str) -> None:
+        """"Terminal only". If it is open already, it is shown."""
+        for name, terminal in self.terminals.items():
+            if terminal.instrument == ident and not terminal.why_closed:
+                return self.select(name)
+        panel = self.panels[ident]
+        self._open_port_window(OpenPortDialog(self._config, self._new_terminal, panel.config, panel.profile, parent=self))
+
+    def _open_port_window(self, window: OpenPortDialog) -> None:
+        self._drop_port_window()
+        self.port_window = window
+        window.opened.connect(self._show_terminal)
+        window.show()
+        window.raise_()
+
+    def _drop_port_window(self) -> None:
+        if self.port_window is not None:
+            self.port_window.reject()                   # (what is being opened is closed again)
+            self.port_window.deleteLater()
+            self.port_window = None
+
+    def _new_terminal(self, settings: PortSettings, ident: str | None, profile: IoProfile | None) -> PortTerminal:
+        return PortTerminal(settings, self._new_port_worker, ident, profile)
+
+    def _new_port_worker(self, settings: PortSettings, ident: str | None) -> PortWorker:
+        self._port_workers = [worker for worker in self._port_workers if not worker.has_ended()]
+        self._port_workers.append(PortWorker(settings, ident))
+        return self._port_workers[-1]
+
+    @Slot(object)
+    def _show_terminal(self, terminal: PortTerminal) -> None:
+        name = f"Terminal {terminal.config.endpoint}"
+        if name in self.terminals:                      # (it was closed: else the service had refused this one)
+            self._take_away(name)
+        self.terminals[name] = terminal
+        terminal.closes.connect(partial(self._close_terminal, name))
+        terminal.state_changed.connect(self._state_has_changed)
+        terminal.apply_theme(self._dark)
+        self._content.addWidget(terminal)
+        self._show_what_there_is()
+        self.select(name)
+
+    def _take_away(self, name: str) -> PortTerminal:
+        terminal = self.terminals.pop(name)
+        terminal.leave("it was closed")
+        self._content.removeWidget(terminal)
+        terminal.hide()
+        terminal.deleteLater()
+        return terminal
+
+    def _close_terminal(self, name: str) -> None:
+        self._selected = self._take_away(name).instrument       # (its board, which is MetriDeck's again)
+        self._show_what_there_is()
+        self._show_the_chosen()
+
     # ---- the one that is shown -------------------------------------------------------------------------------
     def select(self, ident: str) -> None:
-        if ident in self.panels:
+        if ident in self._in_strip():
             self._selected = ident
             self.strip.select(ident)
             self._show_the_chosen()
@@ -181,11 +253,11 @@ class IoPage(InstrumentTab):
         self._show_the_chosen()
 
     def _show_the_chosen(self) -> None:
-        """Its panel is in sight; and it is connected if the tab is open, and no other one is."""
+        """It is in sight; and if it is a board and the tab is open, it is connected, and no other one is."""
         chosen = self.current()
         if chosen is not None:
-            self._content.setCurrentWidget(self.panels[chosen])
-        wanted = chosen if self._open else None
+            self._content.setCurrentWidget(self._in_strip()[chosen])
+        wanted = chosen if self._open and chosen in self.panels else None
         if wanted != self._looked_at:
             before, self._looked_at = self._looked_at, wanted
             for ident, on in ((before, False), (wanted, True)):
@@ -205,7 +277,7 @@ class IoPage(InstrumentTab):
 
     # ---- how they are ----------------------------------------------------------------------------------------
     def state_of(self, ident: str) -> tuple[str, str]:
-        return self.panels[ident].state()
+        return self._in_strip()[ident].state()
 
     def state(self) -> tuple[str, str] | None:
         """Of the one that is shown: the colour of its dot, and the same in words."""
@@ -238,8 +310,13 @@ class IoPage(InstrumentTab):
         return {ident: panel.worker for ident, panel in self.panels.items()}
 
     def fence_outputs(self) -> None:
+        """A terminal of a board is closed first: only then MetriDeck can see how that one is, and make it safe."""
         for panel in self.panels.values():
             panel.fence(True)
+        self._drop_port_window()
+        for terminal in self.terminals.values():
+            if terminal.instrument is not None:
+                terminal.leave("MetriDeck was about to close")
 
     def unfence_outputs(self) -> None:
         for panel in self.panels.values():
@@ -247,7 +324,8 @@ class IoPage(InstrumentTab):
 
     def assess_outputs(self) -> None:
         """See how every board is, once what is under way there has ended."""
-        self._left_on.look(self._workers(), self._me_pid or os.getpid())
+        self._left_on.look(self._workers(), self._me_pid or os.getpid(),
+                           [worker.wait_until_closed for worker in self._port_workers if worker.leaves])
 
     def assessing_outputs(self) -> bool:
         return self._left_on.busy()
@@ -276,7 +354,7 @@ class IoPage(InstrumentTab):
         """Every connection ends; what is on stays on. False: a change is still under way somewhere, ask again."""
         for panel in self.panels.values():
             panel.stop_the_check()
-        workers = [*(panel.worker for panel in self.panels.values()), *self._closing]
+        workers = [*(panel.worker for panel in self.panels.values()), *self._closing, *self._port_workers]
         until = time.monotonic() + STOPS_WITHIN_S
         for worker in workers:
             worker.shutdown(0)

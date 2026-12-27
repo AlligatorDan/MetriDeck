@@ -452,6 +452,15 @@ def test_what_was_asked_over_the_last_connection_may_be_answered_over_this_one()
     assert link.poll(0) == {} and link.poll(0)["dut_power"].value == "off"
 
 
+def test_nor_is_it_taken_for_the_answer_to_the_first_question_of_a_terminal():
+    """Somebody tries one speed after the other, each time with a connection of its own (`only_connect`)."""
+    link = Linked(profile(MODBUS, min_poll_ms=0))
+    link.says(rtu(1, read_registers(6, 1)), (0.1, registers(666)))
+    link.only_connect()
+    link.scripted.prints(0.04, registers(555))              # (what the one before has asked)
+    assert link.read_raw(1, "register", 6, 1) == [666]
+
+
 def test_a_lost_message_does_not_hold_up_the_next_question_for_long(make_link):
     link = make_link(outputs=TWO, inputs=None)
     link.says(READ_K1)

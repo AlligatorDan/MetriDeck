@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 
 from ..errors import ExchangeFailed
 from .access import Access
@@ -33,6 +33,33 @@ class Watch(Talk):
 
     def _make_owed_safe(self) -> None:
         raise NotImplementedError
+
+    def _close_locked(self) -> None:
+        """Nobody needs the connection any more: `_disconnect` follows."""
+        self._contact.closed()
+        self._looked_after = self._from_safe = False
+        self._forget_the_outputs()
+
+    def close_the_port(self, check: Callable[[], None], then: Callable[[], None]) -> None:
+        """At once. `check` raises if something speaks against it: then nothing has changed. `then` does what goes with it. Both
+        with the lock held."""
+        with self._lock:
+            self._check_open()
+            check()
+            self._leaving, link = True, self._link
+        if link is not None:
+            link.give_up()                      # (it may be asked who it is just now, in vain)
+
+        def work() -> None:
+            with self._lock:                    # (somebody may have opened it meanwhile)
+                check()
+                then()
+                self._close_locked()
+            self._disconnect()
+        try:
+            self._worker.call(work)
+        finally:
+            self._leaving = False
 
     # ---- contact, and the one rule -------------------------------------------------------------------------------
     def _check_contact_locked(self) -> None:

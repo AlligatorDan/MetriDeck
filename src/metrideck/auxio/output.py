@@ -43,6 +43,7 @@ class OutputState:
     found_on: bool = False
     waits: bool = False                 # it is still on on purpose, until the supplies are off
     typed: bool = False                 # nobody has asked for a value since a person has typed something
+    by_hand: bool = False               # that was while the port was lent (`Loan`): its timer may not run, either
     returned: deque[float] = field(default_factory=lambda: deque(maxlen=RETURNS_AT_MOST))   # when it did not stay safe
 
     @property
@@ -112,7 +113,7 @@ class OutputState:
         it says so: on a serial cable, that may be the late answer about another channel. The one to a command is not."""
         done = self.told_safe and (self.safe_streak >= 2 if self.spec.readback else self.accepted)
         if done and (self.owed or self.spec.same(self.expected, self.spec.safe)):
-            self.held = self.owed = False
+            self.held = self.owed = self.by_hand = False
             self.expected, self.differs, self.trouble = self.spec.safe, 0, ""       # (it may have got there by itself)
 
     def forget_reading(self) -> None:
@@ -159,4 +160,4 @@ class OutputState:
             state = "safe" if self.safe_streak >= 2 else "unknown"
         by = self.by if self.held else None
         return OutputView(self.name, state, reading.value, self.expected, spec.safe, spec.unit, spec.when,
-                          by.name if by else None, by.pid if by else 0)
+                          by.name if by else None, by.pid if by else 0, self.held)

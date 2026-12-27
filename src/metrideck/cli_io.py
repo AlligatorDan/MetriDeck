@@ -323,6 +323,8 @@ def _refuse_if_the_service_has_it(profile: IoProfile, endpoint: str) -> None:
             raise DsoError(f"{endpoint} is in use: the MetriDeck service has a connection to it open, as {name!r}. "
                            f"`metrideck io status {name}` shows it; the service lets go of it when it stops "
                            "(metrideck service --stop)")
+    if any(is_here(port) for port in (status or {}).get("terminals") or ()):
+        raise DsoError(f"{endpoint} is in use: the MetriDeck window has it open as a terminal")
 
 
 @io.command(name="try")

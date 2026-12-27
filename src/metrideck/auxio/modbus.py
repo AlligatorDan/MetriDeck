@@ -320,6 +320,11 @@ class ModbusLink:
             self.close()
             raise
 
+    def only_connect(self) -> None:
+        """Without a question: the first one is up to whoever uses it."""
+        self.close()
+        self._stream, self._unclear = self._connect(), True
+
     def _wait_for_it(self, within: float) -> None:
         identify, first_of_each = self.profile.identify, {block.device: block for block in reversed(self._blocks)}
         asked = [_device(self.profile, identify.at)] if isinstance(identify, Identity) else [*first_of_each][::-1]

@@ -176,6 +176,18 @@ def test_it_asks_about_what_nobody_can_say_any_more(desk, io):  # noqa: F811
     assert "fixture: dut_power was set to on, and nobody can say whether it still is\n" in desk.asked[0]
 
 
+def test_it_asks_about_what_an_earlier_service_has_left_on(make_desk, io):  # noqa: F811
+    """It has died, the board does not answer the new one, and all that is known is what was noted down."""
+    with io.client() as script:
+        script.set("dut_power", "on")
+        io.board.silent = True
+        io.dies()
+    io.start()
+    desk = make_desk(io, wait=False)
+    desk.close()
+    assert "fixture: dut_power may not be at its safe value (off)\n" in desk.asked[0] and "fan" not in desk.asked[0]
+
+
 # ---- the answers -------------------------------------------------------------------------------------------------------
 def test_cancel_keeps_everything_as_it_was(desk, connected, qtbot):  # noqa: F811
     desk.sets()

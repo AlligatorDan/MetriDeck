@@ -56,7 +56,7 @@ class MessageList(QPlainTextEdit):
     def __init__(self) -> None:
         super().__init__()
         self.kept: deque[Message | int] = deque(maxlen=KEEPS)
-        self.modbus = False
+        self.modbus = self.bare = False             # `bare`: no file says what is routine, and each message what it is about
         self._hides_routine, self._lines, self._dark = True, 0, True
         self.setReadOnly(True)
         self.setUndoRedoEnabled(False)
@@ -141,7 +141,7 @@ class MessageList(QPlainTextEdit):
     def _note(self, message: Message) -> str:
         if message.way == "?":
             return "answers no question that is waiting" if self.modbus else "not in the file"
-        if self.modbus or message.way == "!":
+        if self.modbus or self.bare or message.way == "!":
             return message.about
         return "typed" if message.cause == "typed" else ""
 
@@ -187,8 +187,9 @@ class Terminal(QGroupBox):
     read = Signal(int, str, int, int)
     write = Signal(int, str, int, object)
 
-    def __init__(self, profile: IoProfile | None, *, name: str = "board", parent: QWidget | None = None) -> None:
-        """`name`: for the file in which the messages can be saved."""
+    def __init__(self, profile: IoProfile | None, *, name: str = "board", bare: bool = False,
+                 parent: QWidget | None = None) -> None:
+        """`name`: for the file in which the messages can be saved. `bare`: of a port, and not of a board (`io_port.py`)."""
         super().__init__("Terminal", parent)
         self._name, self._profile, self._why_not, self._dark = name, None, "", True
         self.view, self.registers, self.field = MessageList(), RegisterForm(), LineField()
@@ -235,6 +236,9 @@ class Terminal(QGroupBox):
         whole.addWidget(self._typing)
         whole.addWidget(self.failure)
         whole.addWidget(self.warning)
+        self.view.bare = bare
+        self.hide_routine.setVisible(not bare)
+        self.warning.setVisible(not bare)
         self._fail("")
         self.registers.hide()
         self._typing.hide()
@@ -307,6 +311,10 @@ class Terminal(QGroupBox):
             why_not = f"{text}: {why_not}"
         if why_not:
             self._fail(why_not)
+
+    def say_nothing(self) -> None:
+        """What went wrong before does not matter any more."""
+        self._fail("")
 
     def _fail(self, why: str) -> None:
         self.failure.setText(why)

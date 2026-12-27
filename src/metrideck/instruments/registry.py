@@ -392,6 +392,12 @@ def _computer_ports() -> list[str]:
     return [port.device for port in list_ports.comports()]
 
 
+def free_ports(found: Iterable[str], configured: Iterable[InstrumentConfig]) -> list[str]:
+    """Those of `found` that no instrument of the list has, each once."""
+    taken = {normalize_port(c.port) for c in configured if c.port}
+    return [port for port in dict.fromkeys(map(normalize_port, found)) if port not in taken]
+
+
 def _service_endpoint():
     """The running service's endpoint, or None if there is no endpoint file. A file that exists but cannot be
     read (its writer holds it for a moment, or it is damaged) is read again for up to a second, then is an

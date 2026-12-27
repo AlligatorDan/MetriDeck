@@ -35,6 +35,7 @@ from ..errors import DsoError, ExchangeFailed, Interrupted, SafeStateError, Veri
 from .access import Access, Session
 from .contact import steady
 from .journal import BoardNote, hms
+from .loan import Loan
 from .output import OutputState
 from .profile import IoProfile, Output
 from .typed import Typed
@@ -71,10 +72,11 @@ class IoController(Watch):
                               lambda: [o.in_words() for o in self._outs.values() if o.held or o.owed])
         self._ends: OrderedDict[str, Future] = OrderedDict()    # by session, for whoever asks again
         self.typed = Typed(self)                        # what a person types in the MetriDeck window
+        self.loan = Loan(self)                          # that window has the port for itself
         self._wait_for_nothing = False                  # a Safe State has been asked for that waits for no supply
         for out in self._outs.values() if self._note.records else ():
             out.owed, out.held = True, out.name in self._note.outputs
-            out.found_on = out.held
+            out.found_on, out.by_hand = out.held, self._note.by_hand
         self._on_change, self._told = on_change, self._what_counts_locked()
         self._worker.begin()
 
@@ -145,24 +147,12 @@ class IoController(Watch):
         """This program is done with the board, and its port is closed now, not only after a while: somebody wants to put
         other firmware on it. Not while something is, or may be, away from its safe value, or another program uses it: then
         nothing has changed."""
-        with self._lock:
-            s = self._session(session)
-            self._check_nobody_needs_it_locked(s)
-            self._leaving, link = True, self._link
-        if link is not None:
-            link.give_up()                      # (it may be asked who it is just now, in vain)
+        s = self._session(session)
 
-        def work() -> None:
-            with self._lock:                    # (somebody may have opened it meanwhile)
-                self._check_nobody_needs_it_locked(s)
-                self._access.end(s)
-                self._access.close(s)
-                self._close_locked()
-            self._disconnect()
-        try:
-            self._worker.call(work)
-        finally:
-            self._leaving = False
+        def it_ends() -> None:
+            self._access.end(s)
+            self._access.close(s)
+        self.close_the_port(lambda: self._check_nobody_needs_it_locked(s), it_ends)
 
     def _check_nobody_needs_it_locked(self, s: Session) -> None:
         away, others = self.what_is_away(), sorted({o.name for o in self._access.sessions.values() if o is not s})
@@ -294,14 +284,16 @@ class IoController(Watch):
 
     def _words_locked(self) -> str:
         """What a person should know."""
-        lost = self._contact.words([o.name for o in self._outs.values() if o.held], self.profile.goes_safe_by_itself)
+        held = [o for o in self._outs.values() if o.held]
+        its_timer_runs = self.profile.goes_safe_by_itself and not (self._signals and any(o.by_hand for o in held))
+        lost = self._contact.words([o.name for o in held], its_timer_runs)
         trouble = [f"{o.name} {o.trouble}." for o in self._outs.values() if o.owed and o.trouble and not lost]
         silent = []
         for module in (m for m in self._board.modules if m.silent) if self._contact.open else ():
             silent.append(f"{self._since(module)}.")
             if module.left_alone(self._clock()):
                 silent.append(f"{self._nothing_until(module.quiet_until or 0.0)}.")
-        return " ".join(filter(None, (lost, *silent, *trouble, self._access.words(), self.remark)))
+        return " ".join(filter(None, (self.loan.words(), lost, *silent, *trouble, self._access.words(), self.remark)))
 
     def errors(self) -> list[ErrorEntry]:
         """The last 100, the newest last."""
@@ -321,7 +313,8 @@ class IoController(Watch):
     def free(self) -> bool:
         """No program uses it, and everything is safe, or it is out of reach: another description may take over."""
         with self._lock:
-            return not self._needed_locked() or not self._access.sessions and self._contact.state == "lost"
+            return not self.loan.to and (
+                not self._needed_locked() or not self._access.sessions and self._contact.state == "lost")
 
     def on_record(self) -> set[str]:
         """The outputs that may be away from their safe values, by the note on disk."""
@@ -466,6 +459,7 @@ class IoController(Watch):
         is not done any more, and does not hold it up. If another program is in control, that is only to be had as a Safe
         State: otherwise it would be a way to take the board over."""
         s = self._session(session)
+        self.loan.end(f"{s.name} needs the port")
 
         def work() -> list[SafeStateResult]:
             if self._access.by_another(s):
@@ -536,6 +530,7 @@ class IoController(Watch):
                 self._contact.try_now()
             elif power_off is None:
                 self._wait_for_nothing = True
+        self.loan.end(f"the Safe State of {by} needs the port")
 
         def work() -> list[SafeStateResult]:
             self._wait_for_nothing = False
@@ -574,6 +569,7 @@ class IoController(Watch):
         """From now on nothing is changed for any program, nor is the board enabled again."""
         with self._lock:
             self._access.over = why
+        self.loan.end(why)
 
     def make_safe_and_close(self, why: str, *, power_off: Callable[[], bool] | None = None) -> list[SafeStateResult]:
         """The service stops, or the instrument is removed: also what programs have left on on purpose goes safe.
@@ -793,6 +789,10 @@ class IoController(Watch):
         self._make_safe([o for o in outs if not o.wait_to_send(now)], automatic=True)
 
     # ---- contact -----------------------------------------------------------------------------------------------
+    def _connected(self) -> None:
+        self.loan.check()
+        super()._connected()
+
     def _get_ready(self) -> None:
         """Connected, and in order: after an interruption everything is still as it was set, or has been made safe. (If that
         is to be done anyway, nothing is read first.)"""
@@ -808,7 +808,7 @@ class IoController(Watch):
                 self._contact.is_in_order()
 
     def _needed_locked(self) -> bool:
-        return bool(self._access.sessions) or self.away()
+        return not self.loan.to and (bool(self._access.sessions) or self.away())
 
     def _next_try_locked(self) -> float:
         return max(self._contact.try_at(self.away()), self._contact.quiet_until(self._held_locked()))
@@ -843,12 +843,6 @@ class IoController(Watch):
                 due.append(self._safe_again_at)
             return max(0.0, min(due) - self._clock())
 
-    def _close_locked(self) -> None:
-        """Nobody needs the connection any more: `_disconnect` follows."""
-        self._contact.closed()
-        self._looked_after = self._from_safe = False
-        self._forget_the_outputs()
-
     def _do_what_is_due(self) -> None:
         self._note.catch_up()
         with self._lock:
@@ -876,7 +870,8 @@ class IoController(Watch):
         self._first_things_first()
 
     # ---- the note on disk --------------------------------------------------------------------------------------
-    def _to_note(self) -> tuple[set[str], dict | None]:
+    def _to_note(self) -> tuple[set[str], dict | None, bool]:
         with self._lock:
             held = {o.name for o in self._outs.values() if o.held} | self._note.about_to
-            return held or {o.name for o in self._outs.values() if o.owed}, self._access.latch
+            return held or {o.name for o in self._outs.values() if o.owed}, self._access.latch, \
+                any(o.by_hand for o in self._outs.values())

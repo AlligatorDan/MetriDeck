@@ -103,14 +103,16 @@ class StripFrame(QFrame):
 
 
 class Strip(StripFrame):
-    """The instruments of one tab. A click only says which one is meant: the page answers with `select`."""
+    """The instruments of one tab. A click only says which one is meant: the page answers with `select`. `more`: what a second
+    button beside `add` says, if there is one."""
 
     selected = Signal(str)
     add_requested = Signal()
+    more_requested = Signal()
 
-    def __init__(self, add: str, parent: QWidget | None = None) -> None:
+    def __init__(self, add: str, more: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._add_text = add
+        self._add_text, self._more_text = add, more
         self._chips: dict[str, QPushButton] = {}
         self._full: dict[str, str] = {}
         self._items: list[tuple[str, tuple[str, str]]] | None = None
@@ -133,11 +135,18 @@ class Strip(StripFrame):
             chip.setCheckable(True)
             chip.clicked.connect(partial(self._clicked, ident))
             self._row_layout.addWidget(chip)
-        self._add = self._chip(self._add_text)
-        self._add.clicked.connect(lambda: self.add_requested.emit())
-        self._row_layout.addWidget(self._add)
+        self._buttons = []
+        for text, signal in ((self._add_text, self.add_requested), (self._more_text, self.more_requested)):
+            if text:
+                self._buttons.append(button := self._chip(text))
+                button.clicked.connect(partial(self._asked_for, signal))
+                self._row_layout.addWidget(button)
         self._row_layout.addStretch(1)
         self._paint()
+
+    @staticmethod
+    def _asked_for(signal, _checked: bool = False) -> None:
+        signal.emit()
 
     def chip(self, ident: str) -> QPushButton:
         return self._chips[ident]
@@ -168,4 +177,5 @@ class Strip(StripFrame):
             chip.setStyleSheet(chip_style("active" if ident == self._current else "plain", self._dark))
             chip.setIcon(QIcon(dot(colour, self._dark)))
             chip.setToolTip(": ".join(filter(None, (self._full[ident], text))))
-        self._add.setStyleSheet(chip_style("add", self._dark))
+        for button in self._buttons:
+            button.setStyleSheet(chip_style("add", self._dark))

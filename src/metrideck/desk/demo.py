@@ -86,6 +86,7 @@ def session():
     from ..instruments.openlcr.fake import FakeLCRLink
     from ..instruments.registry import load_instruments
     from ..outputs.sim import SimInstrument
+    from ..service.bare_port import open_no_port
     from ..service.server import ScopeService
 
     saved = {key: os.environ.get(key) for key in ENV_KEYS}
@@ -115,6 +116,10 @@ def session():
                 return fake_199c_link(auto_refuses_writes=True, manual_register=15)
             return fake_123_link()
 
+        def open_port(profile, endpoint: str, board: InstrumentConfig | None):
+            """For a terminal: of a simulated board only."""
+            return open_no_port(profile, endpoint, board) if board is None else boards.connect(board)
+
         # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started
         # with, and Add instrument in the demo would only work after a restart. `open_fluke_link` answers every
         # instrument with a simulated one, so whatever is added in the demo is something the demo can actually use. The
@@ -125,7 +130,7 @@ def session():
             cfg = configure(root, endpoint_dir=endpoint_dir)        # first: the service reads the descriptions
             service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
                                    instruments=[HANTEK_ENTRY, *DEMO_INSTRUMENTS],
-                                   open_fluke_link=open_simulated,
+                                   open_fluke_link=open_simulated, open_port=open_port,
                                    load_registry=lambda: load_instruments(root / "instruments.json", strict=True))
             service.start()
             yield cfg

@@ -301,10 +301,8 @@ class Boards:
     def _write_register(self, conn: Any, h: dict, _payload: bytes):
         """The same goes for this as for a line: see `_line`."""
         io, session = self._from_the_window(conn, "registers are written by hand")
-        words = h.get("words")
-        if not isinstance(words, list) or not all(isinstance(word, int) for word in words):
-            raise DsoError("what is to be written is a list of whole numbers (words)")
-        io.typed.write_register(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), words, decided_at=_decided(h))
+        io.typed.write_register(session, _whole(h, "device"), _word(h, "table"), _whole(h, "address"), _words(h),
+                                decided_at=_decided(h))
         return {"ok": True, "serial": io.typed.serial, "view": to_wire(io.view())}, b""
 
     def _check_timer(self, conn: Any, h: dict, _payload: bytes):
@@ -422,6 +420,13 @@ def _word(h: dict, key: str) -> str:
     if not isinstance(value, str):
         raise DsoError(f"which {key}?")
     return value
+
+
+def _words(h: dict) -> list[int]:
+    words = h.get("words")
+    if not isinstance(words, list) or not all(isinstance(word, int) for word in words):
+        raise DsoError("what is to be written is a list of whole numbers (words)")
+    return words
 
 
 def _decided(h: dict) -> float:

@@ -93,10 +93,11 @@ class BoardNote:
     """On disk before the first output leaves its safe value: which outputs may be away from it, and the lock of a Safe
     State. It only grows until everything is safe again, so that most changes need no disk."""
 
-    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None]],
+    def __init__(self, name: str, state: Callable[[], tuple[Iterable[str], dict | None, bool]],
                  write: Callable[[list[dict], dict | None], None] | None, inherited: dict | None,
                  clock: Callable[[], float], *, threads: bool = True) -> None:
-        """`state()`: which outputs may be away and what the lock is, right now. `inherited`: what is on disk already.
+        """`state()`: which outputs may be away, what the lock is, and whether they are away because of what somebody has typed
+        while the port was lent (`by_hand`), right now. `inherited`: what is on disk already.
         `threads`: False if nothing may go on beside the caller."""
         self._name, self._state, self._write, self._clock, self._threads = name, state, write, clock, threads
         self.records: list[dict] = list((inherited or {}).get("records") or [])
@@ -109,20 +110,24 @@ class BoardNote:
     def outputs(self) -> set[str]:
         return {name for record in self.records for name in record.get("outputs", ())}
 
-    def _records(self, away: Iterable[str]) -> list[dict]:
+    @property
+    def by_hand(self) -> bool:
+        return any(record.get("by_hand") for record in self.records)
+
+    def _records(self, away: Iterable[str], by_hand: bool) -> list[dict]:
         away = set(away)
         if not away:
             return []
-        if self.records and away <= self.outputs:
+        if self.records and away <= self.outputs and by_hand == self.by_hand:
             return self.records
         return [{"away": True, "since": self.records[0]["since"] if self.records else time.time(),
-                 "outputs": sorted(away | self.outputs)}]
+                 "outputs": sorted(away | self.outputs), **({"by_hand": True} if by_hand else {})}]
 
     def save(self) -> None:
         """May raise `OSError`: then the disk still says what it said."""
         with self._disk:
-            away, latch = self._state()
-            records = self._records(away)
+            away, latch, by_hand = self._state()
+            records = self._records(away, by_hand)
             if (records, latch) == (self.records, self.latch):
                 return
             if self._write is not None:
@@ -171,8 +176,8 @@ class BoardNote:
         """What has changed by itself, or could not be written before. Whoever calls this never waits for the disk."""
         if self._clock() < self._again_at or self._disk.locked():
             return
-        away, latch = self._state()
-        if (self._records(away), latch) != (self.records, self.latch):
+        away, latch, by_hand = self._state()
+        if (self._records(away, by_hand), latch) != (self.records, self.latch):
             self._again_at = self._clock() + _WRITE_AGAIN_S
             if self._threads:
                 threading.Thread(target=self._save_or_say, name=f"io-{self._name}-note", daemon=True).start()

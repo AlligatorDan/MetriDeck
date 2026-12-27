@@ -37,7 +37,7 @@ from ..instruments.registry import (HANTEK, RELOAD_LOCKED, InstrumentConfig, Reg
                                     registry_lock)
 from ..outputs.records import ObligationStore, record_key
 from ..transport import Transport
-from . import bench, launch, stopped
+from . import bare_port, bench, launch, stopped
 from .boards import Boards, UnusableBoard
 from .broker import Broker, ClientInfo
 from .endpoint import (Endpoint, InstanceLocked, instance_lock, process_alive, remove_endpoint, service_dir,
@@ -84,8 +84,8 @@ _RESERVED_COMMANDS = ("PS", "PC", "RI", "DS", "GD", "SO")
 _SINGLE_RESEND_COMMANDS = ("QW",)
 # What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
 # command sent when its lock ends, one Safe State for all supplies, loads and I/O boards, stopping a program from the
-# window. A supply or load's hello adds `protected_outputs`.
-FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE, stopped.FEATURE]
+# window, a port open as a terminal there. A supply or load's hello adds `protected_outputs`.
+FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE, stopped.FEATURE, bare_port.FEATURE]
 _ALIVE_EVERY_S = 1.0        # how often it is looked whether a stopped program still runs
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
@@ -136,7 +136,9 @@ class _Conn:
         self.stop_after = False        # stop the whole service once the reply has been sent
         self.wants_a_stop = False      # it has asked for that: no reason to refuse it to somebody else
         self.release_after_reply = False   # end the lock once the reply is out (its cleanup may take minutes)
-        self.slot: InstrumentSlot | None = None     # the meter this connection is for; None: the Hantek
+        self.slot: InstrumentSlot | None = None     # the meter this connection is for; None: the Hantek, or
+        self.apart = False             # ...no instrument at all: a terminal of the window (see bare_port.py)
+        self.port = None               # which has this one open
         self.protocol = 1
         self.send_lock = threading.Lock()
         self.activity_pub = float("-inf")   # when this client's activity last went out as an event
@@ -227,12 +229,14 @@ class ScopeService:
         hello_timeout_s: float = 10.0,
         instruments: list[InstrumentConfig] | None = None,
         open_fluke_link: Callable[[InstrumentConfig], FlukeLink] | None = None,
+        open_port: bare_port.OpenPort = bare_port.open_real_port,
         load_registry: Callable[[], list[InstrumentConfig]] | None = None,
         registry_path: Path | None = None,
         engine_options: dict | None = None,
     ):
         """`load_registry` is what `reload_instruments` reads; without it the instruments never change.
         `registry_path` is the file it reads, whose lock a reload takes (None: `instruments_path()`).
+        `open_fluke_link` opens an instrument, and `open_port` a terminal: whoever simulates the one has to see to the other.
         Supplies and loads are switched only by an output engine each (`metrideck.outputs`), for clients with
         `protected_outputs`; `engine_options` go to every engine (tests: a virtual clock)."""
         self._open_transport = open_transport
@@ -276,6 +280,7 @@ class ScopeService:
         self._reload_lock = threading.Lock()
         self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of,
                               self._changed)
+        self._ports = bare_port.BarePorts(self._state, lambda: self._slots, self._changed, open_port)
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
         self._slots: dict[str, InstrumentSlot] = {}
         self._unusable: dict[str, str] = {}         # wanted I/O boards without a slot, and why
@@ -310,7 +315,7 @@ class ScopeService:
             "out_override": self._op_out_override, "out_end": self._op_out_end,
             "out_told": self._op_out_told, "bench_safe": self._op_bench_safe, "forget_left": self._op_forget_left,
             "stop_program": self._op_stop_program, "allow_program": self._op_allow_program,
-            **self._boards.ops,
+            **self._boards.ops, **self._ports.ops,
         }
 
     def _new_slot(self, config: InstrumentConfig,
@@ -454,7 +459,7 @@ class ScopeService:
             self._hub.close_all()
             # the Hantek's clients first: dropping a meter's holder waits for its transaction
             for conn in sorted(conns, key=lambda conn: conn.slot is not None):
-                if conn.client is not None:
+                if conn.client is not None and not conn.apart:
                     self._broker_of(conn).drop(conn.client)
             me = threading.current_thread()
             for t in threads:
@@ -572,7 +577,7 @@ class ScopeService:
         holder = self._broker.holder
         since = self._broker.since
         waiting = self._broker.waiting
-        conns = [c for c in self._conns if c.client is not None and c.slot is None]
+        conns = [c for c in self._conns if c.client is not None and c.slot is None and not c.apart]
         h = None
         if holder is not None:
             activity = next((c.activity for c in conns if c.client is holder), None)
@@ -581,7 +586,8 @@ class ScopeService:
                 "waiting": [w.public() for w in waiting], "clients": [c.client.public() for c in conns]}
 
     def _status_v2_locked(self, v1: dict) -> dict:
-        clients = [{**c.client.public(), "instrument": HANTEK.id if c.slot is None else c.slot.config.id}
+        clients = [{**c.client.public(),
+                    "instrument": None if c.apart else HANTEK.id if c.slot is None else c.slot.config.id}
                    for c in self._conns if c.client is not None]
         instruments = {HANTEK.id: {k: v1[k] for k in ("usb", "resource", "holder", "waiting")}}
         for ident, slot in self._slots.items():
@@ -590,9 +596,11 @@ class ScopeService:
         # still waiting for its slot
         reserved = {slot.config.port for slot in self._slots.values() if slot.config.port}
         reserved.update(config.port for config in self._wanted.values() if config.port)
+        reserved.update(self._ports.serial())
         return {"protocol": PROTOCOL, **v1, "clients": clients, "instruments": instruments,
                 "reserved_ports": sorted(reserved), "io_left": self._boards.left, "unusable": dict(self._unusable),
-                "stopped": [dataclasses.asdict(program) for program in self._programs.all()]}
+                "stopped": [dataclasses.asdict(program) for program in self._programs.all()],
+                "terminals": self._ports.endpoints()}
 
     @staticmethod
     def _status_event(sub: Subscriber, v1: dict, v2: dict) -> dict | None:
@@ -776,6 +784,7 @@ class ScopeService:
                     log.error("%s cannot be used: %s", ident, exc)
                     continue
                 self._slots[ident] = slot
+                self._ports.leave(slot)
                 endpoints.add(config.endpoint)
 
     def _finish_retiring(self, slot: InstrumentSlot) -> None:
@@ -1011,10 +1020,13 @@ class ScopeService:
         if conn.out_session is not None:
             self._end_output_session(conn)
             return
+        if conn.apart:
+            self._ports.gone(conn)
         if conn.io is not None:
             self._boards.gone(conn)
             self._end_unused_session(conn)
             conn.slot.detach()
+        if conn.apart or conn.io is not None:
             with self._state:
                 if not self._conns and not self._stopping:
                     self._arm_idle_locked()
@@ -1032,7 +1044,7 @@ class ScopeService:
                     return
                 if not self._conns:
                     self._arm_idle_locked()
-                if any(other.slot is None for other in self._conns):
+                if any(other.slot is None and not other.apart for other in self._conns):
                     return
             # Keep "error" sticky until a subsequent USB open succeeds so the tray and GUI stay red
             # while the scope is unplugged instead of flashing green "Free".
@@ -1087,6 +1099,8 @@ class ScopeService:
 
     # ---- locking helpers -------------------------------------------------------------
     def _broker_of(self, conn: _Conn) -> Broker:
+        if conn.apart:
+            raise DsoError("this connection is for no instrument")
         return self._broker if conn.slot is None else conn.slot.broker
 
     def _acquire(self, conn: _Conn, wait_s: float | None, notify: bool) -> None:
@@ -1208,7 +1222,10 @@ class ScopeService:
         if kind not in ("client", "gui"):
             raise DsoError(f"bad client kind {kind!r}")
         protocol = PROTOCOL if h.get("protocol") == PROTOCOL else 1
-        instrument = h.get("instrument", HANTEK.id)
+        apart = h.get("no_instrument") is True
+        if apart and (kind != "gui" or protocol < PROTOCOL):
+            raise DsoError("a connection for no instrument is for the MetriDeck window only")
+        instrument = None if apart else h.get("instrument", HANTEK.id)
         if instrument != HANTEK.id and protocol < PROTOCOL:
             raise DsoError(f"the instrument {instrument!r} needs protocol {PROTOCOL}")
         # the serial port the client believes the instrument is on (protocol 2 only)
@@ -1236,7 +1253,7 @@ class ScopeService:
             # refused before any lock is taken (an I/O board can be made safe until it is gone)
             if slot is None and isinstance(instrument, str) and instrument in self._unusable:
                 raise DsoError(launch.cannot_be_used(instrument, self._unusable[instrument]))
-            if instrument not in configured and (slot is None or slot.board is None):
+            if instrument not in configured and (slot is None or slot.board is None) and not apart:
                 raise DsoError(f"no instrument named {instrument!r} (configured: {', '.join(configured)})")
             if expected is not None:                            # refused before anything is bound or taken
                 self._check_port(instrument, slot, expected)
@@ -1250,12 +1267,12 @@ class ScopeService:
             if slot is not None and slot.board is not None:
                 board = self._boards.hello(conn, slot, c, h)
                 slot.attach()
-            conn.slot = slot
+            conn.slot, conn.apart = slot, apart
             conn.protocol = protocol
             conn.client = c
             reply = {"ok": True, "client_id": c.id}
             if protocol >= PROTOCOL:
-                model = HANTEK.model if conn.slot is None else conn.slot.config.model
+                model = None if apart else HANTEK.model if conn.slot is None else conn.slot.config.model
                 reply.update(protocol=PROTOCOL, instruments=configured, instrument=instrument, model=model,
                              features=FEATURES, bench_safe_within_s=bench.takes_at_most(
                                  slot.board for slot in self._slots.values() if slot.board is not None))
@@ -1392,6 +1409,8 @@ class ScopeService:
         The cleanup runs under the USB mutex, so the scope stays out of other clients' hands until an
         abandoned transfer has been drained."""
         c = conn.client
+        if conn.apart:                          # (it can have none)
+            return
         broker = self._broker_of(conn)
         try:
             while broker.holder is c:
@@ -1401,8 +1420,8 @@ class ScopeService:
 
     @staticmethod
     def _hantek_only(conn: _Conn) -> None:
-        if conn.slot is not None:
-            raise DsoError("not a Hantek connection")
+        if conn.slot is not None or conn.apart:
+            raise DsoError("this connection is for no instrument" if conn.apart else "not a Hantek connection")
 
     def _op_write(self, conn: _Conn, h: dict, payload: bytes):
         self._hantek_only(conn)

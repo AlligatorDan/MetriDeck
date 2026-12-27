@@ -282,8 +282,7 @@ class AddInstrumentDialog(QDialog):
 
     def _fill_ports(self, configured: list[InstrumentConfig]) -> None:
         taken = {registry.normalize_port(c.port) for c in configured if c.port}
-        ports = list(dict.fromkeys(registry.normalize_port(port)
-                                   for port in self._seen_ports() if registry.normalize_port(port) not in taken))
+        ports = registry.free_ports(self._seen_ports(), configured)
         current = registry.normalize_port(self.port_combo.currentText())
         self.port_combo.blockSignals(True)
         self.port_combo.clear()

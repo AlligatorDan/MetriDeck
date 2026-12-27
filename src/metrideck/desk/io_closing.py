@@ -6,7 +6,7 @@ that is through (`busy`)."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from ..auxio.controller import BOARDS_FILE
 from ..auxio.types import IoView, OutputView
@@ -34,10 +34,10 @@ class LeftOn:
     def busy(self) -> bool:
         return any(thread.is_alive() for thread in self._threads)
 
-    def look(self, boards: Mapping[str, BoardWorker], me_pid: int) -> None:
-        """Once what is under way at each of them has ended."""
+    def look(self, boards: Mapping[str, BoardWorker], me_pid: int, first: Sequence[Callable[[], None]] = ()) -> None:
+        """Once what is under way at each of them has ended. `first`: what else has to be waited for."""
         self._left, self._not_safe, self._to_look_at = {}, {}, {}
-        self._begin([threading.Thread(target=self._look, args=(boards, me_pid), daemon=True)] if boards else [])
+        self._begin([threading.Thread(target=self._look, args=(boards, me_pid, first), daemon=True)] if boards else [])
 
     def make_safe(self, boards: Mapping[str, BoardWorker], me_pid: int) -> None:
         """Those that have something left on, side by side. (Not daemons: MetriDeck does not end before they are through.)"""
@@ -66,9 +66,9 @@ class LeftOn:
         self._to_look_at = {}
 
     # ---- on their threads --------------------------------------------------------------------------------------
-    def _look(self, boards: Mapping[str, BoardWorker], me_pid: int) -> None:
-        for worker in boards.values():
-            worker.wait_until_idle()
+    def _look(self, boards: Mapping[str, BoardWorker], me_pid: int, first: Sequence[Callable[[], None]]) -> None:
+        for wait in (*first, *(worker.wait_until_idle for worker in boards.values())):
+            wait()
         configs = {ident: worker.config for ident, worker in boards.items()}
         endpoint = launch.find_service()
         status = None if endpoint is None else launch.fetch_status(endpoint, _ANSWERS_WITHIN_S, protocol=2)
@@ -107,7 +107,7 @@ def left_on(view: IoView, me_pid: int) -> dict[str, str]:
 
 def _may_be_away(out: OutputView) -> bool:
     if out.state == "unknown":                      # (if nobody has moved it, it has only not been read yet)
-        return out.responsible is not None or out.asked is not None and out.asked != out.safe
+        return out.on_record or out.asked is not None and out.asked != out.safe
     return not is_at_its_safe_value(out)
 
 

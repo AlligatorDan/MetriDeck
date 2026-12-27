@@ -129,6 +129,7 @@ class RegisterForm(QWidget):
         self.profile = profile
         if not self.device.text():
             self.device.setText(str(profile.settings.device_id))
+        self.table.setColumnHidden(len(_COLUMNS) - 1, not (profile.outputs or profile.inputs))
         self._show_table()
 
     # ---- what is entered -----------------------------------------------------------------------------------------

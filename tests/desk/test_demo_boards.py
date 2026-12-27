@@ -17,7 +17,8 @@ from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 from metrideck.outputs.sim import SimInstrument  # noqa: E402
-from metrideck.service import launch  # noqa: E402
+from metrideck.service import bare_port, launch  # noqa: E402
+from metrideck.service.bare_port import PortSettings  # noqa: E402
 
 from .looks import buttons, press, says  # noqa: E402
 from .test_demo_script import (  # noqa: E402,F401
@@ -135,6 +136,25 @@ def test_one_that_is_added_in_the_demo_is_simulated_too(tab, window, connected, 
     launch_reload()
     tab.select("mine")
     connected(tab, "mine")
+
+
+def test_terminal_only_talks_to_the_simulated_board_and_no_real_port_is_opened(tab, connected, monkeypatch, qtbot):  # noqa: F811
+    opened = []
+    monkeypatch.setattr(bare_port, "open_stream", lambda _profile, endpoint: opened.append(endpoint))
+    tab.panels[FIXTURE].terminal_only.emit()
+    press(tab.port_window, "Open")
+    qtbot.waitUntil(lambda: tab.state() == ("green", "open"), timeout=5000)
+    terminal = tab.terminals[tab.current()]
+    terminal.terminal.line.emit("K1 1")
+    qtbot.waitUntil(lambda: "OK" in terminal.terminal.text(), timeout=5000)
+    press(terminal, "Close")
+    connected(tab)
+    qtbot.waitUntil(lambda: board()["dut_power"] == "off", timeout=5000)
+    press(tab.strip, "Open a port…")
+    tab.port_window.show_settings(PortSettings("text", "COM77"))
+    press(tab.port_window, "Open")
+    qtbot.waitUntil(lambda: "COM77 was not opened: the instruments here are simulated" in says(tab.port_window), timeout=5000)
+    assert opened == []
 
 
 def launch_reload() -> None:

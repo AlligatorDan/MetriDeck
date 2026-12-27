@@ -179,6 +179,11 @@ class Contact:
         """On purpose: nobody needs it."""
         self.last_good = self.lost_since = self._before = self._ran_out = None
 
+    def begins_anew(self) -> None:
+        """Somebody else has talked to the board: as when the service has just started."""
+        self.closed()
+        self._begun_at, self._sent_at, self.next_try, self._tries = self._clock(), None, _NEVER, 0
+
     def time_of_day(self, at: float) -> float:
         return time.time() - (self._clock() - at)
 

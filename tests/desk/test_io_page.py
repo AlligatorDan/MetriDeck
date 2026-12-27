@@ -146,7 +146,7 @@ def test_what_counts_as_a_board(two):
 def test_one_board_at_a_time_and_a_chip_for_each(make_page, two):
     page = make_page(two, entered=False)
     assert list(page.panels) == ["fixture", "relays"] and page.current() == "fixture"
-    assert chips(page) == ["Bench fixture (Mega) · COM7", "Relay and probe module · COM8", "+ Add board…"]
+    assert chips(page) == ["Bench fixture (Mega) · COM7", "Relay and probe module · COM8", "+ Add board…", "Open a port…"]
     assert [p.isVisible() for p in page.panels.values()] == [True, False]
     page.strip.chip("relays").click()
     assert [p.isVisible() for p in page.panels.values()] == [False, True] and page.current() == "relays"
@@ -156,7 +156,8 @@ def test_one_board_at_a_time_and_a_chip_for_each(make_page, two):
 def test_no_board_yet(qtbot, make_page, io):  # noqa: F811
     page = make_page(io, entered=False)
     page.set_instruments([])
-    assert says(page) == "No I/O board yet." and buttons(page) == ["+ Add board…"] and page.current() is None
+    assert says(page) == "No I/O board yet." and page.current() is None
+    assert buttons(page) == ["+ Add board…", "Open a port…"]
     with qtbot.waitSignal(page.add_requested, timeout=1000):
         press(page, "+ Add board…")
     page.set_instruments(load_instruments())

@@ -168,6 +168,7 @@ class TcpBoard(SimBoard):
 
     def __init__(self, profile: IoProfile, *, timer: bool | None = None) -> None:
         super().__init__(profile, clock=RealClock(), timer=timer)
+        self._socks: list[socket.socket] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.address = f"127.0.0.1:{self._listener.getsockname()[1]}"
         threading.Thread(target=self._accept, daemon=True).start()
@@ -178,11 +179,17 @@ class TcpBoard(SimBoard):
                 sock, _ = self._listener.accept()
             except OSError:
                 return
+            self._socks.append(sock)
             threading.Thread(target=self._talk, args=(sock,), daemon=True).start()
 
     def _talk(self, sock: socket.socket) -> None:
         with contextlib.suppress(OSError, ExchangeFailed), sock:
             _pump(self.connect(), sock.fileno(), lambda: sock.recv(4096), sock.sendall)
+
+    def hangs_up(self) -> None:
+        for sock in self._socks:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
 
     def switch_off(self) -> None:
         self._listener.close()

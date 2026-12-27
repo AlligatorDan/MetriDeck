@@ -67,6 +67,7 @@ class OutputView:
     when: Literal["now", "after_power"] = "after_power"
     responsible: str | None = None      # the program that moved it away from safe
     responsible_pid: int = 0
+    on_record: bool = False             # MetriDeck has it down as away from safe, whoever moved it
 
 
 @dataclass(frozen=True)
