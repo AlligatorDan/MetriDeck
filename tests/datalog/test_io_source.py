@@ -320,7 +320,7 @@ def test_metrideck_log(io, source, logs):  # noqa: F811
         "time,elapsed_s,fixture.lid [closed=0 open=1],fixture.t_board [degC],fixture.fan [%]"
     sidecar = json.loads(path.with_suffix(".json").read_text("utf-8"))
     assert sidecar["definition"]["triggers"][0]["value"] == "closed" and sidecar["definition"]["triggers"][0]["threshold"] == 0.0
-    assert not [c for c in io.service.status_v2()["clients"] if c["name"] == "metrideck log"]
+    wait_until(lambda: not [c for c in io.service.status_v2()["clients"] if c["name"] == "metrideck log"])
 
 
 def test_once_it_is_closed_the_service_has_one_less(io):  # noqa: F811

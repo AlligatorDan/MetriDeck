@@ -307,7 +307,7 @@ def test_queued_client_closing_leaves_queue(fake_service):
     tb.join(2)
     a.close()
     wait_until(lambda: service.status()["holder"] is None)
-    assert service.status()["clients"] == []
+    wait_until(lambda: service.status()["clients"] == [])
 
 
 class Gated(FakeTransport):

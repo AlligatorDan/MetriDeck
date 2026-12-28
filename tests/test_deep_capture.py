@@ -216,6 +216,8 @@ def test_csv_forced(tmp_path):
 
 def test_plot_of_4M_is_fast(tmp_path):
     pytest.importorskip("matplotlib")
+    # Warm up matplotlib (and its cold-runner font cache) before timing the 4M-point downsampling/plot.
+    Capture({1: Trace(1, np.zeros(2), 1e6, 1.0, 0.0)}, True).plot(tmp_path / "warm.png")
     n = 4_000_000
     cap = Capture({1: Trace(1, np.where(np.arange(n) % 250_000 < 125_000, 5.0, 0.0), 250e6, 2.0, 0.0)}, True)
     t0 = time.perf_counter()
