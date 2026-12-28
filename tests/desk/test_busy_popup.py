@@ -21,22 +21,24 @@ from metrideck.errors import DsoError, StaleDecision  # noqa: E402
 from metrideck.service.bench import BenchResult  # noqa: E402
 from metrideck.service.stopped import StoppedProgram, Stopping  # noqa: E402
 
+from service.conftest import other_pid  # noqa: E402
 from .looks import fonts, press, says, seen  # noqa: E402,F401
 from .output_rig import LOAD, SCRIPT_PID, SUPPLY, Panel  # noqa: E402
 from .test_supplies_page import bench, config, make_window  # noqa: E402,F401  (fixtures)
 
 ME, SCRIPT, OTHER = os.getpid(), "ripple_test.py", "soak.py"
-RIPPLE = Holder("fixture", "fixture", "ab12-1", SCRIPT, 4120)
+OTHER_SCRIPT_PID = other_pid(1)
+RIPPLE = Holder("fixture", "fixture", "ab12-1", SCRIPT, SCRIPT_PID)
 WAIT, STOP, CANCEL, CLOSE = "Wait until it is done", "Stop the script", "Cancel", "Close"
 
 
-def power(ident: str, model: str = SUPPLY, by: tuple[str, str, int] | None = (f"{SCRIPT}#1", SCRIPT, 4120)) -> dict:
+def power(ident: str, model: str = SUPPLY, by: tuple[str, str, int] | None = (f"{SCRIPT}#1", SCRIPT, SCRIPT_PID)) -> dict:
     session, name, pid = by or (None, None, 0)
     return {ident: {"id": ident, "model": model, "state": "open", "holder": None,
                     "outputs": {"controller": session, "controller_name": name, "controller_pid": pid}}}
 
 
-def board(ident: str = "fixture", by: tuple[str, str, int] | None = ("ab12-1", SCRIPT, 4120)) -> dict:
+def board(ident: str = "fixture", by: tuple[str, str, int] | None = ("ab12-1", SCRIPT, SCRIPT_PID)) -> dict:
     entry = power(ident, "bench-fixture", by)[ident]
     entry["io"] = entry.pop("outputs")
     return {ident: entry}
@@ -91,12 +93,12 @@ def test_a_check_is_not_a_change_to_something(qtbot):
     popup = BusyPopup(RIPPLE, [], "a check")
     qtbot.addWidget(popup)
     assert popup.text().splitlines()[1] == "The check was not started."
-    popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), ()))
+    popup.show_results(Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), ()))
     assert popup.text().endswith("until you allow it again. The check was not started: click again.")
 
 
 def test_what_may_still_be_on_stands_first(popup):
-    popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), (
+    popup.show_results(Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), (
         BenchResult("spd3303x", "CH1", "failed", "no answer"), BenchResult("spd3303x", "CH3", "unconfirmed"),
         BenchResult("spd3303x", "CH2", "confirmed"), BenchResult("fixture", "dut_power", "confirmed"))), {"fixture"})
     lines = popup.text().splitlines()
@@ -110,7 +112,7 @@ def test_what_may_still_be_on_stands_first(popup):
 
 
 def test_a_script_that_had_nothing_on(popup):
-    popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), ()))
+    popup.show_results(Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), ()))
     assert popup.text().splitlines()[1] == "It had switched nothing on." and "trying" not in popup.text()
 
 
@@ -131,7 +133,7 @@ def test_why_it_was_not_stopped_reads_as_a_sentence(popup):
 @pytest.mark.parametrize("count", [0, 3, 8, 60])
 def test_the_popup_is_as_high_as_its_text(popup, qtbot, fonts, count):  # noqa: F811
     popup.setFont(fonts)
-    popup.show_results(Stopping(StoppedProgram(4120, SCRIPT, 0.0), tuple(
+    popup.show_results(Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), tuple(
         BenchResult("spd3303x", f"CH{n}", "failed", "no answer from tcp://192.168.1.50:5025 within 30 s") for n in range(count))))
     qtbot.wait(10)
     lines = seen(popup._scroll.widget(), QLabel)
@@ -170,7 +172,7 @@ def test_nothing_is_pressed_by_accident(popup, qtbot):
 # ---- who has it, from the service's status -----------------------------------------------------------------------
 def test_who_has_it():
     now = status(power("psu"), board())
-    assert holder_of(now, "psu", ME) == Holder("psu", "psu", "ripple_test.py#1", SCRIPT, 4120)
+    assert holder_of(now, "psu", ME) == Holder("psu", "psu", "ripple_test.py#1", SCRIPT, SCRIPT_PID)
     assert holder_of(now, "fixture", ME) == RIPPLE
 
 
@@ -320,7 +322,7 @@ def test_the_card_says_what_a_click_would_do(spd, panel):
     spd.script(SCRIPT).set_output("CH2", True)
     panel.publish()
     text = panel.w._control_label.text()
-    assert text.startswith("Controlled by ripple_test.py (PID 4120)") and "wait" in text and "Override" not in text
+    assert text.startswith(f"Controlled by ripple_test.py (PID {SCRIPT_PID})") and "wait" in text and "Override" not in text
 
 
 # ---- waiting -----------------------------------------------------------------------------------------------------
@@ -330,7 +332,7 @@ class Service:
     def __init__(self) -> None:
         self.asked: list[tuple] = []
         self.allowed: list[int] = []
-        self.answer: Stopping | Exception = Stopping(StoppedProgram(4120, SCRIPT, 0.0), ())
+        self.answer: Stopping | Exception = Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), ())
         self.go = threading.Event()
         self.go.set()
         self.on: list[threading.Thread] = []
@@ -518,14 +520,14 @@ def test_it_was_only_for_a_moment(desk):
 
 # ---- stopping ----------------------------------------------------------------------------------------------------
 def test_stop_says_what_became_of_each_output(desk):
-    desk.service.answer = Stopping(StoppedProgram(4120, SCRIPT, 0.0), (BenchResult("psu", "CH1", "confirmed"),))
+    desk.service.answer = Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), (BenchResult("psu", "CH1", "confirmed"),))
     desk.service.go.clear()
     popup = desk.asks()
     press(popup, STOP)
     assert popup.text().startswith("Stopping ripple_test.py…") and offered(popup) == []
     desk.service.go.set()
     desk.until(lambda: "psu CH1: is off" in popup.text())
-    assert desk.service.asked == [("psu", "ripple_test.py#1", 4120)]
+    assert desk.service.asked == [("psu", "ripple_test.py#1", SCRIPT_PID)]
     assert desk.service.on[0] is not threading.main_thread()
     press(popup, CLOSE)
     assert desk.popup() is None
@@ -560,7 +562,7 @@ def test_after_a_stop_neither_card_of_the_script_waits(desk):
 
 
 def test_what_may_still_be_on_is_shown_although_the_popup_was_closed(desk):
-    desk.service.answer = Stopping(StoppedProgram(4120, SCRIPT, 0.0), (BenchResult("psu", "CH1", "failed", "no answer"),))
+    desk.service.answer = Stopping(StoppedProgram(SCRIPT_PID, SCRIPT, 0.0), (BenchResult("psu", "CH1", "failed", "no answer"),))
     desk.service.go.clear()
     popup = desk.asks()
     press(popup, STOP)
@@ -588,7 +590,7 @@ def test_another_program_has_it_by_then(desk, late):
     desk.until(lambda: "soak.py is using psu" in popup.text())
     assert "ripple_test.py has let go of it. Nothing was stopped." in popup.text() and offered(popup) == [WAIT, STOP, CANCEL]
     assert "the load" not in popup.text(), "that belongs to the other one"
-    desk.service.answer = Stopping(StoppedProgram(4121, OTHER, 0.0), ())
+    desk.service.answer = Stopping(StoppedProgram(OTHER_SCRIPT_PID, OTHER, 0.0), ())
     press(popup, STOP)
     desk.until(lambda: popup.text().startswith("soak.py is stopped"))
     assert desk.service.asked[-1] == ("psu", "soak.py#1", 4121)
@@ -624,11 +626,11 @@ def test_a_stopped_script_is_named_until_it_is_allowed_again(desk, qtbot):
     bar = StoppedBar(desk.busy)
     qtbot.addWidget(bar)
     assert not seen(bar, QLabel) and bar.isHidden()
-    one, two = StoppedProgram(4120, SCRIPT, 1.0), StoppedProgram(4121, OTHER, 2.0)
+    one, two = StoppedProgram(SCRIPT_PID, SCRIPT, 1.0), StoppedProgram(OTHER_SCRIPT_PID, OTHER, 2.0)
     desk.shows(power("psu"), stopped=(one, two))
     assert not bar.isHidden() and says(bar) == "ripple_test.py is stopped | soak.py is stopped"
     press(bar, "Allow again")
-    desk.until(lambda: desk.service.allowed == [4120])
+    desk.until(lambda: desk.service.allowed == [SCRIPT_PID])
     assert SCRIPT in says(bar), "the service has not said so yet"
     desk.shows(power("psu"), stopped=(two,))
     assert says(bar) == "soak.py is stopped"
@@ -638,7 +640,7 @@ def test_a_stopped_script_is_named_until_it_is_allowed_again(desk, qtbot):
 
 def test_allowing_it_again_fails(desk):
     desk.service.answer = DsoError("no answer")
-    desk.busy.allow(4120)
+    desk.busy.allow(SCRIPT_PID)
     desk.until(lambda: bool(desk.messages))
     assert "no answer" in desk.messages[0]
 
@@ -758,7 +760,7 @@ def test_a_card_that_goes_is_not_waited_for(page, bench):  # noqa: F811
 
 
 def test_the_page_names_a_stopped_script(page, bench):  # noqa: F811
-    tell(page, published(*bench, stopped=(StoppedProgram(4120, SCRIPT, 1.0),)))
+    tell(page, published(*bench, stopped=(StoppedProgram(SCRIPT_PID, SCRIPT, 1.0),)))
     assert "ripple_test.py is stopped" in says(page)
     tell(page, published(*bench))
     assert "is stopped" not in says(page)

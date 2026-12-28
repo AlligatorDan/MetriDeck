@@ -19,7 +19,7 @@ from metrideck.desk.io_check import CheckDialog  # noqa: E402
 from metrideck.desk.io_worker import Done  # noqa: E402
 
 from auxio.rig import MODBUS, profile  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io  # noqa: E402,F401  (fixtures)
 
 from .looks import buttons, closes, cut, fonts, press, says, seen  # noqa: E402,F401
 from .test_io_page import connected, make_page, make_window  # noqa: E402,F401  (fixtures)
@@ -400,7 +400,7 @@ def test_stopped_between_two_steps_it_goes_no_further(make_checked, qtbot):
 def test_a_script_has_the_board(make_checked, as_process, qtbot):  # noqa: F811
     from .test_io_page import tell
     rig, page, check = make_checked()
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = rig.client("ripple_test.py")
         script.set("fan", 40)
     tell(page, rig)

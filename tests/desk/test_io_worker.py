@@ -22,7 +22,7 @@ from metrideck.errors import ControlDenied, DsoError  # noqa: E402
 
 from auxio.rig import MODBUS, described  # noqa: E402
 from outputs.rig import Pause  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
 ON, OFF = (lambda d: d.set("dut_power", "on")), (lambda d: d.set("dut_power", "off"))
 SAFE = {"dut_power": "off", "fan": 100.0}
@@ -96,7 +96,7 @@ def sessions(rig) -> int:
 def script(as_process, io):  # noqa: F811
     """`script()`: another program that has opened the board."""
     def make(name: str = "ripple_test.py"):
-        with as_process(4120):
+        with as_process(OTHER_PID):
             return io.client(name)
     return make
 

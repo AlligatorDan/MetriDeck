@@ -88,15 +88,22 @@ def _no_service_process(monkeypatch):
 _WORKERS: "weakref.WeakSet" = weakref.WeakSet()
 
 
+def _worker_running(w) -> bool:
+    if hasattr(w, "qthread"):
+        return w.qthread is not None and w.qthread.isRunning()
+    return any(t.is_alive() for t in getattr(w, "_threads", ()))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _track_workers():
     """Record every worker thread started in the session (checked after each test by `_no_leaked_workers`)."""
     pytest.importorskip("PySide6")
     from metrideck.desk.fluke_worker import FlukeWorker
+    from metrideck.desk.io_worker import BoardWorker
     from metrideck.desk.log_worker import LogWorker
     from metrideck.desk.worker import ScopeWorker
 
-    reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker, LogWorker)}
+    reals = {cls: cls.start for cls in (ScopeWorker, FlukeWorker, LogWorker, BoardWorker)}
     for cls, real in reals.items():
         def start(self, real=real):
             _WORKERS.add(self)
@@ -105,7 +112,7 @@ def _track_workers():
     yield _WORKERS
     for cls, real in reals.items():
         cls.start = real
-    running = [w for w in list(_WORKERS) if w.qthread is not None and w.qthread.isRunning()]
+    running = [w for w in list(_WORKERS) if _worker_running(w)]
     assert not running, f"{len(running)} worker thread(s) still running at the end of the session"
 
 
@@ -119,7 +126,7 @@ def _no_leaked_workers(_gc_on_gui_thread, _track_workers):
     thread keeps talking to Qt and to services from later tests (it hung the whole desk suite once)."""
     before = set(_event_threads())
     yield
-    running = [w for w in list(_track_workers) if w.qthread is not None and w.qthread.isRunning()]
+    running = [w for w in list(_track_workers) if _worker_running(w)]
     for w in running:                                   # stop them, so one leak doesn't cascade
         w.shutdown()
     deadline = time.monotonic() + 3.0

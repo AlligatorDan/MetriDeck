@@ -16,7 +16,7 @@ from metrideck.errors import DsoError  # noqa: E402
 from metrideck.outputs.sim import SimInstrument  # noqa: E402
 
 from auxio.rig import MODBUS, TEXT, described  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, other_pid, wait_until  # noqa: E402,F401  (fixtures)
 
 from .looks import press  # noqa: E402
 from .test_io_page import connected, status_of  # noqa: E402,F401  (fixture)
@@ -24,7 +24,7 @@ from .test_io_worker import holds_up, ports  # noqa: E402
 from .test_output_closing import CANCEL, NO, YES, Desk  # noqa: E402
 
 SUPPLY = "siglent-spd3303x"
-PID = 4120
+PID = OTHER_PID
 BLIND_FAN = {**described(TEXT)["outputs"], "fan": {**described(TEXT)["outputs"]["fan"], "readback": "none"}}
 
 
@@ -32,9 +32,14 @@ class BoardDesk(Desk):
     """`rig`: the service, with the board; `tab` is open."""
 
     def __init__(self, qtbot, tmp_path, monkeypatch, rig, tab: str) -> None:
-        super().__init__(qtbot, tmp_path, monkeypatch)
         self.rig = rig
+        super().__init__(qtbot, tmp_path, monkeypatch)
         self.w.tabs.setCurrentWidget(getattr(self.w, tab))
+
+    def teardown(self) -> None:
+        for board in self.rig.boards.values():
+            board.silent, board.before = False, None
+        super().teardown()
 
     @property
     def panel(self):
@@ -64,10 +69,7 @@ def make_desk(qtbot, tmp_path, monkeypatch, connected):  # noqa: F811
         return made[-1]
     yield make
     for desk in made:
-        for board in desk.rig.boards.values():
-            board.silent, board.before = False, None
-        if desk.open:
-            desk.closes(NO)
+        desk.teardown()
 
 
 @pytest.fixture
@@ -253,7 +255,7 @@ def test_a_script_that_takes_the_board_meanwhile_is_not_disturbed(desk, ended_sc
     scripts = []
 
     def takes_it() -> None:
-        with as_process(PID + 1):
+        with as_process(other_pid(1)):
             scripts.append(io.client("next_test.py"))
         scripts[0].set("fan", 60)
     desk.while_asked = takes_it
@@ -269,7 +271,7 @@ def test_not_even_if_it_takes_it_at_the_last_moment(desk, ended_script, as_proce
     real, scripts = io_worker.IoClient.all_safe, []
 
     def all_safe(client, **kw):
-        with as_process(PID + 1):
+        with as_process(other_pid(1)):
             scripts.append(io.client("next_test.py"))
         scripts[0].set("fan", 60)
         return real(client, **kw)

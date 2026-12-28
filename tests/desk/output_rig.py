@@ -19,8 +19,9 @@ from metrideck.outputs.sim import SimInstrument
 from metrideck.outputs.wire import to_wire
 
 from outputs.rig import Pause
+from service.conftest import OTHER_PID
 
-SCRIPT_PID = 4120
+SCRIPT_PID = OTHER_PID
 SUPPLY, LOAD = "siglent-spd3303x", "siglent-sdl1020x"
 
 

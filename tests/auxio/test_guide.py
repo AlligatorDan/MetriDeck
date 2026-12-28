@@ -67,7 +67,7 @@ def test_the_pytest_example_of_the_guide_passes(pytester, board_files):
     assert tests
     for text in tests:
         pytester.makepyfile(text.replace('instrument("fixture")', 'instrument("bench-fixture")'))
-        result = pytester.runpytest("--metrideck-fake")
+        result = pytester.runpytest("-p", "no:pytest-qt", "--metrideck-fake")
         assert result.ret == 0 and result.parseoutcomes()["passed"] >= 1
 
 

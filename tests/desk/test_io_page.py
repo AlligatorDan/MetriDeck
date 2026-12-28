@@ -26,7 +26,7 @@ from metrideck.service.theme import apply_dark  # noqa: E402
 
 from auxio.rig import MODBUS, RealClock, profile  # noqa: E402
 from outputs.rig import Pause  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
 from .looks import buttons, closes, press, says  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
@@ -125,6 +125,7 @@ def page(make_page, io, connected):  # noqa: F811
 @pytest.fixture
 def make_window(qtbot, tmp_path):
     def ends(win: MainWindow) -> None:
+        win.busy.shutdown()
         qtbot.waitUntil(win.io_page.shutdown, timeout=20000)
 
     def make() -> MainWindow:
@@ -200,7 +201,7 @@ def test_only_the_chosen_board_is_asked(make_page, connected, two):
 def test_the_dot_and_the_words_follow_the_board(page, io, as_process, qtbot):  # noqa: F811
     seen_ = {dot_of(page, "fixture")}
     assert "connected" in page.strip.chip("fixture").toolTip()
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = io.client("ripple_test.py")
         script.set("dut_power", "on")
         qtbot.waitUntil(lambda: "controlled by ripple_test.py" in page.strip.chip("fixture").toolTip(), timeout=3000)
@@ -220,7 +221,7 @@ def test_the_dot_and_the_words_follow_the_board(page, io, as_process, qtbot):  #
 
 def test_beside_another_tab_the_service_says_how_it_is(make_page, io, as_process):  # noqa: F811
     page = make_page(io, entered=False)
-    with as_process(4120):
+    with as_process(OTHER_PID):
         io.client("ripple_test.py").set("dut_power", "on")
     tell(page, io)
     assert page.panels["fixture"].state() == ("green", "connected, controlled by ripple_test.py")
@@ -243,7 +244,7 @@ def test_the_page_says_when_the_state_of_the_chosen_board_is_another_one(qtbot, 
 def test_a_board_that_comes_late_is_shown_as_the_service_says(make_page, io, as_process):  # noqa: F811
     page = make_page(io, entered=False)
     page.set_instruments([])
-    with as_process(4120):
+    with as_process(OTHER_PID):
         io.client("ripple_test.py").set("dut_power", "on")
     tell(page, io)
     page.set_instruments(load_instruments())
@@ -285,7 +286,7 @@ def test_what_is_on_stays_on_while_another_tab_is_open(page, io, qtbot):  # noqa
 
 
 def test_a_change_while_a_script_has_it_opens_the_popup(page, io, as_process, qtbot):  # noqa: F811
-    with as_process(4120):
+    with as_process(OTHER_PID):
         io.client("ripple_test.py").set("fan", 40)
     tell(page, io)
     with qtbot.waitSignal(page.busy, timeout=3000) as asked:
@@ -300,7 +301,7 @@ def test_a_change_while_a_script_has_it_opens_the_popup(page, io, as_process, qt
 
 
 def test_the_script_can_be_stopped_from_the_note_and_the_page_says_so(page, io, as_process, qtbot):  # noqa: F811
-    with as_process(4120):
+    with as_process(OTHER_PID):
         io.client("ripple_test.py").set("fan", 40)
     tell(page, io)
     press(page.panels["fixture"].outputs["dut_power"], "on")
@@ -506,7 +507,7 @@ def test_the_status_bar_speaks_of_the_board_that_is_shown(make_window, two, conn
 
 def test_what_the_service_publishes_reaches_the_tab(make_window, io, as_process):  # noqa: F811
     win = make_window()
-    with as_process(4120):
+    with as_process(OTHER_PID):
         io.client("ripple_test.py").set("dut_power", "on")
     win._on_service_status(status_of(io))
     assert win.io_page.panels["fixture"].state()[1] == "connected, controlled by ripple_test.py"

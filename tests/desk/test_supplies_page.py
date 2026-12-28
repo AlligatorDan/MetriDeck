@@ -23,7 +23,7 @@ from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 from metrideck.service.theme import apply_dark  # noqa: E402
 
 from .looks import buttons, press, seen  # noqa: E402
-from .output_rig import LOAD, SUPPLY, Panel  # noqa: E402
+from .output_rig import LOAD, SCRIPT_PID, SUPPLY, Panel  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_window import StubWorker  # noqa: E402
 
@@ -267,7 +267,7 @@ def test_the_status_bar_speaks_of_the_supply_that_is_shown(bench, make_window):
     spd.script("ripple_test.py").set_output("CH2", True)
     win._on_service_status({"instruments": {SUPPLY: spd.published()}})
     win.show_instrument(SUPPLY)
-    assert win.desk_status.text() == "Controlled by ripple_test.py (PID 4120)"
+    assert win.desk_status.text() == f"Controlled by ripple_test.py (PID {SCRIPT_PID})"
     assert win.desk_status.color() == "amber"
 
 

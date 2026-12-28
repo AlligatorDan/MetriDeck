@@ -19,7 +19,7 @@ from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 
 from auxio.rig import MODBUS  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
 from .looks import buttons, fonts, press  # noqa: E402,F401  (fixture)
 from .test_io_page import connected, make_window, status_of, two  # noqa: E402,F401  (fixtures)
@@ -227,7 +227,7 @@ def test_a_trigger_that_no_longer_fits_the_file_is_not_started(tab, io):  # noqa
 
 # ---- in the window ---------------------------------------------------------------------------------------------------------
 def test_in_the_window_beside_the_io_tab_and_a_script(qtbot, make_window, io, connected, as_process, tmp_path):  # noqa: F811
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = io.client("ripple_test.py")
     win = make_window()
     win.config.logs_dir = tmp_path / "logs"

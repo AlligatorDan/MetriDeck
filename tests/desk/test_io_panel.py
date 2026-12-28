@@ -25,6 +25,7 @@ from metrideck.drivers.protocols import SafeStateResult  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
 
 from auxio.rig import TEXT, described, profile  # noqa: E402
+from service.conftest import OTHER_PID  # noqa: E402
 
 from .looks import buttons, cut, fonts, press, says, seen  # noqa: E402,F401
 
@@ -523,7 +524,7 @@ def test_the_head_names_the_board_and_says_what_happens_if_this_pc_fails(make_pa
 
 @pytest.mark.parametrize("shown,colour,words", [
     (view(), "green", "connected"),
-    (view(controller="a#1", controller_name="ripple_test.py", controller_pid=4120), "green",
+    (view(controller="a#1", controller_name="ripple_test.py", controller_pid=OTHER_PID), "green",
      "connected, controlled by ripple_test.py"),
     (view(lock=Lock("ripple_test.py", AT)), "amber", "locked by the Safe State of ripple_test.py at 12:04:31"),
     (view(contact="lost", lost_since=AT), "red", "no contact since 12:04:31"),

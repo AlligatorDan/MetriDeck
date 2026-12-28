@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import time
 
@@ -10,6 +11,17 @@ import pytest
 from metrideck.fake import FakeTransport
 from metrideck.service.endpoint import Endpoint
 from metrideck.service.protocol import recv_msg, send_msg
+
+
+def other_pid(offset: int = 0) -> int:
+    """A synthetic PID guaranteed not to match this worker's real OS PID (odd, so never a Windows PID)."""
+    pid = 994121 + 2 * offset
+    while pid == os.getpid():
+        pid += 2
+    return pid
+
+
+OTHER_PID = other_pid()
 
 
 @pytest.fixture(autouse=True)

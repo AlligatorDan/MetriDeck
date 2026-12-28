@@ -22,7 +22,7 @@ from metrideck.errors import DsoError, ProtocolError
 from metrideck.outputs.sim import SimInstrument
 
 from auxio.rig import MODBUS, described
-from service.conftest import as_process, board_text, io, make_io, make_service, wait_until  # noqa: F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, make_service, wait_until  # noqa: F401  (fixtures)
 from service.io_rig import TcpBoard
 
 BOTH = {"t_board": (23.5, None), "lid": (0.0, None)}
@@ -178,7 +178,7 @@ def test_twenty_rows_a_second_ask_the_board_for_nothing_more(io, source):  # noq
 
 
 def test_it_runs_beside_a_script_and_beside_the_window(io, source, as_process, tmp_path):  # noqa: F811
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = io.client("ripple_test.py")
     window = io.client("MetriDeck", kind="gui")
     script.set("fan", 40)

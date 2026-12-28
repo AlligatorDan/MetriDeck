@@ -29,14 +29,14 @@ from metrideck.service.stopped import allow_again, stop_program
 from outputs.rig import caught, in_thread
 
 from . import test_bench_safe
-from .conftest import wait_until
+from .conftest import OTHER_PID, other_pid, wait_until
 from .test_bench_safe import ONE_OUTPUT, WITH_A_BLIND_ONE, Bench
 
 make_bench = test_bench_safe.make_bench             # a fixture
 MANY = int(os.environ.get("METRIDECK_RANDOM_PROGRAM_STOPS", "80"))
 WITHIN_S = 3.5                                      # the answer is there then, whatever does not answer
 SPARE_S = 1.5                                       # a busy PC
-SCRIPT, OTHER = 4120, 4121
+SCRIPT, OTHER = OTHER_PID, other_pid(1)
 POWER, BOARDS = ("psu1", "load1"), ("fixture", "module")
 SAFE = {"dut_power": "off", "fan": 100}
 OUT_OF_REACH = ("silent", "cable")

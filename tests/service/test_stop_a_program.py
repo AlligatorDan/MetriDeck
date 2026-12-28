@@ -16,11 +16,11 @@ from metrideck.service.stopped import allow_again, still_gets, stop_program
 from outputs.rig import Pause, caught, in_thread
 
 from . import test_bench_safe
-from .conftest import wait_until
+from .conftest import OTHER_PID, other_pid, wait_until
 from .test_bench_safe import WITH_A_BLIND_ONE, Bench, outcomes
 
 make_bench, bench = test_bench_safe.make_bench, test_bench_safe.bench           # fixtures
-PID, OTHER = 4120, 4121
+PID, OTHER = OTHER_PID, other_pid(1)
 AT = r"\d\d:\d\d:\d\d"
 STOPPED = rf"ripple_test.py was stopped from the MetriDeck window at {AT}\. Nothing it sends is carried out until"
 
@@ -63,13 +63,13 @@ def stopped(bench: Bench) -> list[dict]:
 
 # ---- what it loses ------------------------------------------------------------------------------------------------
 def test_a_stopped_script_loses_everything_and_stays_stopped(bench, as_process):
-    with as_process(4120):
+    with as_process(PID):
         supply = OutputClient.connect(bench.rig.endpoint, "psu1", name="ripple_test.py")
         board = bench.rig.client("ripple_test.py", keep_outputs_on=True)
     supply.status()
     supply.apply("CH1", on=True)
     board.set("dut_power", "on")
-    done = stop_program("psu1", supply.session, 4120)
+    done = stop_program("psu1", supply.session, PID)
     assert done.program.name == "ripple_test.py"
     assert {outcomes(done.results)[key] for key in (("psu1", "CH1"), ("fixture", "dut_power"))} == {"confirmed"}
     for change in (lambda: supply.apply("CH1", on=True), lambda: board.set("dut_power", "on")):
@@ -109,15 +109,15 @@ def test_stopping_a_window_takes_back_its_terminal(bench, as_process, monkeypatc
 
 
 def test_if_somebody_else_has_it_by_now_nothing_is_stopped(bench, as_process):
-    with as_process(4120):
+    with as_process(PID):
         first = OutputClient.connect(bench.rig.endpoint, "psu1", name="a.py")
     first.status(), first.apply("CH1", on=True)
     with pytest.raises(StaleDecision):
-        stop_program("psu1", "another-session", 4120)
+        stop_program("psu1", "another-session", PID)
     with pytest.raises(StaleDecision):
-        stop_program("psu1", first.session, 4121)
+        stop_program("psu1", first.session, OTHER)
     with pytest.raises(StaleDecision):
-        stop_program("load1", first.session, 4120)
+        stop_program("load1", first.session, PID)
     assert bench.supply.is_on("CH1") and not stopped(bench)
     first.close()
 

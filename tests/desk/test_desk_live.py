@@ -18,6 +18,8 @@ from metrideck.service import launch  # noqa: E402
 from metrideck.service.client import RemoteTransport  # noqa: E402
 from metrideck.transport import VisaTransport  # noqa: E402
 
+from service.conftest import OTHER_PID  # noqa: E402
+
 
 def _no_usb(*a, **k):
     raise AssertionError("the worker opened USB directly")
@@ -65,7 +67,7 @@ def test_share_client_calls_cause_no_settings_reads(qtbot, win):
 
 def test_override_hold_lasts_until_an_action(qtbot, win):
     w, reads, fake, ep, service = win
-    holder = RemoteTransport.connect(ep, name="pytest", pid=4120)          # lifetime client: holds
+    holder = RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID)          # lifetime client: holds
     released = []
     w.worker.released.connect(lambda: released.append(time.monotonic()))
     try:
@@ -85,7 +87,7 @@ def test_override_hold_lasts_until_an_action(qtbot, win):
 def test_override_hold_released_by_the_timer(qtbot, win, monkeypatch):
     w, reads, fake, ep, service = win
     monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.5)
-    holder = RemoteTransport.connect(ep, name="pytest", pid=4120)
+    holder = RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID)
     released = []
     w.worker.released.connect(lambda: released.append(time.monotonic()))
     try:

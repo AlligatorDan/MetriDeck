@@ -19,6 +19,7 @@ from metrideck.service.client import RemoteTransport  # noqa: E402
 from metrideck.transport import VisaTransport  # noqa: E402
 
 from service import test_slots  # noqa: E402
+from service.conftest import OTHER_PID  # noqa: E402
 
 
 class Driver(QObject):
@@ -241,7 +242,7 @@ def test_apply_settings_groups(qtbot, desk):
 
 def test_override_preempts_and_auto_releases(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))   # lifetime client: holds while open
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))   # lifetime client: holds while open
     try:
         assert service.status()["holder"]["name"] == "pytest"
         drv.override.emit()
@@ -260,7 +261,7 @@ def test_override_preempts_and_auto_releases(qtbot, desk):
 def test_override_released_after_idle(qtbot, desk, monkeypatch):
     w, drv, rec, fake, ep, service = desk
     monkeypatch.setattr(ScopeWorker, "OVERRIDE_KEEP_S", 0.3)
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     try:
         drv.override.emit()
         until(qtbot, lambda: rec.released, timeout=5000)
@@ -312,7 +313,7 @@ def test_live_pauses_while_client_holds(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
     drv.set_live.emit(True)
     until(qtbot, lambda: len(rec.captured) >= 2, timeout=10000)
-    client = RemoteTransport.connect(ep, name="pytest", pid=4120)          # lifetime client: holds
+    client = RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID)          # lifetime client: holds
     try:
         until(qtbot, lambda: rec.holder_name() == "pytest", timeout=10000)
         qtbot.wait(100)
@@ -343,7 +344,7 @@ def test_settings_reread_when_desk_gets_scope_after_another(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
     drv.read_settings.emit()
     until(qtbot, lambda: len(rec.settings) == 1, timeout=5000)
-    other = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    other = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     other.timebase.set(scale=2e-3)
     other.close()
     until(qtbot, lambda: any(v.holder and v.holder["name"] == "pytest" for v in rec.views)
@@ -400,7 +401,7 @@ def test_never_owns_usb_directly(qtbot, desk, monkeypatch):
 
 def test_override_kept_after_a_failed_action(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     nb = None
     try:
         drv.override.emit()
@@ -553,7 +554,7 @@ def test_apply_partial_failure_reports_what_the_scope_has(qtbot, desk):
 
 def test_handover_reread_is_quiet(qtbot, desk, monkeypatch):
     w, drv, rec, fake, ep, service = desk
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     calls = []
 
     def broken(self, *a, **k):
@@ -713,7 +714,7 @@ def test_capture_rereads_after_another_client_held(qtbot, desk, monkeypatch):
     calls = _count_settings(monkeypatch)
     drv.read_settings.emit()
     until(qtbot, lambda: rec.settings)
-    other = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    other = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     other.timebase.set(scale=2e-3)
     other.close()
     until(qtbot, lambda: any(v.holder and v.holder["name"] == "pytest" for v in rec.views))
@@ -744,7 +745,7 @@ def test_share_client_calls_do_not_reread_for_live(qtbot, desk, monkeypatch):
 
 def test_override_hold_kept_without_a_user_action(qtbot, desk):
     w, drv, rec, fake, ep, service = desk
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     try:
         drv.override.emit()
         until(qtbot, lambda: (service.status()["holder"] or {}).get("kind") == "gui")
@@ -798,7 +799,7 @@ def test_live_state_reports_pause_and_resume(qtbot, desk):
     assert not running and "40000" in reason
     fake.depth = 4000
     until(qtbot, lambda: rec.live_states[-1] == (True, ""), timeout=5000)
-    client = RemoteTransport.connect(ep, name="pytest", pid=4120)          # lifetime client: holds
+    client = RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID)          # lifetime client: holds
     try:
         until(qtbot, lambda: rec.live_states[-1] == (False, "waiting for pytest"), timeout=5000)
     finally:
@@ -848,7 +849,7 @@ def test_reconnect_then_capture_reports_the_fresh_settings_once(qtbot, desk, mak
     until(qtbot, lambda: rec.views[-1].text == "Scope service not running", timeout=5000)
     fake2 = FakeTransport()
     _svc2, ep2 = make_service(lambda r, ms: fake2)
-    other = Scope(RemoteTransport.connect(ep2, name="pytest", pid=4120))
+    other = Scope(RemoteTransport.connect(ep2, name="pytest", pid=OTHER_PID))
     other.timebase.set(scale=2e-3)
     other.close()
     calls = _count_settings(monkeypatch)
@@ -937,7 +938,7 @@ def test_reconnect_probe_keeps_an_override_hold(qtbot, desk, monkeypatch):
     """A probe drops the connection; while an override hold is active that would let the scope go."""
     monkeypatch.setattr(ScopeWorker, "PROBE_INTERVAL_S", 0.1)
     w, drv, rec, fake, ep, service = desk
-    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=4120))
+    client = Scope(RemoteTransport.connect(ep, name="pytest", pid=OTHER_PID))
     try:
         drv.override.emit()
         until(qtbot, lambda: (service.status()["holder"] or {}).get("kind") == "gui")

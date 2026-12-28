@@ -33,6 +33,8 @@ from metrideck.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
 from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
+
+from service.conftest import OTHER_PID  # noqa: E402
 from metrideck.desk.worker import ScopeWorker  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 from metrideck.instruments.registry import HANTEK, InstrumentConfig, instruments_path  # noqa: E402
@@ -640,7 +642,7 @@ def test_capture_all_skips_held_instrument(qtbot, tmp_path, rig, no_link_pauses)
     qtbot.addWidget(meters_page)
     page = InstrumentsPage(tab, library, meter_panels=meters_page.panels)
     qtbot.addWidget(page)
-    holder = RemoteTransport.connect(rig.ep, name="pytest", pid=4120)     # a lifetime client: it holds it
+    holder = RemoteTransport.connect(rig.ep, name="pytest", pid=OTHER_PID)     # a lifetime client: it holds it
     try:
         started = time.monotonic()
         page.bench_page.capture_button.click()

@@ -274,6 +274,7 @@ def _run(args: argparse.Namespace) -> int:
         else:
             from ..transport import VisaTransport
             factory = VisaTransport.open
+        service = None
         try:
             # From the reading of the instrument list until the endpoint is published, a scan cannot tell
             # which ports this service will own: it is kept out. A simulated service owns none.
@@ -282,11 +283,15 @@ def _run(args: argparse.Namespace) -> int:
                 service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory,
                                        **_instruments(args.fake))
                 service.start()
+        except KeyboardInterrupt:
+            if service is not None:
+                service.stop()
+            return 0
         except Exception:  # noqa: BLE001
             log.exception("service failed to start")
             return 1
-        log.info("service started")
         try:
+            log.info("service started")
             if args.no_tray or not _run_tray(service, log):
                 while not service.wait(0.5):   # in slices: an untimed Event.wait ignores Ctrl-C on Windows
                     pass

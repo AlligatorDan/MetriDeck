@@ -19,7 +19,7 @@ from metrideck.desk.io_terminal import KEEPS, WARNING, Terminal  # noqa: E402
 from metrideck.service.theme import apply_dark, apply_light, desk_stylesheet  # noqa: E402
 
 from auxio.rig import MODBUS, profile  # noqa: E402
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
 from .looks import cut, fonts, press, says  # noqa: E402,F401
 from .test_io_page import connected, make_page, make_window, page, tell  # noqa: E402,F401
@@ -530,7 +530,7 @@ def test_what_was_said_about_a_script_is_over_with_the_next_try(page, io, qtbot)
 
 def test_a_script_has_the_board(page, io, as_process, qtbot):  # noqa: F811
     """The popup, and the line is still there."""
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = io.client("ripple_test.py")
     script.set("fan", 40)
     tell(page, io)
@@ -548,7 +548,7 @@ def test_registers_beside_a_script(make_page, make_io, connected, as_process, qt
     rig = make_io(MODBUS)
     tab = make_page(rig)
     panel = connected(tab)
-    with as_process(4120):
+    with as_process(OTHER_PID):
         script = rig.client("ripple_test.py")
     script.set("heater", 40)
     tell(tab, rig)

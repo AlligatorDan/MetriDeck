@@ -14,12 +14,12 @@ from PySide6.QtCore import Qt  # noqa: E402
 from metrideck.desk import busy_popup  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 
-from service.conftest import as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
+from service.conftest import OTHER_PID, as_process, board_text, io, make_io, wait_until  # noqa: E402,F401  (fixtures)
 
 from .looks import press, says  # noqa: E402
 from .test_io_page import connected, make_page, page, tell  # noqa: E402,F401  (fixtures)
 
-SCRIPT, PID = "ripple_test.py", 4120
+SCRIPT, PID = "ripple_test.py", OTHER_PID
 
 
 @pytest.fixture

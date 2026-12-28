@@ -17,7 +17,7 @@ from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 
 from outputs.rig import OFF1, ON1, STATE  # noqa: E402
-from .output_rig import SUPPLY, Panel  # noqa: E402
+from .output_rig import SCRIPT_PID, SUPPLY, Panel  # noqa: E402
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402
 from .test_window import StubWorker  # noqa: E402
 
@@ -32,11 +32,18 @@ class Desk:
         self.qtbot, self.asked, self.warned, self.answers = qtbot, [], [], [CANCEL]
         self.w = MainWindow(DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps"), StubWorker(),
                             make_fluke_worker=StubFlukeWorker)
-        qtbot.addWidget(self.w)
+        qtbot.addWidget(self.w, before_close_func=lambda _w: self.teardown())
         self.w.show()
         monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a: self._ask(a[2])))
         monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: self.warned.append(a[2])))
         self.while_asked = lambda: None
+
+    def teardown(self) -> None:
+        self.while_asked = lambda: None
+        if self.open:
+            self.closes(NO)
+        if isValid(self.w):
+            self.qtbot.waitUntil(lambda: self.w.io_page.shutdown() and self.w.supplies_page.shutdown(), timeout=20000)
 
     def _ask(self, question: str):
         self.asked.append(question)
@@ -59,7 +66,7 @@ class Desk:
 
     def closes(self, *answers) -> None:
         self.close(*answers)
-        self.until(lambda: not self.open)
+        self.until(lambda: not self.open and not (isValid(self.w) and self.w._close_timer.isActive()))
 
     def said(self, text: str) -> bool:
         return any(text in m for _t, m in self.w.messages)
@@ -69,9 +76,14 @@ class Window(Desk):
     """... with the supply's panel (`p`)."""
 
     def __init__(self, qtbot, spd, tmp_path, monkeypatch) -> None:
+        self.spd = spd
         registry.add_instrument(SUPPLY, address="tcp://192.168.1.50:5025")
         super().__init__(qtbot, tmp_path, monkeypatch)
         self.p = Panel(qtbot, spd, self.w.supplies_page.panels[SUPPLY])
+
+    def teardown(self) -> None:
+        self.spd.let_go()
+        super().teardown()
 
     def show_supply(self, spd, *, published: bool = False) -> None:
         self.w.show_instrument(SUPPLY)
@@ -83,11 +95,7 @@ class Window(Desk):
 def window(qtbot, spd, tmp_path, monkeypatch):
     win = Window(qtbot, spd, tmp_path, monkeypatch)
     yield win
-    spd.let_go()
-    if win.open:
-        win.answers = [NO]
-        win.w.close()
-        win.until(lambda: not win.open)
+    win.teardown()
 
 
 # ---- the answers -----------------------------------------------------------------------------------------
@@ -189,7 +197,7 @@ def test_it_asks_about_what_another_program_left_on_and_says_which(spd, window):
     spd.script().set_output("CH2", True)
     window.p.read()
     window.close()
-    assert "CH2 is ON (python, PID 4120)" in window.asked[0]
+    assert f"CH2 is ON (python, PID {SCRIPT_PID})" in window.asked[0]
     window.closes(NO)
     assert spd.on("CH2"), "No leaves it to that program"
 
