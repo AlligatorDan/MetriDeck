@@ -9,6 +9,34 @@ import pytest
 
 pytest_plugins = ["pytester"]
 
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--shard",
+        action="store",
+        default=None,
+        help="Run only shard K of N (1-indexed, e.g. 1/3) for parallel CI execution.",
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    spec = config.getoption("--shard")
+    if not spec:
+        return
+    try:
+        index_str, total_str = spec.split("/", 1)
+        index, total = int(index_str), int(total_str)
+    except ValueError as exc:
+        raise pytest.UsageError(f"--shard must be K/N (got {spec!r})") from exc
+    if not (1 <= index <= total):
+        raise pytest.UsageError(f"--shard K/N requires 1 <= K <= N (got {spec!r})")
+    selected = items[index - 1 :: total]
+    deselected = [item for i, item in enumerate(items) if i % total != index - 1]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
+
 # Modules that drive SerialLink under a simulated clock (SimClock) and assert exact
 # link.py sleep durations or worst-case budgets.
 _REAL_PAUSE_TESTS = frozenset({

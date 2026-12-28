@@ -64,6 +64,34 @@ class RunClock:
         return STARTED + timedelta(seconds=self.now())
 
 
+class _VirtualClock(RunClock):
+    """Pure virtual clock for cadence math tests so disk stalls on busy CI runners cannot skew timings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.t = 0.0
+
+    def now(self) -> float:
+        return self.t + self.extra
+
+
+class _VirtualStop:
+    def __init__(self, clock: _VirtualClock) -> None:
+        self._clock = clock
+        self._set = False
+
+    def is_set(self) -> bool:
+        return self._set
+
+    def set(self) -> None:
+        self._set = True
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if not self._set and timeout is not None and timeout > 0:
+            self._clock.t += timeout
+        return self._set
+
+
 class FakeSource:
     """A scripted `Source`: gated and refusible holds, snapshots that change, reads that burn the run's
     clock, fail, or come back empty, and a capture that records whether it was taken under a hold."""
@@ -499,12 +527,13 @@ def test_what_startup_learned_survives_a_run_that_never_reaches_a_row(tmp_path):
 def test_overrun_reschedules_without_burst(tmp_path, read_call, row_work):
     """A row that ran long never pulls the next one after it: one delay note, and the next row starts a
     whole interval after that row started, so the cadence picks up from there."""
-    clock = RunClock()
+    clock = _VirtualClock()
     clock.row_work_s = INTERVAL / 5
     definition = make_definition(max_rows=5)
     sources = make_sources(clock)
     sources["hantek"].long_reads = {read_call: row_work}
     writer, runner = make_log(tmp_path, definition, sources, clock=clock)
+    runner.stop_event = _VirtualStop(clock)
     assert runner.run() == "rows"
 
     starts = starts_of(writer)

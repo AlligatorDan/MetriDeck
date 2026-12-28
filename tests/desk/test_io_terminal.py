@@ -628,6 +628,13 @@ def test_a_check_is_not_disturbed(make_page, make_io, connected, qtbot):  # noqa
 
 
 # ---- side by side ------------------------------------------------------------------------------------------------------
+def _settle_layout() -> None:
+    """Drain cascaded Qt polish, splitter-resize, and layout passes before measuring widgets."""
+    for _ in range(3):
+        QApplication.sendPostedEvents(None, 0)
+        QApplication.processEvents()
+
+
 @pytest.mark.parametrize("module", [False, True])
 def test_there_is_room_for_both(fonts, make_window, make_io, connected, qapp, module):  # noqa: F811
     """Fifty channels in a window of 1280 x 800."""
@@ -644,7 +651,7 @@ def test_there_is_room_for_both(fonts, make_window, make_io, connected, qapp, mo
     win.show_instrument("fixture")
     panel = win.io_page.panels["fixture"]
     connected(win.io_page)
-    QApplication.processEvents()
+    _settle_layout()
     line = panel.terminal.registers.read_button if module else panel.terminal.field
     assert panel.scroll.width() >= 480 and panel.terminal.width() >= 480
     assert panel.rect().contains(line.mapTo(panel, QPoint(0, line.height()))) and line.isVisible()
@@ -667,20 +674,20 @@ def test_long_names_get_the_room_they_need(fonts, make_window, make_io, connecte
     win.show_instrument("fixture")
     panel = win.io_page.panels["fixture"]
     connected(win.io_page)
-    QApplication.processEvents()
+    _settle_layout()
     assert panel.scroll.horizontalScrollBar().maximum() == 0 and cut(panel.scroll.widget()) == []
     assert panel.terminal.width() >= 480
     win.resize(1100, 800)                                               # not enough for both
-    QApplication.processEvents()
+    _settle_layout()
     assert panel.terminal.width() >= 480 and panel.scroll.horizontalScrollBar().maximum() > 0
     assert cut(panel.scroll.widget()) == []                             # (it can be scrolled to)
     win.resize(1600, 800)                                               # enough for halves
-    QApplication.processEvents()
+    _settle_layout()
     assert abs(panel.scroll.width() - panel.terminal.width()) <= 2
     panel.split.moveSplitter(900, 1)
     dragged = panel.split.sizes()
     win.resize(1610, 800)
-    QApplication.processEvents()
+    _settle_layout()
     assert panel.scroll.width() >= 895 and dragged[0] >= 895
 
 
@@ -695,7 +702,7 @@ def test_in_a_narrow_window_one_stands_below_the_other(fonts, make_window, make_
     panel = win.io_page.panels["fixture"]
     connected(win.io_page)
     panel.terminal.registers.read_failed("no reply within 0.5 s")
-    QApplication.processEvents()
+    _settle_layout()
     assert win.width() == 900 and panel.terminal.y() > panel.scroll.y() + panel.scroll.height()
     assert panel.terminal.view.viewport().height() >= 5 * panel.terminal.view.fontMetrics().lineSpacing()
     assert panel.scroll.height() >= 150 and cut(panel.terminal) == []

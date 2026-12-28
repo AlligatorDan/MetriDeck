@@ -224,6 +224,8 @@ class IoPanel(QWidget):
         self._needs = 0
         self.apply_theme(self._dark)
         self._show_everything()
+        self._cards.activate()
+        self._share_the_width()
 
     def _build_cards(self, of: IoProfile) -> None:
         while (item := self._cards.takeAt(0)) is not None:
@@ -537,6 +539,7 @@ class IoPanel(QWidget):
         """Halves, or if the rows need more, that, as long as the messages can still be read."""
         if self._dragged or self.split.orientation() != Qt.Horizontal:
             return
+        self._cards.activate()
         self._needs = max(self._needs, self.scroll.widget().minimumSizeHint().width()
                           + self.scroll.verticalScrollBar().sizeHint().width())     # (never less again: it is not to jump)
         both = self.width() - self.split.handleWidth()
@@ -544,6 +547,7 @@ class IoPanel(QWidget):
         if (rows, both) != self._shared:
             self._shared = rows, both
             self.split.setSizes([rows, both - rows])
+            self._cards.activate()
 
     def apply_theme(self, dark: bool) -> None:
         if bool(dark) != self._dark and self.check_window is not None and not self.check_window.running:
