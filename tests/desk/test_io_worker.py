@@ -60,7 +60,8 @@ class Window:
         assert self.does("dut_power", ON) == Done(self.done[-1].number, "dut_power", "on")
 
     def lets_go(self) -> None:
-        wait_until(lambda: self.rig.io.view().controller is None and not self.worker.in_control(), timeout=5)
+        wait_until(lambda: self.rig.io.view().controller is None and not self.worker.in_control()
+                   and (not self.control or self.control[-1] is False), timeout=5)
 
     def crashes(self) -> None:
         """Its process ends without a word."""
@@ -482,8 +483,7 @@ def test_the_service_ends_and_comes_back(window, io):  # noqa: F811
     wait_until(lambda: window.failed, timeout=5)
     assert window.failed[0] == ("The MetriDeck service is not running or cannot be reached. The board is connected again as "
                                 "soon as it can be.")
-    wait_until(lambda: not window.worker.in_control(), timeout=5)
-    assert window.control == [True, False]
+    wait_until(lambda: not window.worker.in_control() and window.control == [True, False], timeout=5)
     time.sleep(1.5)
     assert len(window.failed) == 1                              # (it is said once)
     seen = len(window.seen)
