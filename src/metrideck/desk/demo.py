@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -87,6 +87,7 @@ def session():
     from ..instruments.registry import load_instruments
     from ..outputs.sim import SimInstrument
     from ..service.bare_port import open_no_port
+    from ..service.endpoint import try_lock_file, unlock_file
     from ..service.server import ScopeService
 
     saved = {key: os.environ.get(key) for key in ENV_KEYS}
@@ -126,6 +127,8 @@ def session():
         # path is the one `configure` writes this list to, read here once: a reload happens later, by which
         # time `METRIDECK_INSTRUMENTS` may belong to something else entirely.
         service = None
+        lock = open(endpoint_dir / "service.lock", "a+b")
+        locked = try_lock_file(lock)
         try:
             cfg = configure(root, endpoint_dir=endpoint_dir)        # first: the service reads the descriptions
             service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
@@ -139,6 +142,10 @@ def session():
                 if service is not None:
                     service.stop()
             finally:
+                if locked:
+                    with suppress(OSError):
+                        unlock_file(lock)
+                lock.close()
                 for key, value in saved.items():
                     if value is None:
                         os.environ.pop(key, None)

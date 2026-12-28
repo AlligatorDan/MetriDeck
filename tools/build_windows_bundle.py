@@ -548,6 +548,10 @@ def _verify_bundle(zip_path: Path, version: str) -> None:
                 except subprocess.TimeoutExpired:
                     demo_proc.kill()
                     demo_proc.wait(timeout=5)
+            if svc_file is not None:
+                stop_env = dict(demo_env)
+                stop_env["METRIDECK_SERVICE_DIR"] = str(svc_file.parent)
+                _run([str(cli_exe), "service", "--stop", "--force"], cwd=workdir, env=stop_env, check=False)
         print("[ok] frozen MetriDeck.exe --demo GUI, simulated instruments and fixture + supply script passed")
 
 

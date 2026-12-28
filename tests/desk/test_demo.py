@@ -118,3 +118,27 @@ def test_demo_captures_the_simulated_meter(tmp_path, monkeypatch, qtbot):
             assert records[0].settings["Channel 1 label"] == "A"
         finally:
             closes(qtbot, win)
+
+
+def test_demo_holds_service_lock_against_stray_service(tmp_path, monkeypatch):
+    """While --demo serves its simulated bench, `service.lock` keeps a stray real service from starting
+    in its folder and overwriting the simulated endpoint."""
+    import os
+    from pathlib import Path
+
+    from metrideck.service import app as service_app
+    from metrideck.service.endpoint import read_endpoint, try_lock_file, unlock_file
+
+    monkeypatch.setattr(demo, "demo_root", lambda: tmp_path / "demo")
+    with demo.session():
+        directory = Path(os.environ["METRIDECK_SERVICE_DIR"])
+        before = read_endpoint(directory)
+        assert before is not None
+        with open(directory / "service.lock", "a+b") as probe:
+            got = try_lock_file(probe)
+            if got:
+                unlock_file(probe)
+            assert not got, "demo.session() must hold service.lock"
+        # A racing service launch into the demo dir sees the lock and exits without touching the endpoint.
+        assert service_app.main(["--no-tray"]) == 0
+        assert read_endpoint(directory) == before
