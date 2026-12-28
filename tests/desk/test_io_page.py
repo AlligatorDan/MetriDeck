@@ -356,8 +356,7 @@ def test_all_errors(page, io, qtbot):  # noqa: F811
     row = panel.outputs["fan"]
     row.field.setText("40")
     press(row, "Set")
-    qtbot.waitUntil(lambda: "out of range" in panel.last_error.full, timeout=3000)
-    assert "out of range" in says(row)
+    qtbot.waitUntil(lambda: "out of range" in panel.last_error.full and "out of range" in says(row), timeout=3000)
     press(panel, "All errors…")
     qtbot.waitUntil(lambda: panel.errors_window is not None and panel.errors_window.isVisible(), timeout=3000)
     panel.errors_window.close()
