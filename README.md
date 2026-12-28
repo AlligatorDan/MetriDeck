@@ -9,7 +9,7 @@
 - **Your own I/O boards & bench-wide Safe State:** Relays, fans, probes and switches on an Arduino, an STM32, a Raspberry Pi or a Modbus RTU/TCP module, described in a short YAML file. The same safety rules hold, one red **Safe State** button (or `metrideck safe`) shuts down every supply, load and board in order, and the desktop has dedicated **Supplies & Loads** and **I/O** tabs with a live terminal and Modbus register inspector. [USB bench checks](docs/guides/bench-io.md#checked-on-the-bench) cover CLI readback on a Mega 2560 and Nucleo-F446RE.
 - **Headless-first & scalable:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports), pluggable **NPZ / Parquet / HDF5** capture storage with slice-on-read, cross-instrument correlation logging, and Windows + Linux CI.
 
-![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Import & Library -> Find 10 us Glitch -> Export Excel Report](docs/images/metrideck-demo-walkthrough.gif)
+![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Supplies & Loads -> I/O Boards -> Safe State -> Analyse & Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
 - **Latest release:** `v0.5.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md) · [I/O Boards](docs/guides/bench-io.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
