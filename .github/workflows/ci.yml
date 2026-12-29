@@ -15,13 +15,16 @@ concurrency:
 
 jobs:
   verify-artifacts:
-    name: Build & verify artifacts (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Build & verify artifacts (${{ matrix.target.os }}, Python ${{ matrix.target.python }})
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # the oldest and the newest Python that is supported
+        target:
+          - {os: windows-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
     env:
       QT_QPA_PLATFORM: offscreen
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -30,10 +33,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
+      - name: Set up Python ${{ matrix.target.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.target.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -66,20 +69,24 @@ jobs:
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: metrideck-dist-${{ matrix.os }}
+          name: metrideck-dist-${{ matrix.target.os }}
           path: |
             dist/*.whl
             dist/*.tar.gz
           if-no-files-found: error
 
   test:
-    name: Core & desktop (${{ matrix.os }}, shard ${{ matrix.shard }})
-    runs-on: ${{ matrix.os }}
+    name: Core & desktop (${{ matrix.target.os }}, Python ${{ matrix.target.python }}, shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # the oldest and the newest Python that is supported
+        target:
+          - {os: windows-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.14"}
         shard: ["1/2", "2/2"]
     env:
       QT_QPA_PLATFORM: offscreen
@@ -89,10 +96,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
+      - name: Set up Python ${{ matrix.target.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.target.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -108,7 +115,11 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[plot,gui,fluke,parquet,dev]"
+          python -m pip install -e ".[plot,gui,fluke,parquet,hdf5,dev]"
+
+      - name: Use a time zone whose clock changes
+        if: runner.os == 'Linux'
+        run: echo "TZ=America/New_York" >> "$GITHUB_ENV"
 
       # --timeout ends a stuck run and names the test, unless that test holds Python's GIL: then only
       # faulthandler can still print where it is, and only the step's own limit ends it
@@ -118,13 +129,16 @@ jobs:
 
   io-boards:
     # headless-only install: tests/auxio has zero PySide6 imports, saving ~500 MB per shard
-    name: I/O boards (${{ matrix.os }}, shard ${{ matrix.shard }})
-    runs-on: ${{ matrix.os }}
+    name: I/O boards (${{ matrix.target.os }}, Python ${{ matrix.target.python }}, shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # the oldest and the newest Python that is supported
+        target:
+          - {os: windows-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
         shard: ["1/3", "2/3", "3/3"]
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -133,10 +147,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
+      - name: Set up Python ${{ matrix.target.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.target.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -151,13 +165,16 @@ jobs:
 
   bench-tool:
     # tests/bench_tool waits for simulated instruments most of the time, so more workers run than cores
-    name: Bench test script (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Bench test script (${{ matrix.target.os }}, Python ${{ matrix.target.python }})
+    runs-on: ${{ matrix.target.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # the oldest and the newest Python that is supported
+        target:
+          - {os: windows-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
@@ -165,10 +182,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.10
+      - name: Set up Python ${{ matrix.target.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.target.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
 
