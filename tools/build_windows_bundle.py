@@ -12,12 +12,12 @@ import argparse
 import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -195,22 +195,7 @@ def _readme_text(version: str) -> str:
 
 def _read_version(repo_root: Path) -> str:
     pyproject = repo_root / "pyproject.toml"
-    raw = pyproject.read_text(encoding="utf-8")
-    try:
-        import tomllib  # Python 3.11+
-        return str(tomllib.loads(raw)["project"]["version"])
-    except ModuleNotFoundError:
-        in_project = False
-        for line in raw.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("["):
-                in_project = stripped == "[project]"
-                continue
-            if in_project:
-                match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
-                if match:
-                    return match.group(1)
-    raise RuntimeError(f"Could not read [project].version from {pyproject}")
+    return str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
 
 
 def _ensure_prerequisites(repo_root: Path) -> None:

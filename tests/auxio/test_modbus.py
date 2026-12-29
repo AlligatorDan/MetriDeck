@@ -71,20 +71,18 @@ class PymodbusServer:
     """The module of the design's example, as `pymodbus` serves it, on a thread of its own."""
 
     def __init__(self, framing: str) -> None:
-        from pymodbus.datastore import ModbusDeviceContext, ModbusSequentialDataBlock, ModbusServerContext
         from pymodbus.framer import FramerType
         from pymodbus.server import ModbusTcpServer
+        from pymodbus.simulator import DataType, SimData, SimDevice
 
         self.framing = framing
-        blocks = {kind: ModbusSequentialDataBlock(1, [empty] * 10)          # (it counts from 1 inside)
-                  for kind, empty in (("co", False), ("di", False), ("hr", 0), ("ir", 0))}
-        self.coils, self.registers = blocks["co"].values, blocks["hr"].values
-        self.input_registers = blocks["ir"].values
-        context = ModbusServerContext(devices={1: ModbusDeviceContext(**blocks)}, single=False)
+        coils, contacts = ([SimData(0, values=[False] * 16, datatype=DataType.BITS)] for _ in range(2))
+        holding, inputs = ([SimData(0, values=[0] * 10, datatype=DataType.REGISTERS)] for _ in range(2))
+        module = SimDevice(1, simdata=(coils, contacts, holding, inputs))
         started, self.loop = threading.Event(), asyncio.new_event_loop()
 
         async def serve() -> None:
-            self.server = ModbusTcpServer(context, address=("127.0.0.1", 0),
+            self.server = ModbusTcpServer(module, address=("127.0.0.1", 0),
                                           framer=FramerType.SOCKET if framing == "tcp" else FramerType.RTU)
             await self.server.serve_forever(background=True)
             self.port = self.server.transport.sockets[0].getsockname()[1]
@@ -94,6 +92,18 @@ class PymodbusServer:
         self.thread.start()
         assert started.wait(10)
         self.links: list[ModbusLink] = []
+
+    def _ask(self, call):
+        return asyncio.run_coroutine_threadsafe(call, self.loop).result(5)
+
+    def coils(self, address: int, count: int = 1) -> list[bool]:
+        return self._ask(self.server.async_getValues(1, 1, address, count))
+
+    def registers(self, address: int, count: int = 1) -> list[int]:
+        return self._ask(self.server.async_getValues(1, 3, address, count))
+
+    def set_input_register(self, address: int, value: int) -> None:
+        self._ask(self.server.async_setValues(1, 4, address, [value]))
 
     def link(self, text: str) -> ModbusLink:
         link = ModbusLink(profile(text), lambda: TcpStream(f"127.0.0.1:{self.port}", default_port=502),
@@ -105,7 +115,7 @@ class PymodbusServer:
     def close(self) -> None:
         for link in self.links:
             link.close()
-        asyncio.run_coroutine_threadsafe(self.server.shutdown(), self.loop).result(5)
+        self._ask(self.server.shutdown())
         self.thread.join(5)
         self.loop.close()
 
@@ -129,8 +139,8 @@ def test_against_another_implementation(pymodbus_server, framing):       # RTU m
     link = server.link(MODBUS)
     link.set("dut_power", "on")
     link.set("heater", 40.0)
-    assert server.coils[0] is True and server.registers[4] == 400
-    server.input_registers[1] = 246
+    assert server.coils(0) == [True] and server.registers(4) == [400]
+    server.set_input_register(1, 246)
     readings = {name: r for i in range(len(link.polls)) for name, r in link.poll(i).items()}
     assert (readings["t_sink"].value, readings["heater"].value, readings["door"].fault) == (24.6, 40.0, None)
     assert readings["dut_power"].value == "on"
@@ -146,7 +156,7 @@ def test_values_of_two_registers_against_another_implementation(pymodbus_server,
     data["outputs"]["heater"] = {"register": 2, "type": "float32", "word_order": "little", "min": 0, "max": 100, "safe": 0}
     link = server.link(yaml.safe_dump(data))
     link.set("heater", 12.5)
-    assert server.registers[2:4] == [0, 0x4148]
+    assert server.registers(2, 2) == [0, 0x4148]
     assert link.poll(1)["heater"].value == 12.5
 
 

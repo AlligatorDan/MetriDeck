@@ -23,18 +23,18 @@ jobs:
       matrix:
         # the oldest and the newest Python that is supported
         target:
-          - {os: windows-latest, python: "3.10"}
-          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.15"}
     env:
       QT_QPA_PLATFORM: offscreen
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.target.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.target.python }}
           cache: pip
@@ -67,7 +67,7 @@ jobs:
         run: python tools/verify_release_artifacts.py --dist dist
 
       - name: Upload distribution artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: metrideck-dist-${{ matrix.target.os }}
           path: |
@@ -82,11 +82,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # the oldest and the newest Python that is supported
+        # the oldest and the newest Python that is supported, and the main one
         target:
-          - {os: windows-latest, python: "3.10"}
-          - {os: ubuntu-latest, python: "3.14"}
-          - {os: windows-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.12", extras: ",hdf5"}
+          - {os: ubuntu-latest, python: "3.15", extras: ""}      # h5py has no package for 3.15 yet
+          - {os: windows-latest, python: "3.14", extras: ",hdf5"}
         shard: ["1/2", "2/2"]
     env:
       QT_QPA_PLATFORM: offscreen
@@ -94,10 +94,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.target.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.target.python }}
           cache: pip
@@ -115,7 +115,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[plot,gui,fluke,parquet,hdf5,dev]"
+          python -m pip install -e ".[plot,gui,fluke,parquet,dev${{ matrix.target.extras }}]"
 
       - name: Use a time zone whose clock changes
         if: runner.os == 'Linux'
@@ -123,6 +123,47 @@ jobs:
 
       # --timeout ends a stuck run and names the test, unless that test holds Python's GIL: then only
       # faulthandler can still print where it is, and only the step's own limit ends it
+      - name: Run non-hardware test suite
+        timeout-minutes: 20
+        run: python -m pytest -n auto --dist loadscope --shard=${{ matrix.shard }} --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
+
+  oldest-packages:
+    # exactly the lower limits in pyproject.toml: they are what somebody with older packages is promised
+    name: Oldest packages (Python 3.12, shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      TZ: America/New_York
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Qt offscreen system libraries
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            fontconfig
+
+      - name: Install the oldest version of every package
+        run: |
+          python -m pip install uv
+          python -m uv pip install --system --resolution lowest-direct -e ".[plot,gui,fluke,io,parquet,hdf5,dev]"
+          python -m pip list
+
       - name: Run non-hardware test suite
         timeout-minutes: 20
         run: python -m pytest -n auto --dist loadscope --shard=${{ matrix.shard }} --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
@@ -137,18 +178,18 @@ jobs:
       matrix:
         # the oldest and the newest Python that is supported
         target:
-          - {os: windows-latest, python: "3.10"}
-          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.15"}
         shard: ["1/3", "2/3", "3/3"]
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.target.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.target.python }}
           cache: pip
@@ -173,17 +214,17 @@ jobs:
       matrix:
         # the oldest and the newest Python that is supported
         target:
-          - {os: windows-latest, python: "3.10"}
-          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.15"}
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.target.python }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.target.python }}
           cache: pip
@@ -210,12 +251,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -245,12 +286,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -277,12 +318,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -297,7 +338,7 @@ jobs:
         run: python tools/build_windows_bundle.py --outdir dist-bundle --verify
 
       - name: Upload standalone Windows bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: metrideck-win64-bundle
           path: dist-bundle/*.zip

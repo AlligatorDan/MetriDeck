@@ -1,0 +1,19 @@
+# One grouped pull request a month each for the GitHub Actions and the Python packages; CI judges them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    # the lower limits in pyproject.toml say what works, not what is newest: they are raised by hand, when needed
+    versioning-strategy: increase-if-necessary
+    groups:
+      python:
+        patterns: ["*"]

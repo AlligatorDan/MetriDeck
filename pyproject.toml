@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metrideck"
-version = "0.5.1"
+version = "0.5.2"
 description = "Open-source Python bench automation suite for oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, auxiliary fixture I/O, and automated hardware test workflows."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 keywords = [
     "oscilloscope",
     "scopemeter",
@@ -28,25 +28,25 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
     "Topic :: Software Development :: Testing",
 ]
+# The lower limits are tested: a CI job installs exactly these versions.
 dependencies = [
-    "numpy",
-    "pyvisa",
-    "pyvisa-py",
-    "pyusb",
-    "libusb-package",
-    "click",
-    "platformdirs",
-    "send2trash",
-    "xlsxwriter",
-    "PyYAML>=6.0",
+    "numpy>=1.26",
+    "pyvisa>=1.14",
+    "pyvisa-py>=0.7.2",
+    "pyusb>=1.2.1",
+    "libusb-package>=1.0.26.1",
+    "click>=8.2.1",
+    "platformdirs>=4.0",
+    "send2trash>=1.8.2",
+    "xlsxwriter>=3.1",
+    "PyYAML>=6.0.1",
 ]
 
 [project.urls]
@@ -55,15 +55,15 @@ Repository = "https://github.com/AlligatorDan/MetriDeck"
 Issues = "https://github.com/AlligatorDan/MetriDeck/issues"
 
 [project.optional-dependencies]
-plot = ["matplotlib"]
-gui = ["PySide6", "pyqtgraph"]
+plot = ["matplotlib>=3.8"]
+gui = ["PySide6>=6.10.1", "pyqtgraph>=0.14"]
 fluke = ["pyserial>=3.5"]
 io = ["pyserial>=3.5"]
-parquet = ["pyarrow>=14"]
+parquet = ["pyarrow>=14.0.1"]
 hdf5 = ["h5py>=3.10"]
-dev = ["pytest>=8", "pytest-qt", "pytest-xdist>=3.5", "pytest-timeout>=2.3", "openpyxl",
+dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.5", "pytest-timeout>=2.3", "openpyxl>=3.1.2",
        "tzdata; sys_platform == 'win32'",
-       "pymodbus>=3.12,<3.13"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests; Modbus is checked against it (its interface changes with each 3.x); Windows has no time zones of its own for the tests of a clock change
+       "pymodbus>=3.17,<3.18"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests; Modbus is checked against it (its interface changes with each 3.x); Windows has no time zones of its own for the tests of a clock change
 
 [project.scripts]
 metrideck = "metrideck.cli:main"
