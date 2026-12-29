@@ -169,6 +169,9 @@ def _gc_on_gui_thread(request):
     if app is not None:
         from PySide6.QtCore import QEvent
 
+        # what the test closed goes first: a window that puts its closing off would try again in `processEvents`, and
+        # could open a real question by now, which is then deleted together with the window while it waits
+        qt_widgets.QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
         qt_widgets.QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         if uses_qt:

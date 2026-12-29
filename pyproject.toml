@@ -56,7 +56,7 @@ Issues = "https://github.com/AlligatorDan/MetriDeck/issues"
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8"]
-gui = ["PySide6>=6.10.1", "pyqtgraph>=0.14"]
+gui = ["PySide6>=6.10.2", "pyqtgraph>=0.14"]
 fluke = ["pyserial>=3.5"]
 io = ["pyserial>=3.5"]
 parquet = ["pyarrow>=14.0.1"]
