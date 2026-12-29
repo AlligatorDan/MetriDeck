@@ -3,7 +3,8 @@
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
 > **Current Baseline:** `v0.5.1` (MIT, Python 3.10 to 3.14, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR v1.0.0` and `v1.1.2`) on Windows 11 (x64). The Arduino Mega 2560 and STM32 Nucleo-F446RE passed a [USB readback check](guides/bench-io.md#checked-on-the-bench) as I/O boards, without external loads.
-> **Last reviewed:** 2026-12-28, against the code on `main`, the [known issues](known-issues.md), the bench results, and the external sources cited here.
+> **Next Version:** [`v0.5.2`](#maintenance-release-v052), a maintenance release that needs Python 3.12 or newer. Phase 4 follows as `v0.6.0`.
+> **Last reviewed:** 2026-12-29, against the [known issues](known-issues.md) and the current versions of all dependencies.
 
 ---
 
@@ -12,9 +13,11 @@
 ### Core Identity (What MetriDeck Is)
 An **MIT-licensed, Python-native multi-instrument bench automation, test-sequencing, logging, analysis, auxiliary I/O, and reporting suite** unifying oscilloscopes, handheld ScopeMeters, DMMs, LCR meters, programmable DC supplies/loads, and microcontroller/Pi fixture I/O under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--fake` simulator).
 
-### Brand Disambiguation Rule (Mandatory Metadata Hygiene)
+### Naming Rules (Mandatory Metadata Hygiene)
 An unrelated physical exhibit manufacturer launched a trade-show booth structure under the same spelling (*"Metrideck™ is Agam's new patent pending double-deck system"* — [Agam, Sept 2026](https://www.agam.com/introducing-metrideck-rethinking-whats-possible-with-double-deck-exhibits/)).
 * **Rule:** Every public metadata string (GitHub description, PyPI summary, README H1/subtitle, docs headers) must explicitly anchor `MetriDeck` to **electronics test instrumentation** (e.g., *"Open-source Python bench suite for oscilloscopes, Fluke ScopeMeters, LCR meters, SCPI instrumentation, auxiliary fixture I/O, and automated hardware test workflows"*).
+* **Former name:** never create a new GitHub repository named `FreeScope` under the same account (*"If you do, redirects to the renamed repository will no longer work"* — [GitHub Docs](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)), and add no compatibility code for the old name.
+* **One executable:** everything is a subcommand of `metrideck`, which runs without Qt; `metrideck-gui` is only the Windows launcher.
 
 ### Market Gaps MetriDeck Targets
 1. **Budget-Scope Automation & Reporting:** Vendor utilities lack test sequencing and reporting (*"Rigol's UltraSigma sends SCPI commands from a panel, and DHO800 scopes have browser-based Web Control, but neither sequences a test or writes a report"* — [TestFlow](https://testflowinc.com/blog/automate-rigol-siglent-instruments-without-coding)).
@@ -76,163 +79,98 @@ Every PR or feature implementation must enforce these nine rules:
 
 ---
 
-## 3. Precursor — Phase 0: Atomic Rename Plan (`FreeScope` -> `MetriDeck`) — ✅ Completed
+## 3. Where Things Stand
 
-**Status:** Complete on `main` (tagged `v0.2.0`). The task list is in the git history of this file. These rules still hold:
+As of 2026-12-29. **Next version: `v0.5.2`, with Python 3.12 as its oldest supported version.**
 
-* **Never Reuse `FreeScope` on GitHub:** Never create a new repo named `FreeScope` under the same account (*"If you do, redirects to the renamed repository will no longer work"* — [GitHub Docs](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)).
-* **Zero Backwards-Compatibility Shims:** No `freescope` import aliases, `%LOCALAPPDATA%\FreeScope` migrations, or legacy CLI wrappers.
-* **One Executable:** Everything is a subcommand of `metrideck`; `metrideck-gui` is only the Windows launcher. The CLI runs without Qt.
-
----
-
-## 4. Phased Execution Roadmap
-
-### Where Things Stand
-
-As of 2026-12-28:
-
-| Phase | Version | Software | On real hardware |
+| Version | What | Software | On real hardware |
 | --- | --- | --- | --- |
-| 1: Beta readiness, packaging & positioning | `v0.2.0` | ✅ Released | Not needed |
-| 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Released | ✅ Checked |
-| 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | ✅ Released | ❌ None: simulators and sample files only |
-| 3A follow-up: output control for supplies & loads | `v0.4.0` | ✅ Released | ❌ None: simulators only |
-| 3B: Auxiliary bench I/O | `v0.5.0` | ✅ Released | 🟡 USB readback from the CLI on Mega & Nucleo |
-| Maintenance: correct data and a current base | `v0.5.1` | ✅ Released | ✅ OpenLCR `v1.1.2` checked. The rest with simulators only |
-| 4: Test workflows, live monitoring & reports | `v0.6.0` | Planned | On the instruments already tested first |
-| 5: Bus decoders, handoff exports & MCP | `v0.7.0` | Planned | - |
+| `v0.2.0` to `v0.5.1` | [Released phases](#released-phases) | ✅ Released | Partly, see below |
+| **`v0.5.2`** | [Maintenance: current versions and known issues](#maintenance-release-v052) | **Next** | Fluke 190-202 and 199C, and the I/O boards with current cores |
+| `v0.6.0` | [Phase 4: test workflows, live monitoring & reports](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060) | Planned | On the instruments already tested first |
+| `v0.7.0` | [Phase 5: bus decoders, handoff exports & MCP](#phase-5-bus-decoders-handoff-exports--agent-mcp-integration-v070) | Planned | - |
 
-**The main risk** is the last column: two released phases have never met a real instrument. Phase 4 therefore starts on instruments that have been checked (Hantek with its generator, Fluke, OpenLCR, Mega and Nucleo). Steps for supplies and loads are built against the simulators and stay labelled untested until the bench test below.
+### Released Phases
 
-**Bench checks still open** (each needs the instrument; a model moves to *Tested Hardware* only after its check), in order of what they hold up:
+The details are in the [release notes](release-notes.md); the former task lists are in the git history of this file.
+
+| Phase | Version | What it brought | On real hardware |
+| --- | --- | --- | --- |
+| 0 and 1: Rename, packaging & positioning | `v0.2.0` | The name MetriDeck, CI on Windows and Linux, PyPI, the standalone Windows bundle, [ADR 001](adr/001-meter-workspace.md) | Not needed |
+| 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, `v0.3.1` | **Meters** tab, synchronized logs, Fluke 199C and 190-202 with capture depth and Replay, LCR sweeps and batches, a capture triggered by a meter | ✅ Checked |
+| 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | Driver plugins and YAML profiles, Siglent HD and Rigol DHO over LAN, Parquet and HDF5, importers for other makers' files | ❌ None: simulators and sample files only |
+| 3A follow-up: output control | `v0.4.0` | The [output engine](design/output-safety.md) for supplies and loads, with a latched Safe State | ❌ None: simulators only |
+| 3B: Auxiliary bench I/O | `v0.5.0` | [I/O boards](guides/bench-io.md) over text and Modbus ([design](superpowers/specs/2026-12-23-aux-io-controller-design.md)), one Safe State for the whole bench, and the **I/O** and **Supplies & Loads** tabs ([design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md)) | 🟡 USB readback from the CLI on Mega & Nucleo |
+| Maintenance | `v0.5.1` | No wrong numbers or false passes without a word, Python 3.14 | ✅ OpenLCR `v1.1.2`. The rest with simulators only |
+
+### Open Bench Checks
+
+**The main risk:** two released phases have never met a real instrument. Each check below needs the instrument, and a model moves to *Tested Hardware* only after its check. In order of what they hold up:
 
 1. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
 2. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
 3. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 4. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 
-**Decided by the owner on 2026-12-28:**
+### Decisions by the Owner
 
-* **`v0.5.1` comes before Phase 4,** as Phase 4 judges pass or fail on this data.
-* **What an aborted run does:** a guard trip and **Emergency Abort** use the latched Safe State, as somebody should look first. A failed step or a normal stop is an ordinary switch-off that the next run can follow at once.
-* **Python 3.10** stays supported in `v0.5.1`; `v0.6.0` requires 3.11. Python 3.10 has had no security updates since [2026-10-01](https://www.python.org/downloads/release/python-31022/).
+* **2026-12-28, aborted runs:** a guard trip and **Emergency Abort** use the latched Safe State, as somebody should look first. A failed step or a normal stop is an ordinary switch-off that the next run can follow at once.
+* **2026-12-29, versions:** MetriDeck moves to current, fully supported versions of Python and of all other languages, frameworks and tools. **Python 3.12 is the next minimum.**
+* **2026-12-29, order:** a second maintenance release, `v0.5.2`, comes before Phase 4. It brings the versions up to date and resolves known issues.
+* **2026-12-29, review before `v0.5.2`:** everything it found goes into this one release. `lcr batch` ends with exit code 1 if a part failed. MetriDeck asks before it closes while the Hantek generator is on, and before a changed limit starts a new LCR batch. Live on a LAN scope goes on when its tab is left. The checks on the real Fluke meters come last.
 
-**Deferred on purpose:** ready-made packages of commands and matching firmware for common I/O boards (the user writes both in `v0.5.0`), a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). Smaller gaps are in the [known issues](known-issues.md).
-
----
-
-### Maintenance Release (`v0.5.1`) — ✅ Completed
-**Objective:** Stop the errors that give wrong data without a word, and bring the base up to date before Phase 4 builds on it. Small on purpose: no new features.
-
-* ✅ **Imports that are wrong without a warning:** headings, missing or repeated rows, unknown time units, and binary files that contradict themselves (K1 to K6).
-* ✅ **A review of the whole code for the same kind of error** (2026-12-28): replies, analysis, logs, reports, the service and Modbus. What had a small fix is fixed. The rest is in the [known issues](known-issues.md) as K58 to K69.
-* ✅ **Python versions:** CI runs the oldest and the newest supported version, 3.10 and 3.14. This is the last version for 3.10.
-* ✅ **The demo** can no longer start a real service beside its simulated one (`56e7624`).
-* ✅ **OpenLCR `v1.1.2`:** checked on the meter on 2026-12-28 ([what was seen](hardware-notes.md#fnirsi-lc1020e-with-openlcr-v112)), and the simulator corrected. **Auto-Stab** keeps running after a **Screen BMP**, which was the last open step for this meter.
-
-**Exit Criteria:** K1 to K5 are fixed or refused with a clear message, CI is green on the oldest and newest supported Python, and the tested OpenLCR version is stated.
+**Deferred on purpose:** ready-made packages of commands and matching firmware for common I/O boards (the user writes both), a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). More ideas without a date are in the [planned features](planned-features.md).
 
 ---
 
-### Phase 1: Beta Readiness, Packaging & Positioning (`v0.2.0`) — ✅ Completed
-**Status:** Complete and tagged `v0.2.0` (Windows + Linux CI, release pipeline, README + demo GIF, `send2trash`/POSIX locking cleanup, and `docs/adr/001-meter-workspace.md` merged).
+## 4. What Comes Next
 
-* **[P1.1] README & Positioning Rewrite**
-  * Replace the single-model Hantek opening with unified multi-instrument bench automation + modern Windows 11 Fluke ScopeMeter alternative framing.
-  * Add a ~20-second demo GIF at top of README (`Capture -> Find 10 us Glitch -> Export Excel Report`).
-* **[P1.2] CI & Standalone Release Pipeline (GitHub Actions)**
-  * Automate PyPI publishing on tagged releases and promote `pipx` / `uvx` as the primary zero-setup path for Python/technical users.
-  * Build and attach a standalone Windows executable bundle (`.exe`/`.zip`) to GitHub Releases so non-Python users can run demo mode immediately (documenting unsigned Windows SmartScreen expectations unless code-signing is configured).
-  * Run automated `--fake` `pytest` suite across **Windows and Linux** CI runners.
-* **[P1.3] Remaining Cross-Platform Core Cleanup**
-  * Replace Win32 Recycle Bin deletion with `send2trash`, ensure service single-instance locking supports POSIX (`fcntl`) alongside Windows (`msvcrt`), and verify OS-neutral background service startup/shutdown on Linux.
-* **[P1.4] UI Boundary ADR**
-  * Merge `docs/adr/001-meter-workspace.md` locking in **Option B (Data-Model Split: Waveforms + Meters feeding shared Log, Analyse, Library, and Report)** before starting Phase 2 UI code.
+### Maintenance Release (`v0.5.2`)
+**Objective:** Current, fully supported versions of everything MetriDeck is built on, and the [known issues](known-issues.md) resolved that could spoil a result or stand in the way of Phase 4, with what the review of 2026-12-29 found. No new features. State of the versions below: 2026-12-29.
 
-**Phase 1 Exit Criteria:** Standalone Windows beta bundle and PyPI `v0.2.0` live; Windows + Linux CI green; `001-meter-workspace.md` ADR merged.
+**Python versions:**
 
----
+| | `v0.5.1` | `v0.5.2` |
+| --- | --- | --- |
+| **Oldest supported** | 3.10 | **3.12** ([security fixes until October 2028](https://peps.python.org/pep-0693/)) |
+| **Main version** (development, Windows bundle) | 3.10 | 3.14, then 3.15 once `h5py` has a package for it |
+| **Newest supported** | 3.14 | 3.15 ([security fixes until October 2031](https://peps.python.org/pep-0790/)), without the `[hdf5]` extra until then |
 
-### Phase 2: Unified Meter Workspace, Fluke Expansion & OpenLCR (`v0.2.1`) — ✅ Completed
-**Status:** Complete on `main` (`56f766c`, `19b8586`, `d96336e`, `48fce02`), including full hardware-verified **Fluke 190-202 (`V11.46`)** integration (remote setup, Live streaming, Depth switcher, Replay, Cursors, dedicated 4 mm DMM input in Meters) and the **Scope-First Waveforms redesign** with Hantek-matched option-pill controls. See [`docs/release-notes.md`](release-notes.md) for full details.
+Python 3.10 has had no security updates since October 2026, 3.11 gets its last ones in [October 2027](https://peps.python.org/pep-0664/), and current NumPy already needs 3.12. Ubuntu 24.04 (3.12) and Debian 13 (3.13) keep working with the Python they come with. On an older Python, `pip` goes on installing `v0.5.1`.
 
-* **[P2.1] Meter Workspace & Synchronized Logging**
-  * Live high-visibility digital readout panel with native units, range/mode indicators, and live min/max/avg trend strips.
-  * Unified logging engine supporting multi-instrument synchronized rows, configurable intervals/stop rules, CSV/Parquet backing, and Library integration.
-* **[P2.2] Fluke ScopeMeter Expansion (120 & 190C Families)**
-  * Generalize shared optical-serial protocol handling across Fluke `123/124/125` and `192C/196C/199C/215C/225C` (keeping explicit tested-firmware vs. protocol-compatible labels).
-  * Support saved device memory recall, screen dumps, and min/max envelope capture.
-  * Add simulated Fluke 199C alongside Fluke 123 in `--demo` mode.
-  * **Follow-up (`446f1cb`, bench-verified on `V08.04`):** Fluke 199C capture depth (glitch detect off: up to 3,000 16-bit samples per input instead of 300 min/max pairs, labelled partial sweeps at slow timebases) and a **Replay** row on the 199C and 190-202 panels for capturing any of the meter's last 100 screens.
-* **[P2.3] OpenLCR (`FNIRSI LC1020E`) Adapter & LCR Workflows**
-  * Implement defensive USB-CDC serial driver (manual COM override, handshake/version check, simulated `FakeLCR`).
-  * **Automated Frequency Sweeps:** Step through supported test frequencies (100 Hz – 100 kHz) and plot/export `C`/`L`/`R`/`Z` alongside `ESR`/`D`/`Q` vs. frequency.
-  * **Component Batch Logging:** Trigger log rows on reading stabilization or with **Record Part** (`Part #1`, `Part #2`, ...; a keypress/footswitch trigger is deferred) with nominal/tolerance pass-fail columns exported to Library & Report.
-* **[P2.4] Cross-Instrument Correlation**
-  * Allow a meter reading threshold or anomaly (voltage sag, current spike, out-of-spec ESR) to bookmark a log row and/or trigger a synchronized scope capture saved under the same Library **Group** and exported together in **Report**.
+**First part: current versions**
 
-**Phase 2 Exit Criteria:** Fluke logging, OpenLCR frequency sweeps, component batching, and cross-instrument trigger capture all execute end-to-end in `--demo`, CLI, Python API, and `pytest`, and export cleanly to `.xlsx`/CSV.
+* **[M1] GitHub Actions:** move to the current major versions: `checkout` v7, `setup-python` v7, `upload-artifact` v7, `download-artifact` v8 and `action-gh-release` v3. The ones in use were written for Node 20, which GitHub [removed in September 2026](https://github.blog/changelog/2026-09-24-node-20-is-no-longer-available-in-github-actions/); they still run, but on Node 24 and with a warning. The release workflow changes too, so try it without publishing first.
+* **[M2] Python:** change `requires-python`, the classifiers, CI, the bundle and the docs together, as in the table above.
+* **[M3] Python packages:**
+  * State the oldest version of each package that MetriDeck really works with, and test with exactly those in one CI job. Most have no lower limit today, and CI only ever sees the newest.
+  * Move `pymodbus` (tests only) from 3.12 to the current 3.17. Its interface changes between versions, so the test server has to be adapted.
+  * Check `pyserial` on Python 3.15. Its last release, 3.5, is from 2020, and every Fluke, OpenLCR and serial I/O connection depends on it. If it stops working, a replacement goes behind the existing transport layer.
+* **[M4] Board programs:** build the example sketches with the current Arduino AVR core (1.8.8) and STM32 core (3.1.0, a new major version since 2.x), write the versions used in [`tools/io_boards`](../tools/io_boards/README.md), and repeat `metrideck io check` on the Mega and the Nucleo.
+* **[M5] Staying current:** Dependabot opens grouped monthly pull requests for GitHub Actions and Python packages, and CI judges them. The rule for Python: add a new version once the dependencies have packages for it, and drop an old one in the next release after it has less than a year of security fixes left.
 
----
+**Second part: known issues,** in this order:
 
-### Phase 3A: Multi-Vendor SCPI Drivers, Storage & Importers (`v0.3.0`) — ✅ Completed
-**Status:** Complete on `main` (`cc18eb1`, `eb16426`, `4d60f69`). Implemented the SCPI driver & YAML profile foundation (OWON XDM1041, Siglent SDM3045X, OWON SPE6103, Siglent SPD3303X-E, Siglent SDL1020X-E), zero-driver LAN/TCP Siglent HD & Rigol DHO oscilloscope drivers with Desk Waveforms & BenchView integration, pluggable NPZ/Parquet/HDF5 `CaptureStore` with slice-on-read, and headless external capture importers (CSV dialects, Rigol `RG01` `.bin`, Tektronix `WFM#003`, Siglent raw `WAVEDESC`; legacy Rigol DS1000Z `.wfm` and Siglent USB `.bin` v1/v2/v4 explicitly rejected pending hardware fixtures). See [`docs/release-notes.md`](release-notes.md) for full details.
-**Objective:** Eliminate single-scope + Zadig WinUSB lock-in, extend the existing multi-instrument service (`service/slots.py`) to mainstream SCPI instruments, and unlock large captures and external waveform evaluation.
+* **[M6] What Phase 4 needs for a verdict:**
+  * *Checks that pass by mistake (K70 to K72, K87):* missed runts, a level that is never reached, an old PASS after **Clear**, and limits that are not a number.
+  * *LAN scopes (K7 to K10, K73, K76):* a capture says whether the scope really triggered, its settings belong to it, nobody else changes them meanwhile, and a channel that is off is refused.
+  * *Signal generator (K11 to K13, K83, K89):* it goes off after an interrupted run, also after a lost connection, and the screen shows its real state. It is the only stimulus checked on the bench so far.
+* **[M7] Wrong or missing without a word:**
+  * *Imports (K58 to K60):* repeated channel numbers, unknown units and digital channels that were left out.
+  * *Meters, logs, analysis and reports (K61 to K66, K78 to K82, K85, K86, K90 to K97).* K61 and K81 change how rise and fall time are measured, so results can differ from `v0.5.1`: say so in the release notes.
+  * *Simulators (K67, K68):* a query they do not know gets no answer, as on the instrument, so a misspelt command fails in the tests and not on the bench.
+* **[M8] Desktop, command line and I/O boards:**
+  * *Desktop:* the **Safe State** button works while an older question is open (K57), the closing questions and the frozen window (K14, K15), a question before closing while the generator is on (K103), an offer to switch off a supply or load that is removed (K20), the fields and the **Override** of the LAN scopes (K74, K75, K84), and a settings file that is never lost (K77).
+  * *Command line and pytest:* exit codes that mean what the guide says (K88, K102), and a test that says so if the scope was not restored (K98).
+  * *I/O boards and instrument list:* inputs that were never read (K41), Linux port names (K44), and a wrong hint of `instruments add` (K45).
+* **[M9] The small findings** listed at the end of the [known issues](known-issues.md#small-findings-of-2026-12-29).
+* **[M10] Missing tests:** 166 deliberate mistakes were put into copies of the code. Of the 24 most important ones, 21 went unnoticed. Add tests above all for supply limits close to the limit, the rules of an LCR batch, the scaling of Rigol and Tektronix data, and units. Take over the random test with several programs at once (K69).
 
-* **[P3.1] Plugin & Declarative Profile Driver Layer**
-  * Define formal capability protocols (`WaveformSource`, `ScalarMeter`, `LcrSweeper`, `SignalGenerator`, `PowerStimulus`, `ElectronicLoad`) and `metrideck.drivers` entry-point loading integrated with `service/slots.py`.
-  * Implement declarative YAML/TOML SCPI profile loader with explicit support for **command pacing delays**, **response regex/unit parsing**, and **quirk scale transforms**.
-  * Validate YAML profiles against representative desktop SCPI hardware:
-    * *Bench DMMs:* **OWON XDM1041** (USB-serial + SCPI `FREQ` scaling quirk test) and/or **Siglent SDM3045X** (LAN SCPI, scales across SDM3055/3065X).
-    * *Programmable DC Supplies (Stimulus):* **OWON SPE6103** (USB SCPI) and/or **Siglent SPD1305X / SPD3303X-E** (LAN SCPI + ~300 ms command settling delay test).
-    * *Electronic Loads (Optional Stimulus):* **Siglent SDL1020X-E** (standard TCP SCPI; avoid UDP-only loads unless explicitly testing UDP transport).
-* **[P3.2] Zero-Driver LAN/TCP Oscilloscope Support**
-  * Add pure TCP socket / LXI SCPI drivers for:
-    * **Siglent HD family** (`SDS802X HD` / `SDS804X HD`, sharing SCPI dialect across `SDS1000X HD`, `SDS3000X HD`, `SDS7000A`).
-    * **Rigol DHO family** (`DHO802` / `DHO804` / `DHO900`, plus optional `DS1000Z`).
-  * Support optional NI-VISA fallback alongside `pyvisa-py` for USBTMC devices so Windows users do not have to break vendor tools with Zadig unless desired.
-* **[P3.3] Large-Capture Storage & External Importers**
-  * Add **HDF5 / Parquet** storage backend for multi-megapoint captures (preventing CSV/Excel blowups on 8M–50M point records).
-  * Add importers for Rigol/Siglent/Tektronix `.csv` and `.wfm` files into **Library -> Analyse -> Report** so users can evaluate analysis and reporting on existing captures immediately.
+**Last, on the bench:** a short check of the Fluke 190-202 and 199C for K85 and K86, and the I/O boards from M4.
 
-**Phase 3A Exit Criteria** (met on simulators and sample files only; the LAN scope, DMM and supply are open [bench checks](#where-things-stand)): At least one Siglent HD or Rigol DHO scope runs over LAN with zero driver installation on Windows and Linux; at least one SCPI DMM and programmable DC supply run from YAML/TOML profiles; HDF5/Parquet storage and external `.csv`/`.wfm` importers pass end-to-end tests.
+**Not in this release:** 18 entries are by design (K16, K17, K21 to K25, K32, K34, K36, K38, K40, K46, K50, K53, K55, K56, K101). The other 20 were not chosen, as they need an unusual situation, only cost time, have no clean fix, or are gaps in messages (K18, K19, K26 to K28, K30, K31, K33, K35, K37, K42, K43, K47 to K49, K51, K52, K54, K99, K100). They stay in the [known issues](known-issues.md); Phase 4 deals with K18.
 
----
-
-### Phase 3A Follow-Up: Output Control for Supplies & Loads (`v0.4.0`) — ✅ Completed (simulators only)
-**Status:** Complete on `main` (PRs #1–#5). The first bench test on a real supply or load is still open; until then the profiles stay labelled protocol-compatible / untested. See [`docs/release-notes.md`](release-notes.md) for full details.
-**Objective:** Make switching a supply or load dependable before Phase 3B and Phase 4 build on it.
-
-* **Output engine in the service:** one controller at a time, OFF only once the instrument confirms it, clean-up after failed programs and restarts, and a latched Safe State. Checked against a written [fault model](design/output-safety.md#fault-model-what-the-rules-hold-against) in CI.
-* **CLI, Python API, and desktop panel** on that one engine.
-* **Bench test script:** `tools/bench_outputs.py` for the first run on real hardware.
-* **Importers:** Teledyne LeCroy `.trc`, Rigol `RG03`, and the MSO5000's variant of `RG01`.
-* **Reliability fixes:** captures, logs, and analysis results that could be lost, and imports with the wrong scale or time.
-
----
-
-### Phase 3B: Auxiliary Bench I/O (`v0.5.0`) — ✅ Completed
-**Objective:** Switch and read relays, fans, probes, and interlocks on any microcontroller, Raspberry Pi, or Modbus module, as dependably as supplies and loads.
-
-**Status:** Complete on `main` (released as `v0.5.0`). Both parts are merged: text boards, Modbus RTU and TCP, the CLI, Python and `pytest`, and `metrideck safe` ([guide](guides/bench-io.md), [known issues](known-issues.md#io-boards)), plus the desktop **Supplies & Loads** and **I/O** tabs ([desktop guide](guides/desktop-supplies-io-and-safe-state.md)). USB-only CLI readback passed on the Arduino Mega 2560 (text and Modbus RTU) and STM32 Nucleo-F446RE (text); external loads, desktop hardware controls, and the Pi Zero remain on the open [bench-check list](#where-things-stand).
-
-**Design:** [auxiliary I/O and its controller](superpowers/specs/2026-12-23-aux-io-controller-design.md), approved 2026-12-23. **Plan:** [first part](superpowers/plans/2026-12-23-aux-io.md): text boards, Modbus, and `metrideck safe`. In short:
-
-* **[P3.4] Description File per Board:** The user writes the firmware (or the program on a Pi) and a YAML file that says what to send, how to read the reply, and which value of each output is safe. Text over serial and TCP, and Modbus RTU/TCP. Every file gets a simulated board for `--fake`.
-  * **Modbus:** The user gives the connection (IP address or serial settings, port, device id). MetriDeck does the whole transaction and logs every error in plain words.
-* **A Controller of Its Own** in the background service, not the output engine for supplies and loads. One program controls a whole board; others may read it and make it safe. In general the same safety rules ([output safety](design/output-safety.md)); the design lists each difference.
-* **Loss of Contact:** After `timeout_s` (set by the user, 2 s by default) everything is to be safe: by the board itself if its firmware has a timer for it (`keepalive`), otherwise by MetriDeck once there is contact again. Boards without a timer are allowed, and marked "stays on if this PC fails".
-* **One Safe State for the Whole Bench** (`metrideck safe`): supplies, loads, and fans at once, everything else after them, 2 s at the latest. The same order when a program fails, and for programs that still run when the service stops. Supplies and loads that were left on on purpose stay on at a stop; whoever stops the service is told first (K46).
-* **[P3.5] In the Desktop (second part):** built on 2026-12-26 after this [design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md) and [plan](superpowers/plans/2026-12-26-desktop-io-and-supplies.md). In short:
-  * An **I/O tab** for checking a setup and finding faults, one board at a time: controls for its outputs, its inputs, buttons for its commands, and beside them a terminal, or reading and writing registers for Modbus.
-  * A **tab for supplies and loads**, whose panels were in **Meters** before. No panel is in two tabs ([ADR 001](adr/001-meter-workspace.md)).
-  * **A popup when a script is using what you want to change:** wait, or stop the script.
-  * A **Safe State** button for the whole bench, in sight on every tab.
-  * The channels of a board in the **Log**, as columns and as triggers.
-* **Not in this phase:** an editor for description files, repeated reads and macros in the terminal, typed commands for supplies and loads, firmware from MetriDeck, a protocol of our own, a MetriDeck program for the Pi, binary protocols other than Modbus ([planned features](planned-features.md)).
-
-**Phase 3B Exit Criteria** (met: the Mega and the Nucleo passed `metrideck io check` by readback): A text board over serial and one over TCP, and Modbus RTU and TCP, pass end-to-end tests through the background service, with safe values, loss of contact, and the bench-wide Safe State; the desktop part passes its tests; and at least one of the three real boards (Arduino Mega, STM32 Nucleo, Pi Zero) has passed `metrideck io check`. The other two stay on the list of open bench checks.
+**Exit Criteria:** CI is green on Python 3.12, on the newest supported version, and with the oldest stated packages; no workflow warns about an outdated action; every issue of M6 to M9 is fixed with a test and removed from the known issues; the deliberate mistakes of M10 are noticed; the two Fluke meters have passed their check; the I/O boards have passed `metrideck io check` with the current cores.
 
 ---
 
@@ -249,11 +187,9 @@ As of 2026-12-28:
 If `v0.6.0` gets too large, it can be released after step 2, and the rest follow as `v0.6.x`.
 
 * **[P4.0] What Has to Be Right First**
-  * **Captures that can carry a verdict:** a capture says whether the scope really triggered (K7), and its settings belong to it (K9).
-  * **The generator goes off:** a run that fails or is interrupted switches the generator off, also after a lost connection (K11, K12). It is the only stimulus that has been checked on the bench so far.
+  * **The fixes in M6 of `v0.5.2`:** captures that can carry a verdict, and a generator that goes off. Phase 4 does not start without them.
   * **Only outputs under the engine:** a plan that switches a supply or load from a plugin driver (K18) is refused before it starts.
   * **Reports and Library out of the desktop package:** move the Qt-free core of `metrideck.desk.report` and `metrideck.desk.library` into packages of their own, with a CLI command for any saved record (Invariant #1).
-  * **Python 3.11 or newer** is required from `v0.6.0`.
 * **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner**
   * Define versioned YAML/TOML test-plan schema (`*.metrideck.yaml`) separating:
     * **Bench Binding (Logical Roles):** Maps abstract roles (`rail_psu`, `main_scope`, `dmm_vout`, `lcr`, `fixture_io`) to physical or `--fake` instruments/channels so the same board test runs across different benches without editing steps.
@@ -274,7 +210,7 @@ If `v0.6.0` gets too large, it can be released after step 2, and the rest follow
   * Auto-generate failure overlay PNGs highlighting out-of-mask regions whenever a mask check fails.
 * **[P4.4] Workflow Authoring & Live Execution Monitor GUI (Run Tab)**
   * **Structured Workflow Builder:** Form- and list-based editor for adding, reordering, parameterizing, and editing data-driven limits on typed steps—round-tripping cleanly to git-friendly YAML (no opaque binary plans, no node-graph bloat).
-  * **Live Execution Monitor:** UUT serial/metadata entry, step-by-step live status badges (`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIPPED`), inline measured values vs. limits (`VOUT = 3.301 V [3.20..3.40 V] PASS`), live trace/sweep preview of the active step, interactive prompts for `operator_prompt` steps (*"Move probe to TP4 and click Continue"*), and a prominent **Pause / Emergency Abort (Safe-Stop)** control. An `operator_prompt` must never hold up **Safe State**, as older questions of the window do (K57).
+  * **Live Execution Monitor:** UUT serial/metadata entry, step-by-step live status badges (`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIPPED`), inline measured values vs. limits (`VOUT = 3.301 V [3.20..3.40 V] PASS`), live trace/sweep preview of the active step, interactive prompts for `operator_prompt` steps (*"Move probe to TP4 and click Continue"*), and a prominent **Pause / Emergency Abort (Safe-Stop)** control. An `operator_prompt` must never hold up **Safe State**.
   * **Live Bench & Aux I/O Strip:** Displays active guard status, live probe temperatures, relay states, and fan PWM duty alongside step verdicts, plus manual safe-state controls once a run pauses or aborts.
   * **Library Run History:** Group all captures, meter logs, LCR sweeps, and auxiliary telemetry generated during a test run under one `RunRecord` indexed by UUT serial number and overall verdict.
 * **[P4.5] Automatic Multi-Format Test Reports (HTML / PDF / Excel / JSON)**
@@ -315,6 +251,7 @@ Before marking any task complete, verify all applicable items:
 - [ ] **Asymmetric Safe-State & Sensor-Fault Tested:** Every controllable output defines an explicit fault/teardown value (never blindly zeroed), a board that goes safe by itself is checked with `metrideck io check`, and open/disconnected sensors (`open`/`range`/`stale`/timeout) trigger deterministic faults rather than silently passing limit checks.
 - [ ] **Output Engine Changes Run the Whole Fault Model:** any change in `src/metrideck/outputs` passes `tests/outputs/test_fault_model.py` with `METRIDECK_FAULTS=all` ([how](../CONTRIBUTING.md#non-hardware-suite-default)).
 - [ ] **Transport & Hardware Hygiene:** Persistent serial handles respect `dtr`/`boot_delay_ms`, and only the background service opens an I/O board's port.
+- [ ] **Current, Supported Versions:** A new dependency, CI action or tool starts at its current version, is still maintained, and has packages for every Python version MetriDeck supports, from 3.12 on.
 - [ ] **Unit & Metadata Fidelity:** Logged values, LCR sweeps, auxiliary sensor readings, workflow verdicts, and exports preserve explicit physical units (`V`, `A`, `Hz`, `F`, `H`, `Ohm`, `ESR`, `D`, `Q`, `degC`, `RPM`, `%`), limits, and UUT/instrument/firmware metadata.
 - [ ] **Sanitized Diagnostics:** Any new connection, node, or driver error surfaces cleanly through `Help -> Copy diagnostics` without leaking serial numbers, local usernames/paths, or tokens.
 - [ ] **Strict Hardware Labeling:** README and docs distinguish **Tested Hardware (exact model + firmware)** from **Protocol-Compatible / Untested** devices.

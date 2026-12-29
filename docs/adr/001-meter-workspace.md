@@ -4,7 +4,7 @@
 * **Date:** 2026-12-13
 * **Amended:** 2026-12-26 ([Section 7](#7-amendment-two-more-tabs-2026-12-26)): tabs of their own for supplies and loads, and for I/O boards.
 * **Phase Gate:** Phase 1 deliverable **P1.4** — mandatory prerequisite before any Phase 2 UI implementation.
-* **Roadmap Reference:** [MetriDeck Strategic Roadmap](../metrideck-strategic-roadmap.md) (Section 2 Invariant #2 & Section 4 Phase 1 / Phase 2).
+* **Roadmap Reference:** [MetriDeck Strategic Roadmap](../metrideck-strategic-roadmap.md) (Section 2 Invariant #2, and Phases 1 and 2 under Released Phases).
 
 ---
 

@@ -194,5 +194,5 @@ To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**
 | **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
 | **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15, Fluke 123 / 199C / 190-202 and the LC1020E with OpenLCR `v1.1.2` |
-| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (`v0.5.1` maintenance done → Phase 4 Workflows) |
+| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (`v0.5.2` maintenance with Python 3.12 or newer → Phase 4 Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

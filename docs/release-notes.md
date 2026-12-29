@@ -9,7 +9,7 @@ Built on `v0.5.0`. A maintenance release without new features: we went through t
 ### Before you update
 
 - **Stop the old service:** close MetriDeck and your scripts, update, then run `metrideck service --stop`.
-- **Python 3.10 to 3.14.** This is the last version for Python 3.10: `v0.6.0` will need 3.11.
+- **Python 3.10 to 3.14.** This is the last version for Python 3.10: the next version, `v0.5.2`, needs 3.12.
 - **Scripts and tests that used to pass can now fail,** where the result meant nothing:
   - a limit that is NaN raises `ValueError`; the check used to pass;
   - `period_outliers` raises `UnusableSignal` if the record has no complete cycle;
