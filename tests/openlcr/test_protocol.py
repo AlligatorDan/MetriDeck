@@ -170,3 +170,14 @@ def test_bmp_and_block_parsers() -> None:
         "unit": "Ohm",
         "after_off": 0,
     }]
+
+
+@pytest.mark.parametrize("count", [0, 16 * 1024 * 1024 + 1])
+def test_a_screen_image_of_an_impossible_size_is_refused(count) -> None:
+    with pytest.raises(ProtocolError, match="byte count"):
+        parse_bmp_header(f"##OLCR-BMP {count}##")
+
+
+def test_a_reading_at_0_hz_is_refused() -> None:
+    with pytest.raises(ProtocolError, match="freq_hz"):
+        parse_meas_row("135.1,0,stable,Z,1.0e+01,Ohm,ESR,1.0e+01,Ohm,1.0e+01,-4.5e-03")

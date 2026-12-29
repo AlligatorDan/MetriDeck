@@ -1,9 +1,9 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.5.1` (MIT, Python 3.10 to 3.14, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.5.2` (MIT, Python 3.12 to 3.15, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR v1.0.0` and `v1.1.2`) on Windows 11 (x64). The Arduino Mega 2560 and STM32 Nucleo-F446RE passed a [USB readback check](guides/bench-io.md#checked-on-the-bench) as I/O boards, without external loads.
-> **Next Version:** [`v0.5.2`](#maintenance-release-v052), a maintenance release that needs Python 3.12 or newer. Phase 4 follows as `v0.6.0`.
+> **Next Version:** `v0.6.0` with [Phase 4](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060): test workflows, live monitoring and reports.
 > **Last reviewed:** 2026-12-29, against the [known issues](known-issues.md) and the current versions of all dependencies.
 
 ---
@@ -81,13 +81,12 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 3. Where Things Stand
 
-As of 2026-12-29. **Next version: `v0.5.2`, with Python 3.12 as its oldest supported version.**
+As of 2026-12-29. **Next version: `v0.6.0`, Phase 4.** Python 3.12 is the oldest supported version.
 
 | Version | What | Software | On real hardware |
 | --- | --- | --- | --- |
-| `v0.2.0` to `v0.5.1` | [Released phases](#released-phases) | ✅ Released | Partly, see below |
-| **`v0.5.2`** | [Maintenance: current versions and known issues](#maintenance-release-v052) | **Next** | Fluke 190-202 and 199C, and the I/O boards with current cores |
-| `v0.6.0` | [Phase 4: test workflows, live monitoring & reports](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060) | Planned | On the instruments already tested first |
+| `v0.2.0` to `v0.5.2` | [Released phases](#released-phases) | ✅ Released | Partly, see below |
+| **`v0.6.0`** | [Phase 4: test workflows, live monitoring & reports](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060) | **Next** | On the instruments already tested first |
 | `v0.7.0` | [Phase 5: bus decoders, handoff exports & MCP](#phase-5-bus-decoders-handoff-exports--agent-mcp-integration-v070) | Planned | - |
 
 ### Released Phases
@@ -102,12 +101,13 @@ The details are in the [release notes](release-notes.md); the former task lists 
 | 3A follow-up: output control | `v0.4.0` | The [output engine](design/output-safety.md) for supplies and loads, with a latched Safe State | ❌ None: simulators only |
 | 3B: Auxiliary bench I/O | `v0.5.0` | [I/O boards](guides/bench-io.md) over text and Modbus ([design](superpowers/specs/2026-12-23-aux-io-controller-design.md)), one Safe State for the whole bench, and the **I/O** and **Supplies & Loads** tabs ([design](superpowers/specs/2026-12-26-desktop-io-and-supplies-design.md)) | 🟡 USB readback from the CLI on Mega & Nucleo |
 | Maintenance | `v0.5.1` | No wrong numbers or false passes without a word, Python 3.14 | ✅ OpenLCR `v1.1.2`. The rest with simulators only |
+| Maintenance | `v0.5.2` | Python 3.12 to 3.15 and current versions of everything else, and the known issues that could spoil a result | 🟡 Fluke 190-202 and 199C, Nucleo with the current core. The rest with simulators only |
 
 ### Open Bench Checks
 
 **The main risk:** two released phases have never met a real instrument. Each check below needs the instrument, and a model moves to *Tested Hardware* only after its check. In order of what they hold up:
 
-1. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
+1. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included, and again on the Nucleo on 2026-12-29 with the current STM32 core. The Mega was not run again with its current core. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
 2. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
 3. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 4. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
@@ -125,52 +125,17 @@ The details are in the [release notes](release-notes.md); the former task lists 
 
 ## 4. What Comes Next
 
-### Maintenance Release (`v0.5.2`)
-**Objective:** Current, fully supported versions of everything MetriDeck is built on, and the [known issues](known-issues.md) resolved that could spoil a result or stand in the way of Phase 4, with what the review of 2026-12-29 found. No new features. State of the versions below: 2026-12-29.
+### Supported Versions
 
-**Python versions:**
+| Python | Since `v0.5.2` |
+| --- | --- |
+| **Oldest supported** | **3.12** ([security fixes until October 2028](https://peps.python.org/pep-0693/)) |
+| **Main version** (development, Windows bundle) | 3.14, then 3.15 once `h5py` has a package for it |
+| **Newest supported** | 3.15 ([security fixes until October 2031](https://peps.python.org/pep-0790/)), without the `[hdf5]` extra until then |
 
-| | `v0.5.1` | `v0.5.2` |
-| --- | --- | --- |
-| **Oldest supported** | 3.10 | **3.12** ([security fixes until October 2028](https://peps.python.org/pep-0693/)) |
-| **Main version** (development, Windows bundle) | 3.10 | 3.14, then 3.15 once `h5py` has a package for it |
-| **Newest supported** | 3.14 | 3.15 ([security fixes until October 2031](https://peps.python.org/pep-0790/)), without the `[hdf5]` extra until then |
-
-Python 3.10 has had no security updates since October 2026, 3.11 gets its last ones in [October 2027](https://peps.python.org/pep-0664/), and current NumPy already needs 3.12. Ubuntu 24.04 (3.12) and Debian 13 (3.13) keep working with the Python they come with. On an older Python, `pip` goes on installing `v0.5.1`.
-
-**First part: current versions**
-
-* **[M1] GitHub Actions:** move to the current major versions: `checkout` v7, `setup-python` v7, `upload-artifact` v7, `download-artifact` v8 and `action-gh-release` v3. The ones in use were written for Node 20, which GitHub [removed in September 2026](https://github.blog/changelog/2026-09-24-node-20-is-no-longer-available-in-github-actions/); they still run, but on Node 24 and with a warning. The release workflow changes too, so try it without publishing first.
-* **[M2] Python:** change `requires-python`, the classifiers, CI, the bundle and the docs together, as in the table above.
-* **[M3] Python packages:**
-  * State the oldest version of each package that MetriDeck really works with, and test with exactly those in one CI job. Most have no lower limit today, and CI only ever sees the newest.
-  * Move `pymodbus` (tests only) from 3.12 to the current 3.17. Its interface changes between versions, so the test server has to be adapted.
-  * Check `pyserial` on Python 3.15. Its last release, 3.5, is from 2020, and every Fluke, OpenLCR and serial I/O connection depends on it. If it stops working, a replacement goes behind the existing transport layer.
-* **[M4] Board programs:** build the example sketches with the current Arduino AVR core (1.8.8) and STM32 core (3.1.0, a new major version since 2.x), write the versions used in [`tools/io_boards`](../tools/io_boards/README.md), and repeat `metrideck io check` on the Mega and the Nucleo.
-* **[M5] Staying current:** Dependabot opens grouped monthly pull requests for GitHub Actions and Python packages, and CI judges them. The rule for Python: add a new version once the dependencies have packages for it, and drop an old one in the next release after it has less than a year of security fixes left.
-
-**Second part: known issues,** in this order:
-
-* **[M6] What Phase 4 needs for a verdict:**
-  * *Checks that pass by mistake (K70 to K72, K87):* missed runts, a level that is never reached, an old PASS after **Clear**, and limits that are not a number.
-  * *LAN scopes (K7 to K10, K73, K76):* a capture says whether the scope really triggered, its settings belong to it, nobody else changes them meanwhile, and a channel that is off is refused.
-  * *Signal generator (K11 to K13, K83, K89):* it goes off after an interrupted run, also after a lost connection, and the screen shows its real state. It is the only stimulus checked on the bench so far.
-* **[M7] Wrong or missing without a word:**
-  * *Imports (K58 to K60):* repeated channel numbers, unknown units and digital channels that were left out.
-  * *Meters, logs, analysis and reports (K61 to K66, K78 to K82, K85, K86, K90 to K97).* K61 and K81 change how rise and fall time are measured, so results can differ from `v0.5.1`: say so in the release notes.
-  * *Simulators (K67, K68):* a query they do not know gets no answer, as on the instrument, so a misspelt command fails in the tests and not on the bench.
-* **[M8] Desktop, command line and I/O boards:**
-  * *Desktop:* the **Safe State** button works while an older question is open (K57), the closing questions and the frozen window (K14, K15), a question before closing while the generator is on (K103), an offer to switch off a supply or load that is removed (K20), the fields and the **Override** of the LAN scopes (K74, K75, K84), and a settings file that is never lost (K77).
-  * *Command line and pytest:* exit codes that mean what the guide says (K88, K102), and a test that says so if the scope was not restored (K98).
-  * *I/O boards and instrument list:* inputs that were never read (K41), Linux port names (K44), and a wrong hint of `instruments add` (K45).
-* **[M9] The small findings** that the review of 2026-12-29 listed at the end of the known issues.
-* **[M10] Missing tests:** 166 deliberate mistakes were put into copies of the code. Of the 24 most important ones, 21 went unnoticed. Add tests above all for supply limits close to the limit, the rules of an LCR batch, the scaling of Rigol and Tektronix data, and units. Take over the random test with several programs at once (K69).
-
-**Last, on the bench:** a short check of the Fluke 190-202 and 199C for K85 and K86, and the I/O boards from M4.
-
-**Not in this release:** 18 entries are by design (K16, K17, K21 to K25, K32, K34, K36, K38, K40, K46, K50, K53, K55, K56, K101). The other 20 were not chosen, as they need an unusual situation, only cost time, have no clean fix, or are gaps in messages (K18, K19, K26 to K28, K30, K31, K33, K35, K37, K42, K43, K47 to K49, K51, K52, K54, K99, K100). They stay in the [known issues](known-issues.md); Phase 4 deals with K18.
-
-**Exit Criteria:** CI is green on Python 3.12, on the newest supported version, and with the oldest stated packages; no workflow warns about an outdated action; every issue of M6 to M9 is fixed with a test and removed from the known issues; the deliberate mistakes of M10 are noticed; the two Fluke meters have passed their check; the I/O boards have passed `metrideck io check` with the current cores.
+* **Python:** add a new version once the dependencies have packages for it, and drop an old one in the next release after it has less than a year of security fixes left.
+* **Packages and GitHub Actions:** Dependabot opens grouped monthly pull requests, and CI judges them. One CI job tests with exactly the oldest stated versions.
+* **Known issues left open in `v0.5.2`:** some are by design. The others need an unusual situation, only cost time, have no clean fix, or are gaps in messages. They stay in the [known issues](known-issues.md); Phase 4 deals with K18.
 
 ---
 
@@ -187,7 +152,7 @@ Python 3.10 has had no security updates since October 2026, 3.11 gets its last o
 If `v0.6.0` gets too large, it can be released after step 2, and the rest follow as `v0.6.x`.
 
 * **[P4.0] What Has to Be Right First**
-  * **The fixes in M6 of `v0.5.2`:** captures that can carry a verdict, and a generator that goes off. Phase 4 does not start without them.
+  * ✅ **Done in `v0.5.2`:** captures that can carry a verdict, and a generator that goes off after an interrupted run.
   * **Only outputs under the engine:** a plan that switches a supply or load from a plugin driver (K18) is refused before it starts.
   * **Reports and Library out of the desktop package:** move the Qt-free core of `metrideck.desk.report` and `metrideck.desk.library` into packages of their own, with a CLI command for any saved record (Invariant #1).
 * **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner**

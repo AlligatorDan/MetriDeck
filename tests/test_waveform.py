@@ -334,3 +334,16 @@ def test_the_rails_of_the_adc_move_with_the_offset(offset):
     for rail, clips in ((None, False), (hw.ADC_MAX, True), (hw.ADC_MIN, True)):
         volts = inside if rail is None else np.append(inside, rail * step - offset)
         assert Trace(1, volts, 1e6, vdiv=1.0, offset=offset).clipped is clips
+
+
+def test_scale_and_offset_are_not_mixed_up_in_the_file(tmp_path):
+    Capture({1: Trace(1, np.linspace(-1, 1, 100), 1e6, 2.0, 0.5)}, True).save(tmp_path / "c.npz")
+    back = Capture.load(tmp_path / "c.npz").ch1
+    assert (back.srate, back.vdiv, back.offset) == (1e6, 2.0, 0.5)
+
+
+def test_minimum_and_maximum_are_not_mixed_up_in_the_csv(tmp_path):
+    v = np.linspace(-1, 1, 10)
+    Capture({1: Trace(1, v, 1e6, 1.0, 0.0, envelope=(v - 0.25, v + 0.5))}, True).to_csv(tmp_path / "c.csv")
+    head, first = [line.split(",") for line in (tmp_path / "c.csv").read_text().splitlines()[:2]]
+    assert dict(zip(head[1:], map(float, first[1:]))) == {"ch1": -1.0, "ch1_min": -1.25, "ch1_max": -0.5}

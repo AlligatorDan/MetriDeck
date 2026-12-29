@@ -50,6 +50,14 @@ def test_limits_that_overflow_pass_nothing():
     ({"sec_max": 0.5}, {"sec_value": 0.6}, "FAIL", "> max"),
     ({"sec_min": 0.5}, {"sec_value": 0.3}, "FAIL", "< min"),
     ({"sec_max": 0.5}, {"sec_value": None}, "FAIL", "no valid secondary reading"),
+    ({"param": "Z"}, {"param": "ESR"}, "FAIL", "parameter mismatch"),       # both in ohms, say
+    ({"param": "C"}, {}, "PASS", "within"),
+    ({}, {"value": None}, "FAIL", "no valid primary reading"),
+    # a part that lies exactly on a limit is a good one
+    ({"tol_low": 95e-6}, {"value": 95e-6}, "PASS", "within"),
+    ({"tol_high": 105e-6}, {"value": 105e-6}, "PASS", "within"),
+    ({"sec_max": 0.5}, {"sec_value": 0.5}, "PASS", "within"),
+    ({"sec_min": 0.5}, {"sec_value": 0.5}, "PASS", "within"),
     ({"sec_max": 0.5, "sec_param": "ESR"}, {"sec_param": "D", "sec_value": 0.01}, "FAIL", "secondary parameter mismatch"),
 ])
 def test_verdicts(spec, reading, verdict, why):

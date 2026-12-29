@@ -4,7 +4,13 @@
 
 Built on `v0.5.1`. A maintenance release without new features. It brings Python and all packages up to date, and fixes what a second review found: checks that passed by mistake, numbers under the wrong name or unit, and things that went missing without a word. The [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.2/docs/known-issues.md) list what is left.
 
-**Hardware verification status:** Everything in this version was tested with simulators, sample files and recordings from real meters only.
+**Hardware verification status:** On 2026-12-29 these were checked on the real instruments:
+
+- **Fluke 190-202** (`V11.46`): `set_dmm()` with all functions and current probes, and `exit_dmm()`.
+- **Fluke 199C** (`V08.04`): changing the settings, leaving AUTO, and the alarm when the meter falls back into full AUTO.
+- **STM32 Nucleo-F446RE** as an I/O board, by USB readback without a load.
+
+Everything else in this version was tested with simulators, sample files and recordings from real meters only. That includes the changes for the Hantek and its generator, the LAN scopes, and supplies and loads. The [hardware notes](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.2/docs/hardware-notes.md) say what was seen.
 
 ### Before you update
 

@@ -473,3 +473,49 @@ def test_a_test_fails_if_nobody_can_say_that_its_board_is_safe(pytester, board_f
     result = pytester.runpytest("--metrideck-fake")
     result.assert_outcomes(passed=2, errors=1)
     result.stdout.fnmatch_lines(["*SafeStateError*bench-fixture*may not be*"])
+
+
+def test_another_program_that_has_the_board_by_now_is_left_alone(pytester, board_files):
+    pytester.makepyfile("""
+        seen = []
+
+        def test_one(instrument):
+            io = instrument("bench-fixture")
+            io.set("dut_power", "on")
+            engine = io._backend._io
+            stop = engine.safe_state("somebody else")
+            other = engine.open_session("ripple_test.py", pid=4711)
+            engine.rearm(other, stop.revision)
+            engine.set(other, "dut_power", "on")
+            seen.append(engine)
+
+        def test_two():
+            assert {o.channel: o.asked for o in seen[0].view().outputs}["dut_power"] == "on"
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+def test_a_failed_setup_leaves_evidence_too(pytester):
+    pytester.makepyfile("""
+        import pytest
+
+        @pytest.fixture
+        def powered(scope):
+            assert not "the board is up"
+
+        def test_board(powered):
+            pass
+    """)
+    pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider").assert_outcomes(errors=1)
+    assert list((pytester.path / "metrideck-artifacts").glob("*test_board*.npz"))
+
+
+def test_the_capture_of_one_test_is_no_evidence_for_the_next(pytester):
+    pytester.makepyfile("""
+        def test_one(scope):
+            scope.capture()
+
+        def test_two(scope):
+            assert scope.last_capture is None
+    """)
+    pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)

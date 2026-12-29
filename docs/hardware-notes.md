@@ -729,7 +729,7 @@ What MetriDeck does:
 
 - On the bench, `GD`, `GL`, `GR`, the keypad, `TA`, `SO`, `CM` and `RI` were never sent to the 199C. So MetriDeck's power-off and keypad commands are untested on it. `DS` was sent once on 2026-12-08 with the owner's approval: the default setup is full AUTO (node 115 = 1f, A 500 mV/div at 10:1, 20 µs/div, input B off).
 - Input B as a `QM` source (source 2): the table never named it on the bench.
-- The settings writes 199C-6 verified are now also driven by MetriDeck's own set path (`set_settings`: the CLI's `fluke set` and the panel's settings form), each write backed up first and read back node by node. `tests/hardware/test_hw_fluke_set.py` covers that path end to end on the real meter; its bench result will be recorded here once run.
+- The settings writes 199C-6 verified are now also driven by MetriDeck's own set path (`set_settings`: the CLI's `fluke set` and the panel's settings form), each write backed up first and read back node by node. `tests/hardware/test_hw_fluke_set.py` covers that path end to end on the real meter; it passed on 2026-12-10, 2026-12-17 and 2026-12-29 ([199C-6](#199c-6-writable-settings-verified-on-the-bench-2026-12-07-to-2026-12-09)).
 
 ## 199C-6. Writable settings (verified on the bench, 2026-12-07 to 2026-12-09)
 
@@ -762,6 +762,14 @@ The desktop app's own code on the 199C on COM6, driven by a script through the r
 - **Recall & capture (desktop app).** `RS` does not hold the 199C's display (`IS` showed no HOLD after `RS 1`, 2026-12-05), so the traces saved after a recall are what the meter acquires under the recalled setup, not a waveform stored with the register; the saved settings say so ("Fluke capture"). The setup the meter had is backed up before `RS`, like a settings write's. Asked for A+B, it captures the inputs the recalled setup has on: the 199C refused `QW 20` with B off (2026-12-14). A capture that fails after the recall says the meter now has the recalled setup and where the backup is. The 123's `RS` has no hardware test, and its profile assumes it does not hold either.
 - **Reading writes, mostly not yet bench-run.** The Reading 1 / 2 row below was read off front-panel changes (`tools/map_fluke_setup.py watch`). One write from a PC has run on the meter (2026-12-14, above): R1 → A · Hz with R2 off, so Hz's sub-options and one slot on alone are confirmed. Not yet run: a `PS` of node 52 (Reading 2), of source B, or of the other kinds. The desktop app's tiles send these writes; each saves a backup first and reads the setup back, and a write after which the meter reads back in full AUTO (how it takes an invalid setup) is reported as such, naming the backup. Run them on the bench before relying on them.
 
+#### Bench run, 2026-12-29 (`v0.5.2`)
+
+- **As found:** scope view with AUTO on, node 115 = `10` (a fourth value seen in AUTO, besides `1f`, `1b` and `18`). `set_settings()` was refused, with nothing changed.
+- **Way out from Python:** `set_settings(..., auto_off_register=15)` recalled register 15, then wrote the timebase with AUTO off. Only nodes 111 and 115 changed, and the dependent nodes 107 and 130.
+- **Fall into full AUTO is noticed:** an invalid timebase (10 s/div) was put into the block on its way to the meter, twice. The meter acknowledged it and read back 115 = `1f`, and `set_settings()` raised `SetReadbackError` of AUTO, naming the backup.
+- **No false alarm:** `test_hw_fluke_set.py` 15 passed, 1 skipped (`B` off, as Reading 1 uses input B), `test_hw_199c.py` and `test_hw_199c_depth.py` passed.
+- **Left as found:** the first backup was loaded again and AUTO was on. Every node matched except the ones that change by themselves (81, 130, 140).
+
 ### The settings
 
 | Setting | Node | Encoding | Verified |
@@ -778,7 +786,7 @@ The desktop app's own code on the 199C on COM6, driven by a script through the r
 | Trigger level | 103 | 2-byte signed, 250 per division from the source trace's zero | −1000 … +1000, *screen* (+250 = one division above A's zero). |
 | Trigger position | 113 | 5-byte number, seconds; negative moves the trigger point right (more pre-trigger) | At 50 µs/div: −12 div (−600 µs) … +1000 div (+50 ms), *screen*. −13 div and +10000 div are invalid. **The limit is in divisions of the present timebase:** −44 µs at 2 µs/div (−22 div) is invalid. A timebase change has to bring 113 into range in the same setup. |
 | Reading 1 / 2 | 51 / 52 | byte 0 bit 0x80 = on; byte 1 source (01 A, 02 B); byte 2 kind; bytes 3–4 sub-options | Front panel: kinds 03 V AC+DC rms, 02 V AC, 20 V AC PWM, 04 V peak-to-peak, 0b Hz (sub-options 0a 08; the others 01 01). Rise time is a cursor reading: node 55 = 01 turns cursors on, node 70 changes, and the readings turn off. Other kinds not mapped. **Written from a PC: R1 A · Hz only** (2026-12-14; see "Reading writes, mostly not yet bench-run" above). |
-| AUTO | 115 | 00 off, 1f full AUTO, 1b and 18 seen in AUTO | Not written on its own: the desktop app writes 00 only after an `RS 15` that turned AUTO off (see above). `IS` bit 8 (AutoRanging) follows it: 14536 with 115 = `1b`, 14528 after `RS 15` set it to `00` (2026-12-14). |
+| AUTO | 115 | 00 off, 1f full AUTO, 1b, 18 and 10 seen in AUTO | Not written on its own: the desktop app writes 00 only after an `RS 15` that turned AUTO off (see above). `IS` bit 8 (AutoRanging) follows it: 14536 with 115 = `1b`, 14528 after `RS 15` set it to `00` (2026-12-14). |
 
 ## 199C-7. Capture depth and Replay (bench 2026-12-17)
 
@@ -872,6 +880,7 @@ Observed on one Fluke 190-202 with firmware `V11.46` (`ID`: `FLUKE 190-202;V11.4
 - **Hardware test results (2026-12-15, `COM3`):**
   - `tests/hardware/test_hw_190_202.py`: `test_hw_190_202_session` and `test_hw_190_202_remote_control_and_restore` both **PASSED** (verifying direct AUTO exit, 3000-sample 16-bit normal capture, 20 MHz BWL, dots display, 1-2-4 timebase, dual trigger slope, vertical cursors + live `QM 61..76` readouts, 4-slot `R1`–`R4` reading configuration including `off`, `RP` replay frame capture + `AT`, and byte-exact node-by-node restore).
   - `tests/hardware/test_hw_fluke_set.py` (`METRIDECK_HW_190_PORT=COM3`): **22 passed, 1 expected skip (`B` off refused while `R2`/`R3` use input B), 0 failed** across all writable settings in `WRITABLE_190` (`A/B coupling`, `A/B bandwidth`, `A/B probe`, `A/B range`, `A/B position`, `Timebase`, `Acquisition`, `Display`, `Trigger position`, `Trigger type`, `Trigger source`, `Trigger level`, `Trigger slope`, `Trigger mode`, `Cursors`, `Cursor source`, `Cursor readout`).
+- **Bench run, 2026-12-29 (`COM3`, `v0.5.2`):** `set_dmm()` for all 11 functions, relative on and off, and all 8 current probes: every node read back as written. `exit_dmm()` came back to Scope from DMM and from `Meter (4-ch)`. A trigger position at 100 ms/div was refused before anything was sent. `test_hw_190_202.py`: 2 of 2 passed. The setup as found was loaded back and matched, apart from the dependent nodes.
 
 ### Verified 190-202 setup nodes (`setup_map_190.py`)
 

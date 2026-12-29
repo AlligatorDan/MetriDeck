@@ -34,7 +34,7 @@ import time
 import pytest
 
 from metrideck.instruments.fluke.profiles import PROFILE_199C
-from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter
+from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter, writable_names
 
 PORT = os.environ.get("METRIDECK_HW_199C_PORT")
 if not PORT:
@@ -43,7 +43,7 @@ if not PORT:
 
 pytestmark = pytest.mark.hardware
 
-_SETTING_NAMES = {"A range", "B range", "Timebase", "Trigger source", "Reading 1"}   # settings() of a QS reply
+_SETTING_NAMES = {"A", *writable_names("fluke199c"), "Reading 1"}   # settings() of a QS reply
 
 
 class _Fluke199C(FlukeScopeMeter):

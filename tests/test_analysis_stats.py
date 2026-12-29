@@ -165,3 +165,12 @@ def test_the_windows_are_the_textbook_ones():
     n = 8                                       # periodic: the symmetric window of n + 1 without its last value
     for name, known in (("hann", np.hanning), ("hamming", np.hamming), ("blackman", np.blackman)):
         np.testing.assert_allclose(_window(name, n), known(n + 1)[:-1], atol=1e-12, err_msg=name)
+    a, x = (0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368), 2 * np.pi * np.arange(n) / n
+    flattop = sum((-1) ** k * c * np.cos(k * x) for k, c in enumerate(a))       # as in SciPy and MATLAB
+    np.testing.assert_allclose(_window("flattop", n), flattop, atol=1e-12)
+
+
+def test_the_standard_deviation_is_that_of_these_values():
+    """Not the estimate for others from the same source, which divides by one less."""
+    from metrideck.analysis import describe
+    assert describe([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).std == pytest.approx(2.0)

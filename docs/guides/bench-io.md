@@ -678,6 +678,8 @@ A few small programs under [`tools/io_boards`](../../tools/io_boards/README.md) 
 
 On 2026-12-26, the command-line checks ran through an isolated Windows service on a USB-only Mega 2560 and Nucleo-F446RE. For each successful timer check, the board reported `on` and 40%, then `off` and 100% after four seconds of silence. This verifies firmware readback only. There was no external LED or load, and the exact switch-off time was not measured. The Mega RTU profile needed a two-second startup delay. Without it, repeated requests received no reply.
 
+On 2026-12-29 the Nucleo passed the same checks again, with its program built with the current STM32 core (3.1.0). The program for the Mega compiles with the current Arduino AVR core (1.8.8), but was not run again.
+
 | Check | Arduino Mega | STM32 Nucleo | Raspberry Pi Zero |
 | --- | --- | --- | --- |
 | Connected by | USB | USB (ST-LINK) | network |
