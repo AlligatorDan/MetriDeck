@@ -4,8 +4,6 @@ Open gaps in what is already committed, for whoever picks them up. Remove an ent
 
 The entries below apply to `v0.5.2`. "Reproduced" means with simulators or sample files. The supply and load entries (K16 on) are from the output engine, tested with simulators only. The I/O board entries (K31 on) are from the auxiliary I/O controller and desktop tabs.
 
-**In `v0.4.0` only (fixed in `v0.5.0`):** with a real supply, load or SCPI meter in the instrument list, the background service ended right after its start if the desktop packages were installed, because its tray icon did not know the model. Programs then said `lost connection to the scope service`, and `service.log` said nothing. On `v0.4.0`, start the service without the icon: set the environment variable `METRIDECK_SERVICE_EXTRA_ARGS` to `--no-tray` (in PowerShell `setx METRIDECK_SERVICE_EXTRA_ARGS "--no-tray"`, then open a new window). Simulated instruments were not affected.
-
 ## Supplies and loads
 
 | # | Gap | What happens | Basis |
@@ -69,10 +67,12 @@ The entries below apply to `v0.5.2`. "Reproduced" means with simulators or sampl
 
 ## Not checked on a real instrument
 
-- The I/O desktop tab, bench-wide Safe State, external outputs, timed service and cable failures, and the Raspberry Pi Zero. The USB-only Mega and Nucleo passed the CLI text checks by readback on 2026-12-26. The Mega also passed Modbus RTU with a two-second startup delay. See the [bench results](guides/bench-io.md#checked-on-the-bench).
+- What changed for the Hantek DSO2D15 in `v0.5.1` and `v0.5.2`. Above all: the generator goes off when a program dies or loses its connection to the service, the desktop shows its real state after a change that failed, and a data packet that is missing or comes twice is an error. After a crash, look at the generator yourself until this has been checked.
+- The I/O desktop tab, bench-wide Safe State, external outputs, timed service and cable failures, and the Raspberry Pi Zero. The USB-only Mega and Nucleo passed the CLI text checks by readback on 2026-12-26, and the Nucleo again on 2026-12-29 with its current core. The Mega also passed Modbus RTU with a two-second startup delay; its program compiles with the current core, but was not run again. See the [bench results](guides/bench-io.md#checked-on-the-bench).
+- Fluke 199C: of the readings that MetriDeck can put on the meter, only R1 = A · Hz was sent to a real one. R2, input B and the other kinds follow what the front panel does ([hardware notes](hardware-notes.md#199c-6-writable-settings-verified-on-the-bench-2026-12-07-to-2026-12-09)). MetriDeck reads the setup back after each.
 - Siglent trigger position with a delay: the two programming guides disagree on the sign, and MetriDeck follows the newer one.
-- Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes in `v0.4.0`.
-- Every supply and load change in `v0.4.0`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators. So has the new tab for them.
+- Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes since `v0.4.0`.
+- Every supply and load change since `v0.4.0`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators. So has the new tab for them.
 - The OWON XDM1041 multimeter: reports by users say that it does not know `MEAS:VOLT:DC?` and the like, which the named quantities (`vdc`, `vac`, `idc`, `res`, `freq`) use. The main reading uses `MEAS1?`.
 - The Siglent SDL1020X-E load: MetriDeck allows up to 7.5 kΩ in CR mode, and the data sheet says 10 kΩ. Values between are refused.
 - On OpenLCR `v1.1.2`: the reply for an ESR too small to measure, which the meter shows as `--` (no part on the bench caused it; MetriDeck takes `--` as no value), and the state `overload`.

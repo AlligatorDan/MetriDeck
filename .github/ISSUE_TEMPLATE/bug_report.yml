@@ -14,7 +14,7 @@ body:
     attributes:
       label: App / package version
       description: Version shown in MetriDeck title bar, Copy diagnostics, or `python -m pip show metrideck`.
-      placeholder: "0.2.0"
+      placeholder: "0.5.2"
     validations:
       required: true
 
@@ -32,8 +32,9 @@ body:
     attributes:
       label: Installation method
       options:
-        - Release wheel with desktop extra ([gui])
-        - Release wheel (CLI / Python API only)
+        - uvx, pipx or pip, with the desktop app ([gui])
+        - uvx, pipx or pip, without the desktop app
+        - Standalone Windows zip
         - Source distribution (sdist)
         - Editable Git checkout (contributor)
     validations:

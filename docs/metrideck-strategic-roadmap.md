@@ -50,7 +50,7 @@ Every PR or feature implementation must enforce these nine rules:
    * **Meters** holds the live watch deck, Fluke ScopeMeters (including dedicated 4 mm DMM mode on `190-2ch`), and OpenLCR sweeps/batches.
    * Both feed one shared **Log**, **Analyse**, **Library**, and **Report** pipeline.
    * *Forbidden:* Duplicating a meter's panel or worker across both tabs.
-3. **5-Archetype Hardware Contract:** Validate the driver layer across five distinct hardware archetypes before accepting broad community profiles. As of 2026-12-28, archetypes 2 and 3 are proven on real instruments, 1 over USB only, 5 by USB readback only, and 4 not at all:
+3. **5-Archetype Hardware Contract:** Validate the driver layer across five distinct hardware archetypes before accepting broad community profiles. As of 2026-12-29, archetypes 2 and 3 are proven on real instruments, 1 over USB only, 5 by USB readback only, and 4 not at all:
    1. USB / LAN Bench Oscilloscope (Hantek DSO2D15 -> Siglent HD / Rigol DHO LAN SCPI)
    2. Optical-Serial Handheld ScopeMeter (Fluke 120 / 190C series)
    3. Frequency-Sweep LCR Meter (OpenLCR on FNIRSI LC1020E)
@@ -107,15 +107,16 @@ The details are in the [release notes](release-notes.md); the former task lists 
 
 **The main risk:** two released phases have never met a real instrument. Each check below needs the instrument, and a model moves to *Tested Hardware* only after its check. In order of what they hold up:
 
-1. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included, and again on the Nucleo on 2026-12-29 with the current STM32 core. The Mega was not run again with its current core. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
-2. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
-3. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
-4. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
+1. **The Hantek with its generator:** what `v0.5.1` and `v0.5.2` changed has only run on the simulator. Above all, the generator has to go off when a script is killed or loses its connection to the service. Due before the Phase 4 runner uses it.
+2. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included, and again on the Nucleo on 2026-12-29 with the current STM32 core. The Mega was not run again with its current core. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
+3. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
+4. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
+5. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 
 ### Decisions by the Owner
 
 * **2026-12-28, aborted runs:** a guard trip and **Emergency Abort** use the latched Safe State, as somebody should look first. A failed step or a normal stop is an ordinary switch-off that the next run can follow at once.
-* **2026-12-29, versions:** MetriDeck moves to current, fully supported versions of Python and of all other languages, frameworks and tools. **Python 3.12 is the next minimum.**
+* **2026-12-29, versions:** MetriDeck moves to current, fully supported versions of Python and of all other languages, frameworks and tools. **Python 3.12 is the minimum since `v0.5.2`.**
 * **2026-12-29, order:** a second maintenance release, `v0.5.2`, comes before Phase 4. It brings the versions up to date and resolves known issues.
 * **2026-12-29, review before `v0.5.2`:** everything it found goes into this one release. `lcr batch` ends with exit code 1 if a part failed. MetriDeck asks before it closes while the Hantek generator is on, and before a changed limit starts a new LCR batch. Live on a LAN scope goes on when its tab is left. The checks on the real Fluke meters come last.
 
@@ -152,7 +153,7 @@ The details are in the [release notes](release-notes.md); the former task lists 
 If `v0.6.0` gets too large, it can be released after step 2, and the rest follow as `v0.6.x`.
 
 * **[P4.0] What Has to Be Right First**
-  * ✅ **Done in `v0.5.2`:** captures that can carry a verdict, and a generator that goes off after an interrupted run.
+  * ✅ **Done in `v0.5.2`:** captures that can carry a verdict, and a generator that goes off after an interrupted run (on the simulator; the check on the real Hantek is [open](#open-bench-checks)).
   * **Only outputs under the engine:** a plan that switches a supply or load from a plugin driver (K18) is refused before it starts.
   * **Reports and Library out of the desktop package:** move the Qt-free core of `metrideck.desk.report` and `metrideck.desk.library` into packages of their own, with a CLI command for any saved record (Invariant #1).
 * **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner**

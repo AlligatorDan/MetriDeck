@@ -88,6 +88,8 @@ Every write automatically saves a backup of the meter's current setup under `cap
 3. Because a 199C answers a `QS 15` query with its live setup, MetriDeck cannot inspect register 15 beforehand: if register 15 is empty, the recall is refused cleanly and nothing changes; if register 15 was stored with AUTO on, the edit is aborted and the backup path is shown.
 4. A 199C displays at most two readings (`R1`/`R2`): a tile requesting a third distinct reading turns amber until another tile is removed or changed.
 
+In Python, `set_settings(changes, backup_dir, auto_off_register=15)` does the same. The command line refuses a change while AUTO is on: turn it off on the meter first. If a meter falls back into full AUTO because it did not accept a setup, MetriDeck says so and names the backup.
+
 ### Worth knowing
 
 - Overloaded/invalid trace samples are refused rather than silently plotted; check the meter's range. TrendPlot gaps appear as `NaN` in Python and blank cells in CSV.

@@ -225,5 +225,5 @@ metrideck instruments forget COM7 --model bench-fixture
 
 ## Hardware verification status
 
-- **Checked on real USB boards (CLI readback, 2026-12-26):** Arduino Mega 2560 (text protocol and Modbus RTU with `boot_delay_ms: 2000`) and STM32 Nucleo-F446RE (text protocol) passed `io try`, `io status`, wrong-profile refusal, and `io check` timeout readback through the Windows service without external wiring. See [Checked on the bench](bench-io.md#checked-on-the-bench).
+- **Checked on real USB boards (CLI readback, 2026-12-26):** Arduino Mega 2560 (text protocol and Modbus RTU with `boot_delay_ms: 2000`) and STM32 Nucleo-F446RE (text protocol) passed `io try`, `io status`, wrong-profile refusal, and `io check` timeout readback through the Windows service without external wiring. The Nucleo passed again on 2026-12-29 with its current core. See [Checked on the bench](bench-io.md#checked-on-the-bench).
 - **Simulator-verified only so far:** The **Supplies & Loads** tab, **I/O** tab, bench-wide **Safe State** on real hardware, external relays/loads/LEDs, timed service/cable-cut checks, Raspberry Pi Zero (text/Modbus TCP), and all DC supplies and electronic loads. Open gaps are tracked in **[Known Issues](../known-issues.md)**.

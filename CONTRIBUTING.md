@@ -55,6 +55,21 @@ python -m pytest -m hardware -v
 
 Slow deep-capture tests (4M/8M transfers taking several minutes) are marked `slow`; exclude them during fast iteration with `-m "hardware and not slow"`.
 
+### Real hardware suite (Fluke ScopeMeters)
+
+These tests are skipped unless a variable names the port of the meter. Put it in scope mode, with AUTO off for the settings test and no TrendPlot recording. The settings test saves the setup first and loads it again at the end; it takes about 5 minutes on a 199C.
+
+| Meter | Variable | Tests in `tests/hardware` |
+| --- | --- | --- |
+| Fluke 123 | `METRIDECK_FLUKE_PORT` | `test_fluke123_hw.py`, `test_hw_fluke_set.py` |
+| Fluke 199C | `METRIDECK_HW_199C_PORT` | `test_hw_199c.py`, `test_hw_199c_depth.py`, `test_hw_fluke_set.py` |
+| Fluke 190-202 | `METRIDECK_HW_190_PORT` | `test_hw_190_202.py`, `test_hw_fluke_set.py` |
+
+```powershell
+$env:METRIDECK_HW_199C_PORT = "COM6"
+python -m pytest -m hardware tests/hardware/test_hw_199c.py tests/hardware/test_hw_fluke_set.py -v -rs
+```
+
 ### Reporting a hardware check
 
 If you have an instrument from the untested list in the [README](README.md#protocol-compatible--untested-hardware), the [hardware verification form](https://github.com/AlligatorDan/MetriDeck/issues/new?template=hardware_verification.yml) says what to run and what to send. A model moves to **Tested hardware** only with its exact firmware version and a report behind it.
