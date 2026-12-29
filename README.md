@@ -11,7 +11,7 @@
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Supplies & Loads -> I/O Boards -> Safe State -> Analyse & Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.5.1` · **Platforms:** Python 3.10 to 3.14 on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Latest release:** `v0.5.2` · **Platforms:** Python 3.12 to 3.15 on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md) · [I/O Boards](docs/guides/bench-io.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
@@ -82,7 +82,7 @@ python -m pip install metrideck                  # Headless CLI, Python API, pyt
 | `[io]` | `pyserial` for I/O boards on a serial port (boards on the network need nothing extra) |
 | `[plot]` | `matplotlib` for CLI `--plot` and failed `pytest` PNG artifacts |
 | `[parquet]` | `pyarrow` for Apache Parquet capture & log storage (auto-used above 1M pts) |
-| `[hdf5]` | `h5py` for chunked HDF5 deep-capture storage with slice-on-read |
+| `[hdf5]` | `h5py` for chunked HDF5 deep-capture storage with slice-on-read (not on Python 3.15 yet) |
 
 Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metrideck`, or `metrideck-gui`). Hantek DSO2D15 on Windows requires a one-time WinUSB install via Zadig; LAN scopes and serial meters need no driver swap (see [Hardware Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)).
 
@@ -190,7 +190,7 @@ To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
 | **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
 | **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15, Fluke 123 / 199C / 190-202 and the LC1020E with OpenLCR `v1.1.2` |

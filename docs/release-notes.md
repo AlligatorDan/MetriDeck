@@ -1,5 +1,71 @@
 # MetriDeck release notes
 
+## v0.5.2 — Current versions, and the known issues that could spoil a result
+
+Built on `v0.5.1`. A maintenance release without new features. It brings Python and all packages up to date, and fixes what a second review found: checks that passed by mistake, numbers under the wrong name or unit, and things that went missing without a word. The [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.2/docs/known-issues.md) list what is left.
+
+**Hardware verification status:** Everything in this version was tested with simulators, sample files and recordings from real meters only.
+
+### Before you update
+
+- **Stop the old service:** close MetriDeck and your scripts, update, then run `metrideck service --stop`.
+- **Python 3.12 to 3.15.** On Python 3.10 and 3.11, `pip` goes on installing `v0.5.1`. On 3.15 the `[hdf5]` extra cannot be installed yet, as `h5py` has no package for it.
+- **The desktop needs PySide6 6.10.1 and pyqtgraph 0.14 or newer.** Older ones could crash or not draw a capture, and `pip` did not know that. It updates them now.
+- **Rise and fall times can differ from before.** They are now measured between the two levels at which the signal rests, as an oscilloscope does. Overshoot and noise spikes no longer count.
+- **Scripts and tests that used to pass can now fail:**
+  - `metrideck lcr batch` ends with exit code 1 if a part did not pass (also one that was open);
+  - errors that ended with exit code 1 now end with 2, for example an unknown name in `measure`. 1 only means that a check failed;
+  - a channel that is off is refused by the LAN scopes. It used to give an old or empty record;
+  - a search or check with a level too close to the top or bottom of the signal raises `UnusableSignal`. It could never find anything;
+  - `--metrideck-fake` refuses a name that is not in the instrument list. It used to give the test a simulated Fluke 123;
+  - a test fails if the scope did not take its old settings back afterwards;
+  - `measure` and `check` refuse `--computed` on a LAN scope, and so does `capture` with `--wait`. Both were ignored.
+- **The generator of the Hantek goes off when a program that used it dies** or loses its connection to the service. It stays on if the program ends normally.
+
+### Checks that passed by mistake
+
+- **Runts:** the last one in a record was missed if the record ended inside the next pulse.
+- **LCR batch:** a limit that is `nan` or infinite is refused. **Sec Max** says which value it is for, and a part without that value fails. **Clear** while a part is being recorded no longer leaves an old PASS standing.
+- **LAN scopes:** a fast capture says whether the scope really triggered. `fresh` and `triggered` used to be `True` in any case. A capture and its settings now belong together, as no other program can change the scope in between.
+- **Safe State of supplies:** "confirmed" comes from the last look at the outputs, not from the one before.
+
+### Imports say what they did
+
+- **Two columns with the same channel number** are both kept, and a note says which number the second one got.
+- **Units that MetriDeck does not know,** such as `mbar`, stay with the values. They used to become volts.
+- **Digital channels, further frames and anything else that is left out** is named. The notes are in the answer of `metrideck import`, in the message of the Library, and with the capture.
+- **CSV files of `metrideck fluke capture --csv`** and reports with minimum and maximum can be imported.
+- Rows without a time are refused, and a Siglent file with a wrong length is no longer read beyond its samples.
+
+### Instruments
+
+- **Generator:** it goes off before new settings are written with `--off`, and while `preserved()` puts its old settings back. The desktop shows its real state after a change that failed, and asks before it closes while the generator is on.
+- **LAN scopes in the desktop:** the fields take `500 mV` and `500 us`, **Ask to release** and **Override** act on the right scope, a frame of Live is saved with its own settings, and slope, probe and depth are shown as they are.
+- **SCPI meters:** "9.91E37 mV" is no reading, and after a change of the function the old value no longer stands under the new name.
+- **Fluke:** `set_dmm()`, `exit_dmm()` and `set_settings()` check everything they set, `5 MV` is no longer taken for 5 mV, and Live shows a new unit at once after a change at the meter.
+- **Hantek:** a data packet that is missing or comes twice is an error. It used to be filled with zeros.
+
+### Desktop, reports and logs
+
+- **The Safe State button can be reached while a question is open.** Only the windows for choosing a file or folder still cover it.
+- **New questions:** before a changed limit or nominal value starts a new LCR batch, and when a supply or load that may be on is removed from the instrument list.
+- **Settings:** a damaged settings file is set aside as `metrideck.damaged.json` and named at the start. It used to be replaced without a word. Two windows no longer overwrite each other's changes.
+- **Reports** use the true minimum and maximum of a capture, and the CSV has columns for them. Small values are printed with a prefix, the trigger is in the setup table again, and damaged settings files are named.
+- **Analyse** warns of a clipped signal. The plot draws the trigger level of LAN scopes.
+- **Logs** journal the unit that a SCPI meter sent with its readings, or that nobody knows it.
+- Closing no longer freezes the window when the connection to the scope is stuck, and a listing of the Library can no longer start after the window has closed.
+
+### Command line, I/O boards and simulators
+
+- `metrideck instruments add` takes the Linux ports `/dev/serial0`, `/dev/pts/...` and `/dev/rfcomm...`.
+- An OFF to an I/O board no longer waits for a disk that hangs. An input that was never read says so, a description file that was deleted is reported, and **Stop** in **Check board…** keeps the problems found so far.
+- `tools/bench_outputs.py`, the bench test for supplies and loads, works in a virtual environment on Windows. It used to say that the service did not start.
+- The simulated instruments do not answer a query that they do not know, so a misspelt command fails in the test and not on the bench.
+
+### Known limitations
+
+- Those of [v0.5.0](#v050--io-boards-one-safe-state-for-the-whole-bench-and-two-new-tabs) still hold, except for the one about **Delete capture** and other questions that covered the Safe State button.
+
 ## v0.5.1 — No wrong numbers without a word
 
 Built on `v0.5.0`. A maintenance release without new features: we went through the code for places where MetriDeck gives a wrong number, or lets a check pass, without saying so. Those with a small fix are fixed here, and the others are in the [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.1/docs/known-issues.md). Where MetriDeck cannot know what is right, it now refuses and says why.

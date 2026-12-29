@@ -15,6 +15,7 @@ s = Scope.open()                # queues FIFO if another client holds the scope
 Scope.open(wait_s=30)           # raise ScopeBusy after 30 s (default: wait forever)
 Scope.open(direct=True)         # bypass the service (refused while service has clients)
 Scope.open(share=True)          # hold only per call, or inside `with scope.transport.hold():`
+                                # (threads: give each one a connection of its own)
 ```
 
 - **Scopes and meters, polite release:** `scope.on_release_request(fn)` invokes `fn(requester)` on a background thread when another client clicks **Ask to release** in the Desk status bar. **Override** pre-empts the holder (`Preempted` on its next call).

@@ -163,7 +163,7 @@ Python 3.10 has had no security updates since October 2026, 3.11 gets its last o
   * *Desktop:* the **Safe State** button works while an older question is open (K57), the closing questions and the frozen window (K14, K15), a question before closing while the generator is on (K103), an offer to switch off a supply or load that is removed (K20), the fields and the **Override** of the LAN scopes (K74, K75, K84), and a settings file that is never lost (K77).
   * *Command line and pytest:* exit codes that mean what the guide says (K88, K102), and a test that says so if the scope was not restored (K98).
   * *I/O boards and instrument list:* inputs that were never read (K41), Linux port names (K44), and a wrong hint of `instruments add` (K45).
-* **[M9] The small findings** listed at the end of the [known issues](known-issues.md#small-findings-of-2026-12-29).
+* **[M9] The small findings** that the review of 2026-12-29 listed at the end of the known issues.
 * **[M10] Missing tests:** 166 deliberate mistakes were put into copies of the code. Of the 24 most important ones, 21 went unnoticed. Add tests above all for supply limits close to the limit, the rules of an LCR batch, the scaling of Rigol and Tektronix data, and units. Take over the random test with several programs at once (K69).
 
 **Last, on the bench:** a short check of the Fluke 190-202 and 199C for K85 and K86, and the I/O boards from M4.

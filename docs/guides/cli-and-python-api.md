@@ -25,7 +25,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck arb 1 wave.csv` | Upload one period (`-1..1`, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `metrideck gen arb1 1k 2` |
 | `metrideck mod am freq=200 depth=100` / `fm ...` / `off` | Generator modulation |
 | `metrideck burst 3` / `infinite` / `fire` / `off` | Generator burst |
-| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | Scope or computed measurements (works with `-i <lan-scope>`) |
+| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | Scope or computed measurements (works with `-i <lan-scope>`, without `--computed`) |
 | `metrideck capture --out rec --format auto\|npz\|parquet\|hdf5` | Capture enabled channels into pluggable storage (`--npz`, `--csv`, `--plot` also supported; `--points 4k\|40k\|400k\|4M\|8M` for deep reads) |
 | `metrideck find ch1 pulses width_lt=400u [--points 400k] [--captures 10]` | Event search (exit `0` none, `1` found): `pulses`, `gaps`, `runts`, `outside`, `period_outliers` |
 | `metrideck spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | Amplitude spectrum, strongest peaks, and THD |
@@ -215,7 +215,7 @@ with Scope.open() as scope, scope.preserved():
     scope.gen.burst(3); scope.gen.fire_burst()   # burst(None) = infinite; burst_off()
 ```
 
-All arguments are validated before sending; omitted arguments keep current scope values, and `preserved()` restores everything.
+All arguments are validated before sending; omitted arguments keep current scope values, and `preserved()` restores everything. A generator that is on goes off while its settings are put back. If the program dies, the service switches off the generator that it had used.
 
 ### LAN oscilloscopes, pluggable storage & external importers
 
@@ -273,7 +273,7 @@ scope.check_no_events(1, "pulses", width_lt=400e-6, points=400_000, captures=5)
 The same functions work on any NumPy array (`metrideck.analysis.pulses`, `cycles`, `describe`, `histogram`, `spectrum`). An edge needs at least 3 ADC counts; otherwise finders raise `UnusableSignal` (`ValueError`), never "no events".
 
 - **Scope measurement items:** `vmax vmin vpp vtop vbase vamp vavg vmid overshoot preshoot period freq rise fall duty nduty pwidth nwidth`.
-- **Computed items (`computed=True`):** `vmax vmin vpp vavg vrms period freq duty rise`. (`vrms` is computed-only on Hantek because firmware returns a placeholder.)
+- **Computed items (`computed=True`):** `vmax vmin vpp vavg vrms period freq duty rise`. (`vrms` is computed-only on Hantek because firmware returns a placeholder.) Rise and fall time are from 10 % to 90 % between the two levels at which the signal rests, so overshoot and spikes do not count.
 
 ### Error hierarchy (all derive from `DsoError`)
 
@@ -332,5 +332,6 @@ python -m pytest path/to/test_board.py -v --metrideck-fake  # built-in simulator
 
 - **Plugin flags:** `--metrideck-fake`, `--metrideck-resource <visa>`, `--metrideck-artifacts DIR`, `--metrideck-direct`, `--metrideck-wait-scope S`.
 - On failure, the last (or fresh) capture is saved to `metrideck-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed).
-- `scope` restores every setting changed during a test; `instrument("fluke123")` does **not** restore meter settings. See [`examples/test_example_board.py`](../../examples/test_example_board.py).
+- With `--metrideck-fake`, `instrument(...)` takes the names in your instrument list, or the name of a model such as `fluke123` or `openlcr`. Any other name is an error.
+- `scope` restores every setting changed during a test, and the test fails if the scope did not take them back; `instrument("fluke123")` does **not** restore meter settings. See [`examples/test_example_board.py`](../../examples/test_example_board.py).
 - **Speed tip (Hantek USB):** Group related checks in one test and compute multiple items from a single `capture()` rather than taking separate live acquisitions per assertion (~1.5 s per acquisition + ~0.9 s per scope measurement).

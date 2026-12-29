@@ -693,7 +693,7 @@ Observed on one Fluke 199C with firmware `V08.04` (its `ID` reads `FLUKE 199C;V0
 ## 199C-3. TrendPlot
 
 - **Recording** is `IS` bit 4. `QW 11` and `QW 21` in TrendPlot are the record of **reading 1 and reading 2** (V rms and Hz in the run), not of inputs A and B. Its admin block says `trace_result` 0x02 (TrendPlot).
-- A record is 1825 steps of 0.2 s (365 s), each a signed 16-bit min/avg/max triplet (format 0xE2), with markers 32767, −32767 and −32768 (which of them is which was not settled on the bench). The `y` scale is 0.001 V or 1 Hz per count; `x` resolution 0.2 s.
+- A record is 1825 steps of 0.2 s (365 s), each a signed 16-bit triplet of minimum, maximum and average, in this order (format 0xE2), with markers 32767, −32767 and −32768 (which of them is which was not settled on the bench). The `y` scale is 0.001 V or 1 Hz per count; `x` resolution 0.2 s.
 - **The stamp marks the record's first step**, unlike the 123, where it marks the newest. On the bench the stamp plus 1825 × 0.2 s was the moment the download finished (the stamp was 00:27:26 on the meter clock; the meter's clock ran 10 h 42 min 58.5 s behind the PC then). MetriDeck's `trend()` takes the stamp as the first step (`trend_stamp="start"`).
 - The two records of one TrendPlot had the same stamp and step count, though downloaded 93 s apart.
 
@@ -855,7 +855,7 @@ Observed on one Fluke 190-202 with firmware `V11.46` (`ID`: `FLUKE 190-202;V11.4
 ## 190-202-3. TrendPlot and recording guard
 
 - **Recording stops on `QM`/`QW` (`queries_stop_recording=True`):** Starting from `IS = 12524` (`Recording` bit 4 set), `IS` and `RT` left the recording running, whereas `QM` immediately moved `IS` to `12776` (`Recording` cleared, `Instrument in HOLD` set). MetriDeck therefore applies the same `RecordingWouldStop` guard and `trend_probe="is_recording"` as on the 199C.
-- **TrendPlot traces (`QW 11`, `QW 21`, `QW 51`, `QW 61`):** All four reading slots record in TrendPlot as 139 signed 16-bit min/avg/max triplets (`0xE2`, `0.2 s/step`, markers `32767, -32767, -32768`): `QW 11` = `R1` (`0.01 V/count`), `QW 21` = `R2` (`0.001 V/count`), `QW 51` = `R3` (`0.001 V/count`), `QW 61` = `R4` (`0.1 V/count`). Contrary to the 2012 reference table (p. 41), `QW 31` and `QW 41` return ack 2 — the 190-202 uses `51` and `61` (matching scope traces `10/20/50/60` + 1).
+- **TrendPlot traces (`QW 11`, `QW 21`, `QW 51`, `QW 61`):** All four reading slots record in TrendPlot as 139 signed 16-bit triplets of minimum, maximum and average, in this order (`0xE2`, `0.2 s/step`, markers `32767, -32767, -32768`): `QW 11` = `R1` (`0.01 V/count`), `QW 21` = `R2` (`0.001 V/count`), `QW 51` = `R3` (`0.001 V/count`), `QW 61` = `R4` (`0.1 V/count`). Contrary to the 2012 reference table (p. 41), `QW 31` and `QW 41` return ack 2 — the 190-202 uses `51` and `61` (matching scope traces `10/20/50/60` + 1).
 - **First-step timestamp (`trend_stamp="start"`):** The admin stamp read `23:41:49`, and `23:41:49 + 139 × 0.2 s = 23:42:16.8`, matching `RT` (`23:42:16`) at the instant `QM` stopped the recording.
 
 ## 190-202-4. Setup (`QS`/`PS`) and remote control (verified on the bench, 2026-12-15)

@@ -175,7 +175,7 @@ To avoid opening fixture relays under live load while never stalling indefinitel
 After the button runs, the **Safe State** result window lists every output — placing anything that **may still be on** or requires physical confirmation at the top — along with an **Enable again** button for each instrument (matching `metrideck psu rearm`, `metrideck load rearm`, and `metrideck io rearm`). Nothing on a locked instrument can be switched on or changed until it is re-enabled, even across a service restart.
 
 > [!IMPORTANT]
-> **Modal dialogs ([K57](../known-issues.md#io-boards)):** Older blocking dialogs (such as **Delete capture**) prevent clicking the **Safe State** button until you dismiss them. The popups introduced in `v0.5.0` (script busy, Safe State results, **Check board…**, errors, and raw terminals) do **not** block it. If a modal dialog is ever in the way, dismiss it or run `metrideck safe` in any terminal window.
+> **While a question is open** that has to be answered first (such as **Delete capture**), a **Safe State** button stands right below it. The only windows that cover the button are those for choosing a file or folder, which belong to Windows ([K57](../known-issues.md#io-boards)): close them, or run `metrideck safe` in any terminal window.
 
 ---
 
@@ -201,6 +201,8 @@ When you close MetriDeck, it checks for active outputs before exiting:
 - **Yes:** switches listed supplies and loads off first, then makes the listed boards safe, and closes once confirmed. If an output cannot be confirmed off, the window stays open and names it.
 - **No:** closes the window without switching outputs off.
 - **Cancel:** keeps MetriDeck open.
+
+It also asks while the signal generator of the Hantek is on.
 
 Note that closing does not block other scripts from turning something on while the dialog is open ([K19](../known-issues.md#supplies-and-loads)).
 

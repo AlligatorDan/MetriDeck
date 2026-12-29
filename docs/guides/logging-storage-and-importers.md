@@ -105,6 +105,8 @@ Import captures from third-party oscilloscopes into the MetriDeck **Library** (r
 
 > **CSV files that are refused:** a capture has one fixed sample rate, so a file whose time column is clearly uneven, or has an unknown unit in brackets, is an error. A single missing or repeated row can go unnoticed when the times are printed with few digits (`0, 1, 2, 4, 5`): the sample rate is then slightly wrong. A blank or non-numeric sample stays in its place as a gap. Units in the headings (`mV`, `A`, `ms`) are used.
 
+> **What an import could not keep** is said in notes: a channel number that is there twice, a unit that is not known (the values stay as they are, with that unit), digital channels, or further frames. They are printed by `metrideck import`, shown by the Library, and kept with the capture as `Import notes`.
+
 > **Siglent trigger position:** Siglent's two programming guides disagree on the sign of the trigger delay. MetriDeck follows the newer one, which names the SDS800X HD. It has not been checked on a scope: compare the trigger position of a delayed capture with the scope's screen.
 
 > **Explicitly deferred binary formats:** Rigol `DS1000Z` `.wfm` (`01 FF FF FF`), legacy Tektronix `:WFM#001`/`:WFM#002`, and Siglent USB `.bin` v1.0 / v2.0 / v4.0 containers are **explicitly rejected** with an actionable `ImportFormatError` (CLI exit code `2`) rather than guessed, pending hardware-exported reference fixtures. Export those scopes as CSV (or Rigol `RG01` `.bin` / raw `WAVEDESC`) instead.

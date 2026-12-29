@@ -214,7 +214,7 @@ They stand in the file, and each can be given for one board when it is added: `m
 | `pacing_ms` | A pause after each command, for slow firmware. A quarter of `timeout_s` at most, and half of that if `keepalive` is a line of its own | 0 |
 | `boot_delay_ms` | A pause after connecting, before anything is sent | 0 |
 | `poll_s` | How often outputs and inputs are read. So long it can also take until MetriDeck notices that somebody has switched something at the board itself, or that the board has restarted | 1 |
-| `stale_s` | A value older than this is a fault. For what the board prints by itself, twice `reply_timeout_ms` and `pacing_ms` together at least | 5 |
+| `stale_s` | A value older than this is a fault. What MetriDeck asks for may always be as old as two rounds of reads, so with a long `poll_s` or many slow modules it is later. For what the board prints by itself, twice `reply_timeout_ms` and `pacing_ms` together at least | 5 |
 
 ### Everything safe with one command
 
