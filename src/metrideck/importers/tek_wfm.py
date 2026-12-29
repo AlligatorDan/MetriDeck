@@ -35,7 +35,7 @@ _TEK_DTYPES: dict[int, tuple[str, int]] = {
     6: ("u1", 1),   # EXPLICIT_UINT8
     7: ("i1", 1),   # EXPLICIT_INT8
 }
-_CH_RE = re.compile(r"(?:channel|chan|ch|c)\s*([1-4])", re.IGNORECASE)
+_CH_RE = re.compile(r"(?<![a-z])(?:channel|chan|ch|c)\s*([1-9]\d*)", re.IGNORECASE)
 
 
 def import_tek_wfm(path: str | Path) -> ImportedCapture:

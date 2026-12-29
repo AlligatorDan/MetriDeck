@@ -469,3 +469,36 @@ def test_auto_stab_stays_on_through_another_jobs_late_busy_and_drops_when_its_ow
         assert not panel.capture_in_progress() or panel._busy
     finally:
         assert panel.shutdown() is True
+
+
+@pytest.mark.parametrize("nominal, unit, verdict", [(43.0, "nF", "PASS"), (0.043, "uF", "PASS"), (0.043, "µF", "PASS"),
+                                                    (43.0, "pF", "FAIL")])
+def test_a_small_part_is_checked_in_the_unit_that_was_chosen(qtbot, library: Library, tmp_path: Path, nominal, unit, verdict):
+    worker, _link = _make_worker(FakeLCRLink(CapacitorDut(capacitance_f=43e-9, esr_ohm=0.8)))
+    panel = OpenLcrPanel(OPENLCR_CONFIG, library, worker, reports_dir=tmp_path / "reports")
+    qtbot.addWidget(panel)
+    try:
+        panel.param_combo.setCurrentText("C")
+        panel.nominal_spin.setValue(nominal)
+        panel.unit_combo.setCurrentText(unit)
+        panel.record_part_button.click()
+        qtbot.waitUntil(lambda: panel.batch_table.rowCount() == 1, timeout=4000)
+        assert panel.batch_table.item(0, 3).text() == verdict
+    finally:
+        assert panel.shutdown() is True
+
+
+@pytest.mark.parametrize("nominal, unit, says", [(0.0, "nF", "Nominal is 0"), (1.0, "V", "not a unit of this meter")])
+def test_a_batch_without_a_value_or_unit_to_check_does_not_start(qtbot, library: Library, tmp_path: Path, nominal, unit, says):
+    worker, _link = _make_worker()
+    panel = OpenLcrPanel(OPENLCR_CONFIG, library, worker, reports_dir=tmp_path / "reports")
+    qtbot.addWidget(panel)
+    shown: list[str] = []
+    panel._show_error = shown.append
+    try:
+        panel.nominal_spin.setValue(nominal)
+        panel.unit_combo.setCurrentText(unit)
+        panel.auto_batch_button.click()
+        assert says in shown[0] and not panel.auto_batch_button.isChecked()
+    finally:
+        assert panel.shutdown() is True

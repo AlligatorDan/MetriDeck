@@ -18,6 +18,7 @@ import numpy as np
 
 from ..errors import ProtocolError
 from ..instruments.scpi_scopes.siglent_hd import WAVEDESC_LEN, decode_siglent_samples, parse_wavedesc, wavedesc_endian
+from ..units import parse_unit
 from ..waveform import Capture, Trace
 from .lecroy_trc import is_lecroy
 from .types import ImportedCapture, ImportFormatError
@@ -37,7 +38,15 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
     raw_src = struct.unpack_from(f"{wavedesc_endian(wd_block)}H", wd_block, 344)[0]
     ch_num = raw_src + 1 if raw_src <= 3 else 1
 
-    data = wd_block[WAVEDESC_LEN:]
+    # Other blocks may stand between the descriptor and the samples (comments, trigger times): they are no samples.
+    endian = wavedesc_endian(wd_block)
+    blocks = struct.unpack_from(f"{endian}6i", wd_block, 36)
+    start = sum(blocks) if blocks[0] else WAVEDESC_LEN
+    if min(blocks) < 0 or start < WAVEDESC_LEN or start >= len(wd_block):
+        raise ImportFormatError(f"{path.name}: WAVEDESC block sizes {blocks} do not fit the file ({len(raw)} bytes)")
+    data = wd_block[start:]
+    if desc.comm_type == 1:
+        data = data[:len(data) // 2 * 2]                    # a line end may follow; the count is checked below
     volts = decode_siglent_samples(data, desc)
     if desc.points > 0:
         if desc.sparsing > 1:
@@ -63,6 +72,10 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
     dt_eff = desc.horiz_interval * max(1, desc.sparsing)
     srate = 1.0 / dt_eff
     trig_idx = int(round((0.5 * len(volts) * dt_eff - desc.horiz_offset) / dt_eff))
+    unit_text = wd_block[196:244].split(b"\x00", 1)[0].decode("ascii", "replace").strip()
+    unit, factor = parse_unit(unit_text) or ("V", 1.0)
+    if factor != 1.0:
+        raise ImportFormatError(f"{path.name}: WAVEDESC with the vertical unit {unit_text!r} is not supported")
     eff_vdiv = desc.vdiv * desc.probe
     eff_voff = desc.voffset * desc.probe
     tr = Trace(
@@ -73,6 +86,7 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
         offset=eff_voff,
         trigger_offset=trig_idx,
         sample_resolution=eff_vdiv / desc.code_per_div,
+        unit=unit,
     )
     cap = Capture(traces={ch_num: tr}, triggered=True, timestamp=ts, fresh=None)
     settings = {

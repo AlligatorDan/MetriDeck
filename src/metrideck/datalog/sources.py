@@ -332,7 +332,7 @@ class OpenLcrSource:
         self.id = id
         self.model = "openlcr"
         self._meter = meter
-        self._last_units: dict[str, str | None] = dict(self._STATIC_UNITS)
+        self._shown: dict[str, tuple[str, str | None]] = {}
 
     def identity(self) -> str:
         return self._meter.identity.raw
@@ -347,12 +347,7 @@ class OpenLcrSource:
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
         """Take one `MEAS?` reading and return `(value, reason)` for each requested field."""
         reading = self._meter.measure()
-        self._last_units = {
-            "primary": reading.unit or None,
-            "secondary": reading.sec_unit or None,
-            "z": "Ohm",
-            "theta": "deg",
-        }
+        self._shown = {}
         if reading.is_open:
             return {name: (None, "open fixture (no component connected)") for name in readings}
         mapping: dict[str, float | None] = {
@@ -361,14 +356,24 @@ class OpenLcrSource:
             "z": reading.z_ohm,
             "theta": reading.theta_deg,
         }
+        # The columns have no unit of their own: what the meter measures (and with AUTO, that changes with the part)
+        # is in the journal, each time it changes.
+        self._shown = {name: shown for name, shown in (("primary", (reading.param, reading.unit or None)),
+                                                       ("secondary", (reading.sec_param, reading.sec_unit or None)))
+                       if name in readings}
+        doubt = None if reading.is_stable else f"the meter calls this reading {reading.state!r}, not stable"
         out: dict[str, tuple[float | None, str | None]] = {}
         for name in readings:
             if name not in mapping:
                 out[name] = (None, f"unknown OpenLCR reading {name!r}")
                 continue
             val = mapping[name]
-            out[name] = (val, None) if val is not None else (None, "no valid LCR measurement")
+            out[name] = (val, doubt) if val is not None else (None, "no valid LCR measurement")
         return out
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        """What the last reading measured (C, L, R, ...) and its unit, for the log to journal."""
+        return dict(self._shown)
 
     def snapshot(self) -> dict[str, str]:
         cfg = self._meter.config()
@@ -395,6 +400,12 @@ class OpenLcrSource:
         return self._meter.service_taken_over
 
 
+def _transport_lost(transport: object) -> str | None:
+    if not getattr(transport, "lost", False):
+        return None
+    return getattr(transport, "service_lost", None) or "connection lost"
+
+
 class ScpiProfileSource:
     """Any declarative YAML SCPI `ScalarMeter` / `PowerStimulus` / `ElectronicLoad` as a log source."""
 
@@ -416,15 +427,17 @@ class ScpiProfileSource:
         out: dict[str, str | None] = {}
         cmds = self._driver.profile.commands
         for name in readings:
-            if name.endswith(".voltage") or name == "voltage":
+            own = cmds.get(f"read_{name}") or cmds.get(name) or cmds.get(f"read_{name.rpartition('.')[2]}")
+            if own is not None and own.unit:
+                out[name] = own.unit                    # what its file says the numbers are in
+            elif name.endswith(".voltage") or name == "voltage":
                 out[name] = "V"
             elif name.endswith(".current") or name == "current":
                 out[name] = "A"
             elif name == "power":
                 out[name] = "W"
             else:
-                spec = cmds.get(f"read_{name}") or cmds.get(name)
-                out[name] = (spec.unit or None) if spec is not None else None
+                out[name] = None
         return out
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
@@ -450,7 +463,11 @@ class ScpiProfileSource:
 
     @property
     def lost(self) -> str | None:
-        return "connection lost" if getattr(self._driver.transport, "lost", False) else None
+        return _transport_lost(self._driver.transport)
+
+    @property
+    def taken_over(self) -> str | None:
+        return getattr(self._driver.transport, "service_taken_over", None)
 
 
 class IoSource:
@@ -596,4 +613,8 @@ class ScpiScopeSource:
 
     @property
     def lost(self) -> str | None:
-        return "connection lost" if getattr(self._driver.transport, "lost", False) else None
+        return _transport_lost(self._driver.transport)
+
+    @property
+    def taken_over(self) -> str | None:
+        return getattr(self._driver.transport, "service_taken_over", None)

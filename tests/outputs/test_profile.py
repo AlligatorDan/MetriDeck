@@ -70,6 +70,15 @@ def test_channel_names_may_not_differ_only_in_case():
         _compile(_supply(channels=["CH1", "ch1"], limits={"default": {"v_max": 1.0, "i_max": 1.0}}))
 
 
+@pytest.mark.parametrize("change", [{"scale": 1000.0}, {"offset": 0.5}])
+def test_a_setting_with_a_scale_is_refused(change):
+    """It went out as it was given: 5 V as 5 mV, or the other way round."""
+    data = _supply()
+    data["commands"]["set_voltage"].update(change)
+    with pytest.raises(ValueError, match="set_voltage.*only readings"):
+        _compile(data)
+
+
 @pytest.mark.parametrize("tol", [0.0, -1.0, math.inf, math.nan])
 def test_a_readback_tolerance_must_be_a_positive_finite_number(tol):
     data = _supply()

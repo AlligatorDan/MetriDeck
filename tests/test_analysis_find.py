@@ -3,7 +3,7 @@ import time
 import numpy as np
 import pytest
 
-from metrideck.analysis import Event, edges, gaps, outside, period_outliers, pulses, runts
+from metrideck.analysis import Event, UnusableSignal, edges, gaps, outside, period_outliers, pulses, runts
 
 SR = 1e6
 
@@ -170,10 +170,11 @@ def test_period_outliers_with_median_and_expected():
         len(period_outliers(v, SR, tol=0.05, expected=1.2e-3)) > 1
 
 
-def test_zero_or_one_edge_gives_no_period_outliers():
+def test_one_edge_is_no_cycle_to_judge():
     v = np.zeros(1000)
     v[400:] = 5.0                              # one rising edge
-    assert period_outliers(v, SR) == []
+    with pytest.raises(UnusableSignal, match="two rising edges"):       # (no events would be a pass)
+        period_outliers(v, SR)
 
 
 def test_finders_fast_on_8M_samples():

@@ -946,6 +946,30 @@ def test_a_late_refusal_is_not_taken_for_that_of_the_next_command(make_link):
     assert e.value.kind == "refused"
 
 
+def test_nor_that_of_a_command_that_was_never_answered(make_link):
+    """Nobody waits for that answer any more, but it can still come."""
+    link = make_link(actions={"speed": {"register": 30, "value": 1}, "move": {"register": 31, "value": 1}})
+    speed, move = rtu(1, write_register(30, 1)), rtu(1, write_register(31, 1))
+    link.says(speed)
+    with pytest.raises(ExchangeFailed, match="no reply"):
+        link.run("speed", {})
+    link.time.sleep(3.5)
+    link.says(move, (0.01, refusal(6, 6)))
+    with pytest.raises(ExchangeFailed, match="earlier command") as e:
+        link.run("move", {})
+    assert e.value.kind == "garbled"
+
+
+def test_a_doubtful_answer_does_not_say_who_is_there():
+    link = Linked(profile(MODBUS, identify={"register": 40, "value": 1234}))
+    link.says(rtu(1, read_registers(40, 1)), (0.01, registers(1234)))
+    link.open()
+    link._read, real = lambda *args: (real(*args), setattr(link, "doubtful", True))[0], link._read
+    with pytest.raises(ExchangeFailed, match="late answer") as e:
+        link.ask_who()
+    assert e.value.kind == "garbled"
+
+
 def test_a_damaged_late_reply_leaves_the_other_one_owed(make_link):
     link = make_link(outputs=TWO, inputs=None)
     answers = iter([coils(1)[:-1] + b"\0", coils(1)])

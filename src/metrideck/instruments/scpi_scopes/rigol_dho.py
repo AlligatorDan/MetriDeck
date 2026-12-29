@@ -19,6 +19,7 @@ import numpy as np
 
 from ...errors import DsoError, ProtocolError
 from ...transport import FakeScpiTransport, Transport
+from ...units import NOT_A_NUMBER
 from ...waveform import Capture, Trace
 from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float
 from .siglent_hd import _ieee_block, _synth_waveform
@@ -64,6 +65,8 @@ def parse_rigol_preamble(reply: str) -> RigolPreamble:
         raise ProtocolError(f"invalid numeric value in Rigol :WAV:PRE? {reply!r}") from e
     if fmt not in (0, 1):
         raise ProtocolError(f"unsupported Rigol waveform format {fmt!r} (expected 0=BYTE or 1=WORD)")
+    if not all(abs(value) < NOT_A_NUMBER for value in (xinc, xorig, xref, yinc, yorig, yref)):      # NaN too
+        raise ProtocolError(f"Rigol :WAV:PRE? without a usable scale: {reply!r}")
     if not (math.isfinite(xinc) and xinc > 0):
         raise ProtocolError(f"invalid Rigol preamble xinc={xinc!r}")
     if not (math.isfinite(yinc) and yinc > 0):
@@ -86,7 +89,7 @@ def decode_rigol_samples(raw: bytes, pre: RigolPreamble) -> np.ndarray:
     """Convert Rigol `BYTE` (`uint8`) or `WORD` (`uint16` little-endian) samples to volts."""
     if pre.fmt == 1:
         if len(raw) % 2:
-            raw = raw[:-1]
+            raise ProtocolError(f"odd number of bytes ({len(raw)}) for 16-bit Rigol samples")
         codes = np.frombuffer(raw, dtype="<u2").astype(np.float64)
     else:
         codes = np.frombuffer(raw, dtype=np.uint8).astype(np.float64)
@@ -295,13 +298,7 @@ class RigolDHO(ScpiScopeBase):
         if wf_form not in ("WORD", "BYTE"):
             raise ValueError(f"form must be 'WORD' or 'BYTE', got {form!r}")
 
-        default_chunk = DEFAULT_WORD_CHUNK if wf_form == "WORD" else DEFAULT_BYTE_CHUNK
-        chunk_size = self._chunk_points_override or default_chunk
-        bytes_per_pt = 2 if wf_form == "WORD" else 1
         max_payload = getattr(self.transport, "max_payload_bytes", None)
-        if isinstance(max_payload, int) and max_payload > 0:
-            service_cap = max(500, (max_payload - 64) // bytes_per_pt)
-            chunk_size = min(chunk_size, service_cap)
 
         with self._hold_session():
             if channels is None:
@@ -330,6 +327,11 @@ class RigolDHO(ScpiScopeBase):
                     if total_pts <= 0:
                         raise ProtocolError(f"{self.display_name} CH{ch} reported 0 waveform points")
 
+                    bytes_per_pt = 2 if pre.fmt == 1 else 1             # what it sends, not what it was asked for
+                    chunk_size = self._chunk_points_override or (DEFAULT_WORD_CHUNK if pre.fmt == 1 else DEFAULT_BYTE_CHUNK)
+                    if isinstance(max_payload, int) and max_payload > 0:
+                        chunk_size = min(chunk_size, max(500, (max_payload - 64) // bytes_per_pt))
+
                     vdiv = parse_scpi_float(self.transport.query(f":CHAN{ch}:SCAL?"), what=f"CH{ch} scale")
                     voff = parse_scpi_float(self.transport.query(f":CHAN{ch}:OFFS?"), what=f"CH{ch} offset")
 
@@ -340,6 +342,9 @@ class RigolDHO(ScpiScopeBase):
                         self.transport.write(f":WAV:STAR {start_1b}")
                         self.transport.write(f":WAV:STOP {stop_1b}")
                         part = self._query_binary(":WAV:DATA?")
+                        if len(part) % bytes_per_pt:
+                            raise ProtocolError(f"{self.display_name} CH{ch} sent half a sample at "
+                                                f"{start_1b}..{stop_1b} ({len(part)} bytes)")
                         got_pts = len(part) // bytes_per_pt
                         if got_pts <= 0:
                             raise ProtocolError(

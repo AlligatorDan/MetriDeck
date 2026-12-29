@@ -37,7 +37,12 @@ from .protocol import (
     parse_idn,
 )
 
-_DEFAULT_IDN = "FNIRSI,LC1020E,0,OpenLCR v1.0.0"
+_DEFAULT_IDN = "FNIRSI,LC1020E,0,OpenLCR v1.1.2"
+_HELP = ("HELP? *IDN? *CLS *OPC? READ? MEAS? MEAS:NEXT? MEAS:STAB? MEAS:HEAD? FREQ? FREQ FREQ:AUTO? FREQ:AUTO LEV? LEV "
+         "LEV:AUTO? LEV:AUTO BIAS? BIAS BIAS:AUTO? BIAS:AUTO BIAS:FROM? BIAS:FROM SPEED? SPEED RANGE? RANGE AUTO:ALL FUNC? "
+         "FUNC SEC? SEC CIRC? CIRC STREAM? STREAM REC? REC LOG? LOG:CLEAR SORT:COUNT? SORT:CLEAR MATCH:LIST? MATCH:CLEAR "
+         "HIST? KEY KEY? SCREEN? SCREEN:DIFF? DISP:HOME SYST:ERR? SYST:INFO? SYST:USB? SYST:UART? SYST:REBOOT MEM? MEM:W "
+         "CAL:DUMP? FW:BEGIN? FW:DATA? FW:END? FW:APPLY")      # word for word from a v1.1.2 (it does not do all of them here)
 _HOLD_ERR_CODE = -221
 _HOLD_ERR_MSG = "not measuring (HOLD, ESR meter, sweep or calibration)"
 _FREQ_TOKEN_TO_HZ = {
@@ -396,9 +401,16 @@ class FakeLCRLink:
             range_mode=self.range_mode,
             t_s=self._t_s,
         )
+        if self.bias_auto:                              # on for a large capacitor only, and seen in the next reading
+            self.bias = reading.param == "C" and reading.value is not None and reading.value >= float(self.bias_from)
+            self._lower_level_for_bias()
         if self.rec_enabled and reading.is_stable:
             self.log_rows.append(reading)
         return reading
+
+    def _lower_level_for_bias(self) -> None:
+        if self.bias and math.isclose(self.level_v, 0.6, abs_tol=1e-6):
+            self.level_v = 0.3
 
     def _execute(self, cmd: str, *, allow_query: bool) -> str | None:
         self._require_open()
@@ -422,6 +434,10 @@ class FakeLCRLink:
             return f"{code},{msg}"
         if head == "MEAS:HEAD?":
             return MEAS_HEADER
+        if head == "HELP?":
+            return _HELP
+        if head == "SYST:UART?":
+            return "115200,0,0,0"
         if head in ("MEAS?", "MEAS:NEXT?", "MEAS:STAB?"):
             if self.force_hold:
                 self._set_err(_HOLD_ERR_CODE, _HOLD_ERR_MSG)
@@ -542,9 +558,9 @@ class FakeLCRLink:
                 self._set_err(-224, f"unknown key {key_name}")
             return None
 
-        self._set_err(-113, f"undefined header: {head}")
+        self._set_err(-113, "undefined command")
         if allow_query and head.endswith("?"):
-            return f"ERR -113,undefined header: {head}"
+            return "ERR -113,undefined command"
         return None
 
     def _handle_set_bool(self, attr: str, arg: str | None) -> None:
@@ -603,7 +619,7 @@ class FakeLCRLink:
             self._set_err(-224, f"illegal level value {arg!r}")
             return
         if self.bias and math.isclose(matched, 0.6, abs_tol=1e-6):
-            self._set_err(-221, "settings conflict: 0.6 V AC not allowed while DC bias is enabled")
+            self._set_err(-221, "0.6 V is not available with bias")
             return
         self.level_v = matched
         self.level_auto = False
@@ -614,16 +630,14 @@ class FakeLCRLink:
             return
         token = arg.upper()
         if token == "AUTO":
-            self.bias_auto = True
+            self.bias_auto, self.bias = True, False     # until it has seen what is connected
             return
         if token not in ("0", "1"):
             self._set_err(-224, f"illegal bias value {arg!r}")
             return
         self.bias_auto = False
         self.bias = token == "1"
-        if self.bias and math.isclose(self.level_v, 0.6, abs_tol=1e-6):
-            # Reference: enabling bias at 0.6 V AC reduces AC level to 0.3 V.
-            self.level_v = 0.3
+        self._lower_level_for_bias()
 
     def _handle_set_bias_from(self, arg: str | None) -> None:
         if arg is None:

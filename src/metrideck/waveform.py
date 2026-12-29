@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import logging
 import math
+import os
 import struct
 import time
 from dataclasses import dataclass, field
@@ -284,7 +285,7 @@ class Trace:
 
     def rms(self) -> float:
         v = self._finite_volts()
-        return float(np.sqrt(np.mean(v ** 2))) if len(v) else float("nan")
+        return float(np.sqrt(np.mean(v.astype(float) ** 2))) if len(v) else float("nan")
 
     # ---- time measurements (None = unmeasurable / no signal) ----
     def _edges(self):
@@ -332,6 +333,7 @@ class Trace:
 
     def _edge_time(self, edges, rising: bool) -> float | None:
         """The median 10-90 % time over `edges`: the time from 10 % to 90 % of the swing (falling: 90 % to 10 %).
+        Edges that the start or the end of the record cuts off are left out; None if no other is there.
 
         The 10/90 % levels are compared in the trace's own dtype (math F4): a float32 trace keeps main's
         threshold membership - the level is rounded to float32, not the samples promoted past it."""
@@ -347,18 +349,18 @@ class Trace:
         if rising:
             below = np.flatnonzero(v <= l10)      # start: last sample at/below 10 % at or before the edge
             k = np.searchsorted(below, edges, side="right") - 1
-            a = np.where(k >= 0, below[np.maximum(k, 0)] if len(below) else 0, 0)
+            a, whole = below[np.maximum(k, 0)], k >= 0
             above = np.flatnonzero(v >= l90)      # end: first sample at/above 90 % at or after the edge
             m = np.searchsorted(above, edges, side="left")
-            b = np.where(m < len(above), above[np.minimum(m, len(above) - 1)] if len(above) else 0, len(v) - 1)
+            b, whole = above[np.minimum(m, len(above) - 1)], whole & (m < len(above))
         else:
             above = np.flatnonzero(v >= l90)      # start: last sample at/above 90 % at or before the edge
             k = np.searchsorted(above, edges, side="right") - 1
-            a = np.where(k >= 0, above[np.maximum(k, 0)] if len(above) else 0, 0)
+            a, whole = above[np.maximum(k, 0)], k >= 0
             below = np.flatnonzero(v <= l10)      # end: first sample at/below 10 % at or after the edge
             m = np.searchsorted(below, edges, side="left")
-            b = np.where(m < len(below), below[np.minimum(m, len(below) - 1)] if len(below) else 0, len(v) - 1)
-        return float(np.median((b - a) / self.srate))
+            b, whole = below[np.minimum(m, len(below) - 1)], whole & (m < len(below))
+        return float(np.median((b - a)[whole] / self.srate)) if whole.any() else None
 
     # ---- analysis (see analysis.py) ----
     @property
@@ -510,7 +512,18 @@ class Capture:
                 arrs[f"ch{ch}_unit"] = np.array(tr.unit)
             if tr.envelope is not None:
                 arrs[f"ch{ch}_env_min"], arrs[f"ch{ch}_env_max"] = tr.envelope
-        np.savez_compressed(Path(path), **arrs)
+        target = Path(path)
+        if target.suffix != ".npz":                         # as numpy does with a name
+            target = target.with_name(target.name + ".npz")
+        # Beside it, then into place: a full disk or a Ctrl+C must not cost the capture that was there.
+        half = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            with open(half, "wb") as fh:
+                np.savez_compressed(fh, **arrs)
+            os.replace(half, target)
+        except BaseException:
+            half.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path) -> "Capture":
@@ -544,8 +557,12 @@ class Capture:
         hundreds of MB; save() writes a compressed .npz instead).
 
         The time column is relative to the trigger (0 at the trigger), like every other time reference in the
-        library (the events, the plot and the report): the CSV and the PNG of one capture agree.
+        library (the events, the plot and the report): the CSV and the PNG of one capture agree. A channel that is
+        not in volts has its unit in its heading: "ch2 (A)".
         """
+        rows = {len(tr.volts) for tr in self.traces.values()}
+        if len(rows) != 1:
+            raise ValueError("a CSV needs channels of the same length" if rows else "the capture has no channels")
         if self.points > self.CSV_MAX_ROWS and not force:
             raise ValueError(f"{self.points} rows is more than {self.CSV_MAX_ROWS} for a CSV; use save() for an "
                              f".npz, or to_csv(..., force=True)")
@@ -553,10 +570,10 @@ class Capture:
         first = self.traces[chans[0]]
         with open(Path(path), "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["time_from_trigger"] + [f"ch{c}" for c in chans])
+            w.writerow(["time_from_trigger"] + [f"ch{c}" + ("" if (unit := self.traces[c].unit) == "V" else f" ({unit})") for c in chans])
             cols = [self.traces[c].volts for c in chans]
             for i, t in enumerate(first.time_from_trigger):
-                w.writerow([f"{t:.9g}"] + [f"{col[i]:.6g}" for col in cols])
+                w.writerow([f"{t:.12g}"] + [f"{col[i]:.9g}" for col in cols])
 
     PLOT_MAX_PAIRS = 20_000
 

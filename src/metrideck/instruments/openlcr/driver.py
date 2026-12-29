@@ -151,6 +151,13 @@ class SerialOpenLcrLink:
         if isinstance(in_waiting, int) and in_waiting > 0:
             ser.read(in_waiting)
 
+    def _drop_unasked(self, ser: Any) -> None:
+        """In step, the meter owes nothing: what has arrived are rows of "Stream readings", which can be switched on at
+        the meter. The next command would take one for its answer, and every answer after that would be one behind."""
+        waiting = getattr(ser, "in_waiting", 0)
+        if isinstance(waiting, int) and waiting > 0 and not ser.read(waiting).endswith(b"\n"):
+            ser.read_until(b"\n")                    # the rest of a row that is just coming in
+
     def _require_open(self) -> Any:
         if self._serial is None:
             raise DsoError("OpenLCR serial link is closed")
@@ -213,8 +220,12 @@ class SerialOpenLcrLink:
         ser = self._require_open()
         if self._out_of_step:
             self._resync_unlocked(ser)
+        else:
+            self._drop_unasked(ser)
         try:
             yield ser
+        except OpenLcrError:
+            raise                                   # the meter's whole answer: a refusal in one line
         except BaseException:
             self._out_of_step = True
             raise

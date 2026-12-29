@@ -81,7 +81,7 @@ def _thresholds(v: np.ndarray, level, hysteresis, count, min_counts_span):
     if hysteresis is None:
         hysteresis = DEFAULT_HYSTERESIS * span
     else:
-        if hysteresis < 0:
+        if not hysteresis >= 0:                             # NaN too
             raise ValueError("hysteresis must be >= 0")
         if count is not None and hysteresis < MIN_COUNTS * count:
             raise ValueError(f"hysteresis {hysteresis:g} V is under {MIN_COUNTS} ADC counts "
@@ -109,7 +109,8 @@ def edges(volts, level: float | None = None, hysteresis: float | None = None, *,
     A rising edge is the first sample above `level + hysteresis/2` after the signal was below
     `level - hysteresis/2`; falling edges the reverse. Defaults: level = (max+min)/2, hysteresis = 20 % of the
     span. `count` is one ADC count in volts: with it, a signal spanning under 3 counts (or an explicit hysteresis
-    under 3 counts) raises ValueError, as does a level outside the signal.
+    under 3 counts) raises ValueError, as does a level outside the signal. A signal that starts between the two
+    thresholds counts as high or low by the side of `level` it starts on, so its first edge may come from there.
     """
     v, _, _ = _contiguous(volts)
     _, hi, lo = _thresholds(v, level, hysteresis, count, min_counts_span)
@@ -151,6 +152,13 @@ def _runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 # ---------------------------------------------------------------- finders
 
+def _no_nan(**given: float | None) -> None:
+    """Nothing is narrower, longer or further off than NaN: with such a limit a check would find nothing and pass."""
+    for name, value in given.items():
+        if value is not None and np.isnan(value):
+            raise ValueError(f"{name} is not a number")
+
+
 def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: str = "positive",
            width_lt: float | None = None, width_gt: float | None = None, level: float | None = None,
            count: float | None = None) -> list[Event]:
@@ -162,6 +170,7 @@ def pulses(volts, srate: float, *, trigger_index: int | None = None, polarity: s
     """
     if width_lt is None and width_gt is None:
         raise ValueError("give width_lt and/or width_gt")
+    _no_nan(width_lt=width_lt, width_gt=width_gt, level=level)
     if polarity not in ("positive", "negative", "either"):
         raise ValueError(f"polarity must be 'positive', 'negative' or 'either', not {polarity!r}")
     if polarity == "either":
@@ -190,6 +199,7 @@ def gaps(volts, srate: float, *, longer_than: float, trigger_index: int | None =
     unless `include_ends=False`: the record is centred on the trigger, so its ends hold no edges whenever the
     signal's half-period is longer than half the record - a stretch there says nothing about the signal.
     """
+    _no_nan(longer_than=longer_than, level=level)
     v, lvl, r, f, tref, offset = _edges_and_level(volts, level, count, trigger_index)
     e = np.sort(np.concatenate([r, f]))
     bounds = np.concatenate([[0], e, [len(v)]])
@@ -259,10 +269,12 @@ def period_outliers(volts, srate: float, *, tol: float = 0.02, expected: float |
                     trigger_index: int | None = None, level: float | None = None,
                     count: float | None = None) -> list[Event]:
     """Cycles (rising edge to rising edge) whose period differs from `expected` (default: the median period)
-    by more than `tol` (relative). `width` is the cycle's period."""
+    by more than `tol` (relative). `width` is the cycle's period. Without one whole cycle there is nothing to judge:
+    that raises `UnusableSignal`, as a check would pass otherwise."""
+    _no_nan(tol=tol, expected=expected, level=level)
     v, lvl, r, _f, tref, offset = _edges_and_level(volts, level, count, trigger_index)
     if len(r) < 2:
-        return []
+        raise UnusableSignal("no complete cycle in the record: it needs two rising edges")
     p = np.diff(r) / srate
     ref = float(np.median(p)) if expected is None else float(expected)
     bad = np.abs(p - ref) > tol * ref
@@ -388,7 +400,8 @@ class Spectrum:
         if 0 < k < len(self.freq) - 1 and len(db) == 3:
             a, b, c = db
             den = a - 2 * b + c
-            p = 0.5 * (a - c) / den if den else 0.0
+            top = b >= a and b >= c and den < 0     # else it is the slope of another peak: there is no top to look for
+            p = 0.5 * (a - c) / den if top else 0.0
             # a flat-top window already reads the true amplitude in its top bin; interpolation over-corrects
             peak_db = b if self.window == "flattop" else b - 0.25 * (a - c) * p
         else:
@@ -413,8 +426,12 @@ class Spectrum:
 
     def thd(self, fundamental: float | None = None, harmonics: int = 5) -> float:
         """Total harmonic distortion in %: RMS of harmonics 2 .. harmonics+1 over the fundamental.
-        The fundamental defaults to the strongest peak. Harmonics above Nyquist are left out."""
+        The fundamental defaults to the strongest peak. Harmonics above Nyquist are left out. A record with too few
+        cycles to tell the harmonics apart, or with no harmonic below Nyquist, raises ValueError."""
         levels = self._harmonics_vpk(fundamental, harmonics)
+        if all(x is None for _k, _f, x in levels[1:]):
+            raise ValueError(f"THD needs at least one harmonic of {levels[0][1]:g} Hz below half the sample rate "
+                             f"({self.freq[-1]:g} Hz)")
         fund = levels[0][2]
         return 100.0 * float(np.sqrt(sum(x * x for _k, _f, x in levels[1:] if x))) / fund
 
@@ -434,9 +451,9 @@ class Spectrum:
         guard = _GUARD[self.window]
         mag = _to_vpk(self.amplitude, self.unit)
 
-        def amp_near(f):
+        def amp_near(f, reach=guard):
             k = int(round(f / df))
-            lo, hi = max(k - guard, 1), min(k + guard + 1, len(mag))
+            lo, hi = max(k - reach, 1), min(k + reach + 1, len(mag))
             if lo >= hi:
                 return None
             kk = lo + int(np.argmax(mag[lo:hi]))
@@ -445,8 +462,13 @@ class Spectrum:
         fund = amp_near(fundamental)
         if not fund:
             raise ValueError(f"no fundamental at {fundamental:g} Hz")
+        cycles = fundamental / df
+        if cycles < guard + 0.75:
+            raise ValueError(f"harmonics need at least {guard + 1} cycles in the record with the {self.window} "
+                                 f"window; there are {cycles:.3g}")
+        reach = min(guard, max(1, int(cycles - guard)))         # not as far as the skirt of the line before
         return [(1, float(fundamental), fund)] + [
-            (k, float(k * fundamental), amp_near(k * fundamental))
+            (k, float(k * fundamental), amp_near(k * fundamental, reach))
             for k in range(2, harmonics + 2) if k * fundamental < self.freq[-1]]
 
 

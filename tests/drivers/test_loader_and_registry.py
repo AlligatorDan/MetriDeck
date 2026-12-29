@@ -181,7 +181,7 @@ def test_service_scpi_ops_gating_and_remote_scpi_transport(tmp_path, monkeypatch
     scpi_cfg = InstrumentConfig("dmm1", "siglent-sdm3045x", port=None, address="tcp://127.0.0.1:5025")
     fluke_cfg = InstrumentConfig("fluke123", "fluke123", port="COM6")
     fake_scpi = FakeScpiTransport(
-        lambda cmd: b"\xAA\xBB\xCC" if cmd == "BIN?" else (
+        lambda cmd: b"#13\xAA\xBB\xCC" if cmd == "BIN?" else (
             "Siglent Technologies,SDM3045X,SN1,1.0" if cmd == "*IDN?" else None
         ),
     )

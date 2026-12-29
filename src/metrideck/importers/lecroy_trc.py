@@ -51,6 +51,8 @@ def import_lecroy_trc(path: str | Path) -> ImportedCapture:
     if record not in _PLAIN_RECORDS or raw[244:245].upper() not in (b"S", b"\x00"):
         raise ImportFormatError(f"{p.name}: not a plain waveform over time (LeCroy record type {record})")
 
+    if get("H", 32) not in (0, 1):
+        raise ImportFormatError(f"{p.name}: unknown LeCroy sample type {get('H', 32)} (only 8 and 16 bit)")
     word, points = get("H", 32) == 1, int(get("i", 116))
     gain, offset = get("f", 156), get("f", 160)
     dt, t_first = get("f", 176) * max(1, get("i", 136)), get("d", 180)
@@ -62,6 +64,8 @@ def import_lecroy_trc(path: str | Path) -> ImportedCapture:
     if start < _DESCRIPTOR_LEN or len(raw) - start < points * dtype.itemsize:
         raise ImportFormatError(f"{p.name}: LeCroy samples truncated ({max(0, len(raw) - start) // dtype.itemsize} of "
                                 f"{points})")
+    if 0 < get("i", 60) < points * dtype.itemsize:
+        raise ImportFormatError(f"{p.name}: LeCroy sample block of {get('i', 60)} bytes is too short for {points} points")
     volts = np.frombuffer(raw, dtype=dtype, count=points, offset=start).astype(np.float64) * gain - offset
 
     source = int(get("H", 344))

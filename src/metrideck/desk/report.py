@@ -101,9 +101,11 @@ def _onoff(v) -> str:
     return "on" if str(v).strip().upper() in ("1", "ON", "TRUE") else "off"
 
 
-def setup_rows(settings: dict) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
-    """The recorded scope setup in words: ([(setting, CH1, CH2)], [(timebase/trigger setting, value)])."""
-    s = settings or {}
+def setup_rows(settings: dict,
+               units: dict[int, str] | None = None) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
+    """The recorded scope setup in words: ([(setting, CH1, CH2)], [(timebase/trigger setting, value)]). `units`: of the
+    channels that are not in volts."""
+    s, units = settings or {}, units or {}
 
     def ch(n: int, what: str) -> str:
         p = f":CHANnel{n}:"
@@ -111,10 +113,10 @@ def setup_rows(settings: dict) -> tuple[list[tuple[str, str, str]], list[tuple[s
             return _onoff(s[p + "DISPlay"]) if p + "DISPlay" in s else "–"
         if what == "scale":
             v = _num(s, p + "SCALe")
-            return "–" if v is None else f"{qty.eng(v, 'V')}/div"
+            return "–" if v is None else f"{qty.eng(v, units.get(n, 'V'))}/div"
         if what == "offset":
             v = _num(s, p + "OFFSet")
-            return "–" if v is None else qty.eng(v, "V")
+            return "–" if v is None else qty.eng(v, units.get(n, "V"))
         if what == "coupling":
             return str(s.get(p + "COUPling", "–")).strip().upper()
         v = _num(s, p + "PROBe")
@@ -550,7 +552,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         for ch, trace in sorted(cap.traces.items()):
             if trace.vdiv > 0:
                 ws.write_string(row, 0, f"{name_of(ch)} waveform scale")
-                ws.write_string(row, 1, f"{qty.eng(trace.vdiv, 'V')}/div")
+                ws.write_string(row, 1, f"{qty.eng(trace.vdiv, trace.unit)}/div")
                 row += 1
         row += 1
     if sections["key_numbers"]:
@@ -587,7 +589,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                     row += 1
                 row += 1
         else:
-            chans, other = setup_rows(rec.settings)
+            chans, other = setup_rows(rec.settings, {ch: tr.unit for ch, tr in cap.traces.items()})
             book.keep(row, 3 + len(chans) + len(other) if rec.settings else 3)
             ws.write(row, 0, "Instrument setup", book.h)
             row += 1
@@ -790,6 +792,20 @@ def _write_csv_file(path: Path, rows: list[list]) -> None:
         path.write_bytes(b"\xef\xbb\xbf" + raw.encode("utf-8"))
 
 
+_DAMAGED = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def _damaged_block(book: _Book, item: LcrSweepRecord | LcrBatchRecord, why: Exception, row: int, *, first: bool) -> int:
+    """In place of a saved measurement that cannot be read: the report says so, and the rest is in it."""
+    ws = book.summary
+    if not first:
+        book.new_page(row)
+    ws.write_string(row, 0, item.name, book.title)
+    ws.write_string(row + 1, 0, f"NOT IN THIS REPORT: {item.path.name} cannot be read ({type(why).__name__}: {why})", book.bold)
+    book.last_row = max(book.last_row, row + 2)
+    return row + 3
+
+
 def _lcr_sweep_block(
     book: _Book,
     item: SweepResult | LcrSweepRecord,
@@ -800,9 +816,12 @@ def _lcr_sweep_block(
     index: int,
     first: bool = False,
 ) -> int:
-    from metrideck.instruments.openlcr.workflows import SweepResult
+    from metrideck.instruments.openlcr.workflows import SweepResult, main_quantity
 
-    sweep = item if isinstance(item, SweepResult) else item.load()
+    try:
+        sweep = item if isinstance(item, SweepResult) else item.load()
+    except _DAMAGED as exc:
+        return _damaged_block(book, item, exc, row, first=first)
     title = item.name if isinstance(item, LcrSweepRecord) else (sweep.name or f"LCR sweep {index}")
     notes = item.notes if isinstance(item, LcrSweepRecord) else (sweep.notes or "")
     ws = book.summary
@@ -829,17 +848,19 @@ def _lcr_sweep_block(
         row += 1
     row += 1
 
-    prim_unit = next((p.unit for p in sweep.points if p.unit), "")
-    sec_unit = next((p.sec_unit for p in sweep.points if p.sec_unit), "")
-    prim_param = next((p.param for p in sweep.points if p.param), sweep.func)
-    sec_param = next((p.sec_param for p in sweep.points if p.sec_param), sweep.sec)
+    prim_param, prim_unit = main_quantity(sweep.points)
+    sec_param, sec_unit = main_quantity(sweep.points, secondary=True)
+    prim_param, sec_param = prim_param or sweep.func, sec_param or sweep.sec
+    mixed = (len({(p.param, p.unit) for p in sweep.points if p.value is not None}) > 1
+             or len({(p.sec_param, p.sec_unit) for p in sweep.points if p.sec_value is not None}) > 1)
     headers = [
         "Frequency (Hz)",
         "State",
-        f"{prim_param} ({prim_unit})" if prim_unit else prim_param,
-        f"{sec_param} ({sec_unit})" if sec_unit else sec_param,
+        "Primary" if mixed else f"{prim_param} ({prim_unit})" if prim_unit else prim_param,
+        "Secondary" if mixed else f"{sec_param} ({sec_unit})" if sec_unit else sec_param,
         "|Z| (Ohm)",
         "Phase (deg)",
+        *(("Primary is", "Secondary is") if mixed else ()),
     ]
     ws.write_row(row, 0, headers, book.bold)
     row += 1
@@ -851,6 +872,9 @@ def _lcr_sweep_block(
                 ws.write_number(row, col_idx, float(val), book.num("0.000E+00" if abs(val) < 1e-3 and val != 0 else "0.0000"))
             else:
                 ws.write_string(row, col_idx, "–")
+        if mixed:
+            ws.write_string(row, 6, f"{pt.param} ({pt.unit})" if pt.unit else pt.param)
+            ws.write_string(row, 7, f"{pt.sec_param} ({pt.sec_unit})" if pt.sec_unit else pt.sec_param)
         row += 1
     row += 1
 
@@ -858,12 +882,14 @@ def _lcr_sweep_block(
     _write_csv_file(folder / csv_name, sweep.to_csv_rows())
 
     # Plot primary (Y1) and secondary (Y2) on a log-frequency X axis
-    valid_pts = [p for p in sweep.points if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
+    valid_pts = [p for p in sweep.points if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)
+                 and (not mixed or (p.param, p.unit) == (prim_param, prim_unit))]
     if len(valid_pts) >= 2:
         fx = np.array([float(p.freq_hz) for p in valid_pts], dtype=float)
         py = np.array([float(p.value) for p in valid_pts], dtype=float)
         extra = []
-        sec_pts = [p for p in valid_pts if p.sec_value is not None and math.isfinite(p.sec_value)]
+        sec_pts = [p for p in valid_pts if p.sec_value is not None and math.isfinite(p.sec_value)
+                   and (not mixed or (p.sec_param, p.sec_unit) == (sec_param, sec_unit))]
         if len(sec_pts) >= 2:
             sx = np.array([float(p.freq_hz) for p in sec_pts], dtype=float)
             sy = np.array([float(p.sec_value) for p in sec_pts], dtype=float)
@@ -911,7 +937,10 @@ def _lcr_batch_block(
 ) -> int:
     from metrideck.instruments.openlcr.workflows import BatchResult
 
-    batch = item if isinstance(item, BatchResult) else item.load()
+    try:
+        batch = item if isinstance(item, BatchResult) else item.load()
+    except _DAMAGED as exc:
+        return _damaged_block(book, item, exc, row, first=first)
     title = item.name if isinstance(item, LcrBatchRecord) else (batch.name or f"LCR batch {index}")
     notes = item.notes if isinstance(item, LcrBatchRecord) else (batch.notes or "")
     ws = book.summary

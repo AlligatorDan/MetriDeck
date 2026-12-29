@@ -29,6 +29,7 @@ from .auxio.driver import IoDriver, open_io_driver
 from .drivers.loader import REGISTRY
 from .errors import DsoError, Preempted, SafeStateError
 from .instruments.fluke import Fluke123
+from .instruments.models import MODELS
 from .instruments.openlcr import OpenLCR
 from .instruments.registry import HANTEK, find_instrument
 from .scope import Scope
@@ -205,6 +206,11 @@ def _open_board(ident: str, fake: bool) -> IoDriver | None:
                           instrument_id=ident, name="pytest")
 
 
+def _not_simulated() -> set[str]:
+    """The models that `instrument()` could only answer with a simulated meter of another kind."""
+    return {*MODELS, *REGISTRY.all()} - {"fluke123", HANTEK.model, "openlcr"}
+
+
 def _make_board_safe(board: IoDriver) -> tuple[bool, SafeStateError | None]:
     """After a test: every output at its safe value, if a test has changed anything; only looking at a board switches
     nothing. Whether the next test can use the same connection (not if another program has taken the board, or the
@@ -267,6 +273,10 @@ def instrument(request, _metrideck_meters, _metrideck_boards):
                     wait_s=config.getoption("--metrideck-wait-scope"),
                     on_wait=_waiting_notice(config, f"the LCR meter ({id})")))
             else:
+                entry = find_instrument(id)
+                if fake and (entry.model if entry is not None else id) in _not_simulated():
+                    raise pytest.UsageError(f"--metrideck-fake has no simulated {entry.model if entry else id} for "
+                                            f"instrument({id!r}); a simulated Fluke 123 would answer for it")
                 meters[id] = closing.enter_context(Fluke123.connect(
                     id, fake=fake, name="pytest",
                     wait_s=config.getoption("--metrideck-wait-scope"),
@@ -281,8 +291,6 @@ def instrument(request, _metrideck_meters, _metrideck_boards):
             del boards[ident]
         if not_safe is not None:
             failed.append(not_safe)
-    if failed:
-        raise failed[0]
     for meter in list(meters.values()):
         # A meter has nothing to restore, so ask whether it was taken, as the scope's restore would find out.
         # Taking one more hold sends nothing to the meter.
@@ -293,3 +301,7 @@ def instrument(request, _metrideck_meters, _metrideck_boards):
             _run(config).late = str(e)
         except DsoError:
             pass            # the connection is gone (the test saw why, or closed it): nothing to find out
+    if len(failed) > 1:
+        raise SafeStateError("; ".join(map(str, failed)), [r for one in failed for r in one.results])
+    if failed:
+        raise failed[0]

@@ -657,6 +657,7 @@ def test_service_and_tray_commands_support_frozen_bundle(tmp_path, monkeypatch):
     from metrideck.service import tray
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "alone" / "MetriDeck.exe"))   # (a venv has a metrideck.exe beside it)
     assert launch._service_command(["--no-tray"], ["--fake"]) == [sys.executable, "service", "--no-tray", "--fake"]
     assert tray.ServiceTray._desk_command() == [sys.executable]
 

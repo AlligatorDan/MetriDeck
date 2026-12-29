@@ -96,7 +96,7 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
     _fluke_190c_model("fluke196c", "Fluke 196C"),
     _fluke_190c_model("fluke215c", "Fluke 215C"),
     _fluke_190c_model("fluke225c", "Fluke 225C"),
-    # FNIRSI LC1020E running OpenLCR USB-CDC firmware (`OpenLCR v1.0.0`, hardware-tested).
+    # FNIRSI LC1020E running OpenLCR USB-CDC firmware (`OpenLCR v1.0.0` and `v1.1.2`, hardware-tested).
     ModelDescription(
         id="openlcr", display_name="FNIRSI LC1020E (OpenLCR)", connection="serial",
         channels=(),
@@ -104,7 +104,7 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         readings=("primary", "secondary", "z", "theta"),
         actions=frozenset({"lcr", "log"}),
         has_generator=False, decodable_setup=False, addable=True,
-        tested_firmware="OpenLCR v1.0.0",
+        tested_firmware="OpenLCR v1.1.2",
         capabilities=frozenset({"lcr_sweeper", "scalar_meter"})),
 )}
 

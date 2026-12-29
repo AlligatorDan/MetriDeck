@@ -61,9 +61,13 @@ class TransferGuard:
         depth_write = _DEPTH_WRITE.match(c) is not None
         if self.pending_transfer and (depth_write or _RUN_WRITE.match(c)):
             self._finish_transfer(c, STALL_S)
+        panel_write = _PANEL_WRITE.match(c) is not None
+        if self.unread_reply and (self.baseline_depth is None and depth_write
+                                  or self.baseline_panel is None and panel_write):
+            self._discard_unread()          # or it would be taken for the depth or the panel
         if self.baseline_depth is None and depth_write:
             self.baseline_depth = self._depth()
-        if self.baseline_panel is None and _PANEL_WRITE.match(c):
+        if self.baseline_panel is None and panel_write:
             self.baseline_panel = self._panel()
         self.inner.write(cmd)
         head = c.split(" ", 1)[0]
@@ -99,6 +103,14 @@ class TransferGuard:
             self._wave_query = False
             self.pending_transfer = False
 
+    def _discard_unread(self) -> None:
+        try:
+            self.read_raw()                 # via the guard: a final waveform packet clears pending_transfer
+        except ScopeTimeout:
+            pass                            # it is not coming
+        self.unread_reply = False
+        self._wave_query = False
+
     def write_raw(self, data: bytes) -> None:
         self.inner.write_raw(data)
 
@@ -117,6 +129,8 @@ class TransferGuard:
         return pkt
 
     def query(self, cmd: str) -> str:
+        if self.unread_reply:
+            self._discard_unread()          # the answer to an earlier question is not the answer to this one
         # a query that times out after its write leaves the reply in flight: recover() must discard it
         self.unread_reply = True
         reply = self.inner.query(cmd)

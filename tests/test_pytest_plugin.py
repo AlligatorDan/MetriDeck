@@ -289,6 +289,25 @@ def test_instrument_fake_uses_no_service(pytester, tmp_path, monkeypatch):
     r.assert_outcomes(passed=1)
 
 
+@pytest.mark.parametrize("model", ["fluke199c", "siglent-spd3303x", "siglent-sds800x-hd"])
+def test_no_simulated_meter_answers_for_another_instrument(pytester, tmp_path, monkeypatch, model):
+    """The simulated Fluke 123 did, and a test of a supply passed on its readings."""
+    from metrideck.instruments.registry import add_instrument
+
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    add_instrument(model, "COM250" if model.startswith("fluke") else "192.0.2.1", id="dut")
+    pytester.makepyfile(f"""
+        import pytest
+
+        @pytest.mark.parametrize("name", ["dut", {model!r}])
+        def test_it(instrument, name):
+            instrument(name)
+    """)
+    result = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
+    assert result.ret != 0 and result.parseoutcomes().get("passed", 0) == 0
+    result.stdout.fnmatch_lines([f"*no simulated {model}*"])
+
+
 # ---- I/O boards -------------------------------------------------------------------------------------------------
 def test_a_board_is_back_at_safe_for_the_next_test(pytester, board_files):
     pytester.makepyfile("""
@@ -338,6 +357,23 @@ def test_a_board_that_cannot_be_made_safe_fails_the_test_that_used_it(pytester, 
     result = pytester.runpytest("--metrideck-fake")
     result.assert_outcomes(passed=2, errors=1)
     result.stdout.fnmatch_lines(["*SafeStateError*dut_power*"])
+
+
+def test_of_two_boards_that_are_not_safe_both_are_named(pytester, board_files):
+    from metrideck.instruments.registry import add_instrument
+
+    add_instrument("bench-fixture", "COM251", id="second")
+    pytester.makepyfile("""
+        def test_one(instrument):
+            for name in ("bench-fixture", "second"):
+                io = instrument(name)
+                io.set("dut_power", "on")
+                io.sim.stuck["dut_power"] = "on"
+    """)
+    result = pytester.runpytest("--metrideck-fake")
+    result.assert_outcomes(passed=1, errors=1)
+    assert result.stdout.str().count("dut_power") >= 2
+    result.stdout.fnmatch_lines(["*SafeStateError*dut_power*;*dut_power*"])
 
 
 def test_an_output_that_cannot_report_itself_is_a_warning(pytester, board_files):

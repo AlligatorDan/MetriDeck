@@ -187,7 +187,7 @@ class VisaTransport:
                     self._res.read_termination = prev_term
                 except Exception:  # noqa: BLE001
                     pass
-        return parse_ieee_block(raw) if b"#" in raw else raw
+        return parse_ieee_block(raw)
 
     def close(self) -> None:
         self._closed = True
@@ -218,11 +218,12 @@ def parse_tcp_address(address: str, default_port: int = 5025) -> tuple[str, int]
 def parse_ieee_block(data: bytes) -> bytes:
     """Strip an IEEE-488.2 binary block header (`#<d><len><payload>` or `#0<payload>\\n`) and return `<payload>`.
 
-    Tolerates an optional ASCII header prefix before `#` (e.g. Siglent `C1:WF DAT2,#9...`).
+    Tolerates an optional ASCII header prefix before `#` (e.g. Siglent `C1:WF DAT2,#9...`), and line ends after it.
+    Text without a block is most likely an error message, and is refused like bytes that no block accounts for.
     """
     pos = data.find(b"#")
     if pos < 0 or len(data) - pos < 2:
-        raise ProtocolError(f"expected IEEE-488.2 binary block starting with '#', got {data[:16]!r}")
+        raise ProtocolError(f"expected IEEE-488.2 binary block starting with '#', got {bytes(data[:80])!r}")
     body = data[pos:]
     ndigits_ch = chr(body[1])
     if not ndigits_ch.isdigit():
@@ -240,7 +241,13 @@ def parse_ieee_block(data: bytes) -> bytes:
     end = header_len + length
     if len(body) < end:
         raise ProtocolError(f"truncated IEEE-488.2 payload: expected {length} bytes, got {len(body) - header_len}")
+    if body[end:].strip(b"\r\n"):
+        raise _too_long(length, body[end:])
     return body[header_len:end]
+
+
+def _too_long(length: int, rest: bytes) -> ProtocolError:
+    return ProtocolError(f"the binary block goes on after the {length} bytes it announced: {bytes(rest[:16])!r}")
 
 
 _MAX_LINE_BYTES = 1_048_576  # 1 MiB safety cap for unterminated ASCII streams
@@ -453,6 +460,10 @@ class TcpSocketTransport:
         del self._buf[:total]
         # Optional line ends (\r\n, or Siglent's \n\n) follow a definite-length block, maybe in a later packet.
         self._skip_line_ends()
+        if self._buf:                       # nothing else was asked for
+            error = _too_long(length, self._buf)
+            self._drop_socket()
+            raise error
         self._after_block = True
         return out
 
@@ -477,7 +488,7 @@ class TcpSocketTransport:
                 del self._buf[:end]
                 if not raw.strip():
                     continue
-                return raw
+                return parse_ieee_block(raw)            # text: refused, with its words
             if len(self._buf) >= _MAX_LINE_BYTES:
                 self._drop_socket()
                 raise ProtocolError(f"{self.resource_name} binary response exceeded {_MAX_LINE_BYTES} bytes")
@@ -652,7 +663,7 @@ class SerialScpiTransport:
                 if line.endswith(self._eol) and (text == self.identity or
                                                  text.count(",") >= 2 and any(c.isalpha() for c in text)):
                     if self.identity and text != self.identity:
-                        self.lost, _SUSPECT_PORTS[self._port_key] = True, None
+                        self.lost, _SUSPECT_PORTS[self._port_key] = True, text
                         raise DsoError(f"another instrument answers on {self.port}: {text!r} instead of "
                                        f"{self.identity!r}")
                     self.identity = text
@@ -758,12 +769,13 @@ class SerialScpiTransport:
                     raise ScopeTimeout(f"{self.port} truncated IEEE-488.2 payload")
                 # Consume optional trailing line terminator after definite-length block so the next
                 # ASCII query does not read an empty line (Non-blocking #3).
+                rest = b""
                 if self._eol:
                     prev_to = getattr(ser, "timeout", None)
                     try:
                         if isinstance(prev_to, (int, float)):
                             ser.timeout = min(prev_to, 0.05)
-                        ser.read_until(self._eol)
+                        rest = bytes(ser.read_until(self._eol) or b"")
                     except Exception:  # noqa: BLE001
                         pass
                     finally:
@@ -772,9 +784,16 @@ class SerialScpiTransport:
                                 ser.timeout = prev_to
                             except Exception:  # noqa: BLE001
                                 pass
+                if rest.strip(b"\r\n"):
+                    self._reset_input(ser)
+                    raise _too_long(payload_len, rest)
                 return bytes(payload)
             if bytes(buf).endswith(self._eol):
-                return bytes(buf)
+                if not buf.strip():
+                    buf.clear()                         # left over from the reply before
+                    continue
+                self._expect_reply(False)               # this was the reply: text, refused with its words
+                return parse_ieee_block(bytes(buf))
 
     def close(self) -> None:
         self._closed = True
@@ -830,7 +849,7 @@ class FakeScpiTransport:
     def query_binary(self, cmd: str) -> bytes:
         self.write(cmd)
         raw = self.read_raw()
-        return parse_ieee_block(raw) if raw.startswith(b"#") else raw
+        return parse_ieee_block(raw)
 
     def close(self) -> None:
         self.closed = True

@@ -210,6 +210,9 @@ def _compile(p: ScpiProfile) -> ProtectedProfile:
                                  f"not {spec.verify_tol!r}")
         if not (math.isfinite(spec.scale) and spec.scale != 0 and math.isfinite(spec.offset)):
             raise ValueError(f"{source}: command {name!r} has an invalid scale or offset")
+        if spec.write and (spec.scale, spec.offset) != (1.0, 0.0):
+            raise ValueError(f"{source}: command {name!r} has a scale or offset, which only readings can have: a setting is "
+                             "sent as it is, and its readback would not match")
 
     limits: dict[tuple[str, str], float] = {}
     if supply:

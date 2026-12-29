@@ -44,6 +44,7 @@ def _status() -> int:
     return 0
 
 
+_PROGRAM_GOES_ON_S = 5.0           # a service that is over, in a process that is not: do not wait for that
 _STOP_REPORT_AFTER_S = 5.0         # then say which meters the stopping service is still waiting for
 _STARTUP_LOCK_WAIT_S = 60.0        # a starting service waits this long for a scan to finish
 
@@ -96,12 +97,35 @@ def _process_waiter(pid: int) -> Callable[[float], bool] | None:
     return exited
 
 
+def _over(directory: Path) -> bool:
+    """No service is there, and none holds the lock that it keeps for as long as it is at work."""
+    if read_endpoint(directory) is not None:
+        return False
+    try:
+        with open(directory / "service.lock", "a+b") as lock:
+            if not try_lock_file(lock):
+                return False
+            unlock_file(lock)
+            return True
+    except OSError:
+        return False
+
+
 def _wait_for_exit(exited: Callable[[float], bool], directory: Path) -> None:
     """Wait for the stopping service's process: it first lets each meter's transaction finish. In slices, so
     that Ctrl-C works."""
     report_at = time.monotonic() + _STOP_REPORT_AFTER_S
     named: set[str] = set()
+    gone_at: float | None = None
     while not exited(0.2):
+        # A service within another program, such as the demo: the service is over, the program goes on.
+        if not _over(directory):
+            gone_at = None
+        elif gone_at is None:
+            gone_at = time.monotonic()
+        elif time.monotonic() - gone_at > _PROGRAM_GOES_ON_S:
+            print("the service has stopped; the program it was in goes on", file=sys.stderr, flush=True)
+            break
         if time.monotonic() < report_at:
             continue
         try:

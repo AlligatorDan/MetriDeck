@@ -372,7 +372,7 @@ def test_fake_scpi_transport_records_commands_and_binary():
         if cmd == "MEAS?":
             return "3.301"
         if cmd == "DATA?":
-            return b"\x01\x02\x03\x04"
+            return b"#14\x01\x02\x03\x04"
         return None
 
     t = FakeScpiTransport(responder)

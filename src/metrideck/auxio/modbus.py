@@ -374,6 +374,8 @@ class ModbusLink:
         assert isinstance(identify, Identity)
         at = identify.at
         stands = at.unpack(self._read(_Block(at.table, _device(self.profile, at), at.address, at.end, ()), wanted))
+        if self.doubtful:
+            raise ExchangeFailed(IN_DOUBT, kind="garbled", wanted=wanted)       # it says nothing about who is there
         return "" if stands == identify.value else f"{at} reads {stands:.10g}, not {identify.value:.10g}"
 
     def give_up(self) -> None:
@@ -560,10 +562,12 @@ class ModbusLink:
             self._echo = raw if not self._numbered and (self._echoes or pdu[0] in _MOST_AT_ONCE) else b""
             self._next_at, self._free_at = sent_at + self.profile.settings.pacing_ms / 1000, sent_at + self._gap
             owed = self._owed[device]
-            other_owed = any(sent.pdu[0] == pdu[0] for sent in owed.expected)
             if not self._numbered:
                 for sent in owed.sent:
                     sent.is_over |= sent_at >= max(sent.at, owed.heard_at) + _SLOWEST * self._timeout
+            # also a command that is not waited for any more: its refusal can still come, and would look like this one's
+            other_owed = any(sent.pdu[0] == pdu[0] and not sent.is_over for sent in owed.sent)
+            if not self._numbered:
                 owed.sent.append(_Sent(pdu, channel, sent_at))
                 owed.until = max(owed.until, sent_at + owed.takes + self._timeout)
             reply = self._reply(device, pdu, begins, length, sent_at)

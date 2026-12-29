@@ -504,8 +504,8 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
     # written as a column at all - see `_stat_names`.
     header = ["time", "elapsed_s"]
     for channel in wanted:
-        unit = records[channel].unit
-        header += [f"{instrument}.{channel}.min [{unit}]", f"{instrument}.{channel}.max [{unit}]"]
+        unit = f" [{records[channel].unit}]" if records[channel].unit else ""
+        header += [f"{instrument}.{channel}.min{unit}", f"{instrument}.{channel}.max{unit}"]
     lines = _row_lines(records, wanted, meter_now, pc_at_clock, synced)
 
     folder = Path(folder)

@@ -44,7 +44,7 @@ from .endpoint import (Endpoint, InstanceLocked, instance_lock, process_alive, r
                        write_endpoint)
 from .events import EventHub, Subscriber
 from .guard import TransferGuard
-from .protocol import (FLUKE_COMMAND, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
+from .protocol import (FLUKE_COMMAND, MAX_PAYLOAD, PROTOCOL, drain_payload, error_header, recv_header, recv_msg,
                        recv_payload, send_msg)
 from .slots import InstrumentSlot
 
@@ -411,9 +411,10 @@ class ScopeService:
                     {ident: slot.seen for ident, slot in self._slots.items()})
         return bench.before_a_stop(connected)
 
-    def stop(self) -> None:
+    def stop(self, *, idle: threading.Timer | None = None) -> None:
+        """`idle`: only if that idle timer still counts, so that nobody has connected since it fired."""
         with self._state:
-            if self._stopping:
+            if self._stopping or idle is not None and (self._conns or self._idle is not idle):
                 return
             self._stopping = True
             free_ports = self._ports.shutdown()
@@ -528,7 +529,7 @@ class ScopeService:
                 self._arm_idle_locked()
                 return
         log.info("no clients for %s s: stopping", self._idle_s)
-        self.stop()
+        self.stop(idle=timer)
 
     @staticmethod
     def _close_sock(sock: socket.socket) -> None:
@@ -886,7 +887,7 @@ class ScopeService:
                 sock.settimeout(None)
                 conn.send(error_header(DsoError("the first request must be hello")))
                 return
-            if not secrets.compare_digest(str(header.get("token", "")), self.token):
+            if not self._knows_token(header):
                 # The token is checked before the payload is read: an unauthenticated local process must
                 # not make the service allocate a buffer of the announced size.
                 drain_payload(sock, plen)
@@ -917,6 +918,9 @@ class ScopeService:
                 except Exception as e:  # noqa: BLE001
                     log.exception("op %r failed", header.get("op"))
                     reply, data = error_header(e), b""
+                if len(data) > MAX_PAYLOAD:             # the client could not read it, and would lose the connection
+                    reply, data = error_header(DsoError(f"the reply has {len(data)} bytes; the service passes on at most "
+                                                        f"{MAX_PAYLOAD}: ask for less at a time")), b""
                 told, conn.tells = conn.tells, {}
                 conn.send({**reply, **told}, data)
                 if conn.release_after_reply:
@@ -971,10 +975,13 @@ class ScopeService:
                     conn.tells["urgent_key"] = conn.slot.engine.session_key(conn.out_session)
         return why
 
+    def _knows_token(self, header: dict) -> bool:
+        return secrets.compare_digest(str(header.get("token", "")).encode("utf-8", "replace"), self.token.encode("utf-8"))
+
     def _serve_subscriber(self, conn: _Conn, h: dict) -> None:
         """A one-way event stream: not a client (holds nothing, never keeps USB open or blocks idle stop)."""
         conn.sock.settimeout(None)
-        if not secrets.compare_digest(str(h.get("token", "")), self.token):
+        if not self._knows_token(h):
             conn.send(error_header(DsoError("bad service token")))
             return
         cid = h.get("client_id")
@@ -1027,9 +1034,11 @@ class ScopeService:
         if conn.apart:
             self._ports.gone(conn)
         if conn.io is not None:
-            self._boards.gone(conn)
-            self._end_unused_session(conn)
-            conn.slot.detach()
+            try:
+                self._boards.gone(conn)
+                self._end_unused_session(conn)
+            finally:
+                conn.slot.detach()              # or the slot would wait for this connection for ever
         if conn.apart or conn.io is not None:
             with self._state:
                 if not self._conns and not self._stopping:
@@ -1219,7 +1228,7 @@ class ScopeService:
 
     # ---- ops -------------------------------------------------------------------------
     def _op_hello(self, conn: _Conn, h: dict, payload: bytes):
-        if not secrets.compare_digest(str(h.get("token", "")), self.token):
+        if not self._knows_token(h):
             conn.send(error_header(DsoError("bad service token")))
             raise _Closed()
         kind = h.get("kind", "client")
@@ -1244,7 +1253,7 @@ class ScopeService:
         c = ClientInfo(id=next(self._ids), name=str(h.get("name", "?")), pid=pid if type(pid) is int and pid > 0 else 0,
                        kind=kind, share=bool(h.get("share", False)), resource=resource,
                        keep_outputs_on=bool(h.get("keep_outputs_on", False)))
-        conn.timeout_ms = int(h.get("timeout_ms") or 3000)
+        conn.timeout_ms = self._checked_timeout(h.get("timeout_ms") or 3000)
         conn.wait_s = h.get("wait_s")
         if not h.get("io_urgent"):      # (a Safe State waits for no file)
             self._look_at_the_file_of(instrument)
@@ -1447,8 +1456,14 @@ class ScopeService:
         cmd = str(h["cmd"])
         return {"ok": True, "reply": self._usb_op(conn, lambda g: g.query(cmd))}, b""
 
+    @staticmethod
+    def _checked_timeout(ms: object) -> int:
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 1 <= ms < 1e9:
+            raise DsoError(f"a timeout must be at least 1 ms, not {ms!r}")
+        return int(ms)
+
     def _op_timeout(self, conn: _Conn, h: dict, payload: bytes):
-        conn.timeout_ms = int(h["ms"])
+        conn.timeout_ms = self._checked_timeout(h["ms"])
         return _OK, b""
 
     def _op_status(self, conn: _Conn, h: dict, payload: bytes):

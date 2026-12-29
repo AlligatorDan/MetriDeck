@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...errors import DsoError, ProtocolError
 from ...transport import TcpSocketTransport, Transport, VisaTransport
+from ...units import NOT_A_NUMBER, parse_reply
 from ...waveform import Capture
 
 if TYPE_CHECKING:
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _VISA_RESOURCE_RE = re.compile(r"^(?:TCPIP|USB|GPIB|ASRL|PXI|VXI)\d*::", re.IGNORECASE)
 
 _TRACE_METRICS: dict[str, str] = {
@@ -42,14 +42,13 @@ _TRACE_METRICS: dict[str, str] = {
 
 
 def parse_scpi_float(reply: str, *, what: str = "SCPI numeric reply") -> float:
-    """Extract a finite float from an ASCII SCPI reply, raising `ProtocolError` if missing."""
-    text = str(reply or "").strip()
-    m = _FLOAT_RE.search(text)
-    if m is None:
-        raise ProtocolError(f"{what}: no numeric value in {text!r}")
-    val = float(m.group(0))
-    if not math.isfinite(val):
-        raise ProtocolError(f"{what}: non-finite value in {text!r}")
+    """The number in an ASCII SCPI reply, in base units. `ProtocolError` if there is none, or it isn't clear which."""
+    try:
+        val, _unit = parse_reply(reply)
+    except ValueError as exc:
+        raise ProtocolError(f"{what}: {exc}") from exc
+    if not math.isfinite(val) or abs(val) >= NOT_A_NUMBER:
+        raise ProtocolError(f"{what}: the instrument has no value ({str(reply).strip()!r})")
     return val
 
 

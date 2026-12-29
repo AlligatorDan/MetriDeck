@@ -71,8 +71,9 @@ def wavedesc_endian(raw: bytes) -> str:
 def parse_wavedesc(raw: bytes) -> WaveDesc:
     """Parse a 346-byte Siglent `WAVEDESC` binary descriptor into a `WaveDesc`."""
     idx = raw.find(b"WAVEDESC")
-    if idx > 0:
-        raw = raw[idx:]
+    if idx < 0:
+        raise ProtocolError(f"no Siglent WAVEDESC in the reply ({len(raw)} bytes, starts with {bytes(raw[:16])!r})")
+    raw = raw[idx:]
     if len(raw) < WAVEDESC_LEN:
         raise ProtocolError(f"Siglent WAVEDESC too short: got {len(raw)} bytes, expected >= {WAVEDESC_LEN}")
 
@@ -145,7 +146,7 @@ def decode_siglent_samples(raw: bytes, desc: WaveDesc) -> np.ndarray:
     if desc.comm_type == 1:
         dtype = np.dtype(">i2" if desc.comm_order == 1 else "<i2")
         if len(raw) % 2:
-            raw = raw[:-1]
+            raise ProtocolError(f"odd number of bytes ({len(raw)}) for 16-bit Siglent samples")
     else:
         dtype = np.dtype("i1")
     codes = np.frombuffer(raw, dtype=dtype).astype(np.float64)
@@ -341,7 +342,6 @@ class SiglentHD(ScpiScopeBase):
         w_mode = str(width).strip().upper()
         if w_mode not in ("WORD", "BYTE"):
             raise ValueError(f"width must be 'WORD' or 'BYTE', got {width!r}")
-        bytes_per_pt = 2 if w_mode == "WORD" else 1
 
         with self._hold_session():
             if channels is None:
@@ -363,11 +363,7 @@ class SiglentHD(ScpiScopeBase):
                 tdiv = self._number(":TIMebase:SCALe?")
                 self.transport.write(f":WAVeform:WIDTh {w_mode}")
                 max_pts = int(round(self._number(":WAVeform:MAXPoint?") or self._chunk_points))
-                chunk_size = max(1000, min(self._chunk_points, max_pts))
                 max_payload = getattr(self.transport, "max_payload_bytes", None)
-                if isinstance(max_payload, int) and max_payload > 0:
-                    service_cap = max(1000, (max_payload - 64) // bytes_per_pt)
-                    chunk_size = min(chunk_size, service_cap)
 
                 traces: dict[int, Trace] = {}
                 for ch in wanted:
@@ -381,6 +377,11 @@ class SiglentHD(ScpiScopeBase):
                     desc = parse_wavedesc(self._query_binary(":WAVeform:PREamble?"))
                     if desc.points <= 0:
                         raise ProtocolError(f"{self.display_name} CH{ch} reported 0 waveform points")
+
+                    bytes_per_pt = 2 if desc.comm_type == 1 else 1      # what it sends, not what it was asked for
+                    chunk_size = max(1000, min(self._chunk_points, max_pts))
+                    if isinstance(max_payload, int) and max_payload > 0:
+                        chunk_size = min(chunk_size, max(1000, (max_payload - 64) // bytes_per_pt))
 
                     step = 1
                     if depth is not None and int(depth) > 0 and desc.points > int(depth):
@@ -400,7 +401,10 @@ class SiglentHD(ScpiScopeBase):
                         self.transport.write(f":WAVeform:STARt {offset}")
                         self.transport.write(f":WAVeform:POINt {want_n}")
                         part = self._query_binary(":WAVeform:DATA?")
-                        got_pts = len(part) // (2 if desc.comm_type == 1 else 1)
+                        if len(part) % bytes_per_pt:
+                            raise ProtocolError(f"{self.display_name} CH{ch} sent half a sample at offset {offset} "
+                                                f"({len(part)} bytes)")
+                        got_pts = len(part) // bytes_per_pt
                         if got_pts <= 0:
                             raise ProtocolError(
                                 f"{self.display_name} CH{ch} returned empty/short chunk at offset {offset} "

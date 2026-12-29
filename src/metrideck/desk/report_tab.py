@@ -203,7 +203,9 @@ class ReportTab(QWidget):
         self.lcr_list.blockSignals(True)
         self.lcr_list.clear()
         for rec in combined:
-            if isinstance(rec, LcrSweepRecord):
+            if rec.error:
+                label = f"{rec.created_label}  [Damaged] {rec.name}  ({rec.error})"
+            elif isinstance(rec, LcrSweepRecord):
                 label = (f"{rec.created_label}  [Sweep] {rec.name}  "
                          f"({rec.points} pts, {rec.func}/{rec.sec})")
             else:

@@ -48,12 +48,13 @@ _Y_UNITS: dict[int, str] = {
     5: "dB",
     6: "Hz",
 }
-_CH_RE = re.compile(r"(?:channel|chan|ch|c)\s*(\d+)", re.IGNORECASE)
+_NOT_TIME = {1: "V", 4: "A", 5: "dB", 6: "Hz"}
+_CH_RE = re.compile(r"(?<![a-z])(?:channel|chan|ch|c)\s*(\d+)", re.IGNORECASE)
 
 
 def _channel_from_label(label: str, fallback: int) -> int:
     m = _CH_RE.search(label or "")
-    if m:
+    if m and int(m.group(1)) > 0:
         return int(m.group(1))
     return fallback
 
@@ -101,13 +102,16 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
             _x_disp_orig,
             x_inc,
             x_orig,
-            _x_units,
+            x_units,
             y_units,
         ) = struct.unpack_from("<IIIIIfdddII", raw, cursor)
         if wf_hdr_size < _WF_HDR_MIN_LEN or cursor + wf_hdr_size > len(raw):
             raise ImportFormatError(f"{path.name}: invalid RG01 waveform header size {wf_hdr_size}")
         if points <= 0 or not (math.isfinite(x_inc) and x_inc > 0 and math.isfinite(x_orig)):
             raise ImportFormatError(f"{path.name}: invalid RG01 points={points}, x_increment={x_inc}, x_origin={x_orig}")
+        if x_units in _NOT_TIME:
+            raise ImportFormatError(f"{path.name}: RG01 waveform {wf_idx + 1} is not over time (its X unit is "
+                                    f"{_NOT_TIME[x_units]}); spectra and XY plots are not supported")
         if n_buffers <= 0:
             raise ImportFormatError(f"{path.name}: invalid RG01 n_buffers={n_buffers}")
 
@@ -139,10 +143,10 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
             cursor = data_off + int(buf_size)
 
             if buf_type in (1, 2, 3) and bpp == 4:
-                n_read = min(points, int(buf_size) // 4)
-                if n_read <= 0:
-                    continue
-                arr = np.frombuffer(raw, dtype="<f4", count=n_read, offset=data_off).astype(np.float64)
+                if int(buf_size) // 4 < points:
+                    raise ImportFormatError(f"{path.name}: RG01 waveform {wf_idx + 1} has {int(buf_size) // 4} of "
+                                            f"{points} samples")
+                arr = np.frombuffer(raw, dtype="<f4", count=points, offset=data_off).astype(np.float64)
                 if not np.all(np.isfinite(arr)):
                     raise ImportFormatError(f"{path.name}: Rigol RG01 waveform {wf_idx + 1} contains non-finite (NaN/Inf) samples")
                 if buf_type == 1 and normal_volts is None:

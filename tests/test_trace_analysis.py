@@ -57,8 +57,9 @@ def _old(tr):
             b = i
             while b < len(v) - 1 and v[b] < l90:
                 b += 1
-            times.append((b - a) / tr.srate)
-        out["rise_time"] = float(np.median(times))
+            if v[a] <= l10 and v[b] >= l90:         # else the record cuts this edge off
+                times.append((b - a) / tr.srate)
+        out["rise_time"] = float(np.median(times)) if times else None
     return out
 
 

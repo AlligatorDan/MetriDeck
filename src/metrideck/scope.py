@@ -25,7 +25,7 @@ from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preem
 from .names import program_name
 from .transport import Transport, VisaTransport
 from .triggers import TriggerModes
-from .units import format_eng
+from .units import NOT_A_NUMBER, format_eng
 from .waveform import Capture, build_capture, drain_transfer, parse_header, read_transfer
 from .analysis import UnusableSignal
 
@@ -1211,6 +1211,8 @@ class Scope:
                 else:
                     v = getattr(tr, COMPUTED_ITEMS[name])()
                     why = "no edges in captured waveform"
+                if v is not None and not math.isfinite(v):
+                    v, why = None, "no valid samples in captured waveform"
                 if v is None and invalid == "raise":
                     raise InvalidMeasurement(name, channel, why)
                 out[name] = v
@@ -1237,7 +1239,7 @@ class Scope:
                     continue
                 raw = self.transport.query(f":MEASure:CHANnel{channel}:ITEM? {hw.MEASURE_ITEMS[name]}")
                 v = _to_float(raw)
-                if name in hw.TIME_ITEMS and v == 0.0:
+                if name in hw.TIME_ITEMS and v == 0.0 or not abs(v) < NOT_A_NUMBER:     # NaN too
                     if invalid == "raise":
                         raise InvalidMeasurement(name, channel, raw)
                     out[name] = None
@@ -1265,8 +1267,8 @@ class Scope:
     def check(self, channel: int, item: str, low: float, high: float, computed: bool = False,
               timeout_s: float = 5.0) -> "CheckResult":
         """Pass/fail check. Raises CheckFailed when out of limits OR when there is no signal."""
-        if low > high:
-            raise ValueError(f"check limits reversed: {low:g} > {high:g}")
+        if not low <= high:
+            raise ValueError(f"check limits must be numbers, the lower one first: {low:g}, {high:g}")
         name = item.lower()
         if not self._is_live():
             raise DsoError(self._not_live_reason())

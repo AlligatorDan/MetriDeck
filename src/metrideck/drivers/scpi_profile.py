@@ -32,6 +32,8 @@ import yaml
 from ..errors import DsoError, ProtocolError
 from ..instruments.models import ModelDescription
 from ..transport import FakeScpiTransport, SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
+from ..units import NOT_A_NUMBER, parse_reply, parse_unit, plain_unit, split_unit
+from ..yamlio import UniqueKeyLoader
 from .protocols import Measurement, SafeStateResult
 
 if TYPE_CHECKING:
@@ -45,9 +47,7 @@ ConnectionKind = Literal["tcp", "serial", "visa"]
 _VALID_ARCHETYPES = frozenset({"scalar_meter", "power_stimulus", "electronic_load"})
 _VALID_CONNECTIONS = frozenset({"tcp", "serial", "visa"})
 _ALLOWED_TEMPLATE_FIELDS = frozenset({"ch", "value", "on_off", "on_10", "mode", "cmd"})
-# Prefer standalone numeric tokens (not digits embedded inside headers like "CH1:VOLT 5.0")
-_STANDALONE_FLOAT_RE = re.compile(r"(?:^|[\s,=])([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)(?=$|[\s,A-Za-zΩ°%])")
-_FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+_UNIT_END_RE = re.compile(r"[^\d.]+$")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 LOAD_INPUT = "input"        # what an electronic load's one switch is called where a supply has a channel name
 _LOAD_MODES = ("CC", "CV", "CR", "CP")
@@ -344,6 +344,8 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
             raise ValueError(f"{source}: limits[{scope_key!r}] must be a mapping")
         parsed_bounds: dict[str, float] = {}
         for bk, bv in bounds.items():
+            if isinstance(bv, bool):                        # YAML reads "on" and "yes" as true, and that would be 1
+                raise ValueError(f"{source}: limits[{scope_key!r}][{bk!r}] must be a number, not {bv}")
             fval = float(bv)
             if not math.isfinite(fval) or fval < 0:
                 raise ValueError(f"{source}: limits[{scope_key!r}][{bk!r}] must be finite >= 0")
@@ -397,7 +399,7 @@ def parse_profile_dict(data: object, *, source: str = "<dict>") -> ScpiProfile:
 
 def load_profile_file(path: Path) -> ScpiProfile:
     """Load and validate a YAML SCPI profile from disk."""
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.load(path.read_text(encoding="utf-8"), UniqueKeyLoader)  # noqa: S506 (it is a SafeLoader)
     return parse_profile_dict(raw, source=str(path))
 
 
@@ -416,6 +418,26 @@ def _effective_scale_offset(spec: CommandSpec, identity: str | None) -> tuple[fl
     return scale, offset
 
 
+def _plain_reading(text: str, spec: CommandSpec, *, scaled: bool) -> float:
+    """The number of a reply without a `regex`, in the unit of the profile. `scaled`: the profile converts it itself."""
+    own = plain_unit(spec.unit)
+    body = plain_unit(text)
+    if own and body.lower().endswith(own.lower()) and parse_unit(own) is None:
+        body = body[:-len(own)]                             # a unit only the profile knows, such as "rpm"
+    try:
+        value, unit = parse_reply(body)
+        want, want_scale = split_unit(own) if parse_unit(own) else ("", 1.0)
+    except ValueError as e:
+        raise ProtocolError(f"SCPI reply {text!r}: {e}; a profile can pick the number with a regex") from e
+    if unit and want and unit.lower() != want.lower():
+        raise ProtocolError(f"SCPI reply {text!r} is in {unit}, not in {spec.unit}")
+    if not unit:
+        return value
+    if scaled:
+        return parse_reply(_UNIT_END_RE.sub("", body))[0]
+    return value / want_scale
+
+
 def parse_scpi_measurement(
     reply: str,
     spec: CommandSpec,
@@ -427,7 +449,7 @@ def parse_scpi_measurement(
     text = str(reply or "").strip()
     mode = mode_override or spec.mode
     if not text:
-        return Measurement(None, unit=spec.unit, mode=mode, overload=False, raw=text)
+        raise ProtocolError("empty SCPI reply instead of a reading")
     if spec.overload_pattern and re.search(spec.overload_pattern, text, re.IGNORECASE):
         return Measurement(None, unit=spec.unit, mode=mode, overload=True, raw=text)
 
@@ -436,22 +458,16 @@ def parse_scpi_measurement(
         if m is None:
             raise ProtocolError(f"SCPI reply {text!r} did not match regex {spec.regex!r}")
         token = m.group(1) if m.lastindex else m.group(0)
+        try:
+            raw_val = float(token)
+        except ValueError as e:
+            raise ProtocolError(f"invalid numeric token {token!r} in SCPI reply {text!r}") from e
     else:
-        m = _STANDALONE_FLOAT_RE.search(text)
-        if m is not None:
-            token = m.group(1)
-        else:
-            m2 = _FLOAT_RE.search(text)
-            if m2 is None:
-                raise ProtocolError(f"SCPI reply {text!r} contained no numeric value")
-            token = m2.group(0)
+        raw_val = _plain_reading(text, spec, scaled=_effective_scale_offset(spec, identity)[0] != 1.0)
 
-    try:
-        raw_val = float(token)
-    except ValueError as e:
-        raise ProtocolError(f"invalid numeric token {token!r} in SCPI reply {text!r}") from e
-
-    if not math.isfinite(raw_val):
+    if abs(raw_val) == 9.91e37:                             # SCPI's "not a number": there is no reading
+        return Measurement(None, unit=spec.unit, mode=mode, overload=False, raw=text)
+    if not math.isfinite(raw_val) or abs(raw_val) >= NOT_A_NUMBER:
         return Measurement(None, unit=spec.unit, mode=mode, overload=True, raw=text)
     if spec.overload_threshold is not None and abs(raw_val) >= spec.overload_threshold:
         return Measurement(None, unit=spec.unit, mode=mode, overload=True, raw=text)

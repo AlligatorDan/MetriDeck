@@ -261,7 +261,7 @@ def parse_typed(text: str, unit: str = "") -> float:
 
     A unit that carries no SI prefix (G9) takes no prefix here either: '12.3 °C' is a number, '12.3 m°C'
     is not."""
-    t = text.strip().replace(" ", "").replace("µ", "u")
+    t = text.strip().replace(" ", "").replace("µ", "u").replace("μ", "u")
     tail = t[-len(unit):] if unit else ""
     if unit and len(t) > len(unit) and (tail == unit or unit in ("V", "Hz") and tail.lower() == unit.lower()):
         t = t[: -len(unit)]                         # 'v' and 'hz' too; never 's' for 'S' ('ms' is not 'Ms')

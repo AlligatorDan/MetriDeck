@@ -23,6 +23,7 @@ from .instruments.openlcr import (
     OpenLCR,
 )
 from .instruments.openlcr.protocol import format_bias_arg, format_freq_arg, format_level_arg, format_range_arg
+from .instruments.openlcr.workflows import meter_unit
 from .instruments.registry import InstrumentConfig, load_instruments, normalize_port
 
 _MODEL = "openlcr"
@@ -345,7 +346,7 @@ def set_(
         if freq is not None:
             _check_freq(warnings, freq, meter.set_freq(freq))
         if level is not None:
-            _check_level(warnings, level, meter.set_level(level))
+            meter.set_level(level)
         if speed is not None:
             _check_token(warnings, "SPEED", speed.strip().upper(), meter.set_speed(speed))
         if func is not None:
@@ -357,9 +358,15 @@ def set_(
         if range_mode is not None:
             _check_token(warnings, "RANGE", format_range_arg(range_mode), meter.set_range(range_mode))
         if bias is not None or bias_from is not None:
-            asked = bias if bias is not None else meter.config().bias
+            if bias is None:                        # only where it comes from: AUTO stays AUTO
+                now = meter.config()
+                asked = "AUTO" if now.bias_auto else now.bias
+            else:
+                asked = bias
             _check_bias(warnings, asked, meter.set_bias(asked, bias_from=bias_from))
         cfg = meter.config()
+        if level is not None:                       # at the end: a bias, for one, lowers the level
+            _check_level(warnings, level, cfg.level_v)
     data = cfg.to_dict()
     text = json.dumps(data, indent=2)
     if warnings:
@@ -484,7 +491,7 @@ def sweep(
 
 @lcr.command()
 @click.option("--nominal", required=True, type=float, help="Nominal component value in --unit.")
-@click.option("--unit", required=True, type=str, help="Expected unit string (e.g. uF, nF, Ohm, kOhm, uH, mH).")
+@click.option("--unit", required=True, type=str, help="Unit of --nominal and of the limits (e.g. uF, nF, F, Ohm, kOhm, uH, H).")
 @click.option("--param", default="AUTO", show_default=True, help="Expected primary param (AUTO, C, L, R, Z).")
 @click.option("--tol-pct", default=None, type=float, help="Symmetric tolerance percentage around nominal (e.g. 5).")
 @click.option("--tol-low", default=None, type=float, help="Explicit minimum passing value.")
@@ -527,13 +534,17 @@ def batch(
     """Log a batch of components (Part #1, Part #2, ...) with PASS/FAIL screening."""
     if count < 1:
         raise ValueError("--count must be at least 1")
+    try:
+        base, scale = meter_unit(unit)
+    except ValueError as exc:
+        raise ValueError(f"--unit {exc}") from None
     spec = BatchSpec(
-        nominal=nominal,
-        unit=unit,
+        nominal=nominal * scale,
+        unit=base,
         param=param,
         tol_pct=tol_pct,
-        tol_low=tol_low,
-        tol_high=tol_high,
+        tol_low=None if tol_low is None else tol_low * scale,
+        tol_high=None if tol_high is None else tol_high * scale,
         sec_param=sec_param,
         sec_max=sec_max,
         sec_min=sec_min,

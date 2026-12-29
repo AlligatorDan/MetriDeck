@@ -209,6 +209,7 @@ def _changed(*path, to):
     (_changed("inputs", "t_board", "faults", to={"open": False}), "t_board.*quotes"),
     (described(outputs=None, inputs=None, actions=None, reads=None), "nothing in it: no outputs, no inputs and no actions"),
     (_changed("outputs", "fan", "faults", to={"broken": 40}), "fan.*broken.*'40'.*is also a value from 0 to 100"),
+    (_changed("inputs", "t_board", to={"min": -40, "max": 150, "faults": {"open": "85"}}), "t_board.*open.*'85'.*from -40 to 150"),
     (_changed("inputs", "T Board", to={"unit": "degC"}), "T Board.*name"),
     (_changed("inputs", "value", to={"unit": "degC"}), "value.*name"),
     (_changed("inputs", "fan", to={"unit": "%"}), "fan.*twice"),
@@ -391,6 +392,18 @@ def test_a_leading_zero_is_refused(written, meant):
     """YAML reads 00010 as 8, and manuals write addresses like that."""
     with pytest.raises(ValueError, match=rf"line 10: {written} has a leading zero.* Write {meant},"):
         io_profile_from_text(rig.MODBUS.replace("coil: 0", f"coil: {written}"), source="test")
+
+
+def test_a_time_is_not_a_number_to_the_base_of_60():
+    """YAML reads 10:00 as 600."""
+    with pytest.raises(ValueError, match="10:00.*base of 60.*quotes"):
+        io_profile_from_text(rig.TEXT.replace("{ off: 0, on: 1 }", "{ off: 0, on: 10:00 }"), source="test")
+
+
+def test_a_key_that_stands_twice_is_refused():
+    """YAML keeps the last one, and the limits or safe values of the first are gone."""
+    with pytest.raises(Exception, match="'inputs' twice"):
+        io_profile_from_text(rig.TEXT + "\ninputs: {}\n", source="test")
 
 
 def test_a_leading_zero_in_the_word_of_a_board():

@@ -165,7 +165,9 @@ def write_endpoint(ep: Endpoint, directory: Path | None = None) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / _FILE
     tmp = directory / f"{_FILE}.{os.getpid()}.tmp"
-    tmp.write_bytes(json.dumps({"port": ep.port, "token": ep.token, "pid": ep.pid}).encode("utf-8"))
+    # Who can read the token can use the instruments: this user only (on Windows the folder sees to that).
+    with open(tmp, "wb", opener=lambda path, flags: os.open(path, flags, 0o600)) as fh:
+        fh.write(json.dumps({"port": ep.port, "token": ep.token, "pid": ep.pid}).encode("utf-8"))
     os.replace(tmp, target)
 
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -285,7 +286,7 @@ class LogRunner:
                 return "stopped"
             if self.stop_event.is_set():              # the wait is over, but the answer is already no
                 return "stopped"
-            started_at = self.clock()
+            started_at, when = self.clock(), self.now()   # both before the instruments are asked, who can take seconds
             if deadline is not None and started_at >= deadline:
                 return "duration"
             late_s = started_at - due
@@ -297,7 +298,6 @@ class LogRunner:
 
             values = self._read_row(rows)
             fired_indices, triggered_captures = self._evaluate_triggers(rows, values)
-            when = self.now()
             row_info = {"row": rows, "time": when.isoformat(timespec="milliseconds"),
                         "elapsed_s": started_at - first, "values": values, "events": list(self._events)}
             rows = self.writer.commit_row(when, started_at - first, values)
@@ -511,6 +511,8 @@ class LogRunner:
                 self._settings[instrument] = dict(snapshot)
             for ref in refs:
                 value, reason = readings.get(ref.reading, (None, "the instrument did not answer for it"))
+                if value is not None and not math.isfinite(value):
+                    value, reason = None, f"the instrument answered {value}, which is no number"
                 if value is None:
                     self._stage("error", {"row": row, "reading": ref.column,
                                           "reason": reason or "no reading"})
@@ -575,6 +577,7 @@ class LogRunner:
                 continue
             last = self._last_trigger_row.get(idx)
             if last is not None and (row - last) <= rule.cooldown_rows:
+                self._is_so.discard(idx)          # it counts as new if it is still there after the cooldown
                 continue
             val = values.get(rule.reading)
             if not rule.matches(val):

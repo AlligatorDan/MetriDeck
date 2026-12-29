@@ -201,7 +201,7 @@ class StepCombo(NoWheelCombo):
 
     def value_text(self) -> str:
         """The text with the unit removed, for parse_eng ('500 mV' -> '500m')."""
-        t = self.currentText().strip().replace("µ", "u")
+        t = self.currentText().strip().replace("µ", "u").replace("μ", "u")
         if self.unit and t.endswith(self.unit):
             t = t[: -len(self.unit)]
         return t.strip()

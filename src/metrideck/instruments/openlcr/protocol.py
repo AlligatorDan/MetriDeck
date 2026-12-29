@@ -272,6 +272,8 @@ def _parse_finite_float(token: str, field_name: str, raw_line: str) -> float:
 
 
 def _parse_optional_float(token: str, field_name: str, raw_line: str) -> float | None:
+    if token.strip() == "--":                       # how v1.1.2 shows an ESR too small to measure
+        return None
     try:
         val = float(token.strip())
     except ValueError as exc:
@@ -453,6 +455,7 @@ def parse_match_rows(lines: Sequence[str]) -> list[dict[str, Any]]:
         line = raw.strip()
         if not line or line == MATCH_HEADER:
             continue
+        raise_if_err_reply(line)
         parts = [p.strip() for p in line.split(",")]
         if len(parts) != 4:
             raise ProtocolError(f"expected 4 fields in MATCH:LIST? row, got {len(parts)}: {raw!r}")
@@ -476,6 +479,7 @@ def parse_hist_rows(lines: Sequence[str]) -> list[dict[str, Any]]:
         line = raw.strip()
         if not line or line == HIST_HEADER:
             continue
+        raise_if_err_reply(line)
         parts = [p.strip() for p in line.split(",")]
         if len(parts) != 8:
             raise ProtocolError(f"expected 8 fields in HIST? row, got {len(parts)}: {raw!r}")

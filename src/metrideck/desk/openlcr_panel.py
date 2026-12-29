@@ -38,7 +38,7 @@ from ..instruments.openlcr.protocol import (
     LcrIdentity,
     LcrReading,
 )
-from ..instruments.openlcr.workflows import BatchResult, BatchRow, SweepPoint, SweepResult
+from ..instruments.openlcr.workflows import BatchResult, BatchRow, SweepPoint, SweepResult, main_quantity, meter_unit
 from ..instruments.registry import InstrumentConfig
 from ..units import format_eng
 from . import colours
@@ -57,7 +57,7 @@ _FREQ_CHECK_LABELS = {100: "100 Hz", 120: "120 Hz", 1000: "1 kHz", 10000: "10 kH
 _LEVEL_CHOICES = ("AUTO", "0.1", "0.3", "0.6")
 _BIAS_CHOICES = ("OFF", "ON", "AUTO")
 _BIAS_TO_ARG = {"OFF": "0", "ON": "1", "AUTO": "AUTO"}
-_UNIT_CHOICES = ("Ohm", "F", "H", "V", "A")
+_UNIT_CHOICES = ("Ohm", "kOhm", "MOhm", "pF", "nF", "µF", "F", "µH", "mH", "H")
 _BATCH_PARAM_CHOICES = ("AUTO", "C", "L", "R", "Z")
 _CONTROLS_MIN_W = 290
 _CONTROLS_MAX_W = 350
@@ -624,9 +624,17 @@ class OpenLcrPanel(QWidget):
             except ValueError:
                 self._show_error(f"Invalid Sec Max value: {sec_max_raw!r}")
                 return None
+        try:
+            unit, scale = meter_unit(self.unit_combo.currentText().strip() or "Ohm")
+        except ValueError as exc:
+            self._show_error(str(exc))
+            return None
+        if not self.nominal_spin.value():
+            self._show_error("Nominal is 0: enter the value of the part, with a unit that suits it")
+            return None
         return {
-            "nominal": self.nominal_spin.value(),
-            "unit": self.unit_combo.currentText().strip() or "Ohm",
+            "nominal": self.nominal_spin.value() * scale,
+            "unit": unit,
             "param": self.param_combo.currentText(),
             "tol_pct": self.tol_spin.value(),
             "sec_max": sec_max,
@@ -874,23 +882,25 @@ class OpenLcrPanel(QWidget):
             self.sweep_table.setItem(r, col, QTableWidgetItem(txt))
 
     def _refresh_sweep_plot(self, points: list[SweepPoint]) -> None:
-        px = [float(p.freq_hz) for p in points if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
-        py = [float(p.value) for p in points if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
+        main, second = main_quantity(points), main_quantity(points, secondary=True)
+        of_main = [p for p in points if (p.param, p.unit) == main]          # the table has them all, with their units
+        of_second = [p for p in points if (p.sec_param, p.sec_unit) == second]
+        px = [float(p.freq_hz) for p in of_main if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
+        py = [float(p.value) for p in of_main if p.freq_hz > 0 and p.value is not None and math.isfinite(p.value)]
         sx = [
             float(p.freq_hz)
-            for p in points
+            for p in of_second
             if p.freq_hz > 0 and p.sec_value is not None and math.isfinite(p.sec_value)
         ]
         sy = [
             float(p.sec_value)
-            for p in points
+            for p in of_second
             if p.freq_hz > 0 and p.sec_value is not None and math.isfinite(p.sec_value)
         ]
         self._primary_curve.setData(px, py)
         self._secondary_curve.setData(sx, sy)
         if points:
-            p_unit = next((p.unit for p in points if p.unit), "")
-            p_param = next((p.param for p in points if p.param), "Primary")
+            p_param, p_unit = main[0] or "Primary", main[1]
             self.sweep_plot.setLabel("left", f"{p_param} ({p_unit})" if p_unit else p_param)
 
     def _append_batch_row(self, row: BatchRow) -> None:

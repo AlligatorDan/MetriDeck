@@ -38,7 +38,9 @@ def export_log_parquet(csv_path: str | Path, out_path: str | Path | None = None)
     target = Path(out_path) if out_path is not None else csv_file.with_suffix(".parquet")
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    table = pa_csv.read_csv(csv_file)
+    # Only an empty cell is no value: "nan", "NA" or "null" in a text column are words.
+    options = pa_csv.ConvertOptions(null_values=[""], strings_can_be_null=False)
+    table = pa_csv.read_csv(csv_file, convert_options=options)
 
     sidecar_path = csv_file.with_suffix(".json")
     if sidecar_path.is_file():

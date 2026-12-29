@@ -251,7 +251,7 @@ class RemoteTransport:
                                    f"for all of {total_s:g} s")
             with _Release(self._lock):
                 if self._reply_owed:
-                    self._take_owed_reply()
+                    self._take_owed_reply(until)
                 notified = started = False
                 between_frames = False              # nothing of the next frame has been read
                 unbounded = (waits or deadline_s is not None
@@ -325,9 +325,7 @@ class RemoteTransport:
                         else:                           # in the queue: the service takes us out of it
                             self._drop_socket()         # interrupted: nothing the connection itself ended on
                         raise
-            for key in ("session", "urgent_key"):   # it has another one: somebody had stopped this program, and allowed it again
-                if key in reply:
-                    self.hello_reply[key] = reply[key]
+            self._note_session(reply)
             try:
                 raise_for(reply)
             except Preempted as e:
@@ -338,9 +336,17 @@ class RemoteTransport:
             with self._state:
                 self._in_flight -= 1
 
-    def _take_owed_reply(self) -> None:
-        """Read the answer to the request that a Ctrl+C interrupted, so that the next one does not get it."""
+    def _note_session(self, reply: dict) -> None:
+        for key in ("session", "urgent_key"):   # it has another one: somebody had stopped this program, and allowed it again
+            if key in reply:
+                self.hello_reply[key] = reply[key]
+
+    def _take_owed_reply(self, until: float | None = None) -> None:
+        """Read the answer to the request that a Ctrl+C interrupted, so that the next one does not get it. `until`: the
+        deadline of the next one, by which it has to be here."""
         deadline = time.perf_counter() + self._socket_timeout()
+        if until is not None:
+            deadline = min(deadline, until)
         try:
             while True:
                 left = deadline - time.perf_counter()
@@ -354,6 +360,10 @@ class RemoteTransport:
                 if "ok" in reply:
                     break
         except (OSError, ValueError) as e:
+            if until is not None and isinstance(e, socket.timeout) and time.perf_counter() >= until:
+                why = "the MetriDeck service did not answer the request before this one in time"
+                self._drop_socket(why)
+                raise ScopeTimeout(why) from e
             why = f"lost connection to the scope service: {e}"
             self._drop_socket(why)
             raise ServiceGone(why) from e
@@ -361,6 +371,7 @@ class RemoteTransport:
             self._drop_socket()
             raise
         self._reply_owed = False
+        self._note_session(reply)
         try:
             raise_for(reply)
         except Preempted as e:
@@ -431,11 +442,13 @@ class RemoteTransport:
                 self._reserved += 1
             else:
                 self._reserved += 1
-                while self._acquiring:
-                    # another thread is taking the scope: its acquire covers us too, wait for it
-                    self._state.wait(0.5)
+                try:
+                    while self._acquiring:
+                        # another thread is taking the scope: its acquire covers us too, wait for it
+                        self._state.wait(0.5)
+                finally:
+                    self._reserved -= 1
                 acquired = self._acquired
-                self._reserved -= 1
                 if acquired:
                     self._depth += 1
         if outermost:
@@ -656,6 +669,16 @@ class RemoteScpiTransport:
     @property
     def lost(self) -> bool:
         return not self._remote.usable
+
+    @property
+    def service_lost(self) -> str | None:
+        """Why the connection to the service went, or None while it is there."""
+        return self._remote.lost
+
+    @property
+    def service_taken_over(self) -> str | None:
+        """Why the instrument was taken over by somebody else for good, or None."""
+        return self._remote.taken_over
 
     max_payload_bytes: int = MAX_PAYLOAD - 64
 

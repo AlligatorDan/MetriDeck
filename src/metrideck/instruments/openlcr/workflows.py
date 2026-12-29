@@ -4,12 +4,14 @@ from __future__ import annotations
 import contextlib
 import math
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from ...errors import ScopeTimeout
+from ...units import parse_unit
 from .driver import OpenLCR
 from .protocol import SUPPORTED_FREQUENCIES, LcrIdentity, LcrReading
 
@@ -241,6 +243,23 @@ def run_sweep(
         )
 
 
+def meter_unit(unit: str) -> tuple[str, float]:
+    """The meter answers in F, H and Ohm: "uF" is ("F", 1e-6)."""
+    known = parse_unit(unit, typed=True)
+    if known is None or known[0] not in ("F", "H", "Ω", "°", "deg"):
+        raise ValueError(f"{unit!r} is not a unit of this meter (F, H, Ohm, deg; with p, n, u, m, k or M before it)")
+    base, scale = known
+    return {"Ω": "Ohm", "°": "deg"}.get(base, base), scale
+
+
+def main_quantity(points: Iterable[SweepPoint], *, secondary: bool = False) -> tuple[str, str]:
+    """(parameter, unit) of most points that have a value. With AUTO a sweep can go from C to L: farads and henries
+    belong neither in one column without their units nor in one curve."""
+    found = Counter((p.sec_param, p.sec_unit) if secondary else (p.param, p.unit) for p in points
+                    if (p.sec_value if secondary else p.value) is not None)
+    return found.most_common(1)[0][0] if found else ("", "")
+
+
 @dataclass(frozen=True)
 class BatchSpec:
     """Tolerance specification for pass/fail screening in `BatchSession`.
@@ -290,6 +309,8 @@ class BatchSpec:
             return "OPEN", "open fixture"
         if reading.value is None:
             return "FAIL", "no valid primary reading"
+        if not reading.is_stable:                           # settling, overload, short, held: that is no verdict
+            return "FAIL", f"the reading is not stable (the meter says {reading.state!r}): measure again"
 
         expected_param = self.param.strip().upper()
         if expected_param != "AUTO" and reading.param.strip().upper() != expected_param:

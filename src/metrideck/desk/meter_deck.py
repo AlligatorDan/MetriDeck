@@ -840,6 +840,7 @@ class MeterReadoutTile(QFrame):
         self._conflict_text = ""
         self._last_value: float | None = None
         self._last_unit: str | None = None
+        self._stats_unit: str | None = None     # of what the minimum, average and maximum are
         self._badge = ""
         self._secondary = ""
         self._reading_menu_builder: Any = None
@@ -1007,7 +1008,7 @@ class MeterReadoutTile(QFrame):
 
     def restore_live_state(self, state: Mapping[str, Any]) -> None:
         unit = state.get("last_unit")
-        self._last_unit = unit
+        self._last_unit = self._stats_unit = unit
         self._last_value = state.get("last_value")
         self.sparkline.set_unit(unit)
         self.sparkline.clear()
@@ -1030,6 +1031,9 @@ class MeterReadoutTile(QFrame):
         badge: str | None = None,
         secondary: str | None = None,
     ) -> None:
+        if unit is not None and self._stats_unit not in (None, unit):
+            self.sparkline.clear()                      # volts and ohms have no common minimum
+        self._stats_unit = unit if unit is not None else self._stats_unit
         self._last_value = value
         self._last_unit = unit
         self.value_label.setText(format_reading_value(value, unit))

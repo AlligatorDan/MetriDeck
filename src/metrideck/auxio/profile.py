@@ -19,6 +19,7 @@ from typing import Any, Literal
 import yaml
 
 from ..instruments.models import ModelDescription
+from ..yamlio import UniqueKeyLoader
 from .address import AT, Address, Identity, address_of, exchange_s, frame_gap_s, holds, identity_of, device_id_of, no_modbus, no_text, stands_there
 from .fields import REPLY, a_choice, a_number, a_table, a_word, alike, digits, on_the_wire, only, parsed, rounded
 from .lines import check_lines
@@ -457,11 +458,11 @@ def _channel(name: str, data: Mapping, where: str, *, limits: bool, decimals: in
         if alike(first, second) or decimals is not None and rounded(first, decimals) == rounded(second, decimals):
             raise ValueError(f"{where}: {a} and {b} are the same to the board ({first!r} and {second!r}): each needs a word "
                              "of its own")
-    for key, word in faults.items() if limits and lo is not None and hi is not None else ():
+    for key, word in faults.items() if lo is not None and hi is not None else ():
         number = parsed(word)
         if number is not None and lo <= (number if at is None else at.value(number)) <= hi:
-            raise ValueError(f"{where}: faults: {key}: {word!r} is also a value from {lo:g} to {hi:g}: once it is set to that, "
-                             "it would read as a fault")
+            raise ValueError(f"{where}: faults: {key}: {word!r} is also a value from {lo:g} to {hi:g}: at that value "
+                             "it would read as a fault (faults are what the board says, before scale and offset)")
     if at is not None:
         if values is not None and (at.scale, at.offset) != (1.0, 0.0):
             raise ValueError(f"{where}: values are what stands in the register, without scale and offset")
@@ -686,11 +687,14 @@ def _with_enough_time(profile: IoProfile) -> IoProfile:
     return profile
 
 
-class _Loader(yaml.SafeLoader):
+class _Loader(UniqueKeyLoader):
     """YAML without one surprise: to it, 00010 is 8. Manuals write addresses like that."""
 
 
 def _whole_number(loader: _Loader, node: yaml.ScalarNode) -> int:
+    if ":" in node.value:
+        raise ValueError(f"line {node.start_mark.line + 1}: YAML reads {node.value} as a number to the base of 60. Put it "
+                         "in quotes if it is a word of the board")
     if re.fullmatch(r"[+-]?0[0-9_]+", node.value):
         raise ValueError(f"line {node.start_mark.line + 1}: {node.value} has a leading zero, which YAML reads as something "
                          f"else. Write {int(node.value)}, or put it in quotes if it is a word of the board")

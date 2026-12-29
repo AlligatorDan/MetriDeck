@@ -235,6 +235,7 @@ class LcrSweepRecord:
     func: str
     sec: str
     group: dict | None = None
+    error: str = ""                 # why the file cannot be read
 
     @property
     def csv_path(self) -> Path:
@@ -270,6 +271,7 @@ class LcrBatchRecord:
     fail_count: int
     open_count: int
     group: dict | None = None
+    error: str = ""                 # why the file cannot be read
 
     @property
     def csv_path(self) -> Path:
@@ -894,8 +896,11 @@ class Library:
                     sec=str(sweep.get("sec") or "AUTO"),
                     group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
                 ))
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except FileNotFoundError:
+                continue                                # deleted just now
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                records.append(LcrSweepRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, "", "",
+                                              error=f"cannot be read: {type(exc).__name__}: {exc}"))
         records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
         return records
 
@@ -974,8 +979,11 @@ class Library:
                     open_count=open_count,
                     group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
                 ))
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            except FileNotFoundError:
+                continue                                # deleted just now
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                records.append(LcrBatchRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, 0, 0, 0,
+                                              error=f"cannot be read: {type(exc).__name__}: {exc}"))
         records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
         return records
 

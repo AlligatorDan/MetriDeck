@@ -136,7 +136,9 @@ def resolve_storage_format(
 
 
 def _normalize_slice(length: int, start: int | None, stop: int | None) -> tuple[int, int]:
-    s = 0 if start is None else max(0, int(start))
+    if (start is not None and int(start) < 0) or (stop is not None and int(stop) < 0):
+        raise ValueError(f"start and stop are sample numbers from the beginning, not {start}..{stop}")
+    s = 0 if start is None else int(start)
     e = length if stop is None else min(length, int(stop))
     if e < s:
         e = s
@@ -276,7 +278,7 @@ def _load_parquet(
                 local_start = s - first_rg_start
                 table = raw_tbl.slice(local_start, e - s)
             else:
-                table = pa.Table.from_arrays([], names=[])
+                table = pf.schema_arrow.empty_table()
             slice_start = s
 
     traces: dict[int, Trace] = {}
@@ -285,9 +287,12 @@ def _load_parquet(
         ch_int = int(ch)
         cm = ch_meta_map[str(ch_int)]
         col_name = f"ch{ch_int}_volts"
-        volts = table.column(col_name).to_numpy(zero_copy_only=False) if col_name in table.column_names else np.array([], dtype=np.float64)
+        wanted = [col_name] + ([f"ch{ch_int}_env_min", f"ch{ch_int}_env_max"] if cm.get("has_envelope") else [])
+        if missing := [name for name in wanted if name not in table.column_names]:
+            raise ValueError(f"{path.name}: channel {ch_int} lacks {', '.join(missing)}: the file is damaged")
+        volts = table.column(col_name).to_numpy(zero_copy_only=False)
         env = None
-        if cm.get("has_envelope") and f"ch{ch_int}_env_min" in table.column_names:
+        if cm.get("has_envelope"):
             env = (
                 table.column(f"ch{ch_int}_env_min").to_numpy(zero_copy_only=False),
                 table.column(f"ch{ch_int}_env_max").to_numpy(zero_copy_only=False),

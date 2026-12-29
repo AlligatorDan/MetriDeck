@@ -40,6 +40,8 @@ def arb_block(codes) -> bytes:
     c = np.asarray(codes)
     if c.ndim != 1 or len(c) != ARB_POINTS:
         raise ValueError(f"arbitrary waveform must be exactly {ARB_POINTS} codes, got shape {c.shape}")
+    if not np.issubdtype(c.dtype, np.integer) and not (np.issubdtype(c.dtype, np.floating) and np.all(c == np.round(c))):
+        raise ValueError("arbitrary waveform codes must be whole numbers (arb_codes() turns samples of -1..1 into codes)")
     if c.min() < 0 or c.max() > ARB_MAX_CODE:
         raise ValueError(f"arbitrary waveform codes must be 0..{ARB_MAX_CODE}, got {c.min()}..{c.max()}")
     payload = c.astype("<u2").tobytes()

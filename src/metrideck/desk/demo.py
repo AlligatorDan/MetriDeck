@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ import numpy as np
 import platformdirs
 
 from ..drivers.loader import REGISTRY
+from ..errors import DsoError
 from ..instruments.registry import HANTEK, InstrumentConfig, instruments_path
 from ..waveform import Capture, Trace
 from . import demo_script
@@ -121,6 +123,20 @@ def session():
             """For a terminal: of a simulated board only."""
             return open_no_port(profile, endpoint, board) if board is None else boards.connect(board)
 
+        letting_go = threading.Lock()
+
+        def let_go(lock, locked: threading.Event) -> None:
+            with letting_go:
+                if locked.is_set():
+                    locked.clear()
+                    with suppress(OSError):
+                        unlock_file(lock)
+
+        def let_go_when_stopped(service, lock, locked: threading.Event) -> None:
+            """`metrideck service --stop` can end the service of a demo that stays open: another may start then."""
+            service.wait()
+            let_go(lock, locked)
+
         # `load_registry` is what a reload reads: without it the demo's service keeps the meters it started
         # with, and Add instrument in the demo would only work after a restart. `open_fluke_link` answers every
         # instrument with a simulated one, so whatever is added in the demo is something the demo can actually use. The
@@ -128,23 +144,26 @@ def session():
         # time `METRIDECK_INSTRUMENTS` may belong to something else entirely.
         service = None
         lock = open(endpoint_dir / "service.lock", "a+b")
-        locked = try_lock_file(lock)
+        locked = threading.Event()              # while it is ours
         try:
+            if not try_lock_file(lock):
+                raise DsoError(f"another service is running in {endpoint_dir}")
+            locked.set()
             cfg = configure(root, endpoint_dir=endpoint_dir)        # first: the service reads the descriptions
             service = ScopeService(open_fake, endpoint_dir=endpoint_dir, idle_s=None,
                                    instruments=[HANTEK_ENTRY, *DEMO_INSTRUMENTS],
                                    open_fluke_link=open_simulated, open_port=open_port,
                                    load_registry=lambda: load_instruments(root / "instruments.json", strict=True))
             service.start()
+            threading.Thread(target=let_go_when_stopped, args=(service, lock, locked), name="demo-service-lock",
+                             daemon=True).start()
             yield cfg
         finally:
             try:
                 if service is not None:
                     service.stop()
             finally:
-                if locked:
-                    with suppress(OSError):
-                        unlock_file(lock)
+                let_go(lock, locked)
                 lock.close()
                 for key, value in saved.items():
                     if value is None:

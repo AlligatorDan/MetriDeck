@@ -287,7 +287,7 @@ def test_models_describe_fluke_and_hantek():
 
     assert (lcr.id, lcr.connection, lcr.channels, lcr.addable) == ("openlcr", "serial", (), True)
     assert lcr.readings == ("primary", "secondary", "z", "theta")
-    assert lcr.tested_firmware == "OpenLCR v1.0.0"
+    assert lcr.tested_firmware == "OpenLCR v1.1.2"
 
     with pytest.raises(AttributeError):
         scope.addable = True                               # frozen

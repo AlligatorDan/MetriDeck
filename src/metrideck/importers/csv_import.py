@@ -14,22 +14,27 @@ from pathlib import Path
 import numpy as np
 
 from ..waveform import Capture, Trace
+from ..units import parse_unit, plain_unit
 from .types import ImportedCapture, ImportFormatError
 
 _TIME_UNITS: dict[str, float] = {
     "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
-    "ms": 1e-3, "msec": 1e-3, "us": 1e-6, "usec": 1e-6, "ns": 1e-9, "nsec": 1e-9, "ps": 1e-12,
-    "min": 60.0, "minutes": 60.0,
+    "ms": 1e-3, "msec": 1e-3, "msecs": 1e-3, "millisec": 1e-3, "millisecond": 1e-3, "milliseconds": 1e-3,
+    "us": 1e-6, "usec": 1e-6, "usecs": 1e-6, "microsec": 1e-6, "microsecond": 1e-6, "microseconds": 1e-6,
+    "ns": 1e-9, "nsec": 1e-9, "nsecs": 1e-9, "nanosec": 1e-9, "nanosecond": 1e-9, "nanoseconds": 1e-9,
+    "ps": 1e-12, "psec": 1e-12, "picoseconds": 1e-12,
+    "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
 }
-_UNIT_WORDS = {"volt": "V", "volts": "V", "voltage": "V", "amp": "A", "amps": "A", "ampere": "A", "amperes": "A",
-               "watt": "W", "watts": "W", "ohm": "Ω", "ohms": "Ω"}
-_SCALED_UNITS = ("V", "A", "W", "Ω", "Hz", "F", "H", "s")
-_PLAIN_UNITS = ("dB", "dBV", "dBm", "%", "°C", "K", "Pa")
-_PREFIXES = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9}
+# What a time column is called, and what else may stand in its label without being a unit.
+_TIME_WORDS = frozenset(("time", "times", "timestamp", "t", "x", "dt", "zeit", "temps", "tiempo", "horizontal"))
+_TIME_REMARKS = frozenset((
+    "", "abs", "absolute", "after", "axis", "base", "column", "elapsed", "from", "in", "of", "offset", "rel", "relative",
+    "sequence", "since", "start", "the", "to", "trig", "trigger", "value", "values"))
 _BRACKET_RE = re.compile(r"[(\[]\s*([^)\]]*?)\s*[)\]]")
 _CH_RE = re.compile(r"(?<![a-z])(?:channel|chan|ch|c)[\s_]*(\d+)", re.IGNORECASE)
 _CH_LETTER_RE = re.compile(r"^\s*(?:channel|chan|ch)[\s_]+([A-H])\b", re.IGNORECASE)
-_TIME_LABEL_RE = re.compile(r"^(?:time\b.*|time_.*|t|x|seconds?|secs?)$", re.IGNORECASE)
+# A reading that is missing or was out of range, as programs write it into a column of numbers.
+_NO_READING_RE = re.compile(r"[+-]?(?:nan|inf|infinity|ol|over|overload|overflow|n/?a|null|none|-+|\*+)?", re.IGNORECASE)
 _NAMING_ROWS = ("", "x", "source", "trace", "channel", "channels", "channel data")
 
 
@@ -58,49 +63,72 @@ def _read_text(path: Path) -> str:
 
 # ---- units ---------------------------------------------------------------------------------------
 
-def _plain_unit(text: str) -> str:
-    """Both characters that look like µ become u."""
-    return text.strip().replace("µ", "u").replace("μ", "u")
+def _words(text: str) -> list[str]:
+    return re.split(r"[\s_/,.:=-]+", plain_unit(text).lower())
+
+
+def _time_heading(label: str) -> tuple[float | None, str] | None:
+    """What a heading says about the time column: (seconds for one unit, what is not understood in it). None: not a
+    heading of a time column. "t (ms)" -> (0.001, ""), "Time" -> (None, ""), "Time_hours" -> (None, "hours")."""
+    label = label.strip().lstrip("#").strip()
+    brackets = [part.strip() for part in _BRACKET_RE.findall(label)]
+    name = _words(_BRACKET_RE.sub(" ", label))
+    scales, unknown = [], []
+    for word in name:
+        if word in _TIME_UNITS:
+            scales.append(_TIME_UNITS[word])
+        elif word not in _TIME_WORDS and word not in _TIME_REMARKS and not word.isdigit():
+            unknown.append(word)
+    named = any(word in _TIME_WORDS for word in name)
+    in_brackets = [_TIME_UNITS.get(plain_unit(text).lower().rstrip(".")) for text in brackets]
+    if not named and not scales and not any(scale is not None for scale in in_brackets):
+        return None
+    if not named and scales and unknown and not brackets:
+        return None                                         # "Scope model", "s1 gain": words, one of them short
+    if brackets and any(scale is not None for scale in in_brackets):
+        # "Zeit seit Start (ms)", "Time for run B (s)": the unit is in the brackets, and what stands before it is a name.
+        # "Seconds (ms)" is a name too
+        unknown, scales = [], []
+    for text, scale in zip(brackets, in_brackets):
+        if scale is not None:
+            scales.append(scale)
+        elif any(word not in _TIME_REMARKS and word not in _TIME_WORDS for word in _words(text)):
+            unknown.append(text)
+    if len(set(scales)) > 1:
+        unknown.append(label)
+    return (scales[0] if scales else None), (unknown[-1] if unknown else "")
 
 
 def _time_scale(label: str, below: str) -> float:
-    """Seconds for one unit of the time column, from its label ("Time (ms)", "time_ms") or the unit under it."""
-    brackets = _BRACKET_RE.findall(label)
-    if not brackets:
-        tail = re.split(r"[\s_/,]+", _plain_unit(label).lower())[-1]
-        if tail in _TIME_UNITS:
-            return _TIME_UNITS[tail]
-        brackets = _BRACKET_RE.findall(below)
-        if not brackets:
-            return _TIME_UNITS.get(_plain_unit(below).lower(), 1.0)
-    for text in reversed(brackets):                         # "Time (relative) (s)"
-        if (unit := _plain_unit(text).lower()) in _TIME_UNITS:
-            return _TIME_UNITS[unit]
-    raise ImportFormatError(f"unknown time unit {brackets[-1]!r} in the CSV (use s, ms, µs, ns or ps)")
-
-
-def _amplitude_unit(text: str) -> tuple[str, float] | None:
-    """"mV" -> ("V", 0.001). None: not a unit."""
-    unit = _plain_unit(text)
-    unit = _UNIT_WORDS.get(unit.lower(), unit)
-    if unit in _SCALED_UNITS or unit in _PLAIN_UNITS:
-        return unit, 1.0
-    base = _UNIT_WORDS.get(unit[1:].lower(), unit[1:])
-    if unit[:1] in _PREFIXES and base in _SCALED_UNITS:
-        return base, _PREFIXES[unit[0]]
-    return None
+    """Seconds for one unit of the time column, from its label ("Time (ms)", "time_ms") and the unit under it."""
+    scale, unknown = _time_heading(label) or (None, "")
+    if not unknown and below.strip():
+        under = [part.strip() for part in _BRACKET_RE.findall(below)] or [below.strip()]
+        for text in under:
+            found = _TIME_UNITS.get(plain_unit(text).lower().rstrip("."))
+            if found is None and any(word not in _TIME_REMARKS and word not in _TIME_WORDS for word in _words(text)):
+                unknown = text
+            elif found is not None and scale is not None and found != scale:
+                unknown = f"{label} / {below}"
+            elif found is not None:
+                scale = found
+    if unknown:
+        raise ImportFormatError(f"unknown time unit {unknown!r} in the CSV (use s, ms, µs, ns or ps)")
+    return 1.0 if scale is None else scale
 
 
 def _column_unit(label: str, below: str, declared: str) -> tuple[str, float]:
     """The unit of a channel column: in its label, in the row under it, or in a "Vertical Units" line."""
-    candidates = [m.group(1) for m in _BRACKET_RE.finditer(label)]
-    if re.match(r"(?:value|ch\d+)_", label, re.IGNORECASE):
-        candidates.append(label.rpartition("_")[2])
-    candidates.append(label)
     bracket = _BRACKET_RE.search(below)
-    candidates += [bracket.group(1) if bracket else below, declared]
-    for text in candidates:
-        if text and (found := _amplitude_unit(text)) is not None:
+    last = re.split(r"[\s_]+", _BRACKET_RE.sub(" ", label).strip())
+    candidates = [(m.group(1), True) for m in _BRACKET_RE.finditer(label)]
+    if re.match(r"(?:value|ch\d+)_", label, re.IGNORECASE):
+        candidates.append((label.rpartition("_")[2], True))
+    if len(last) > 1 and len(last[-1]) > 1:                 # "I_load_mA", "CH2 mV"; one letter may be a name
+        candidates.append((last[-1], True))
+    candidates += [(label, False), (bracket.group(1) if bracket else below, True), (declared, True)]
+    for text, typed in candidates:
+        if text and (found := parse_unit(text, typed=typed)) is not None:
             return found
     return "V", 1.0
 
@@ -153,16 +181,34 @@ def _printed_steps(texts: list[str], times: np.ndarray, scale: float) -> np.ndar
         if significant:
             digits = max(digits, len(significant))
             finest = min(finest, int(exponent or 0) - len(fraction))
-    size = np.abs(times) / scale
+    printed = times / scale
+    size = np.abs(printed)
     with np.errstate(divide="ignore"):
         first = np.where(size > 0, np.floor(np.log10(np.where(size > 0, size, 1.0))), finest)
-    steps = np.maximum(10.0 ** (first - digits + 1), 10.0 ** finest) * scale
-    return steps + 2e-7 * float(np.max(np.abs(times)))          # some programs compute the column in float32
+    steps = np.maximum(10.0 ** (first - digits + 1), 10.0 ** finest)
+    with np.errstate(over="ignore"):
+        from_float32 = np.all(np.abs(printed.astype(np.float32).astype(np.float64) - printed) <= steps / 2)
+    if from_float32:                    # some programs compute the column in float32: no more is known than that has
+        steps = steps + 2e-7 * float(np.max(size))
+    return steps * scale
 
 
-def _even_places(times: np.ndarray, steps: np.ndarray) -> tuple[float, np.ndarray]:
+def _is_rounding(diffs: np.ndarray, step: float) -> bool:
+    """Whether the steps that are not `step` come from printing an even time with too few digits: 1.25 s in whole
+    seconds is 0, 1, 2, 4, 5, 6, 8, 9, 10, 12. Such steps are spread evenly over the whole record. One or two of them
+    show nothing: they are lines that are missing, or there twice."""
+    places = np.round(diffs / step)
+    odd = np.flatnonzero(places != 1)
+    if len(odd) < 3 or np.any(np.abs(places[odd] - 1) != 1) or len(set(places[odd])) > 1:
+        return False
+    apart = np.diff(odd)                # (one more or less than on average, as x.5 may be rounded either way)
+    return bool(apart.max() - apart.min() <= 2 and max(odd[0], len(diffs) - 1 - odd[-1]) <= apart.max() + 1)
+
+
+def _even_places(times: np.ndarray, steps: np.ndarray, hint: float | None = None) -> tuple[float, np.ndarray]:
     """The sample interval, and the place of each row in an evenly sampled record: 0, 1, 2 ... unless rows are
-    missing. Refuses what is not evenly sampled. `steps`: the resolution of each time."""
+    missing. Refuses what is not evenly sampled. `steps`: the resolution of each time. `hint`: the sample interval
+    that the file states."""
     n = len(times)
     diffs = np.diff(times)
     if times[-1] <= times[0] or np.any(diffs < 0):
@@ -177,9 +223,18 @@ def _even_places(times: np.ndarray, steps: np.ndarray) -> tuple[float, np.ndarra
 
     places = np.arange(n)
     dt = float(times[-1] - times[0]) / (n - 1)
-    if fits(places, dt):
-        return dt, places
     step = float(np.median(diffs))
+    # Printed with no more digits than one step needs, a line that is missing looks like rounding.
+    on_steps = (step > 0 and float(np.max(steps)) <= 1.01 * step
+                and bool(np.all(np.abs(diffs - np.round(diffs / step) * step) <= 0.02 * step)))
+    irregular = on_steps and bool(np.any(np.round(diffs / step) != 1))
+    if hint is not None and irregular and abs(hint - step) > 1e-3 * step and fits(places, hint):
+        irregular = False                                   # the file itself says how far apart the samples are
+    if irregular and not _is_rounding(diffs, step):
+        if np.any(np.round(diffs / step) == 0):
+            raise ImportFormatError("CSV time column has the same time twice, so it does not increase evenly")
+    elif fits(places, dt):
+        return dt, places
     if step > 0 and float(np.max(steps)) <= 1.01 * step:
         missing = np.maximum(1, np.round(diffs / step).astype(np.int64))
         places = np.concatenate([[0], np.cumsum(missing)])
@@ -200,16 +255,21 @@ def _build_capture(
     trig_hint: int | None = None,
     vdiv_hints: dict[int, float] | None = None,
     voff_hints: dict[int, float] | None = None,
+    keep: frozenset[int] = frozenset(),
+    exact: bool = False,
     timestamp: datetime,
 ) -> Capture:
-    channels = {ch: volts for ch, volts in channels.items() if np.isfinite(volts).any()}
+    """`keep`: channels that the file names, and which stay even without a single number. `exact`: the times are
+    counted, not rounded."""
+    readable = {ch for ch, volts in channels.items() if np.isfinite(volts).any()}
+    channels = {ch: volts for ch, volts in channels.items() if ch in readable or readable and ch in keep}
     if not channels:
         raise ImportFormatError("CSV file contains no waveform channel columns")
     if len(times_s) < 2:
         raise ImportFormatError(f"CSV file has too few samples ({len(times_s)}) to determine sample rate")
 
-    steps = _printed_steps(time_texts, times_s, time_scale)
-    dt, places = _even_places(times_s, steps)
+    steps = np.zeros(len(times_s)) if exact else _printed_steps(time_texts, times_s, time_scale)
+    dt, places = _even_places(times_s, steps, interval_hint)
     if interval_hint is not None and interval_hint > 0:
         uncertain = (steps[0] + steps[-1]) / 2 / int(places[-1])
         if abs(interval_hint - dt) <= max(0.01 * dt, uncertain):
@@ -256,7 +316,26 @@ def _common_settings(vendor: str, dialect: str, path: Path, cap: Capture) -> dic
 
 # ---- dialects ------------------------------------------------------------------------------------
 
-def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime) -> ImportedCapture:
+def _rows_with_time(rows: list[list[str]], at: int, *, decimal_comma: bool = False) -> list[tuple[float, list[str]]]:
+    """The rows with a number in column `at`. A sample without its time is refused: without its row, the others
+    would move together."""
+    kept: list[tuple[float, list[str]]] = []
+    lost: list[str] | None = None
+    for row in rows:
+        text = row[at] if at < len(row) else ""
+        if (value := _try_float(text, decimal_comma=decimal_comma)) is not None:
+            if lost is not None:
+                break
+            kept.append((value, row))
+        elif kept and _NO_READING_RE.fullmatch(text.strip()) and len(row) > at + 1 and any(
+                _try_float(cell, decimal_comma=decimal_comma) is not None for cell in row[at + 1:]):
+            lost = row
+    if lost is not None:
+        raise ImportFormatError(f"CSV row {','.join(lost)!r} has no time: its place in the capture is not known")
+    return kept
+
+
+def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime, *, decimal_comma: bool = False) -> ImportedCapture:
     """Rigol DS/MSO/DHO CSV dialect:
     Row 0: X,CH1,CH2,Start,Increment
     Row 1: Sequence,Volt,Volt,-2.500000e-03,1.250000e-06
@@ -267,8 +346,8 @@ def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime) -> Importe
     low_hdr = [c.lower() for c in hdr]
     start_idx = low_hdr.index("start")
     inc_idx = low_hdr.index("increment")
-    start_s = _try_float(sub[start_idx]) if start_idx < len(sub) else None
-    inc_s = _try_float(sub[inc_idx]) if inc_idx < len(sub) else None
+    start_s = _try_float(sub[start_idx], decimal_comma=decimal_comma) if start_idx < len(sub) else None
+    inc_s = _try_float(sub[inc_idx], decimal_comma=decimal_comma) if inc_idx < len(sub) else None
     if inc_s is None or inc_s <= 0:
         raise ImportFormatError("Rigol CSV missing valid Increment value in row 2")
     if start_s is None:
@@ -280,19 +359,27 @@ def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime) -> Importe
     numbers = _number_channels([hdr[idx] for idx in cols])
     units = {ch: _column_unit(hdr[idx], sub[idx] if idx < len(sub) else "", "") for idx, ch in zip(cols, numbers)}
 
-    data = [(x, row) for row in rows[2:] if row and (x := _try_float(row[0])) is not None]
+    data = _rows_with_time(rows[2:], 0, decimal_comma=decimal_comma)
     if not data:
         raise ImportFormatError("Rigol CSV contains no numeric sample rows")
-    sequence = np.asarray([x for x, _ in data], dtype=np.float64)
-    channels = {ch: np.asarray([_cell(row, idx) for _, row in data], dtype=np.float64) * units[ch][1]
-                for idx, ch in zip(cols, numbers)}
-    cap = _build_capture([row[0] for _, row in data], start_s + sequence * inc_s, inc_s, channels,
-                         units={ch: unit for ch, (unit, _) in units.items()}, interval_hint=inc_s, timestamp=ts)
+    x = np.asarray([value for value, _ in data], dtype=np.float64)
+    channels = {ch: np.asarray([_cell(row, idx, decimal_comma=decimal_comma) for _, row in data],
+                               dtype=np.float64) * units[ch][1] for idx, ch in zip(cols, numbers)}
+    below = sub[0] if sub else ""
+    # The X column counts the samples. If its unit is one of time, it is the time itself.
+    in_time = _TIME_UNITS.get(plain_unit(below.strip("()[] ")).lower())
+    if in_time is None and any(word not in _TIME_REMARKS and word not in _TIME_WORDS for word in _words(below)):
+        raise ImportFormatError(f"unknown unit {below!r} of the X column in the Rigol CSV (expected Sequence)")
+    cap = _build_capture([row[0] for _, row in data], start_s + x * inc_s if in_time is None else x * in_time,
+                         in_time or 1.0, channels, units={ch: unit for ch, (unit, _) in units.items()},
+                         interval_hint=inc_s, exact=in_time is None, timestamp=ts,
+                         keep=frozenset(ch for idx, ch in zip(cols, numbers) if _channel_number(hdr[idx]) == ch))
     return ImportedCapture(capture=cap, settings=_common_settings("Rigol", "rigol", path, cap), format="csv",
                            source_path=path)
 
 
-def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime) -> ImportedCapture:
+def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime, *,
+                                decimal_comma: bool = False) -> ImportedCapture:
     """Tektronix 5-column inline CSV dialect:
     Record Length,2.500000e+03,Points,-1.250000e-03,0.00000
     Sample Interval,1.000000e-06,s,-1.249000e-03,0.01257
@@ -300,31 +387,30 @@ def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime)
     ,,,-1.240000e-03,0.12533
     """
     meta: dict[str, str] = {}
-    texts: list[str] = []
-    times: list[float] = []
-    volts: list[float] = []
     for row in rows:
         if len(row) >= 2 and row[0].strip():
             meta[row[0].strip().lower()] = row[1].strip()
-        if len(row) >= 5 and (t := _try_float(row[3])) is not None:
-            texts.append(row[3])
-            times.append(t)
-            volts.append(_cell(row, 4))
-    if len(times) < 2:
+    data = _rows_with_time(rows, 3, decimal_comma=decimal_comma)
+    if len(data) < 2:
         raise ImportFormatError("Tektronix inline CSV has fewer than 2 sample points")
 
-    trig_pt = _try_float(meta.get("trigger point", ""))
+    def number(key: str) -> float | None:
+        return _try_float(meta.get(key, ""), decimal_comma=decimal_comma)
+
+    time_scale = _time_scale("", meta.get("horizontal units", ""))
+    interval = number("sample interval")
+    trig_pt = number("trigger point")
     ch_num = _channel_number(meta.get("source", "CH1")) or 1
     unit, scale = _column_unit("", "", meta.get("vertical units", ""))
-    vdiv = _try_float(meta.get("vertical scale", ""))
-    voff = _try_float(meta.get("vertical offset", "")) or 0.0
+    vdiv = number("vertical scale")
+    voff = number("vertical offset") or 0.0
     cap = _build_capture(
-        texts,
-        np.asarray(times, dtype=np.float64),
-        1.0,
-        {ch_num: np.asarray(volts, dtype=np.float64) * scale},
+        [row[3] for _, row in data],
+        np.asarray([t for t, _ in data], dtype=np.float64) * time_scale,
+        time_scale,
+        {ch_num: np.asarray([_cell(row, 4, decimal_comma=decimal_comma) for _, row in data], dtype=np.float64) * scale},
         units={ch_num: unit},
-        interval_hint=_try_float(meta.get("sample interval", "")),
+        interval_hint=interval * time_scale if interval is not None else None,
         trig_hint=int(round(trig_pt)) if trig_pt is not None else None,
         vdiv_hints={ch_num: vdiv * scale} if (vdiv is not None and vdiv > 0) else None,
         voff_hints={ch_num: voff * scale},
@@ -343,6 +429,56 @@ def _is_data_row(cells: list[str], *, decimal_comma: bool) -> bool:
             and any(_try_float(c, decimal_comma=decimal_comma) is not None for c in cells[1:]))
 
 
+def _is_row_without_reading(cells: list[str], *, decimal_comma: bool) -> bool:
+    """A time, and nothing but missing or overloaded readings: a sample all the same."""
+    return (len(cells) >= 2 and _try_float(cells[0], decimal_comma=decimal_comma) is not None
+            and all(_NO_READING_RE.fullmatch(c.strip()) for c in cells[1:]))
+
+
+def _delimiter(lines: list[str]) -> tuple[str, bool]:
+    """The character between the columns, and whether the numbers may have a decimal comma. Only the lines that start with
+    a number count: headings, remarks and a last line of text may hold any character."""
+    numeric = [ln for ln in lines if re.match(r"\s*\"?[+-]?[.,]?\d", ln)]
+    sample = (numeric or lines)[:: max(1, len(numeric or lines) // 400)]
+    for delimiter in (";", "\t"):
+        if 2 * sum(delimiter in ln for ln in sample) > len(sample):
+            return delimiter, True
+    return ",", False
+
+
+def _is_remark(cells: list[str]) -> bool:
+    return cells[0].startswith(("#", "//")) or not any(cells[1:])
+
+
+def _is_unit(cell: str) -> bool:
+    return plain_unit(cell.strip("()[] ")).lower() in _TIME_UNITS
+
+
+def _find_header(above: list[list[str]], width: int, *, decimal_comma: bool) -> int | None:
+    """Which row above the numbers names the columns. Refuses a first column that is something else than time."""
+    rows = [i for i, cells in enumerate(above) if len(cells) >= 2 and (not _is_remark(cells) or _time_heading(cells[0]))]
+    for back, i in enumerate(reversed(rows[-3:])):
+        first, others = above[i][0], [c for c in above[i][1:] if c]
+        if not others:
+            continue
+        heading = _time_heading(first)
+        numbers = [_try_float(c, decimal_comma=decimal_comma) for c in others]
+        if heading is not None and numbers[0] is None:
+            over = above[rows[rows.index(i) - 1]] if rows.index(i) else []
+            if len(over) == len(above[i]) and _is_unit(first) and _time_heading(over[0]) and not _is_unit(over[0]) and (
+                    _try_float(over[1], decimal_comma=decimal_comma) is None):
+                return rows[rows.index(i) - 1]              # "ms,mV" under "Time,CH1": the row of units
+            return i
+        if back == 0 and heading is not None and not heading[1] and len(others) == width - 1 and all(
+                n is not None and n == int(n) and 1 <= n <= 64 for n in numbers):
+            return i                                        # "Time (ms),1,2": the channels have only their number
+        if back == 0 and all(_channel_number(c) is not None for c in others) and numbers[0] is None:
+            if not first:
+                return i                                    # ",CH3,CH4"
+            raise ImportFormatError(f"the first column of the CSV is {first!r}, not a time: name it Time (s)")
+    return None
+
+
 def import_csv_capture(path: str | Path) -> ImportedCapture:
     """Parse Rigol, Siglent, Tektronix, or generic/MetriDeck CSV waveform files."""
     p = Path(path)
@@ -357,19 +493,7 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
     if not lines:
         raise ImportFormatError(f"CSV file is empty: {p.name}")
 
-    # Detect delimiter (European semicolon with decimal commas vs tab vs standard comma, M4/L5).
-    # Inspect the trailing data rows so a single stray ';' in a header comment never flips a comma CSV.
-    sample = "\n".join(lines[:15])
-    tail = lines[-min(10, len(lines)):]
-    decimal_comma = False
-    if tail and all(";" in ln for ln in tail):
-        delimiter = ";"
-        decimal_comma = True
-    elif sample.count(",") == 0 and sample.count("\t") > 0:
-        delimiter = "\t"
-    else:
-        delimiter = ","
-
+    delimiter, decimal_comma = _delimiter(lines)
     rows = [r for r in csv.reader(lines, delimiter=delimiter) if any(cell.strip() for cell in r)]
     if len(rows) < 2:
         raise ImportFormatError(f"CSV file has too few rows: {p.name}")
@@ -379,24 +503,26 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
     # 1. Rigol CSV dialect: row 0 contains "Start" and "Increment"
     first_low = [c.strip().lower() for c in rows[0]]
     if "start" in first_low and "increment" in first_low:
-        return _parse_rigol_csv(rows, p, ts)
+        return _parse_rigol_csv(rows, p, ts, decimal_comma=decimal_comma)
 
     # 2. Tektronix 5-column inline CSV dialect (columns 0-1 metadata, columns 3-4 numeric time/volts)
-    if len(rows[0]) >= 5 and _try_float(rows[0][3]) is not None and _try_float(rows[0][4]) is not None:
+    if len(rows[0]) >= 5 and _is_data_row(rows[0][3:5], decimal_comma=decimal_comma) or (
+            len(rows[0]) >= 5 and _is_row_without_reading(rows[0][3:5], decimal_comma=decimal_comma)):
         if any(k in rows[0][0].strip().lower() for k in ("record length", "sample interval", "trigger", "model")):
-            return _parse_tektronix_inline_csv(rows, p, ts)
+            return _parse_tektronix_inline_csv(rows, p, ts, decimal_comma=decimal_comma)
 
     # 3. Siglent / Tektronix header block / generic: metadata lines, the column labels, perhaps a row of units
     #    (Siglent: "Second,Volt" / "Time,C1,C2"; MetriDeck: "time_from_trigger,ch1,ch2"; generic: "time_s,volts")
     data_start = next((i for i, row in enumerate(rows) if _is_data_row(row, decimal_comma=decimal_comma)), None)
     if data_start is None:
         raise ImportFormatError(f"no numeric waveform data rows found in {p.name}")
+    data_width = len(rows[data_start])
+    while data_start and _is_row_without_reading(rows[data_start - 1], decimal_comma=decimal_comma):
+        data_start -= 1                                     # overloaded from the first sample on
     above = [[c.strip() for c in row] for row in rows[:data_start]]
-    header_at = next((i for i in range(len(above) - 1, max(-1, len(above) - 4), -1)
-                      if len(above[i]) >= 2 and _TIME_LABEL_RE.match(above[i][0])
-                      and _try_float(above[i][1], decimal_comma=decimal_comma) is None), None)
+    header_at = _find_header(above, data_width, decimal_comma=decimal_comma)
     header = above[header_at] if header_at is not None else None
-    below = above[header_at + 1] if header_at is not None and header_at + 1 < len(above) else []
+    below = next((cells for cells in above[header_at + 1:] if not _is_remark(cells)), []) if header_at is not None else []
 
     meta: dict[str, str] = {}
     meta_rows: dict[str, list[str]] = {}
@@ -416,30 +542,26 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
         vendor = "Siglent"
 
     time_scale = _time_scale(header[0], below[0] if below else "") if header is not None else 1.0
-    width = len(header) if header is not None else len(rows[data_start])
+    width = len(header) if header is not None else data_width
+    if any(_try_float(c, decimal_comma=decimal_comma) is not None for c in rows[data_start][width:]):
+        raise ImportFormatError(f"{p.name} has more columns of numbers than headings ({data_width} and {width})")
     cols = [col for col in range(1, width) if header is None or header[col]]
     labels = [header[col] if header is not None else f"ch{col}" for col in cols]
     if header is not None and all(_channel_number(label) is None for label in labels):
         # "Second,Volt,Volt" under a row that names the channels
         for cells in reversed(above[:header_at]):
             names = [cells[col] if col < len(cells) else "" for col in cols]
-            names_them = cells[0].rstrip(" :=").lower() in _NAMING_ROWS or _TIME_LABEL_RE.match(cells[0])
+            names_them = cells[0].rstrip(" :=").lower() in _NAMING_ROWS or _time_heading(cells[0])
             if names_them and any(_channel_number(n) is not None for n in names):
                 labels = [name or label for name, label in zip(names, labels)]
                 break
+        if all(label.isdigit() for label in labels):
+            labels = [f"CH{label}" for label in labels]
     numbers = _number_channels(labels)
 
-    texts: list[str] = []
-    times: list[float] = []
-    kept: list[list[str]] = []
-    for row in rows[data_start:]:
-        t_val = _try_float(row[0], decimal_comma=decimal_comma)
-        if t_val is None:
-            continue
-        texts.append(row[0])
-        times.append(t_val * time_scale)
-        kept.append(row)
-    if len(times) < 2:
+    data = _rows_with_time(rows[data_start:], 0, decimal_comma=decimal_comma)
+    kept = [row for _, row in data]
+    if len(data) < 2:
         raise ImportFormatError(f"CSV file {p.name} contains fewer than 2 valid sample rows")
 
     def per_channel(key: str, pos: int) -> str:
@@ -468,10 +590,11 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
         interval = 1.0 / srate_meta
     trig_pt = _try_float(meta.get("trigger point", ""), decimal_comma=decimal_comma)
     cap = _build_capture(
-        texts,
-        np.asarray(times, dtype=np.float64),
+        [row[0] for row in kept],
+        np.asarray([t for t, _ in data], dtype=np.float64) * time_scale,
         time_scale,
         channels,
+        keep=frozenset(ch for label, ch in zip(labels, numbers) if header is not None and _channel_number(label) == ch),
         units=units,
         interval_hint=interval,
         trig_hint=int(round(trig_pt)) if trig_pt is not None else None,
