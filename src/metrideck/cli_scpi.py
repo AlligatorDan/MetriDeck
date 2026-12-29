@@ -13,8 +13,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import click
+from click.core import ParameterSource
 
-from .cli_fluke import _exit_codes
+from .cli_fluke import CliError, _exit_codes, saying_what_was_saved
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
 from .drivers.scpi_profile import ScpiProfileDriver, checked_safe_state_results
@@ -130,10 +131,12 @@ def _all_off(ctx: click.Context, target: str, archetype: str, *, address: str | 
             results.append(SafeStateResult(ch, "unconfirmed"))
         state = getattr(drv, "output_state", None)
         if state is not None:       # once all of them have been sent: one may have come on again since its turn
-            with contextlib.suppress(DsoError):
-                drv.status(measure=False)
+            try:
+                seen = getattr(drv.status(measure=False), "error", None) is None
+            except DsoError:
+                seen = False                        # what was known before that says nothing about now
             for i, r in enumerate(results):
-                on = state(r.channel).on
+                on = state(r.channel).on if seen else None
                 if on is not None and r.outcome != "failed":
                     results[i] = (SafeStateResult(r.channel, "failed", "it reads ON again after its OFF") if on
                                   else SafeStateResult(r.channel, "confirmed"))
@@ -290,8 +293,8 @@ def meter_read(ctx: click.Context, target, fields, fn_name, address, fake):
 @meter.command(name="watch")
 @click.argument("target")
 @click.option("--field", "field_name", default="primary", show_default=True, help="Reading field to watch.")
-@click.option("--interval", type=float, default=1.0, show_default=True, help="Seconds between readings.")
-@click.option("--count", type=int, default=None, help="Stop after N readings.")
+@click.option("--interval", type=click.FloatRange(min=0), default=1.0, show_default=True, help="Seconds between readings.")
+@click.option("--count", type=click.IntRange(min=1), default=None, help="Stop after N readings.")
 @click.option("--address", default=None, help="Override connection address or serial port.")
 @click.option("--fake", is_flag=True, help="Use the deterministic in-memory simulator.")
 @click.pass_context
@@ -390,7 +393,10 @@ def psu_status(ctx: click.Context, target, channel, address, fake):
 def _change_supply(ctx: click.Context, target: str, channel: str, *, voltage: float | None = None,
                    current: float | None = None, on: bool | None, address: str | None, fake: bool) -> None:
     with _supply_or_load(ctx, target, ("power_stimulus",), address=address, fake=fake) as drv:
-        switch_only = channel in getattr(getattr(drv, "profile", None), "switch_only_channels", ())
+        profile = getattr(drv, "profile", None)
+        named = {c.casefold(): c for c in (*(profile.switches if profile is not None else ()), *(drv.channels or ()))}
+        channel = named.get(channel.strip().casefold(), channel)
+        switch_only = channel in getattr(profile, "switch_only_channels", ())
         if switch_only and voltage is None and current is None and on is not None:
             drv.set_output(channel, on)
             _emit(ctx, {"instrument": target, "channel": channel, "output_on": None, "sent": "ON" if on else "OFF"},
@@ -615,6 +621,10 @@ def _open_lan_scope(ctx: click.Context, instrument: registry.InstrumentConfig):
     )
 
 
+def _was_given(ctx: click.Context, option: str) -> bool:
+    return ctx.get_parameter_source(option) is ParameterSource.COMMANDLINE
+
+
 def _scope_capture_variant(
     ctx: click.Context,
     instrument: registry.InstrumentConfig,
@@ -630,7 +640,9 @@ def _scope_capture_variant(
 ):
     from .storage import resolve_storage_format, save_capture_data
 
-    del wait
+    if _was_given(ctx, "wait"):
+        raise CliError(f"--wait: {instrument.id} is a LAN scope, and MetriDeck does not wait for its trigger: it "
+                         "downloads the record that the scope has. Leave --wait out")
     data_target = out_path or npz_path
     use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
     # Pre-flight format validation BEFORE opening/capturing from scope (M2)
@@ -638,7 +650,7 @@ def _scope_capture_variant(
         try:
             resolve_storage_format(use_fmt, points or 0, path_hint=data_target)
         except (ImportError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
 
     drv = _open_lan_scope(ctx, instrument)
     try:
@@ -652,12 +664,16 @@ def _scope_capture_variant(
         try:
             saved_p, actual_fmt, notice = save_capture_data(cap, data_target, fmt=use_fmt)
         except (ImportError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
         saved_path = str(saved_p)
-    if csv_path:
-        cap.to_csv(csv_path)
-    if plot_path:
-        cap.plot(plot_path)
+    files = {"saved": saved_path} if saved_path else {}
+    with saying_what_was_saved(files):
+        if csv_path:
+            cap.to_csv(csv_path)
+            files["csv"] = str(csv_path)
+        if plot_path:
+            cap.plot(plot_path)
+            files["plot"] = str(plot_path)
     summary = {
         "instrument": instrument.id,
         "model": instrument.model,
@@ -665,8 +681,8 @@ def _scope_capture_variant(
         "points": cap.points,
         "srate": next(iter(cap.traces.values())).srate if cap.traces else 0.0,
     }
+    summary.update(files)
     if saved_path:
-        summary["saved"] = saved_path
         summary["storage_format"] = actual_fmt
     if notice:
         summary["notice"] = notice
@@ -674,6 +690,7 @@ def _scope_capture_variant(
     text = f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}"
     if saved_path:
         text += f"\n  saved {saved_path} ({actual_fmt})"
+    text += "".join(f"\n  saved {path}" for kind, path in files.items() if kind != "saved")
     if notice:
         text += f"\n  note: {notice}"
     _emit(ctx, summary, text)
@@ -689,7 +706,9 @@ def _scope_measure_variant(
     enable=False,
     **_extra,
 ):
-    del computed
+    if _was_given(ctx, "computed"):
+        raise CliError(f"--computed: {instrument.id} is a LAN scope, and its values are always computed from the samples. "
+                         "Leave --computed out")
     drv = _open_lan_scope(ctx, instrument)
     try:
         if enable:
@@ -698,7 +717,7 @@ def _scope_measure_variant(
         try:
             results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
         except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
     finally:
         drv.close()
     lines = [f"CH{channel} {k} = {'--' if v is None else f'{v:g}'}" for k, v in results.items()]
@@ -790,6 +809,7 @@ def import_cmd(
         "points": rec.points,
         "srate": srate,
         "settings": imported.settings,
+        "notes": list(imported.notes),
     }
     if rec.warning:
         payload["warning"] = rec.warning
@@ -798,6 +818,7 @@ def import_cmd(
         f"imported {src.name} ({imported.format}) -> {rec.data_file}",
         f"  {ch_txt}: {rec.points} pts @ {format_eng(srate, 'Sa/s')} [{rec.storage_format}]",
     ]
+    lines += [f"  note: {note}" for note in imported.notes]
     if rec.warning:
         lines.append(f"  warning: {rec.warning}")
     _emit(ctx, payload, "\n".join(lines))

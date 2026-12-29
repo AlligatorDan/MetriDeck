@@ -151,7 +151,9 @@ class ServiceWatch:
         self._asks = {"instrument_id": instrument_id, "model": model, "endpoint": endpoint}
         self._seen: tuple[Endpoint, float] | None = None
 
-    def appeared(self) -> bool:
+    def appeared(self, must_answer: bool = False) -> bool:
+        """`must_answer`: a service that is there but does not answer, and so may have the instrument, raises
+        `ServiceGone`."""
         ep = read_endpoint()
         if ep is None:
             return False
@@ -161,6 +163,8 @@ class ServiceWatch:
         try:
             found = service_entry(**self._asks) is not None
         except DsoError as e:                       # it does not answer, or means another instrument
+            if must_answer and isinstance(e, ServiceGone):
+                raise
             log.info("%s stays on its own connection: %s", self._asks["instrument_id"], e)
             found = False
         self._seen = None if found else (ep, time.monotonic())

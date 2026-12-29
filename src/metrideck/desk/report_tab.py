@@ -179,8 +179,10 @@ class ReportTab(QWidget):
             item = QListWidgetItem(f"{rec.created_label}  {rec.name}  ({points(rec.points)} points, "
                                    f"{', '.join(ch_names)}, "
                                    f"{n} {'analysis' if n == 1 else 'analyses'})"
-                                   + (f"  ({group_mark(group)})" if group else ""))
+                                   + (f"  ({group_mark(group)})" if group else "")
+                                   + ("  [Settings file damaged]" if rec.damaged else ""))
             item.setData(Qt.UserRole, rec)
+            item.setToolTip(rec.damaged)
             if rec.error:
                 item.setFlags(Qt.NoItemFlags)
                 item.setToolTip(rec.error)

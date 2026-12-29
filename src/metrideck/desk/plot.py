@@ -28,7 +28,8 @@ from . import colours
 from . import math_channels as mc
 from .math_bar import MathBar
 from .colours import math_colour, trace_colours
-from .quantities import NO_PREFIX_UNITS, eng, is_fluke_settings, points, short_channel_label
+from .quantities import (NO_PREFIX_UNITS, edge_trigger, eng, is_edge_trigger, is_fluke_settings, points,
+                         short_channel_label)
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background
 CH_COLOURS_LIGHT = trace_colours(False)                # darker: readable on white
@@ -1155,6 +1156,7 @@ class WaveformView(QWidget):
             if self._traces:
                 self._scale_vertical(channels=(ch,))
             self._update_readout()
+            self._update_quick_stats()
 
     def _on_channel_toggled(self, ch: int, checked: bool) -> None:
         self.set_channel_visible(ch, checked)
@@ -1355,19 +1357,21 @@ class WaveformView(QWidget):
         self.level_marker.setPen(pg.mkPen(colour, style=Qt.DashLine, width=1))
 
     def _place_level_marker(self) -> None:
-        level = _setting(self._settings, ":TRIGger:EDGe:LEVel")
-        src = str(self._settings.get(":TRIGger:EDGe:SOURce", "")).strip()[-1:]
-        mode = str(self._settings.get(":TRIGger:MODE", "EDGE")).strip().upper()
-        ch = int(src) if src in ("1", "2") else None
+        try:
+            level = float(edge_trigger(self._settings, "LEVel"))
+        except ValueError:
+            level = None
+        src = edge_trigger(self._settings, "SOURce")[-1:]
+        ch = int(src) if src in ("1", "2", "3", "4") else None
         if self._level_view is not None:
             self._level_view.removeItem(self.level_marker)
             self._level_view = None
         self._level_ch = None
         if (level is None or ch is None or ch not in self.curves or not self.channel_visible(ch)
-                or not mode.startswith("EDGE")):
+                or not is_edge_trigger(self._settings)):
             self.level_marker.hide()                    # another trigger mode (or hidden channel)
             return
-        self._level_view = self._views[ch]
+        self._level_view = self._views.get(ch, self._views[1])
         self._level_view.addItem(self.level_marker, ignoreBounds=True)
         self._level_ch = ch
         self._colour_level()

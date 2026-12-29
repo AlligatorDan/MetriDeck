@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
-from ...errors import DsoError, ProtocolError
+from ...errors import DsoError, ProtocolError, ServiceGone
 from ...transport import TcpSocketTransport, Transport, VisaTransport
 from ...units import NOT_A_NUMBER, parse_reply
 from ...waveform import Capture
@@ -131,7 +131,9 @@ class ScpiScopeBase:
         channel_count: int | None = None,
         verify_idn: bool = False,
     ) -> None:
-        self.transport = transport
+        self._transport = transport
+        self._holds = 0                                         # nested `_hold_session`: the link stays the same within
+        self._link_lost = False                                 # closed to change over, and the new one did not open
         self._reopen: Callable[[], Transport] | None = None     # opens the same link again
         self._watch: ServiceWatch | None = None                 # of a direct connection: for a service that has it
         if channel_count is not None:
@@ -140,6 +142,18 @@ class ScpiScopeBase:
         self.identity: str = getattr(transport, "identity", None) or ""
         if verify_idn:
             self._verify_identity()
+
+    @property
+    def transport(self) -> Transport:
+        """The link to the scope. Asked for outside a longer operation, it goes through a service that has the scope by
+        now (`_go_through_service`), so single settings do as well."""
+        if not self._holds:
+            self._go_through_service()
+        return self._transport
+
+    @transport.setter
+    def transport(self, link: Transport) -> None:
+        self._transport = link
 
     def _verify_identity(self) -> None:
         idn = self.identify()
@@ -175,19 +189,76 @@ class ScpiScopeBase:
 
     def _go_through_service(self) -> None:
         """Two programs on one scope change the source of each other's waveform reads. So a direct connection goes
-        through a service that was started since and has this scope."""
-        if self._watch is None or hasattr(self.transport, "hold") or not self._watch.appeared():
+        through a service that was started since and has this scope. A service that is there but does not answer may
+        have it: that is an error (`ServiceGone`), as it is when the scope is opened."""
+        if self._watch is None or self._reopen is None or hasattr(self._transport, "hold"):
             return
-        with contextlib.suppress(Exception):
-            self.transport.close()
-        self.transport = self._reopen()
-        log.info("%s goes through %s from now on", self.display_name, self.transport.resource_name)
+        if not self._watch.appeared(must_answer=True) and not self._link_lost:
+            return
+        old = self._transport
+        try:
+            if self._link_lost:
+                raise ServiceGone("the connection was closed before")
+            new = self._reopen()                # the link that works stays until the new one is there
+        except DsoError:
+            # the scope may take only one connection, and the service could not have it while this one is open
+            with contextlib.suppress(Exception):
+                old.close()
+            self._link_lost = True
+            new = self._reopen()
+        else:
+            with contextlib.suppress(Exception):
+                old.close()
+        self._transport, self._link_lost = new, False
+        log.info("%s goes through %s from now on", self.display_name, new.resource_name)
 
-    def _hold_session(self):
+    @contextlib.contextmanager
+    def _hold_session(self) -> Iterator[None]:
         """Acquire the ScopeService instrument lock across a multi-command sequence when remote."""
-        self._go_through_service()
-        hold_fn = getattr(self.transport, "hold", None)
-        return hold_fn() if callable(hold_fn) else contextlib.nullcontext()
+        if not self._holds:
+            self._go_through_service()
+        self._holds += 1
+        try:
+            hold_fn = getattr(self._transport, "hold", None)
+            with hold_fn() if callable(hold_fn) else contextlib.nullcontext():
+                yield
+        finally:
+            self._holds -= 1
+
+    def _wanted_channels(self, channels) -> list[int]:
+        """The channels to capture: those asked for, or all that are on. One that is off has no signal, only what is
+        left in the memory of the scope, so it is refused."""
+        on = [ch for ch in range(1, self.channel_count + 1) if channels is None and self.channel_enabled(ch)]  # type: ignore[attr-defined]
+        if channels is None:
+            if not on:
+                raise DsoError(f"{self.display_name}: no channels are enabled")
+            return on
+        wanted = [self._check_channel(c) for c in channels]
+        off = [f"CH{ch}" for ch in wanted if not self.channel_enabled(ch)]  # type: ignore[attr-defined]
+        if off:
+            raise DsoError(f"{self.display_name}: {' and '.join(off)} {'is' if len(off) == 1 else 'are'} off; "
+                           "switch on what you want to capture")
+        return wanted
+
+    @staticmethod
+    def _check_depth(depth: int | None) -> int | None:
+        if depth is None:
+            return None
+        if isinstance(depth, bool) or int(depth) != depth or depth <= 0:
+            raise ValueError(f"depth must be a whole number of points above 0, or None for the whole record, not {depth!r}")
+        return int(depth)
+
+    def _acquisition(self, query: str, waiting: tuple[str, ...]) -> tuple[bool, bool | None, bool]:
+        """(triggered, fresh, running) from the trigger state. While the scope waits for a trigger, the record is the
+        one before; while it is stopped, it is whatever was there. In AUTO it did not wait for a trigger."""
+        state = self.transport.query(query).strip().upper()
+        if state in waiting:
+            return False, False, True
+        if state == "STOP":
+            return True, False, False
+        if not state:
+            return True, None, False
+        return state != "AUTO", True, True
 
     @contextlib.contextmanager
     def _stopped(self, stop: str, run: str) -> Iterator[None]:
@@ -239,14 +310,18 @@ class ScpiScopeBase:
         raise NotImplementedError
 
     def capture_with_settings(self, **kwargs: Any) -> tuple[Capture, dict[str, str]]:
-        """A capture and the settings it was made with. If those cannot be read, the capture is not lost with them:
-        the settings then say why."""
-        cap = self.capture(**kwargs)
+        """A capture and the settings it was made with: nobody else gets the scope in between. If the settings cannot
+        be read, the capture is not lost with them: they then say why."""
+        with self._hold_session():
+            cap = self.capture(**kwargs)
+            return cap, self._settings_or_why()
+
+    def _settings_or_why(self) -> dict[str, str]:
         try:
-            return cap, self.settings()
+            return self.settings()
         except DsoError as exc:
             log.warning("%s: captured, but its settings could not be read: %s", self.display_name, exc)
-            return cap, {"Model": self.display_name, "Settings not read": str(exc)}
+            return {"Model": self.display_name, "Settings not read": str(exc)}
 
     def set_settings(self, changes: dict[str, str]) -> dict[str, str]:
         """Apply standard MetriDeck settings dict keys (`:TIMebase:SCALe`, `:CHANnel{n}:*`, `:TRIGger:*`)
@@ -332,7 +407,7 @@ class ScpiScopeBase:
         return out
 
     def close(self) -> None:
-        self.transport.close()
+        self._transport.close()
 
     def __enter__(self):
         return self

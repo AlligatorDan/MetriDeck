@@ -114,3 +114,15 @@ def test_so_it_is_if_nobody_can_be_told_any_more(make_board):
     with pytest.raises(RuntimeError):
         check_board(drv, {"dut_power": "on"}, say)
     assert drv.sim.outputs["dut_power"] == "off"
+
+
+def test_stop_at_the_very_end_does_not_hide_what_was_found(make_board):
+    class Stopped(Exception):
+        pass
+
+    def say(text):
+        if "everything is at its safe value" in text:
+            raise Stopped
+    drv = make_board()
+    drv.sim.timer = False
+    assert check_board(drv, {"dut_power": "on"}, say).problems

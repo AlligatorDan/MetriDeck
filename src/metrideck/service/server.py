@@ -520,6 +520,9 @@ class ScopeService:
         with self._state:
             if self._stopping or self._conns or self._idle is not timer:
                 return
+            if self._pending:                       # somebody is just connecting (or gives up, and it counts anew)
+                self._arm_idle_locked()
+                return
             waits_for = [slot.config.id for slot in self._slots.values()
                          if slot.engine is not None and slot.engine.has_undelivered()
                          or slot.board is not None and slot.board.away()]
@@ -861,9 +864,9 @@ class ScopeService:
             restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
             if g.unread_reply or g.pending_transfer:
                 # never hand over a half-read reply or transfer; a clean end keeps a depth set on purpose
-                actions = g.recover(restore_depth=restore, restore_panel=restore)
+                actions = g.recover(restore_depth=restore, restore_panel=restore, generator_off=abnormal)
             elif restore:
-                actions = g.recover()
+                actions = g.recover(generator_off=abnormal)
             else:
                 g.reset()
                 actions = []
@@ -1095,7 +1098,7 @@ class ScopeService:
         with self._usb_mutex:
             guard, self._guard = self._guard, None
             if guard is not None:
-                if state == "closed" and (guard.unread_reply or guard.pending_transfer):
+                if state == "closed" and (guard.unread_reply or guard.pending_transfer or guard.used_generator):
                     try:
                         for action in guard.recover():
                             log.info("closing USB: %s", action)
@@ -1191,7 +1194,7 @@ class ScopeService:
                 except ScopeTimeout:
                     if conn.implicit and (guard.unread_reply or guard.pending_transfer):
                         # don't keep a per-op lock for a reply that may never come
-                        for action in guard.recover(restore_depth=False):
+                        for action in guard.recover(restore_depth=False, generator_off=False):
                             log.info("after timeout of %s (PID %s): %s", c.name, c.pid, action)
                     raise
                 except ScopeNotFound:

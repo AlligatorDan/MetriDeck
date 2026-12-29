@@ -128,8 +128,11 @@ class CaptureLister(QObject):
         self._pool.setMaxThreadCount(1)
         self._task: _ListTask | None = None             # kept alive until it reports
         self._again = False
+        self._over = False                              # shut down: nothing is listed any more
 
     def refresh(self) -> None:
+        if self._over:
+            return                                      # nobody would wait for it, and it could keep the program alive
         if self._task is not None:
             self._again = True
             return
@@ -163,4 +166,5 @@ class CaptureLister(QObject):
         return True
 
     def shutdown(self) -> None:
+        self._over = True
         self._pool.waitForDone(30_000)

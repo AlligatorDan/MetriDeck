@@ -433,7 +433,7 @@ def test_instruments_json_outputs(scanned):
         {"id": "hantek", "model": "dso2d15", "port": None, "state": "unknown"}]
     result = ok("--json", "instruments", "add", "fluke123", "com6")
     assert json.loads(result.stdout) == {"id": "fluke123", "model": "fluke123", "port": "COM6"}
-    assert result.stderr.strip() == SAVED_NOTICE
+    assert result.stderr == "", "no service runs: nothing has to be started again"
     assert out_json("instruments", "add", "fluke123", "COM7", "--id", "bench")["id"] == "bench"
     assert out_json("instruments", "list")[1:] == [
         {"id": "fluke123", "model": "fluke123", "port": "COM6", "state": "unknown"},
@@ -770,3 +770,40 @@ def test_fluke_group_capture_through_the_service(service, tmp_path):
     ok("fluke", "capture", "AB", "--npz", str(tmp_path / "t"))
     assert sorted(Capture.load(tmp_path / "t.npz").traces) == [1, 2]
     assert np.isfinite(Capture.load(tmp_path / "t.npz").traces[1].volts).all()
+
+
+def test_an_instrument_has_a_port_or_an_address():
+    result = CliRunner().invoke(main, ["instruments", "add", "siglent-sdm3045x", "COM6", "--address", "tcp://192.0.2.1:5025"])
+    assert result.exit_code == 2 and "COM6" in result.stderr and load_instruments()[1:] == []
+
+
+def test_options_are_numbers_only_if_nothing_is_lost(monkeypatch):
+    seen = {}
+
+    def add(model, port, **kw):
+        seen.update(kw["options"])
+        return registry.InstrumentConfig("x", model, port)
+    monkeypatch.setattr("metrideck.cli.add_instrument", add)
+    ok("instruments", "add", "fluke123", "COM6", *(part for item in ("a=00123", "b=5", "c=0.5", "d=nan", "e=true", "f=-3")
+                                                  for part in ("--option", item)))
+    assert seen == {"a": "00123", "b": 5, "c": 0.5, "d": "nan", "e": True, "f": -3}
+
+
+@pytest.mark.parametrize("port, valid", [("/dev/serial0", True), ("/dev/pts/3", True), ("/dev/rfcomm0", True),
+                                         ("/dev/ttyUSB0", True), ("/dev/tty", False), ("/dev/serial", False),
+                                         ("/dev/pts/../sda", False), ("/dev/sda", False)])
+def test_names_of_serial_ports_on_linux(port, valid):
+    assert registry._valid_port(port) is valid
+
+
+@pytest.mark.parametrize("text, number", [("1M", 1_000_000), ("115k", 115_000), ("115K", 115_000), ("0x55", 0x55), ("0X1F", 31),
+                                          ("9600", 9600)])
+def test_whole_numbers_as_people_write_them(text, number):
+    from metrideck.cli import _parse_int
+    assert _parse_int(text) == number
+
+
+def test_a_thousandth_is_no_whole_number():
+    from metrideck.cli import _parse_int
+    with pytest.raises(ValueError):
+        _parse_int("1m")

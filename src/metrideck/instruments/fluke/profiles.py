@@ -262,7 +262,7 @@ PROFILE_199C = FlukeProfile(
                                                    # assumption, not seen
 
     framing="190",                                 # the `#0` framing of qw10_scope.bin and qw11_trend.bin
-    trend_tuple="min_avg_max",                     # qw11_trend.bin: format 0xE2, signed 16-bit min/avg/max triplets
+    trend_tuple="min_avg_max",                     # qw11_trend.bin: format 0xE2, signed 16-bit min/max/avg triplets
     trend_stamp="start",                           # qw11_trend.bin: the stamp is the record's FIRST step
     queries_stop_recording=True,                   # findings.md, 2026-12-05 11:57, 12:15 and 12:18 stop checks: a QM
                                                    # or QW while recording put the meter in HOLD and ended the recording

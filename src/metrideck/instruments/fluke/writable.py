@@ -69,6 +69,8 @@ def parse_unit_value(text: str) -> tuple[Decimal, str] | None:
     if not match:
         return None
     num_str, prefix, unit = match.groups()
+    if prefix == "M":
+        return None                 # mega: "5 MV" and "1 Ms" are nothing a ScopeMeter has, and not milli either
     norm_prefix = "u" if prefix in ("µ", "μ", "u") else ("k" if prefix in ("k", "K") else prefix.lower())
     if norm_prefix not in _SI_PREFIXES:
         return None
@@ -145,7 +147,7 @@ def parse_value(setting: WritableSetting, text: str, current: dict[str, str]) ->
         return format_divs(val)
 
     for choice in valid:
-        if stripped.lower() == choice.lower():
+        if stripped.lower() == choice.lower() and not re.match(r"[-+\d.\s]*M\s*[VvSs]", stripped):   # "5 MV" is not "5 mV"
             return choice
 
     # Probes: accept bare ratio like "10" for "10:1"

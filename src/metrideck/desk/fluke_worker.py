@@ -39,8 +39,11 @@ LIVE_SETUP_REFRESH_S = 5.0           # how often Live re-reads QS (~2.4 s on 190
 # While a readings poll runs, how often a meter whose readings carry no unit of their own re-reads the setup that
 # names them (a 123: `QM <no>` is a bare number, and the function - V DC, Hz, duty... - is node 12 / 22 of its
 # setup). The first tick of every poll reads it for any model with a decoded setup, so the watch deck knows the
-# units and active functions from the start; the repeat catches a function changed on the meter's own keys.
-POLL_SETTINGS_REFRESH_S = 20.0
+# units and active functions from the start; the repeat catches a function changed on the meter's own keys. A value
+# that has more than doubled or halved since may be one of another function: then the setup is read before the value
+# is shown, though not more often than every POLL_JUMP_REFRESH_S.
+POLL_SETTINGS_REFRESH_S = 5.0
+POLL_JUMP_REFRESH_S = 1.0
 
 # What the panel shows instead of readings while a 199C's TrendPlot records: its `QM` would end the recording
 # (`FlukeProfile.queries_stop_recording`), so the numbers wait for the recording to stop, or for a download the
@@ -261,6 +264,13 @@ class _FlukeControl(QObject):
         self.thread().quit()
 
 
+def _jumped(before: float | None, now: float | None) -> bool:
+    """More than doubled or halved, another sign, or there now and not before (or the other way round)."""
+    if before is None or now is None:
+        return before is not now
+    return before != now and not (before * now > 0 and 0.5 <= abs(now / before) <= 2.0)
+
+
 class FlukeWorker(QObject):
     """The meter of one instrument config. `connect` is how it is reached (`Fluke123.connect`, or a test's own)."""
 
@@ -390,6 +400,8 @@ class FlukeWorker(QObject):
         self._live_setup_at = 0.0
         # when the next poll tick also reads the setup (monotonic seconds; None: never during this poll)
         self._poll_settings_next: float | None = None
+        self._poll_settings_at = 0.0         # the last setup read of a poll, and the numbers that came with it
+        self._poll_numbers: dict[str, float | None] | None = None
         self._poll_identity_due = False      # the first tick of a poll says what meter it is (cached: no traffic)
         # a 123's readings are bare numbers whose unit is the function its setup names
         self._units_from_setup = self._profile is not None and self._profile.setup_map == "123"
@@ -879,7 +891,7 @@ class FlukeWorker(QObject):
             if slots:
                 self._emit(self.reading_slots, slots)
 
-    def _read_numbers(self, meter) -> None:
+    def _read_numbers(self, meter, *, polling: bool = False) -> None:
         """The meter's readings, or `READINGS_PAUSED` while its TrendPlot records and a reading would end it. A 199C
         that is recording is seen from IS, so no QM is sent to find that out; the guard in `readings()` still
         answers for a recording that starts between the two. That is a state the meter is in, not a failure: no
@@ -920,6 +932,8 @@ class FlukeWorker(QObject):
                 self._emit(self.reading_info, info)
             else:
                 readings = meter.readings()
+                if polling:
+                    readings = self._poll_units(meter, readings)
         except RecordingWouldStop:
             self._emit(self.readings_paused, READINGS_PAUSED)
             return
@@ -1502,7 +1516,7 @@ class FlukeWorker(QObject):
                     self._emit(self.identity, meter.identity)
                 if self._poll_settings_due():
                     self._poll_settings(meter)
-                self._read_numbers(meter)
+                self._read_numbers(meter, polling=True)
             self._run(act, busy=False)
         finally:
             if self._polling and not self._stopping.is_set() and not self._cleaned and self._poll_timer is not None:
@@ -1515,7 +1529,25 @@ class FlukeWorker(QObject):
         if due_at is None or time.monotonic() < due_at:
             return False
         self._poll_settings_next = (time.monotonic() + POLL_SETTINGS_REFRESH_S) if self._units_from_setup else None
+        self._poll_settings_at, self._poll_numbers = time.monotonic(), None
         return True
+
+    def _poll_units(self, meter, readings: dict) -> dict:
+        """The numbers of a poll tick, with the unit on screen being theirs: if one has jumped, the setup is read
+        again, and then they are."""
+        if not self._units_from_setup:
+            return readings
+        before = self._poll_numbers
+        if before is None:
+            self._poll_numbers = readings
+            return readings
+        if (any(_jumped(before.get(name), value) for name, value in readings.items())
+                and time.monotonic() - self._poll_settings_at >= POLL_JUMP_REFRESH_S):
+            self._poll_settings_next = 0.0
+            self._poll_settings_due()
+            self._poll_settings(meter)
+            readings = self._poll_numbers = meter.readings()
+        return readings
 
     def _poll_settings(self, meter) -> None:
         """The setup read of a poll tick. A meter that refuses or garbles this one read still has its numbers read

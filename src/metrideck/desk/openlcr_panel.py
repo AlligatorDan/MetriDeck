@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -45,7 +46,7 @@ from . import colours
 from .capture_bar import StatusRow
 from .capture_tab import capture_style, live_style
 from .library import LcrBatchRecord, LcrSweepRecord, Library
-from .openlcr_worker import OpenLcrWorker
+from .openlcr_worker import OpenLcrWorker, batch_params
 from .report import export_report
 from .status import StatusView, instrument_view
 
@@ -135,9 +136,11 @@ class OpenLcrPanel(QWidget):
         self._status: StatusView | None = None
         self._reason: str | None = None
         self._last_reading: LcrReading | None = None
+        self._reading_old = False
         self._sweep_points: list[SweepPoint] = []
         self._last_sweep: SweepResult | None = None
         self._last_batch: BatchResult | None = None
+        self._batch_no = 0                      # counts up with every new batch; the worker's results name theirs
 
         # ---- Left column: Controls & Live Readout -----------------------------------------
         left_box = QWidget()
@@ -346,7 +349,13 @@ class OpenLcrPanel(QWidget):
 
         spec_form.addRow("Nominal", nom_unit_row)
         spec_form.addRow("Param", param_tol_row)
-        spec_form.addRow("Sec Max", self.sec_max_edit)
+        self.sec_max_unit = QLabel()
+        sec_max_row = QHBoxLayout()
+        sec_max_row.addWidget(self.sec_max_edit, 1)
+        sec_max_row.addWidget(self.sec_max_unit)
+        spec_form.addRow("Sec Max", sec_max_row)
+        self.sec_combo.currentTextChanged.connect(self._paint_sec_max)
+        self._paint_sec_max()
         spec_form.addRow("Name", self.batch_name_edit)
         right_layout.addLayout(spec_form)
 
@@ -412,11 +421,13 @@ class OpenLcrPanel(QWidget):
         worker.identity_ready.connect(self._on_identity_ready)
         worker.sweep_point.connect(self._on_sweep_point)
         worker.sweep_finished.connect(self._on_sweep_finished)
-        worker.batch_row.connect(self._on_batch_row)
         worker.batch_finished.connect(self._on_batch_finished)
         ended = getattr(worker, "auto_batch_ended", None)
         if ended is not None:
             ended.connect(self._on_auto_batch_ended)
+        lost = getattr(worker, "contact_lost", None)
+        if lost is not None:
+            lost.connect(self._on_contact_lost)
         worker.screen_ready.connect(self._on_screen_ready)
         worker.busy.connect(self._on_busy_changed)
         worker.failed.connect(self._on_worker_failed)
@@ -439,6 +450,7 @@ class OpenLcrPanel(QWidget):
         if slot is not None:
             if slot.get("state") == "error":
                 self._reason = slot.get("error") or "not connected"
+                self._on_contact_lost()
             elif slot.get("retiring"):
                 self._reason = "this instrument is being removed"
             elif self._status is not None and not self._status.can_use_scope:
@@ -618,11 +630,17 @@ class OpenLcrPanel(QWidget):
     def _build_batch_params(self) -> dict | None:
         sec_max_raw = self.sec_max_edit.text().strip()
         sec_max: float | None = None
+        secondary = self.sec_combo.currentText().strip().upper()
         if sec_max_raw:
             try:
                 sec_max = float(sec_max_raw)
+                if not math.isfinite(sec_max):
+                    raise ValueError
             except ValueError:
                 self._show_error(f"Invalid Sec Max value: {sec_max_raw!r}")
+                return None
+            if secondary == "AUTO":
+                self._show_error("Sec Max needs one quantity: choose ESR, D, Q, THETA or X at Secondary")
                 return None
         try:
             unit, scale = meter_unit(self.unit_combo.currentText().strip() or "Ohm")
@@ -638,12 +656,43 @@ class OpenLcrPanel(QWidget):
             "param": self.param_combo.currentText(),
             "tol_pct": self.tol_spin.value(),
             "sec_max": sec_max,
+            "sec_param": None if sec_max is None else secondary,
             "name": self.batch_name_edit.text().strip() or "LCR batch",
+            "batch_no": self._batch_no,
         }
+
+    def _paint_sec_max(self, *_a) -> None:
+        """What Sec Max is a limit of: the secondary value the meter is set to."""
+        secondary = self.sec_combo.currentText().strip().upper()
+        unit = {"ESR": "Ohm", "X": "Ohm", "THETA": "deg"}.get(secondary, "")
+        self.sec_max_unit.setText("" if secondary == "AUTO" else f"{unit} {secondary}".strip())
+
+    def _params_to_go_on(self) -> dict | None:
+        """The parameters for the next part, or None: with an error on screen, or because the parts so far belong to
+        other limits and are not to be given up."""
+        params = self._build_batch_params()
+        if params is None or self._last_batch is None or not self._last_batch.rows:
+            return params
+        if batch_params(params)[0] == self._last_batch.spec:
+            return params
+        n = len(self._last_batch.rows)
+        parts = "The part measured so far belongs" if n == 1 else f"The {n} parts measured so far belong"
+        answer = QMessageBox.question(
+            self, "New batch?",
+            f"The limits have changed. {parts} to the old ones, and the next part starts a new batch.\n\n"
+            "Save puts the old batch into the Library first. Discard drops it. Cancel measures nothing.",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save)
+        if answer not in (QMessageBox.StandardButton.Save, QMessageBox.StandardButton.Discard):
+            return None
+        if answer == QMessageBox.StandardButton.Save and not self._save_batch(self._last_batch.name):
+            return None
+        self._start_over()
+        return {**params, "batch_no": self._batch_no}
 
     @Slot()
     def _on_record_part_clicked(self) -> None:
-        params = self._build_batch_params()
+        params = self._params_to_go_on()
         if params is None:
             return
         self._clear_error()
@@ -653,7 +702,7 @@ class OpenLcrPanel(QWidget):
     @Slot(bool)
     def _on_auto_batch_clicked(self, checked: bool) -> None:
         if checked:
-            params = self._build_batch_params()
+            params = self._params_to_go_on()
             if params is None:
                 with QSignalBlocker(self.auto_batch_button):
                     self.auto_batch_button.setChecked(False)
@@ -691,6 +740,10 @@ class OpenLcrPanel(QWidget):
                 self.auto_batch_button.setChecked(False)
             self.auto_batch_button.setText("Auto-Stab")
         self.worker.reset_batch()
+        self._start_over()
+
+    def _start_over(self) -> None:
+        self._batch_no += 1                     # a part of the old batch that is still being measured is not shown
         self._last_batch = None
         self.batch_table.setRowCount(0)
         self.batch_badge.setText("0 PASS · 0 FAIL · 0 OPEN")
@@ -699,9 +752,11 @@ class OpenLcrPanel(QWidget):
 
     @Slot()
     def _on_save_batch_clicked(self) -> None:
-        if self._last_batch is None or not self._last_batch.rows:
-            return
-        name = self.batch_name_edit.text().strip() or self._last_batch.name or "LCR batch"
+        if self._last_batch is not None and self._last_batch.rows:
+            self._save_batch(self.batch_name_edit.text().strip() or self._last_batch.name)
+
+    def _save_batch(self, name: str) -> bool:
+        name = name or "LCR batch"
         try:
             rec = self.library.save_lcr_batch(
                 self._last_batch,
@@ -710,9 +765,10 @@ class OpenLcrPanel(QWidget):
             )
         except Exception as exc:  # noqa: BLE001
             self._show_error(str(exc))
-            return
+            return False
         self.batch_saved.emit(rec)
         self.message.emit(f"Saved LCR batch '{rec.name}' to library")
+        return True
 
     @Slot()
     def _on_export_batch_clicked(self) -> None:
@@ -750,7 +806,7 @@ class OpenLcrPanel(QWidget):
         self.last_failure = None
         if not self._busy:
             self.status_row.clear()
-        self._last_reading = reading
+        self._last_reading, self._reading_old = reading, False
         if reading.is_open or reading.value is None:
             self.primary_readout_label.setText(f"{reading.param}: OPEN")
         else:
@@ -769,6 +825,15 @@ class OpenLcrPanel(QWidget):
         self.freq_readout_label.setText(f"Freq: {_fmt_value(float(reading.freq_hz), 'Hz')}")
         self._paint_readout_badge()
         self.reading_updated.emit(reading)
+
+    @Slot()
+    def _on_contact_lost(self) -> None:
+        """The values on screen are the last ones, not present ones: say so."""
+        if self._last_reading is None or self._reading_old:
+            return
+        self._reading_old = True
+        self.primary_readout_label.setText(f"Last: {self.primary_readout_label.text()}")
+        self._paint_readout_badge()
 
     @Slot(object)
     def _on_config_ready(self, cfg: LcrConfig) -> None:
@@ -791,6 +856,7 @@ class OpenLcrPanel(QWidget):
                 if combo.findText(target) < 0:
                     combo.addItem(target)
                 combo.setCurrentText(target)
+        self._paint_sec_max()
 
     @Slot(object)
     def _on_sweep_point(self, pt: SweepPoint) -> None:
@@ -810,18 +876,17 @@ class OpenLcrPanel(QWidget):
         self.save_sweep_button.setEnabled(has_points)
         self.export_sweep_button.setEnabled(has_points)
 
-    @Slot(object)
-    def _on_batch_row(self, row: BatchRow) -> None:
-        if row.part_number == self.batch_table.rowCount() + 1:
-            self._append_batch_row(row)
-
-    @Slot(object)
-    def _on_batch_finished(self, res: BatchResult) -> None:
+    @Slot(object, int)
+    def _on_batch_finished(self, res: BatchResult, batch_no: int) -> None:
+        if batch_no != self._batch_no:
+            return                              # of a batch that was cleared meanwhile
+        shown = self._last_batch.rows if self._last_batch is not None else ()
         self._last_batch = res
-        if self.batch_table.rowCount() != len(res.rows):
+        if res.rows[:len(shown)] != shown or self.batch_table.rowCount() != len(shown):
+            shown = ()
             self.batch_table.setRowCount(0)
-            for row in res.rows:
-                self._append_batch_row(row)
+        for row in res.rows[len(shown):]:
+            self._append_batch_row(row)
         self.batch_badge.setText(f"{res.pass_count} PASS · {res.fail_count} FAIL · {res.open_count} OPEN")
         has_rows = bool(res.rows)
         self.save_batch_button.setEnabled(has_rows)
@@ -943,7 +1008,10 @@ class OpenLcrPanel(QWidget):
             self.state_badge.setText("IDLE")
             self.state_badge.setStyleSheet(f"color: {colours.muted(self._dark)};")
             return
-        if self._last_reading.is_open:
+        if self._reading_old:
+            self.state_badge.setText("NO CONTACT")
+            self.state_badge.setStyleSheet(colours.style("amber", self._dark))
+        elif self._last_reading.is_open:
             self.state_badge.setText("OPEN")
             self.state_badge.setStyleSheet(colours.style("amber", self._dark))
         elif self._last_reading.is_stable:

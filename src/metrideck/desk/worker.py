@@ -70,10 +70,11 @@ class ScopeWorker(QObject):
     PROBE_INTERVAL_S = 5.0                 # Live paused for a scope outage: one quiet reconnect probe this often
     PROGRESS_EVERY_S = 0.2
     OVERRIDE_KEEP_S = 60.0
-    SHUTDOWN_WAIT_MS = 5000                # an idle worker quits at once: this is only the margin
-    SHUTDOWN_ABORT_WAIT_MS = 5000          # after the connection was cut (the service drains the transfer)
+    # the window is still in sight during these: what is not over by then, it hides for, and asks again every second
+    SHUTDOWN_WAIT_MS = 1000                # an idle worker quits at once: this is only the margin
+    SHUTDOWN_ABORT_WAIT_MS = 1000          # after the connection was cut (the service drains the transfer)
     SHUTDOWN_AGAIN_WAIT_MS = 100           # once that was in vain: the window asks again every second
-    SHUTDOWN_STUCK_WAIT_MS = 15000         # a worker that ignores the cut: it must not outlive the app
+    SHUTDOWN_STUCK_WAIT_MS = 500           # a worker that ignores the cut, as it is starting the service, say
 
     def __init__(self) -> None:
         super().__init__()

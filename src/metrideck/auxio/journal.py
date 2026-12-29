@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 _KEPT = 100
 _SAME_WITHIN_S = 60.0           # the same error again within this time is counted, not written again
 _WRITE_AGAIN_S = 10.0           # what could not be written is tried again so often
+_DISK_S = 0.25                  # so long an OFF or a Safe State waits for the disk, once the board has been told
 
 
 def hms(at: float) -> str:
@@ -165,6 +166,38 @@ class BoardNote:
             yield
         finally:
             self._save_or_say()
+
+    @contextlib.contextmanager
+    def saved_soon(self) -> Iterator[None]:
+        """The same, for what makes something safe: whoever asked for that does not wait for a disk that hangs."""
+        try:
+            yield
+        finally:
+            self._within(self._save_or_say)
+
+    def save_soon(self) -> None:
+        """`save`, for a Safe State. `OSError`: it is not on disk, or not yet."""
+        failed: list[OSError] = []
+
+        def save() -> None:
+            try:
+                self.save()
+            except OSError as exc:
+                failed.append(exc)
+        if not self._within(save):
+            raise OSError("the disk does not answer; it is written as soon as it does")
+        if failed:
+            raise failed[0]
+
+    def _within(self, work: Callable[[], None]) -> bool:
+        """Do `work`, but wait for it no longer than `_DISK_S`. False: it is still at it."""
+        if not self._threads:
+            work()
+            return True
+        thread = threading.Thread(target=work, name=f"io-{self._name}-note", daemon=True)
+        thread.start()
+        thread.join(_DISK_S)
+        return not thread.is_alive()
 
     def _save_or_say(self) -> None:
         try:

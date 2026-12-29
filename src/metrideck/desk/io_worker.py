@@ -29,7 +29,7 @@ from ..auxio.address import Table
 from ..auxio.client import IoClient
 from ..auxio.contact import steady
 from ..auxio.driver import IoDriver
-from ..auxio.files import as_it_is_now, file_has_changed
+from ..auxio.files import as_it_is_now, file_has_changed, file_is_gone
 from ..auxio.profile import IoProfile
 from ..auxio.types import OutputView
 from ..drivers.protocols import SafeStateResult
@@ -90,6 +90,7 @@ class BoardWorker(QObject):
     failed = Signal(str)                # it cannot be looked at: why, once
     done = Signal(object)               # `Done`
     control = Signal(bool)              # the window controls the board now, or not any more
+    file_gone = Signal(bool)            # it was deleted, moved or renamed (or is back)
     file_changed = Signal(bool)         # its description file says something else than what is in force, or not any more
 
     def __init__(self, config: InstrumentConfig, *, connect: Callable[..., IoClient] = connect) -> None:
@@ -265,16 +266,20 @@ class BoardWorker(QObject):
 
     # ---- its description file ----------------------------------------------------------------------------------
     def _keep_an_eye_on_the_file(self) -> None:
-        said = False
+        said = gone_said = False
         while True:
             with self._cond:
                 self._cond.wait_for(lambda: self._is_to_look() and self._profile is not None or self._stopping)
                 if self._stopping:
                     return
                 profile = self._profile
-            now = file_has_changed(profile)
+            now, gone = file_has_changed(profile), file_is_gone(profile)
             with self._cond:
                 is_news = now != said and profile is self._profile
+                gone_is_news = gone != gone_said and profile is self._profile
+            if gone_is_news:
+                gone_said = gone
+                self._say(self.file_gone, gone)
             if is_news:
                 said = now
                 self._say(self.file_changed, now)
@@ -284,6 +289,8 @@ class BoardWorker(QObject):
     def _use_new_file(self, _number: int) -> None:
         if self._look is None or self._profile is None:
             raise DsoError(f"{self.config.id} is not connected: its file is read once it is")
+        if file_is_gone(self._profile):
+            raise DsoError(f"There is no new file: {self._profile.source} is gone. What it said before still counts")
         as_it_is_now(self._profile).with_options(self.config.options_dict)
         try:
             self._leave_the_board()

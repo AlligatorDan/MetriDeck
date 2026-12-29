@@ -137,6 +137,16 @@ def test_whoever_connects_as_the_idle_time_ends_is_not_cut_off(fake_service):
     assert not service.is_stopped()
 
 
+def test_whoever_is_just_saying_hello_as_the_idle_time_ends_is_waited_for(fake_service):
+    service, _fake, _endpoint = fake_service
+    service._pending.add(connecting := object())
+    fired = service._idle
+    service._idle_fire(fired)
+    assert not service.is_stopped() and service._idle is not fired
+    service._pending.discard(connecting)
+    assert not service.is_stopped()
+
+
 @pytest.fixture
 def program_goes_on(monkeypatch):
     """The service is in a program that does not end with it, such as the demo."""

@@ -26,7 +26,7 @@ def _to_float(reply: str) -> float:
 
 def _close(a, b) -> bool:
     if isinstance(a, float) or isinstance(b, float):
-        return math.isclose(float(a), float(b), rel_tol=0.01, abs_tol=1e-9)
+        return math.isclose(float(a), float(b), rel_tol=0.01, abs_tol=1e-12)
     return a == b
 
 

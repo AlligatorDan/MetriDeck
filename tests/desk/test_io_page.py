@@ -62,7 +62,7 @@ class Says(QObject):
     """A worker that reaches nothing: the test says what comes from the board."""
 
     described, seen, failed, done, control = Signal(object), Signal(object), Signal(str), Signal(object), Signal(bool)
-    file_changed = Signal(bool)
+    file_changed, file_gone = Signal(bool), Signal(bool)
 
     def __init__(self, _config) -> None:
         super().__init__()

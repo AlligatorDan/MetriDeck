@@ -39,8 +39,12 @@ def check_board(drv: IoDriver, wanted: Mapping[str, Value], say: Callable[[str],
                 drv.all_safe()
         raise
     to_confirm = [r.channel for r in drv.all_safe() if r.outcome == "unconfirmed"]
-    say(f"{', '.join(to_confirm)} was told its safe value and cannot report itself: look at it" if to_confirm
-        else "everything is at its safe value again")
+    try:
+        say(f"{', '.join(to_confirm)} was told its safe value and cannot report itself: look at it" if to_confirm
+            else "everything is at its safe value again")
+    except BaseException:
+        if not problems:                            # (stopped just now, but what was found counts all the same)
+            raise
     return CheckResult(read_back, timer, to_confirm, problems)
 
 

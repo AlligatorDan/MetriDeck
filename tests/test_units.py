@@ -44,3 +44,10 @@ def test_format_eng_below_pico_has_no_prefix():
     assert format_eng(2.168e-19, "s") == "2.168e-19 s"
     assert format_eng(-3e-15, "V") == "-3e-15 V"
     assert format_eng(1e-12, "s") == "1 ps"
+
+
+def test_giga_and_what_people_mean_by_mhz():
+    from metrideck.units import parse_unit, split_unit
+    assert parse_eng("1.5G") == 1.5e9 and split_unit("GSa/s") == ("", 1e9)
+    assert parse_unit("MHz") == ("Hz", 1e6) and parse_unit("mHz") == ("Hz", 1e-3)
+    assert parse_unit("mhz", typed=True) == ("Hz", 1e6)

@@ -22,6 +22,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
 from datetime import timedelta
+from itertools import zip_longest
 from pathlib import Path
 
 import click
@@ -695,6 +696,12 @@ def _switch_on(ctx: click.Context) -> None:
     Fluke123.switch_on(port)
 
 
+class CliError(click.ClickException):
+    """An error of its own words. Exit code 2: 1 is for a check that failed."""
+
+    exit_code = 2
+
+
 @contextlib.contextmanager
 def _exit_codes(ctx: click.Context) -> Iterator[None]:
     """Map errors to exit codes without tracebacks."""
@@ -711,6 +718,18 @@ def _exit_codes(ctx: click.Context) -> Iterator[None]:
     except Exception as e:  # noqa: BLE001 - anything unexpected is an error (2), never a traceback
         click.echo(f"error: {type(e).__name__}: {e}", err=True)
         ctx.exit(2)
+
+
+@contextlib.contextmanager
+def saying_what_was_saved(saved: dict) -> Iterator[None]:
+    """An error after some of the files were written names them: they are good, and they stay."""
+    try:
+        yield
+    except (click.ClickException, DsoError, ValueError, OSError, ImportError) as e:
+        if not saved:
+            raise
+        why = e.message if isinstance(e, click.ClickException) else e
+        raise CliError(f"{why} (saved before that: {', '.join(str(v) for v in saved.values())})") from e
 
 
 def _meter_command(fn=None, *, check: Callable[..., None] | None = None,
@@ -893,7 +912,7 @@ def _write_trend_csv(record: TrendRecord, path) -> None:
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         writer.writerow(["time_s", f"min [{record.unit}]", f"max [{record.unit}]"])
-        for i, values in enumerate(zip(record.minimum, record.maximum)):
+        for i, values in enumerate(zip_longest(record.minimum, record.maximum, fillvalue=np.nan)):
             writer.writerow([f"{i * record.step_s:.9g}", *("" if np.isnan(v) else f"{v:.6g}" for v in values)])
 
 
@@ -979,8 +998,9 @@ def download(ctx, meter: Fluke123, channel, csv_path, log_channels, out_dir, sto
         # the refusal, and the one word that gets the download: the user asked for nothing ended, so nothing was
         raise RecordingWouldStop(f"{refused} (add --stop-recording to download it anyway; the recording ends)") \
             from refused
-    pairs = len(record.minimum)
-    missing = int((np.isnan(record.minimum) | np.isnan(record.maximum)).sum())
+    pairs = max(len(record.minimum), len(record.maximum))
+    whole = min(len(record.minimum), len(record.maximum))
+    missing = pairs - whole + int((np.isnan(record.minimum[:whole]) | np.isnan(record.maximum[:whole])).sum())
     start, stamp = (None if when is None else when.isoformat()
                     for when in (record.meter_start, record.meter_stamp))
     # a 199C's stamp is its FIRST step (profiles.PROFILE_199C), so its newest pair is the first one plus the steps
@@ -1168,8 +1188,7 @@ def memory_list(ctx, meter: FlukeScopeMeter):
         lines = []
         for entry in entries:
             if not entry.readable:
-                lines.append(f"register {entry.register:>2}: not shown by the meter (QS refused with \"invalid "
-                             "number of parameters\"); it may hold a setup")
+                lines.append(f"register {entry.register:>2}: may hold a setup; this meter does not show what is in it")
                 continue
             summary = entry.text or ", ".join(f"{k}={v}" for k, v in list(entry.settings.items())[:4])
             lines.append(f"register {entry.register:>2}: {entry.nodes} nodes"
@@ -1712,29 +1731,30 @@ def _instrument_capture(
         try:
             resolve_storage_format(use_fmt, 0, path_hint=data_target)
         except (ImportError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
     with _open_instrument(ctx, config) as meter:
         _note_held(meter)
         captured, settings = _capture_inputs_with_settings(meter)
     saved = {}
-    if data_target:
-        if npz_path and not out_path and storage_format == "auto":
-            npz_path = _npz_name(npz_path)
-            # the npz first: it is never lost to a later error, and a file it replaces not to a failed write
-            save_capture_data(captured, npz_path, fmt="npz")
-            saved["npz"] = npz_path
-        else:
-            try:
-                saved_p, _fmt, _notice = save_capture_data(captured, data_target, fmt=use_fmt)
-            except (ImportError, ValueError) as exc:
-                raise click.ClickException(str(exc)) from exc
-            saved["npz" if (npz_path and _fmt == "npz") else "saved"] = str(saved_p)
-    if plot_path:
-        captured.plot(plot_path)
-        saved["plot"] = plot_path
-    if csv_path:
-        write_fluke_csv(captured, csv_path, meter.profile.inputs)
-        saved["csv"] = csv_path
+    with saying_what_was_saved(saved):
+        if data_target:
+            if npz_path and not out_path and storage_format == "auto":
+                npz_path = _npz_name(npz_path)
+                # the npz first: it is never lost to a later error, and a file it replaces not to a failed write
+                save_capture_data(captured, npz_path, fmt="npz")
+                saved["npz"] = npz_path
+            else:
+                try:
+                    saved_p, _fmt, _notice = save_capture_data(captured, data_target, fmt=use_fmt)
+                except (ImportError, ValueError) as exc:
+                    raise CliError(str(exc)) from exc
+                saved["npz" if (npz_path and _fmt == "npz") else "saved"] = str(saved_p)
+        if plot_path:
+            captured.plot(plot_path)
+            saved["plot"] = plot_path
+        if csv_path:
+            write_fluke_csv(captured, csv_path, meter.profile.inputs)
+            saved["csv"] = csv_path
     _emit(ctx, *_capture_report(meter, captured, saved, settings))
 
 

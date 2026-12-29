@@ -334,7 +334,7 @@ class IoController(Watch):
         wanted, out = spec.wanted(value), self._outs[output]
         s, decided = self._may_change(session, decided_at)
         if wanted == spec.safe:
-            with self._note.saved_afterwards():
+            with self._note.saved_soon():
                 return self._call(s, lambda: self._set_safe(s, out, decided))
         with self._note.on_record([output], f"{output} was not changed"):
             return self._call(s, lambda: self._set(s, out, wanted, decided))
@@ -545,12 +545,12 @@ class IoController(Watch):
         else:
             done = self._worker.submit(work, urgent=True)
         try:
-            self._note.save()      # (meanwhile the board is being made safe)
+            self._note.save_soon()      # (meanwhile the board is being made safe)
         except OSError as exc:
             log.error("%s: the lock of a Safe State cannot be written to disk: %s", self.instrument_id, exc)
             stop = replace(stop, record_error=str(exc))
         self._tell_of_a_change()
-        with self._note.saved_afterwards():
+        with self._note.saved_soon():
             while done is not None and not lost:
                 try:
                     return replace(stop, results=tuple(done.result(timeout=0.05)))

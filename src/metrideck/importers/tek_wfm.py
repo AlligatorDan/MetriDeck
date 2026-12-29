@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..waveform import Capture, Trace
-from .types import ImportedCapture, ImportFormatError
+from .types import ImportedCapture, ImportFormatError, unit_in_file, with_notes
 
 _MIN_HEADER_LEN = 838
 
@@ -76,7 +76,7 @@ def import_tek_wfm(path: str | Path) -> ImportedCapture:
     v_scale, v_offset = struct.unpack_from(f"{endian}dd", raw, 168)
     if not (math.isfinite(v_scale) and math.isfinite(v_offset)):
         raise ImportFormatError(f"{p.name}: invalid Tektronix vertical scale/offset ({v_scale!r}, {v_offset!r})")
-    v_units = raw[188:208].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip() or "V"
+    v_units = raw[188:208].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
     data_type = struct.unpack_from(f"{endian}i", raw, 240)[0]
     if data_type not in _TEK_DTYPES:
         raise ImportFormatError(f"{p.name}: unsupported Tektronix WFM data_type={data_type}")
@@ -131,6 +131,7 @@ def import_tek_wfm(path: str | Path) -> ImportedCapture:
     span_v = float(np.nanmax(volts) - np.nanmin(volts)) if len(volts) else 0.0
     vdiv = max(span_v / 6.0, 1e-6) if (math.isfinite(span_v) and span_v > 0) else 1.0
 
+    notes: list[str] = []
     tr = Trace(
         channel=ch_num,
         volts=volts,
@@ -139,7 +140,7 @@ def import_tek_wfm(path: str | Path) -> ImportedCapture:
         offset=0.0,
         trigger_offset=trig_idx,
         sample_resolution=abs(v_scale) if data_type in (0, 1, 2, 6, 7) else None,
-        unit=v_units,
+        unit=unit_in_file(v_units, f"CH{ch_num}", notes),
     )
     ts = datetime.fromtimestamp(p.stat().st_mtime).astimezone()
     cap = Capture(traces={ch_num: tr}, triggered=True, timestamp=ts, fresh=None)
@@ -157,7 +158,8 @@ def import_tek_wfm(path: str | Path) -> ImportedCapture:
         settings["Trigger fraction"] = f"{tfrac:.6g}"
     if fast_frames_minus_1 > 0:
         settings["FastFrame count"] = f"{fast_frames_minus_1 + 1} (frame 1 imported)"
-    return ImportedCapture(capture=cap, settings=settings, format="tek-wfm", source_path=p)
+        notes.append(f"the file holds {fast_frames_minus_1 + 1} frames: only the first is imported")
+    return with_notes(ImportedCapture(capture=cap, settings=settings, format="tek-wfm", source_path=p), notes)
 
 
 def build_tek_wfm003(

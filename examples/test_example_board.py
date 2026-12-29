@@ -56,7 +56,9 @@ def test_both_channels_one_capture(bench):
 
 def test_no_short_pulses(bench):
     """Glitch hunt: trigger only on high pulses shorter than 400 us. The clock's are 500 us, so nothing
-    should match; a capture here means a glitch."""
+    should match; a capture here means a glitch. First that there is a clock at all: a dead board has no
+    short pulses either."""
+    bench.check(1, "freq", 990, 1010)
     bench.trigger.pulse(source=1, polarity="positive", when="less", width=400e-6, level=2.5)
     bench.trigger.sweep = "normal"
     with pytest.raises(NoTrigger):

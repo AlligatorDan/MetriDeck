@@ -15,6 +15,8 @@ _DEPTH_WRITE = re.compile(r"^:?ACQ(?:UIRE)?:POIN(?:TS)?\s+\S+", re.I)
 _RUN_WRITE = re.compile(r"^:?RUN(?:NING)?\s+\S+", re.I)
 _WAVE_QUERY = re.compile(r"^:?PRIV(?:ATE)?:WAV(?:EFORM)?:DATA:ALL\?$", re.I)
 _PANEL_WRITE = re.compile(r"^:?MEAS(?:ure)?:ENAB(?:le)?\s+(ON|1)\s*$", re.I)
+_GEN_WRITE = re.compile(r"^:?DDS:(?!SWIT(?:CH)?\s+(?:OFF|0)\s*$)\S+\s+\S", re.I)
+_GEN_QUERY = ":DDS:SWITch?"
 _DEPTH_QUERY = ":ACQuire:POINts?"
 _PANEL_QUERY = ":MEASure:ENABle?"
 _DEPTH_RETRIES = 3
@@ -39,6 +41,9 @@ class TransferGuard:
         # is left alone (see `server._cleanup`).
         self.baseline_depth: int | None = None
         self.baseline_panel: bool | None = None
+        # This holder switched the generator on, or changed its settings. If it dies, `recover` switches the
+        # generator off: nobody else would put it back.
+        self.used_generator = False
         self._wave_query = False       # the unread reply is a waveform packet
         self._before = False           # pending_transfer before that query
 
@@ -69,6 +74,8 @@ class TransferGuard:
             self.baseline_depth = self._depth()
         if self.baseline_panel is None and panel_write:
             self.baseline_panel = self._panel()
+        if _GEN_WRITE.match(c):
+            self.used_generator = True
         self.inner.write(cmd)
         head = c.split(" ", 1)[0]
         if head.endswith("?"):
@@ -140,11 +147,24 @@ class TransferGuard:
     def close(self) -> None:
         self.inner.close()
 
+    def _generator_off(self, actions: list[str]) -> None:
+        try:
+            for _ in range(_DEPTH_RETRIES):
+                if not _to_bool(self.inner.query(_GEN_QUERY)):
+                    return
+                self.inner.write(":DDS:SWITch OFF")
+                if not _to_bool(self.inner.query(_GEN_QUERY)):
+                    actions.append("switched the generator off")
+                    return
+            _log.error("could not switch the generator off: it is still on")
+        except DsoError as e:
+            _log.error("could not switch the generator off, it may still be on: %s", e)
+
     def recover(self, stall_s: float = STALL_S, *, restore_depth: bool = True,
-                restore_panel: bool = True) -> list[str]:
-        """Discard an unread reply, drain a part-read transfer, restore the depth and the measurement panel
-        changed since the last reset (each skipped by its own flag) - but not the depth after a failed drain
-        (docs/hardware-notes.md s.8). Never raises DsoError; always resets."""
+                restore_panel: bool = True, generator_off: bool = True) -> list[str]:
+        """Discard an unread reply, drain a part-read transfer, switch the generator off if this holder used it,
+        restore the depth and the measurement panel changed since the last reset (each skipped by its own flag) -
+        but not the depth after a failed drain (docs/hardware-notes.md s.8). Never raises DsoError; always resets."""
         actions: list[str] = []
         try:
             if self.unread_reply:
@@ -156,6 +176,8 @@ class TransferGuard:
                     _log.warning("could not discard unread reply: %s", e)
                 actions.append("discarded unread reply")
                 self.unread_reply = False
+            if generator_off and self.used_generator:
+                self._generator_off(actions)
             drained = True
             if self.pending_transfer:
                 try:

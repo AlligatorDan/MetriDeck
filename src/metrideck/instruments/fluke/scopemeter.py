@@ -741,6 +741,8 @@ class FlukeScopeMeter:
         """One reading of a model that names them by display slot, with what the meter's own `QM` table says
         that slot holds."""
         value = self._reading_value(name)
+        if not info.valid:                      # the meter says that this number is none: nobody is to take it for one
+            value = None
         return Reading(name, value, self.profile.reading_sources.get(info.source, f"source {info.source}"), info.unit,
                        info.valid and value is not None)
 
@@ -837,6 +839,10 @@ class FlukeScopeMeter:
                     f"DMM ({canonical})", 67, backup_path,
                     wanted=canonical, readback=setup_map.settings(post_block.raw).get("DMM function"),
                 )
+            for node, what in ((60, "DMM relative and auto range"), (63, "DMM probe")):
+                if post_nodes.get(node) != edits[node]:
+                    raise SetReadbackError(what, node, backup_path, wanted=edits[node].hex(),
+                                           readback=(post_nodes.get(node) or b"").hex() or None)
             return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
 
     def exit_dmm(self, backup_dir: Path) -> SetResult:
@@ -862,6 +868,9 @@ class FlukeScopeMeter:
             if post_nodes.get(40) != b"\x01":
                 raise SetReadbackError("View", 40, backup_path, wanted="Scope",
                                        readback=setup_map.settings(post_block.raw).get("View"))
+            if 43 in edits and post_nodes.get(43) != edits[43]:
+                raise SetReadbackError("View (meter screen)", 43, backup_path, wanted=edits[43].hex(),
+                                       readback=(post_nodes.get(43) or b"").hex() or None)
             return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
 
     def _reading_value(self, name: str) -> float | None:
@@ -1040,7 +1049,8 @@ class FlukeScopeMeter:
         usable = sample_mask(block, trend=True).reshape(-1, width)
         if self.profile.trend_tuple == "min_avg_max":
             # A Series II's step is three values whose order the reference names two ways - "Min/Max/Average"
-            # where it defines the format byte and "Min/Average/Max" in the note on the count (pp. 67-68) - so
+            # where it defines the format byte and "Min/Average/Max" in the note on the count (pp. 67-68; the recorded
+            # ones of a 199C and a 190-202 are the former) - so
             # its minimum and maximum are its smallest and largest usable value, whichever place they arrive in,
             # and an average always lies between the two. A marker inside a step costs that value and not the
             # step: only a step with nothing usable in it is read as no value. The average is not kept: a
@@ -1505,11 +1515,12 @@ class FlukeScopeMeter:
 
                 post_nodes = {node.id: node.data for node in post_block.nodes}
 
-                if (self.profile.setup_map == "190-2ch" and AUTO_NODE_190 in post_nodes
-                        and auto_on_190(post_nodes)):
+                if (self.profile.setup_map == "190-2ch" and AUTO_NODE_190 in post_nodes and auto_on_190(post_nodes)
+                        or self.profile.setup_map == "199c" and AUTO_NODE_199C in post_nodes
+                        and auto_on_199c(post_nodes)):
                     raise SetReadbackError(
                         "AUTO", AUTO_NODE_190, backup_path,
-                        message=(f"the meter fell into full AUTO after PS, so it rejected the edited setup; "
+                        message=(f"the meter is in full AUTO after PS, so it did not keep the edited setup; "
                                  f"backup: {backup_path}"),
                         wanted="off", readback="on",
                     )

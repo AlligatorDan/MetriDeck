@@ -75,6 +75,7 @@ def app_version() -> str:
     except Exception:  # noqa: BLE001 - running from a source tree without metadata
         return "dev"
 _EXCEL_ROWS = 1_048_576
+_CELL_CHARS = 32_000
 # key, header (without the trace's unit), scale (value * scale is written), number format
 _KEY_COLS = (("freq", "Frequency (Hz)", 1.0, "#,##0.000"), ("vpp", "Peak-to-peak", 1.0, "0.000"),
              ("vmin", "Minimum", 1.0, "0.000"), ("vmax", "Maximum", 1.0, "0.000"),
@@ -102,9 +103,9 @@ def _onoff(v) -> str:
 
 
 def setup_rows(settings: dict,
-               units: dict[int, str] | None = None) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
-    """The recorded scope setup in words: ([(setting, CH1, CH2)], [(timebase/trigger setting, value)]). `units`: of the
-    channels that are not in volts."""
+               units: dict[int, str] | None = None) -> tuple[list[tuple[str, ...]], list[tuple[str, str]]]:
+    """The recorded scope setup in words: ([(setting, CH1, CH2, ...)], [(timebase/trigger setting, value)]), with CH3
+    and CH4 if the scope has them. `units`: of the channels that are not in volts."""
     s, units = settings or {}, units or {}
 
     def ch(n: int, what: str) -> str:
@@ -122,7 +123,8 @@ def setup_rows(settings: dict,
         v = _num(s, p + "PROBe")
         return "–" if v is None else f"{v:g}×"
 
-    channels = [(label, ch(1, w), ch(2, w)) for label, w in (
+    chans = [n for n in (1, 2, 3, 4) if n <= 2 or any(str(k).startswith(f":CHANnel{n}:") for k in s)]
+    channels = [(label, *(ch(n, w) for n in chans)) for label, w in (
         ("Displayed", "on"), ("Scale", "scale"), ("Offset", "offset"), ("Coupling", "coupling"), ("Probe", "probe"))]
     other: list[tuple[str, str]] = []
     tb = _num(s, ":TIMebase:SCALe")
@@ -131,15 +133,18 @@ def setup_rows(settings: dict,
     pos = _num(s, ":TIMebase:POSition")
     if pos is not None:
         other.append(("Horizontal position", qty.eng(pos, "s")))
-    src = str(s.get(":TRIGger:EDGe:SOURce", "")).strip()
+    if ":TRIGger:TYPE" in s:
+        other.append(("Trigger type", str(s[":TRIGger:TYPE"]).strip().lower()))
+    src = qty.edge_trigger(s, "SOURce")
     if src:
-        other.append(("Trigger source", "CH" + src[-1:]))
-    lvl = _num(s, ":TRIGger:EDGe:LEVel")
+        other.append(("Trigger source", "CH" + src[-1:] if src[-1:].isdigit() else src))
+    lvl = _num({"level": qty.edge_trigger(s, "LEVel")}, "level")
     if lvl is not None:
         other.append(("Trigger level", qty.eng(lvl, "V")))
-    slope = str(s.get(":TRIGger:EDGe:SLOPe", "")).strip()
+    slope = qty.edge_trigger(s, "SLOPe")
     if slope:
-        other.append(("Trigger slope", {"ris": "rising", "fal": "falling", "eit": "either"}.get(slope[:3].lower(), slope)))
+        other.append(("Trigger slope", {"ris": "rising", "fal": "falling", "eit": "either", "pos": "rising",
+                                        "neg": "falling", "alt": "either", "rfa": "either"}.get(slope[:3].lower(), slope)))
     if ":TRIGger:MODE" in s:
         other.append(("Trigger mode", str(s[":TRIGger:MODE"]).strip().lower()))
     if ":TRIGger:SWEep" in s:
@@ -241,12 +246,35 @@ def _csv_line(fields: list[str]) -> str:
 def trace_csv_header(trace: Trace) -> str:
     """The per-channel CSV header: 'time_s,volts' for a volts trace (as today), 'time_s,value_A' for a
     meter's unit. 'value_' rather than a bare unit: a header cell must not read as a number ('s')."""
-    return _csv_line(["time_s", "volts" if trace.unit == "V" else (f"value_{trace.unit}" if trace.unit else "value")])
+    name = "volts" if trace.unit == "V" else (f"value_{trace.unit}" if trace.unit else "value")
+    return _csv_line(["time_s", name, *([f"{name}_min", f"{name}_max"] if trace.envelope is not None else [])])
 
 
 def write_trace_csv(path: Path, trace: Trace) -> None:
-    """Every sample, no row limit: `time_s` plus the trace's unit, time relative to the trigger."""
-    _write_columns(Path(path), trace_csv_header(trace), [trace.time_from_trigger, trace.volts])
+    """Every sample, no row limit: `time_s` plus the trace's unit, time relative to the trigger. Of a min/max record
+    the minimum and maximum as well."""
+    _write_columns(Path(path), trace_csv_header(trace), [trace.time_from_trigger, trace.volts, *(trace.envelope or ())])
+
+
+def _drawn(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
+    """What a chart shows: the samples, or of a min/max record both ends of each pair, so no spike is lost."""
+    t = trace.time_from_trigger
+    if trace.envelope is None:
+        return t, trace.volts
+    return np.repeat(t, 2), np.column_stack(trace.envelope).ravel()
+
+
+def _small(value: float, fmt: str) -> str:
+    """`fmt`, or powers of ten for a number it would show as next to nothing: 120 µV is not 0.000 V."""
+    return fmt if value == 0 or abs(value) >= 0.01 or not math.isfinite(value) else "0.000E+00"
+
+
+def _write_text(ws, row: int, col: int, text: str) -> int:
+    """`text` in as many cells below each other as it needs (a cell holds 32,767 characters). Returns the rows used."""
+    parts = [text[at:at + _CELL_CHARS] for at in range(0, len(text), _CELL_CHARS)] or [""]
+    for at, part in enumerate(parts):
+        ws.write_string(row + at, col, part)
+    return len(parts)
 
 
 def _write_events_csv(path: Path, events) -> None:
@@ -484,14 +512,21 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         ws.write_string(row, 0, f"Could not read {rec.npz.name}: {type(e).__name__}: {e}", book.err)
         return row + 3
     ws.write_string(row, 0, "Acquisition")
-    ws.write_string(row, 1, "Meter capture" if qty.is_fluke_settings(rec.settings) else cap.freshness_label)
+    imported = rec.settings.get("Import format")
+    ws.write_string(row, 1, f"Imported from {rec.settings.get('Source file', 'a file')} ({imported})" if imported
+                    else "Meter capture" if qty.is_fluke_settings(rec.settings) else cap.freshness_label)
     row += 1
+    if rec.damaged:
+        ws.write_string(row, 0, rec.damaged, book.err)
+        row += 1
+    if imported and rec.settings.get("Import notes"):
+        row += _write_text(ws, row, 0, f"Import: {rec.settings['Import notes']}")
     if cap.fresh is False:
         ws.write_string(row, 0, "The frame was downloaded at the recorded time. Its acquisition time is unknown.")
         row += 1
         ws.write_string(row, 0, "Voltage conversion uses the channel offsets read at download.")
         row += 1
-    if rec.settings and (sections["setup"] or sections["generator"]) and not qty.is_fluke_settings(rec.settings):
+    if rec.settings and (sections["setup"] or sections["generator"]) and not imported and not qty.is_fluke_settings(rec.settings):
         # a Fluke record's setup was read in the same hold as its traces: not a panel reading
         ws.write_string(row, 0, "Panel readings for reference. Settings at acquisition may differ.")
         row += 1
@@ -525,8 +560,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         return f"{name} ({traces[ch].unit})" if shared_unit is None and traces[ch].unit else name
 
     if any(tr.envelope is not None for tr in cap.traces.values()):
-        ws.write_string(row, 0, "This record holds min/max pairs, so the numbers below are computed on the "
-                                "envelope midpoint.")
+        ws.write_string(row, 0, "This record holds min/max pairs. Minimum, maximum and peak-to-peak are those of the "
+                                "pairs; all other numbers are computed on the middle between them.")
         row += 1
     if sections["details"]:
         book.keep(row, 9)
@@ -535,8 +570,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
         ws.write_string(row, 0, "Name")
         ws.write_string(row, 1, rec.name)
         ws.write_string(row + 1, 0, "Notes")
-        ws.write_string(row + 1, 1, rec.notes)
-        ws.write_string(row + 2, 0, "Captured")
+        row += _write_text(ws, row + 1, 1, rec.notes) - 1
+        ws.write_string(row + 2, 0, "Date of the file" if imported else "Captured")
         ws.write_datetime(row + 2, 1, rec.created.replace(tzinfo=None), book.date)
         offset = rec.created.utcoffset()
         if offset is not None:
@@ -568,7 +603,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             ws.write_string(row, 0, cell_of(ch), book.chan(ch) if _light(ch) else None)
             for j, (k, _lab, scale, fmt) in enumerate(_KEY_COLS, 1):
                 if kn.get(k) is not None:
-                    ws.write_number(row, j, kn[k] * scale, book.num(fmt, ch))
+                    ws.write_number(row, j, kn[k] * scale, book.num(_small(kn[k] * scale, fmt), ch))
                 else:
                     ws.write_string(row, j, "–", book.tint(ch) if _light(ch) else None)
             row += 1
@@ -597,10 +632,10 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 ws.write_string(row, 0, "(no settings were recorded with this capture)")
                 row += 2
             else:
-                ws.write_row(row, 0, ["", name_of(1), name_of(2)], book.bold)
+                ws.write_row(row, 0, ["", *(name_of(n) for n in range(1, len(chans[0])))], book.bold)
                 row += 1
-                for label, a, b in chans:
-                    ws.write_row(row, 0, [label, a, b])
+                for cells in chans:
+                    ws.write_row(row, 0, list(cells))
                     row += 1
                 for label, v in other:
                     ws.write_string(row, 0, label)
@@ -625,7 +660,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             write_trace_csv(folder / name, traces[ch])
             csv_names.append(name)
     x_title = f"Time ({t_unit}, 0 = trigger)"
-    thinned = {ch: thin_minmax(tr.time_from_trigger, tr.volts) for ch, tr in traces.items()}
+    thinned = {ch: thin_minmax(*_drawn(tr)) for ch, tr in traces.items()}
     if sections["waveform_chart"]:
         book.keep(row, _CHART_ROWS * len(traces))              # the charts of one capture stay together
         for ch in keys:
@@ -678,7 +713,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 body = qty.spectrum_rows(res.summary, res.spectrum.unit)
             else:
                 body = _result_rows(res, trace_unit)
-            book.keep(row, heading + 3 + len(body) if body else heading + 3)    # title, header, rows, blank
+            warning = res.warning if res is not None and not problem else None
+            book.keep(row, heading + 3 + len(body) + bool(warning) if body else heading + 3)    # title, header, rows, blank
             if heading:
                 ws.write(row, 0, "Analysis results", book.h)
                 row, heading = row + 1, False
@@ -694,6 +730,9 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                 ws.write_string(row, 0, str(problem), book.err)
                 row += 2
                 continue
+            if warning:
+                ws.write_string(row, 0, warning, book.err)
+                row += 1
             if res.spectrum is not None:
                 ws.write_row(row, 0, list(qty.SPECTRUM_HEADERS), book.bold)
                 row += 1
@@ -844,8 +883,7 @@ def _lcr_sweep_block(
         meta.append(("Notes", notes))
     for k, v in meta:
         ws.write_string(row, 0, k)
-        ws.write_string(row, 1, v)
-        row += 1
+        row += _write_text(ws, row, 1, v)
     row += 1
 
     prim_param, prim_unit = main_quantity(sweep.points)

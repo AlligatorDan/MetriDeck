@@ -143,3 +143,25 @@ def test_stats_and_spectrum_fast_on_8M():
     sp.peaks(5)
     sp.thd()
     assert time.perf_counter() - t0 < 5
+
+
+def test_the_line_at_0_hz_is_the_mean():
+    t = np.arange(1000) / 1000
+    for unit in ("V", "Vrms"):
+        sp = spectrum(0.7 + np.sin(2 * np.pi * 50 * t), 1000, unit=unit, remove_dc=False, window="rect")
+        assert sp.amplitude[0] == pytest.approx(0.7)
+
+
+def test_as_many_harmonics_as_asked_for():
+    """`harmonics=3`: the 2nd, the 3rd and the 4th."""
+    sp = spectrum(_sine(f=1000, harmonics=[(4, 0.1), (5, 0.5)]), 100e3, window="flattop")
+    assert sp.thd(harmonics=2) < 0.1
+    assert sp.thd(harmonics=3) == pytest.approx(10, abs=0.2)
+
+
+def test_the_windows_are_the_textbook_ones():
+    """A tone between two lines shows it: how far the lines beside it are down is a matter of the window alone."""
+    from metrideck.analysis import _window
+    n = 8                                       # periodic: the symmetric window of n + 1 without its last value
+    for name, known in (("hann", np.hanning), ("hamming", np.hamming), ("blackman", np.blackman)):
+        np.testing.assert_allclose(_window(name, n), known(n + 1)[:-1], atol=1e-12, err_msg=name)

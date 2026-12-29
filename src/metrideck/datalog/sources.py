@@ -413,6 +413,8 @@ class ScpiProfileSource:
         self._driver = driver
         self.model = driver.profile.id
         self.id = id or self.model
+        self._units: dict[str, str | None] = {}
+        self._shown: dict[str, tuple[str, str | None]] = {}
 
     def identity(self) -> str:
         return self._driver.identify()
@@ -438,10 +440,18 @@ class ScpiProfileSource:
                 out[name] = "W"
             else:
                 out[name] = None
+        self._units = out
         return out
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        """Of a reading without a unit in the heading: the unit the instrument sent with it, or that nobody knows it."""
+        return dict(self._shown)
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
         meas_map = self._driver.read_measurements(readings)
+        units = self._units if self._units.keys() >= set(readings) else self.units(readings)
+        self._shown = {name: (m.mode or "whatever the instrument is set to", m.unit or None) for name in readings
+                       if units[name] is None and (m := meas_map.get(name)) is not None and m.value is not None}
         out: dict[str, tuple[float | None, str | None]] = {}
         for name in readings:
             m = meas_map.get(name)
@@ -578,6 +588,7 @@ class ScpiScopeSource:
         max_ch = int(getattr(self._driver, "channel_count", 4))
         wanted_chs: list[int] = []
         bad_reasons: dict[str, str] = {}
+        on: dict[int, bool] = {}
         for name in readings:
             ch_part, dot, _metric = name.partition(".")
             if not (dot and ch_part.lower().startswith("ch") and ch_part[2:].isdigit()):
@@ -587,6 +598,11 @@ class ScpiScopeSource:
             if not (1 <= ch_num <= max_ch):
                 bad_reasons[name] = f"channel CH{ch_num} out of range (1..{max_ch})"
                 continue
+            if ch_num not in on:
+                on[ch_num] = self._driver.channel_enabled(ch_num)
+            if not on[ch_num]:
+                bad_reasons[name] = f"CH{ch_num} is off"
+                continue
             if ch_num not in wanted_chs:
                 wanted_chs.append(ch_num)
 
@@ -595,6 +611,9 @@ class ScpiScopeSource:
         for name in readings:
             if name in bad_reasons:
                 out[name] = (None, bad_reasons[name])
+                continue
+            if cap is not None and cap.fresh is False:      # else the same old record would look like new readings
+                out[name] = (None, "no new record: the scope is stopped or waits for a trigger")
                 continue
             ch_part, _dot, metric = name.partition(".")
             ch_num = int(ch_part[2:])

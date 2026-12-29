@@ -11,6 +11,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QObject, Slot  # noqa: E402
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
 from metrideck.desk.library import LcrBatchRecord, LcrSweepRecord, Library  # noqa: E402
 from metrideck.desk.openlcr_panel import OpenLcrPanel  # noqa: E402
@@ -502,3 +503,121 @@ def test_a_batch_without_a_value_or_unit_to_check_does_not_start(qtbot, library:
         assert says in shown[0] and not panel.auto_batch_button.isChecked()
     finally:
         assert panel.shutdown() is True
+
+
+# ---- a batch: what is shown is what was measured
+
+@pytest.fixture
+def nf43(qtbot, library, tmp_path):
+    """A panel set up for parts of 43 nF, and such a part (ESR 0.8 Ohm) in the meter."""
+    worker, link = _make_worker(FakeLCRLink(CapacitorDut(capacitance_f=43e-9, esr_ohm=0.8)))
+    panel = OpenLcrPanel(OPENLCR_CONFIG, library, worker, reports_dir=tmp_path / "reports")
+    qtbot.addWidget(panel)
+    panel.param_combo.setCurrentText("C")
+    panel.nominal_spin.setValue(43.0)
+    panel.unit_combo.setCurrentText("nF")
+
+    def record(rows: int) -> list[str]:
+        qtbot.waitUntil(lambda: panel.record_part_button.isEnabled(), timeout=4000)
+        panel.record_part_button.click()
+        qtbot.waitUntil(lambda: panel.batch_table.rowCount() == rows and not panel._busy, timeout=4000)
+        return [panel.batch_table.item(r, 3).text() for r in range(rows)]
+
+    yield panel, link, record
+    assert panel.shutdown() is True
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    questions, answers = [], []
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **_k: questions.append(a[2]) or answers.pop(0)))
+    questions_and_answers = (questions, answers)
+    return questions_and_answers
+
+
+def test_a_part_that_was_being_measured_when_clear_was_pressed_is_not_shown(qtbot, nf43):
+    panel, link, record = nf43
+    done = []
+    panel.worker.batch_finished.connect(lambda *_a: done.append(1))
+    panel.record_part_button.click()
+    panel.clear_batch_button.click()
+    qtbot.waitUntil(lambda: bool(done) and not panel._busy, timeout=4000)
+    assert panel.batch_table.rowCount() == 0 and not panel.save_batch_button.isEnabled()
+    link.set_dut(CapacitorDut(capacitance_f=100e-9, esr_ohm=0.8))
+    assert record(1) == ["FAIL"]                                # not the PASS of the part before
+    assert [r.verdict for r in panel._last_batch.rows] == ["FAIL"]
+
+
+def test_changed_limits_ask_before_they_start_a_new_batch(qtbot, nf43, asked, library):
+    panel, _link, record = nf43
+    questions, answers = asked
+    record(1), record(2)
+    panel.tol_spin.setValue(5.0)
+    answers.append(QMessageBox.StandardButton.Cancel)
+    panel.record_part_button.click()
+    assert "2 parts" in questions[0] and panel.batch_table.rowCount() == 2 and not panel._busy
+    answers.append(QMessageBox.StandardButton.Save)
+    assert record(1) == ["PASS"]
+    assert [r.pass_count for r in library.list_lcr_batches()] == [2]
+    panel.tol_spin.setValue(4.0)
+    answers.append(QMessageBox.StandardButton.Discard)
+    assert record(1) == ["PASS"] and "The part measured" in questions[2]
+    assert record(2) == ["PASS", "PASS"] and len(questions) == 3       # nothing changed: nothing asked
+
+
+def test_auto_stab_asks_too(nf43, asked):
+    panel, _link, record = nf43
+    record(1)
+    panel.nominal_spin.setValue(50.0)
+    asked[1].append(QMessageBox.StandardButton.Cancel)
+    panel.auto_batch_button.click()
+    assert not panel.auto_batch_button.isChecked() and not panel._auto_batch_active and panel.batch_table.rowCount() == 1
+
+
+def test_the_parts_so_far_survive_a_lost_connection(nf43):
+    panel, _link, record = nf43
+    record(1)
+    again = FakeLCRLink(CapacitorDut(capacitance_f=43e-9, esr_ohm=0.8))
+    panel.worker._connect_fn = lambda: OpenLCR(again)
+    panel.worker._drop()
+    assert record(2) == ["PASS", "PASS"]
+
+
+def test_sec_max_is_a_limit_of_the_secondary_value_that_is_chosen(qtbot, nf43, asked):
+    panel, _link, record = nf43
+    panel.sec_max_edit.setText("0.5")
+    panel.sec_combo.setCurrentText("AUTO")
+    panel.record_part_button.click()
+    assert "choose" in panel.last_failure and not panel._busy
+    panel.sec_combo.setCurrentText("ESR")
+    assert panel.sec_max_unit.text() == "Ohm ESR"
+    assert record(1) == ["FAIL"]                                # 0.8 Ohm
+    assert panel._last_batch.spec.sec_param == "ESR"
+    panel.sec_combo.setCurrentText("D")                         # 0.5 is now a limit of something else
+    asked[1].append(QMessageBox.StandardButton.Cancel)
+    qtbot.waitUntil(lambda: panel.record_part_button.isEnabled(), timeout=4000)
+    panel.record_part_button.click()
+    assert len(asked[0]) == 1
+
+
+@pytest.mark.parametrize("typed", ["nan", "inf", "-inf", "x"])
+def test_sec_max_has_to_be_a_number(nf43, typed):
+    panel, _link, _record = nf43
+    panel.sec_combo.setCurrentText("ESR")
+    panel.sec_max_edit.setText(typed)
+    panel.record_part_button.click()
+    assert "Invalid Sec Max" in panel.last_failure and panel.batch_table.rowCount() == 0
+
+
+def test_the_last_reading_does_not_look_current_once_the_meter_is_gone(qtbot, nf43):
+    panel, _link, _record = nf43
+    panel.refresh_button.click()
+    qtbot.waitUntil(lambda: panel.primary_readout_label.text().startswith("C ="), timeout=4000)
+    panel.set_status({"state": "error", "error": "COM12: could not open the port", "model": "openlcr", "port": "COM12"}, 1)
+    assert panel.primary_readout_label.text().startswith("Last: C =") and panel.state_badge.text() == "NO CONTACT"
+    panel.set_status(None, 1)
+    qtbot.waitUntil(lambda: panel.refresh_button.isEnabled(), timeout=4000)
+    panel.refresh_button.click()
+    qtbot.waitUntil(lambda: panel.primary_readout_label.text().startswith("C ="), timeout=4000)
+    assert panel.state_badge.text() != "NO CONTACT"

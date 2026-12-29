@@ -874,12 +874,16 @@ class SerialLink:
             raise ProtocolError(f"{self._who} announced an invalid screen transfer length ({expected_total} bytes)")
 
         payload = bytearray()
+        write_timeout = self._port.write_timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ProtocolError(f"{self._who}: screen transfer incomplete ({len(payload)} bytes arrived)")
-            self._port.write_timeout = min(1.0, remaining)
-            self._port.write(b"0\r")
+            self._port.write_timeout = min(write_timeout, remaining)
+            try:
+                self._port.write(b"0\r")
+            finally:
+                self._port.write_timeout = write_timeout
             try:
                 ack = self._read_ack(deadline)
                 if ack:

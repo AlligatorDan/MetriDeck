@@ -242,3 +242,47 @@ def test_a_safe_state_still_running_is_waited_for_in_sight(qtbot, spd, window):
     assert not spd.on()
     assert window.asked and "CH1" not in window.asked[0], "only CH3, which a Safe State cannot confirm"
     assert "CH3 OFF sent, not confirmed" in window.asked[0]
+
+
+# ---- taking it out of the instrument list ------------------------------------------------------------------------
+@pytest.mark.parametrize("answer, removed, on", [(YES, True, False), (NO, True, True), (CANCEL, False, True)])
+def test_a_supply_that_is_on_is_asked_about_before_it_is_removed(qtbot, spd, window, answer, removed, on):
+    window.p.turn_on()
+    window.answers, gone = [answer], []
+    window.w.before_removal(SUPPLY, lambda: gone.append(spd.on()))
+    window.until(lambda: len(window.asked) == 1)
+    assert "CH1 is ON" in window.asked[0]
+    if removed:
+        window.until(lambda: bool(gone))
+        assert gone == [on]
+    else:
+        qtbot.wait(200)
+        assert not gone
+    assert spd.on() is on
+
+
+def test_a_supply_that_cannot_be_switched_off_is_not_removed(spd, window):
+    window.p.turn_on()
+    spd.fail(OFF1)
+    window.answers, gone = [YES], []
+    window.w.before_removal(SUPPLY, lambda: gone.append(1))
+    window.until(lambda: bool(window.warned))
+    assert not gone and "was not removed" in window.warned[0]
+
+
+def test_the_remove_button_asks_the_window(spd, window, monkeypatch):
+    asked = []
+    monkeypatch.setattr(window.w, "before_removal", lambda ident, _go_on: asked.append(ident))
+    window.w.instruments_page.open_add_dialog()
+    dialog = window.w.instruments_page.add_dialog
+    monkeypatch.setattr(dialog, "_current_configured", lambda: SUPPLY)
+    dialog._on_remove()
+    dialog.close()
+    assert asked == [SUPPLY]
+
+
+def test_what_is_off_is_removed_without_a_question(spd, window):
+    gone = []
+    window.w.before_removal(SUPPLY, lambda: gone.append(1))
+    window.until(lambda: bool(gone))
+    assert not window.asked

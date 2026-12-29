@@ -83,7 +83,7 @@ class StubOpenLcrWorker(QObject):
     sweep_point = Signal(object, int, int)
     sweep_finished = Signal(object)
     batch_row = Signal(object, int)
-    batch_finished = Signal(object)
+    batch_finished = Signal(object, int)
     screen_ready = Signal(bytes)
     busy = Signal(bool, str)
     failed = Signal(str)

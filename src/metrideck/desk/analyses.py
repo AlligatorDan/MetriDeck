@@ -20,6 +20,7 @@ from metrideck.waveform import Capture, Trace
 TOOLS = ("events", "stats", "spectrum", "measurements")
 EVENT_KINDS = ("pulses", "gaps", "runts", "outside", "period_outliers")
 STAT_KINDS = ("periods", "widths", "duty", "histogram")
+CLIPPED = "signal clipped (beyond the ADC range at this V/div); capture it again with a larger scale"
 DEFAULT_SPECTRUM = {"window": "hann", "unit": "dBV", "peaks": 5, "harmonics": 5}
 
 
@@ -33,6 +34,7 @@ class AnalysisResult:
     spectrum: Spectrum | None = None
     histogram: tuple[np.ndarray, np.ndarray] | None = None
     error: str | None = None
+    warning: str | None = None              # the result stands, but this goes with it
 
 
 def _num(x):
@@ -144,8 +146,14 @@ def run(trace: Trace, tool: str, params: dict) -> AnalysisResult:
     if tool not in _RUNNERS:
         raise ValueError(f"unknown analysis tool {tool!r}; choose from {', '.join(TOOLS)}")
     params = dict(params)
+    clipped = trace.clipped
+    if clipped and tool == "events" and params.get("kind") in ("runts", "outside"):    # as `check_no_events` does
+        return AnalysisResult(tool, trace.channel, params, {}, error=f"no usable signal on CH{trace.channel}: {CLIPPED}")
     try:
-        return _RUNNERS[tool](trace, params)
+        res = _RUNNERS[tool](trace, params)
+        if clipped:
+            res.warning = f"CH{trace.channel}: {CLIPPED}. Levels and spectrum are not those of the signal"
+        return res
     except UnusableSignal as e:
         return AnalysisResult(tool, trace.channel, params, {}, error=f"no usable signal on CH{trace.channel}: {e}")
 
@@ -159,6 +167,8 @@ def entry(result: AnalysisResult, *, channel: int | str | None = None, math: dic
     out = {"tool": result.tool, "channel": result.channel if channel is None else channel,
            "params": dict(result.params), "summary": dict(result.summary), "error": result.error,
            "time": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if result.warning:
+        out["warning"] = result.warning
     if math is not None:
         out["math"] = copy.deepcopy(math)
     if math_inputs is not None:
@@ -252,6 +262,14 @@ def refresh_math_entries(entries: list, math: list[dict], capture: Capture,
 
 
 def key_numbers(trace: Trace) -> dict[str, float | None]:
-    """The report's key-number table."""
-    return {"freq": _round_sig(_num(trace.freq()), timing_digits(trace)), "vpp": _num(trace.vpp()), "vmin": _num(trace.vmin()),
-            "vmax": _num(trace.vmax()), "duty": _num(trace.duty()), "rise_time": _num(trace.rise_time())}
+    """The report's key-number table. The extremes of a min/max record are those of its pairs, not of the middle
+    between them."""
+    vpp, vmin, vmax = trace.vpp(), trace.vmin(), trace.vmax()
+    if trace.envelope is not None:
+        low, high = (np.asarray(side, float) for side in trace.envelope)
+        low, high = low[np.isfinite(low)], high[np.isfinite(high)]
+        if len(low) and len(high):
+            vmin, vmax = float(low.min()), float(high.max())
+            vpp = vmax - vmin
+    return {"freq": _round_sig(_num(trace.freq()), timing_digits(trace)), "vpp": _num(vpp), "vmin": _num(vmin),
+            "vmax": _num(vmax), "duty": _num(trace.duty()), "rise_time": _num(trace.rise_time())}

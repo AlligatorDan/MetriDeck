@@ -12,5 +12,5 @@ Recorded on 2026-12-15 from one Fluke 190-202 ScopeMeter Series II (`FLUKE 190-2
 | `qp_fbrle2d.bin` | `QP 0,12,B` (scope mode) | 7998-byte `FBRLE2D` color screen dump (320×240 RGB, 192-entry palette, 2D-RLE) |
 | `qm_table_trend.bin` | `QM` (TrendPlot recording — stopped recording!) | `IS` went `12524` (Recording) → `12776` (HOLD) |
 | `qw11_s_trend.bin` | `QW 11,S` (TrendPlot) | 54-byte admin block, `result=2`, `stamp=2026-12-15 23:41:49` (first step) |
-| `qw11_trend.bin`, `qw21_trend.bin`, `qw51_trend.bin`, `qw61_trend.bin` | `QW 11`, `QW 21`, `QW 51`, `QW 61` (TrendPlot) | 139 signed 16-bit min/avg/max triplets (`0xE2`), 0.2 s/step, markers `32767, -32767, -32768` for `R1`–`R4`; `QW 31`/`41` returned ack 2 |
+| `qw11_trend.bin`, `qw21_trend.bin`, `qw51_trend.bin`, `qw61_trend.bin` | `QW 11`, `QW 21`, `QW 51`, `QW 61` (TrendPlot) | 139 signed 16-bit min/max/avg triplets (`0xE2`), 0.2 s/step, markers `32767, -32767, -32768` for `R1`–`R4`; `QW 31`/`41` returned ack 2 |
 | `qs_trend.bin` | `QS` (TrendPlot) | 643 bytes, 84 nodes |

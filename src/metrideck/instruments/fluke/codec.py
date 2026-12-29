@@ -207,7 +207,7 @@ class SampleBlock:
     underload: int
     invalid: int
     values: np.ndarray           # int64; interleaved per step: min, max (123), or min, average, max (190)
-    triplets: bool = False       # a 190 Series II TrendPlot step: min, average and max (see `trend_tuple`)
+    triplets: bool = False       # a 190 Series II TrendPlot step: min, max and average (see `trend_tuple`)
 
 
 def _first_block_kind(payload: bytes, widths: WaveformFraming) -> str:

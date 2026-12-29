@@ -66,7 +66,29 @@ def _contiguous(volts, trigger_index: int | None = None) -> tuple[np.ndarray, in
     return v, tref, offset
 
 
-# ---------------------------------------------------------------- edges
+# ---------------------------------------------------------------- levels and edges
+
+def swing_levels(v: np.ndarray) -> tuple[float, float]:
+    """(base, top) of a signal without gaps: the two levels it rests at, so that overshoot, ringing and spikes do not
+    count. Where it does not rest (sine, triangle), these are its lowest and highest sample.
+
+    A level is the median of the densest 8 % of the span within the lower or upper 40 %, if at least half of the
+    samples there lie in it."""
+    lo, hi = float(v.min()), float(v.max())
+    if not hi > lo:
+        return lo, hi
+
+    def rest(near: np.ndarray, otherwise: float) -> float:
+        counts, at = np.histogram(near, bins=100, range=(lo, hi))
+        dense = np.convolve(counts, np.ones(8, dtype=np.int64), mode="valid")
+        k = int(np.argmax(dense))
+        if 2 * int(dense[k]) < len(near):
+            return otherwise
+        return float(np.median(near[(near >= at[k]) & (near <= at[k + 8])]))
+
+    span = hi - lo
+    return rest(v[v <= lo + 0.4 * span], lo), rest(v[v >= hi - 0.4 * span], hi)
+
 
 def _thresholds(v: np.ndarray, level, hysteresis, count, min_counts_span):
     vmax, vmin = float(v.max()), float(v.min())
@@ -86,7 +108,11 @@ def _thresholds(v: np.ndarray, level, hysteresis, count, min_counts_span):
         if count is not None and hysteresis < MIN_COUNTS * count:
             raise ValueError(f"hysteresis {hysteresis:g} V is under {MIN_COUNTS} ADC counts "
                              f"({MIN_COUNTS * count:g} V): noise would make false edges")
-    return level, level + hysteresis / 2, level - hysteresis / 2
+    hi, lo = level + hysteresis / 2, level - hysteresis / 2
+    if hi >= vmax or lo <= vmin:                # one threshold is never crossed: no edges, and a check would pass
+        raise UnusableSignal(f"level {level:g} V is too close to the top or bottom of the signal ({vmin:g} .. "
+                             f"{vmax:g} V): an edge has to pass {lo:g} V and {hi:g} V")
+    return level, hi, lo
 
 
 def _filled_state(v: np.ndarray, hi: float, lo: float) -> np.ndarray:
@@ -237,14 +263,12 @@ def runts(volts, srate: float, *, low: float, high: float, polarity: str = "posi
                              f"{'low' if polarity == 'positive' else 'high'} = {edge:g} V")
     mask = v > low if polarity == "positive" else v < high
     s, e = _runs(mask)
-    inner = (s > 0) & (e < len(v))
-    s, e = s[inner], e[inner]
-    if not len(s):
-        return []
-    # reduceat spans start-to-next-start; masking the gaps confines each reduction to its own run
+    # reduceat spans start-to-next-start; masking the gaps confines each reduction to its own run. All runs take
+    # part, also those cut off by the ends: the last complete one would otherwise reach into the one after it.
     masked = np.where(mask, v, -np.inf if polarity == "positive" else np.inf)
     peak = (np.maximum.reduceat(masked, s) if polarity == "positive" else np.minimum.reduceat(masked, s))
     bad = peak < high if polarity == "positive" else peak > low
+    bad &= (s > 0) & (e < len(v))
     return _events("runt", s[bad], (e - s)[bad] / srate, peak[bad], srate, tref, offset)
 
 
@@ -286,7 +310,7 @@ def period_outliers(volts, srate: float, *, tol: float = 0.02, expected: float |
 @dataclass(frozen=True)
 class Cycles:
     """Per-cycle measurements, one entry per complete cycle (rising edge to the next rising edge)."""
-    rise_index: np.ndarray
+    rise_index: np.ndarray    # counted from the first sample of the trace as given
     period: np.ndarray        # s
     high_width: np.ndarray    # s
     low_width: np.ndarray     # s
@@ -313,7 +337,7 @@ def describe(values) -> Stats:
 
 
 def cycles(volts, srate: float, *, level: float | None = None, count: float | None = None) -> Cycles:
-    _v, _lvl, r, f, _tref, _offset = _edges_and_level(volts, level, count)
+    _v, _lvl, r, f, _tref, offset = _edges_and_level(volts, level, count)
     if len(r) < 2:
         empty = np.zeros(0)
         return Cycles(np.zeros(0, dtype=np.int64), empty, empty, empty, empty)
@@ -324,7 +348,7 @@ def cycles(volts, srate: float, *, level: float | None = None, count: float | No
     fall = f[j[ok]]
     period = (b - a) / srate
     high = (fall - a) / srate
-    return Cycles(a, period, high, period - high, 100.0 * high / period)
+    return Cycles(a + offset, period, high, period - high, 100.0 * high / period)
 
 
 def histogram(volts, *, bins: int | None = None, count: float | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -412,7 +436,8 @@ class Spectrum:
         """The n strongest peaks above min_freq as (freq, amplitude), strongest first; side lobes of a
         stronger peak are skipped."""
         mag = _to_vpk(self.amplitude, self.unit)
-        loc = np.flatnonzero((mag[1:-1] >= mag[:-2]) & (mag[1:-1] > mag[2:])) + 1
+        after = np.append(mag[2:], -np.inf)          # nothing comes after the last line: it can be a peak too
+        loc = np.flatnonzero((mag[1:] >= mag[:-1]) & (mag[1:] > after)) + 1
         loc = loc[self.freq[loc] >= min_freq]
         loc = loc[np.argsort(mag[loc])[::-1]]
         guard = _GUARD[self.window]
@@ -489,4 +514,8 @@ def spectrum(volts, srate: float, *, window: str = "hann", unit: str = "dBV", re
     vpk[0] /= 2                                  # DC is not doubled
     if len(v) % 2 == 0:
         vpk[-1] /= 2                             # the Nyquist bin is one line, not a pair: it is not doubled
+    if unit != "V":                              # these two are no sines: their RMS value is their amplitude
+        vpk[0] *= np.sqrt(2)
+        if len(v) % 2 == 0:
+            vpk[-1] *= np.sqrt(2)
     return Spectrum(np.fft.rfftfreq(len(v), 1 / srate), _from_vpk(vpk, unit), unit, window)

@@ -96,6 +96,7 @@ class RemoteTransport:
         self._override_held = False             # override() left us holding; release() lets go
         self._preempted: Preempted | None = None
         self._closed = False
+        self._in_request: str | None = None     # what the thread that has `_lock` is asking for
         self._reply_owed = False        # a request was interrupted, and its answer has not been read
         self._lost: str | None = None             # why a request had to give this connection up
         self._last_activity = float("-inf")
@@ -250,6 +251,9 @@ class RemoteTransport:
                 raise ScopeTimeout(f"{header['op']} was not sent: the connection to the MetriDeck service was busy "
                                    f"for all of {total_s:g} s")
             with _Release(self._lock):
+                if self._in_request is not None:        # the lock lets its own thread in again: a signal handler
+                    raise DsoError(f"{header['op']} was not sent: this connection is in the middle of another request "
+                                   f"({self._in_request}). A signal handler needs a connection of its own")
                 if self._reply_owed:
                     self._take_owed_reply(until)
                 notified = started = False
@@ -258,6 +262,7 @@ class RemoteTransport:
                              or (self._queues and self._depth == 0 and not self._override_held))
                 # an interrupted `acquire` gives the connection up whenever that comes: no need to hold it back
                 with _HeldInterrupts(hold=not waits) as interrupts:
+                    self._in_request = header["op"]
                     try:
                         if until is not None and time.perf_counter() >= until:
                             raise ScopeTimeout(f"{header['op']} was not sent: its deadline of {total_s:.3g} s "
@@ -320,11 +325,13 @@ class RemoteTransport:
                             why = f"lost connection to the scope service: {e}"
                             self._drop_socket(why)
                             raise ServiceGone(why) from e
-                        if between_frames and not isinstance(e, Exception) and not waits and not notified:
+                        if between_frames and not waits and not notified:
                             self._reply_owed = True     # Ctrl+C, and the cleanup after it still needs the connection
                         else:                           # in the queue: the service takes us out of it
                             self._drop_socket()         # interrupted: nothing the connection itself ended on
                         raise
+                    finally:
+                        self._in_request = None
             self._note_session(reply)
             try:
                 raise_for(reply)
@@ -724,6 +731,10 @@ class RemoteScpiTransport:
         A service that is too old to know how sends nothing."""
         if "scpi_on_release" in self._remote.features:
             self._scpi({"op": "scpi_on_release", "cmd": cmd})
+
+    def ask_release(self) -> bool:
+        """Ask the current holder to let go. True when it listens for release requests."""
+        return self._remote.ask_release()
 
     def override(self) -> dict | None:
         """MetriDeck only (`kind="gui"`): end the client that holds the instrument, for good."""

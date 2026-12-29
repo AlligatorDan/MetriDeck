@@ -153,6 +153,9 @@ def read_transfer(t, max_packets: int | None = None, timeout_s: float = 5.0, *,
         in_transfer += 1
         if max_packets is None and budget is not None and in_transfer > budget:
             raise ProtocolError(f"waveform transfer did not complete within {budget} packets")
+        if h.offset != got or h.total != total:      # else the missing part would be zeros in the record
+            raise ProtocolError(f"waveform packet at {h.offset} of {h.total} where {got} of {total} was due "
+                                "(a packet is missing or came twice)")
         if h.offset + len(payload) > total:
             raise ProtocolError(f"packet at {h.offset}+{len(payload)} overruns transfer of {total}")
         buf[h.offset:h.offset + len(payload)] = payload
@@ -249,7 +252,9 @@ class Trace:
 
     @property
     def clipped(self) -> bool:
-        """Check the Hantek ADC rails. Other instrument decoders validate their own overload markers."""
+        """Whether the signal reaches a rail of the Hantek ADC. Other instrument decoders validate their own overload
+        markers. A Hantek sample is never beyond a rail: if one is, the scale is not from the scope but estimated by an
+        importer, and says nothing."""
         if self.sample_resolution is not None or self.unit != "V" or not self.vdiv or self.vdiv <= 0:
             return False
         step = self.vdiv / hw.COUNTS_PER_DIV
@@ -258,7 +263,7 @@ class Trace:
         v = self._finite_volts()
         if not len(v):
             return False
-        return bool(v.max() >= hi - step / 2 or v.min() <= lo + step / 2)
+        return bool(abs(v.max() - hi) <= step / 2 or abs(v.min() - lo) <= step / 2)
 
     def _finite_volts(self) -> np.ndarray:
         """Finite samples only; fast-path returns `self.volts` when all samples are finite."""
@@ -319,28 +324,33 @@ class Trace:
         return 100.0 * float(np.mean((f[j[ok]] - a) / (b - a)))
 
     def rise_time(self) -> float | None:
-        """Median 10-90 % rise time over all rising edges."""
-        e = self._edges()
-        return self._edge_time(e[0] if e is not None else None, rising=True)
+        """Median 10-90 % rise time over all rising edges, between the levels the signal rests at (overshoot and
+        spikes do not count, see `analysis.swing_levels`)."""
+        return self._edge_time(rising=True)
 
     def fall_time(self) -> float | None:
         """Median 10-90 % fall time over all falling edges.
 
         The mirror image of `rise_time`: from the last sample at/above 90 % before the edge to the first
         sample at/below 10 % after it."""
-        e = self._edges()
-        return self._edge_time(e[1] if e is not None else None, rising=False)
+        return self._edge_time(rising=False)
 
-    def _edge_time(self, edges, rising: bool) -> float | None:
-        """The median 10-90 % time over `edges`: the time from 10 % to 90 % of the swing (falling: 90 % to 10 %).
-        Edges that the start or the end of the record cuts off are left out; None if no other is there.
+    def _edge_time(self, rising: bool) -> float | None:
+        """The median time over the edges from 10 % to 90 % of the swing (falling: 90 % to 10 %). An edge that the
+        start or the end of the record cuts off is left out, and so is one that turns back before it is through;
+        None if no other is there.
 
         The 10/90 % levels are compared in the trace's own dtype (math F4): a float32 trace keeps main's
         threshold membership - the level is rounded to float32, not the samples promoted past it."""
-        if edges is None or len(edges) == 0:
+        if self._edges() is None:
             return None
         v, _ = analysis.trim_nonfinite(self.volts, self.trigger_index)
-        lo, hi = float(v.min()), float(v.max())
+        lo, hi = analysis.swing_levels(v)
+        band = analysis.DEFAULT_HYSTERESIS * (hi - lo) / 2
+        rise, fall = analysis._edges_at(v, (lo + hi) / 2 + band, (lo + hi) / 2 - band)
+        edges = rise if rising else fall
+        if len(edges) == 0:
+            return None
         l10, l90 = lo + 0.1 * (hi - lo), lo + 0.9 * (hi - lo)
         dtype = self.volts.dtype
         if dtype != np.dtype(float) and np.issubdtype(dtype, np.floating):
@@ -360,6 +370,8 @@ class Trace:
             below = np.flatnonzero(v <= l10)      # end: first sample at/below 10 % at or after the edge
             m = np.searchsorted(below, edges, side="left")
             b, whole = below[np.minimum(m, len(below) - 1)], whole & (m < len(below))
+        turns = np.sort(np.concatenate([rise, fall]))     # from start to end there must be this edge and no other
+        whole &= np.searchsorted(turns, b, side="right") - np.searchsorted(turns, a, side="right") == 1
         return float(np.median((b - a)[whole] / self.srate)) if whole.any() else None
 
     # ---- analysis (see analysis.py) ----
@@ -558,7 +570,9 @@ class Capture:
 
         The time column is relative to the trigger (0 at the trigger), like every other time reference in the
         library (the events, the plot and the report): the CSV and the PNG of one capture agree. A channel that is
-        not in volts has its unit in its heading: "ch2 (A)".
+        not in volts has its unit in its heading: "ch2 (A)". A min/max record has two more columns, "ch1_min" and
+        "ch1_max": its value is the middle between them. There is one time column, so channels with another
+        sample rate or trigger position are refused.
         """
         rows = {len(tr.volts) for tr in self.traces.values()}
         if len(rows) != 1:
@@ -568,10 +582,20 @@ class Capture:
                              f".npz, or to_csv(..., force=True)")
         chans = sorted(self.traces)
         first = self.traces[chans[0]]
+        for c in chans[1:]:
+            if (self.traces[c].srate, self.traces[c].trigger_index) != (first.srate, first.trigger_index):
+                raise ValueError(f"CH{c} has another sample rate or trigger position than CH{chans[0]}, and a CSV has "
+                                 "one time column: write one file per channel, or use save() for an .npz")
         with open(Path(path), "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["time_from_trigger"] + [f"ch{c}" + ("" if (unit := self.traces[c].unit) == "V" else f" ({unit})") for c in chans])
-            cols = [self.traces[c].volts for c in chans]
+            names, cols = ["time_from_trigger"], []
+            for c in chans:
+                tr = self.traces[c]
+                unit = "" if tr.unit == "V" else f" ({tr.unit})"
+                for side, values in (("", tr.volts), *zip(("_min", "_max"), tr.envelope or ())):
+                    names.append(f"ch{c}{side}{unit}")
+                    cols.append(values)
+            w.writerow(names)
             for i, t in enumerate(first.time_from_trigger):
                 w.writerow([f"{t:.12g}"] + [f"{col[i]:.9g}" for col in cols])
 

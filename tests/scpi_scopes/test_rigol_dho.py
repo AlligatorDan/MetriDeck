@@ -185,3 +185,27 @@ def test_rigol_dho_idn_mismatch_rejected(loopback_scpi_server):
     with loopback_scpi_server(lambda cmd: "OTHER,SCOPE,000,1.0" if cmd == "*IDN?" else None) as srv:
         with pytest.raises(DsoError, match="does not match"):
             RigolDHO.open(f"tcp://127.0.0.1:{srv.port}", timeout_ms=1000)
+
+
+# ---- the reference points of the preamble ------------------------------------------------------------------------------
+def test_the_vertical_origin_is_taken_off_too():
+    """Rigol: volts = (code - YORigin - YREFerence) * YINCrement."""
+    pre = parse_rigol_preamble("1,0,3,1,1e-6,0,0,1e-3,250,32768")
+    volts = decode_rigol_samples(np.array([32768, 33018, 33268], dtype="<u2").tobytes(), pre)
+    assert volts == pytest.approx([-0.25, 0.0, 0.25])
+
+
+@pytest.mark.parametrize("xref", [0, 40])
+def test_the_trigger_is_where_the_horizontal_reference_puts_it(xref):
+    """Rigol: time = (n - XREFerence) * XINCrement + XORigin, and the trigger is at 0 s."""
+    sim = FakeRigolDHO(channel_count=4, points=1000)
+
+    def handle(message):
+        reply = sim.handle(message)
+        if message.strip().upper() == ":WAV:PRE?":
+            fields = reply.split(",")
+            fields[6] = str(xref)
+            return ",".join(fields)
+        return reply
+    with RigolDHO(FakeScpiTransport(handle, resource_name="fake://rigol-dho800"), channel_count=4) as scope:
+        assert scope.capture(channels=[1]).ch1.trigger_index == 500 + xref

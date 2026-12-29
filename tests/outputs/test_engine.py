@@ -626,3 +626,21 @@ def test_a_verified_mode_and_level_are_in_the_result(load):
     r = load.set_load(a, mode="CR", level=80)
     assert (r.output.mode, r.output.level) == ("CR", 80.0)
     assert r.view.output(LOAD_INPUT).mode == "CR"
+
+
+# ---- limits ---------------------------------------------------------------------------------------------------------
+def test_the_limit_itself_is_allowed_and_nothing_above_it(bench):
+    s = bench.session()
+    for name, bound in (("volts", "v_max"), ("amps", "i_max")):
+        limit = bench.engine.profile.limit("CH1", bound)
+        bench.apply(s, **{name: limit})
+        with pytest.raises(ValueError, match="exceeds the profile limit"):
+            bench.apply(s, **{name: limit + 0.01})
+    assert bench.sim.setting("CH1") == pytest.approx([bench.engine.profile.limit("CH1", b) for b in ("v_max", "i_max")])
+
+
+def test_the_limit_of_a_load(load):
+    s, limit = load.session(), load.engine.profile.limit("CC", "max")
+    load.set_load(s, mode="CC", level=limit)
+    with pytest.raises(ValueError, match="exceeds the profile limit"):
+        load.set_load(s, mode="CC", level=limit + 0.01)

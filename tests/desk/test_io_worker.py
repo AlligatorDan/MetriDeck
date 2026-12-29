@@ -6,6 +6,7 @@ import dataclasses
 import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -564,7 +565,7 @@ def test_also_right_after_the_last_click(window, io):  # noqa: F811
     assert window.what_became_of(window.worker.let_go()).error == "" and ports(io) == 0
 
 
-def test_not_while_something_is_on(window, io):  # noqa: F811
+def test_it_is_not_let_go_while_something_is_on(window, io):  # noqa: F811
     window.looks()
     window.switches_on()
     assert window.what_became_of(window.worker.let_go()).error == \
@@ -661,6 +662,20 @@ def test_it_says_within_two_seconds_that_the_file_has_changed(window, io):  # no
     wait_until(lambda: window.file_changed == [True], timeout=2)
     io.edit(*reversed(NEW_NAME))
     wait_until(lambda: window.file_changed == [True, False], timeout=2)
+
+
+def test_it_says_that_the_file_is_gone(window, io):  # noqa: F811
+    window.file_gone = []
+    window.worker.file_gone.connect(window.file_gone.append, Qt.DirectConnection)
+    window.looks()
+    source = Path(window.described[-1].source)
+    text = source.read_bytes()
+    source.unlink()
+    wait_until(lambda: window.file_gone == [True], timeout=3)
+    assert "is gone" in window.what_became_of(window.worker.use_new_file()).error and window.view.contact == "open"
+    source.write_bytes(text)
+    wait_until(lambda: window.file_gone == [True, False], timeout=3)
+    assert window.file_changed == []
 
 
 def test_the_new_file_counts_once_somebody_says_so(window, io):  # noqa: F811

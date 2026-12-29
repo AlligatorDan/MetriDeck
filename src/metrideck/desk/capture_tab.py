@@ -295,6 +295,8 @@ class CaptureTab(QWidget):
         # the scope's math setup: kept for this device, saved with every capture, rewritten onto the shown one
         self.math_keeper = MathKeeper(self, HANTEK.id, self.view, library, device_math,
                                       self._math_failed, on_rewritten=self._on_math_rewritten)
+        self._last_read: dict = {}                      # what the scope said last, setting by setting
+        self._gen_unsure = False                        # a change of the generator failed, and nothing was read since
         self.ch_boxes: dict[int, QCheckBox] = {}
         self.vdiv_edits: dict[int, StepCombo] = {}
         self.offset_edits: dict[int, QLineEdit] = {}
@@ -659,17 +661,28 @@ class CaptureTab(QWidget):
         self.controls_changed.emit()
 
     def _on_change_failed(self, message: str) -> None:
-        """The scope refused the change: say so where it was made, and drop what was not applied."""
-        self._pending_change = False
+        """The scope refused the change: say so where it was made, and drop what was not applied. The boxes show again
+        what was read last; if nothing was read since, whether the generator is on is not known for certain."""
+        unread, self._pending_change = self._pending_change, False
+        maybe_on = self.gen_on.isChecked()
         self._warn(self.settings_state, f"The change was not applied: {message}")
         for w in list(self._pending):
             self._flash(w, False, f"Not applied: {message}")
             w.shown = ""                            # allow retrying the same text once the problem is fixed
         self._pending.clear()
+        for combo_box in list(self._pending_combos):
+            self._show_picks({combo_box})
         self._pending_combos.clear()
+        self._show_boxes()
+        self._show_gen()
+        self._gen_unsure = unread and (maybe_on or self.gen_on.isChecked())
+        if self._gen_unsure:
+            self._warn(self.gen_state, "The generator may be on")
 
     def populate(self, s: dict) -> None:
         self._read_at = datetime.now()
+        self._last_read = {**self._last_read, **s}
+        self._gen_unsure = False
         self.settings_box.setEnabled(True)
         self._show_state()
         self._end_read()
@@ -692,20 +705,9 @@ class CaptureTab(QWidget):
                 edit.setText(shown)
                 edit.shown = shown
 
-        def pick(combo: QComboBox, key: str, fn) -> None:
-            pending = combo in self._pending_combos
-            self._pending_combos.discard(combo)
-            if key in s and (pending or not combo.hasFocus()):
-                i = combo.findText(fn(str(s[key]).strip()), Qt.MatchFixedString)
-                if i >= 0:
-                    combo.setCurrentIndex(i)
-
+        self._show_picks({c for c in self._picks if c in self._pending_combos or not c.hasFocus()})
         for n in (1, 2):
             p = f":CHANnel{n}:"
-            if p + "DISPlay" in s:
-                self.ch_boxes[n].setChecked(_truthy(s[p + "DISPlay"]))
-            pick(self.coupling_combos[n], p + "COUPling", str.upper)
-            pick(self.probe_combos[n], p + "PROBe", _probe_text)
             try:                                    # the V/div steps follow the probe ratio
                 self.vdiv_edits[n].set_values(step_values("vdiv", float(s.get(p + "PROBe", 1) or 1)))
             except ValueError:
@@ -714,17 +716,13 @@ class CaptureTab(QWidget):
             text(self.offset_edits[n], p + "OFFSet")
         text(self.timebase_edit, ":TIMebase:SCALe")
         text(self.level_edit, ":TRIGger:EDGe:LEVel")
-        pick(self.source_combo, ":TRIGger:EDGe:SOURce", lambda v: "CH" + v[-1:])
-        pick(self.slope_combo, ":TRIGger:EDGe:SLOPe", lambda v: {"ris": "rise", "fal": "fall", "eit": "either"}.get(v[:3].lower(), v))
-        pick(self.sweep_combo, ":TRIGger:SWEep", str.lower)
-        pick(self.shape_combo, ":DDS:TYPE", str.lower)
         text(self.freq_edit, ":DDS:FREQ")
         text(self.amp_edit, ":DDS:AMP")
         text(self.gen_offset_edit, ":DDS:OFFSet")
         self._pending.clear()                       # anything not read back: nothing to compare
         self._pending_combos.clear()
+        self._show_boxes()
         if ":DDS:SWITch" in s:
-            self.gen_on.setChecked(_truthy(s[":DDS:SWITch"]))
             self._show_gen()
         if ":TRIGger:MODE" in s:
             raw = str(s[":TRIGger:MODE"]).strip().upper()
@@ -737,6 +735,45 @@ class CaptureTab(QWidget):
                                      "modes…). Source, Level and Slope below are the edge trigger's: editing "
                                      "one switches the scope back to edge.")
         self.trigger_warning.setVisible(not edge)
+
+    @property
+    def _picks(self) -> dict:
+        """The lists of the panel: the setting each one shows, and that setting in the words of the list."""
+        channels = {c: spec for n in (1, 2) for c, spec in (
+            (self.coupling_combos[n], (f":CHANnel{n}:COUPling", str.upper)),
+            (self.probe_combos[n], (f":CHANnel{n}:PROBe", _probe_text)))}
+        return {**channels, self.source_combo: (":TRIGger:EDGe:SOURce", lambda v: "CH" + v[-1:]),
+                self.slope_combo: (":TRIGger:EDGe:SLOPe", lambda v: {"ris": "rise", "fal": "fall", "eit": "either"}
+                                   .get(v[:3].lower(), v)),
+                self.sweep_combo: (":TRIGger:SWEep", str.lower), self.shape_combo: (":DDS:TYPE", str.lower)}
+
+    def _show_picks(self, combos: set) -> None:
+        """Show in these lists what was read last."""
+        for box, (key, words) in self._picks.items():
+            if box in combos and key in self._last_read:
+                i = box.findText(words(str(self._last_read[key]).strip()), Qt.MatchFixedString)
+                if i >= 0:
+                    box.setCurrentIndex(i)
+
+    def _show_boxes(self) -> None:
+        """Show in the check boxes what was read last."""
+        for box, key in ((self.ch_boxes[1], ":CHANnel1:DISPlay"), (self.ch_boxes[2], ":CHANnel2:DISPlay"),
+                         (self.gen_on, ":DDS:SWITch")):
+            if key in self._last_read:
+                box.setChecked(_truthy(self._last_read[key]))
+
+    # ---- before MetriDeck closes -----------------------------------------------------------
+    def generator_may_be_on(self) -> bool:
+        return self._gen_unsure or _truthy(self._last_read.get(":DDS:SWITch", "0"))
+
+    def generator_unsure(self) -> bool:
+        return self._gen_unsure
+
+    def switch_generator_off(self) -> None:
+        self._send("gen", enabled=False)
+
+    def change_under_way(self) -> bool:
+        return self._pending_change
 
     def _show_gen(self, *_a) -> None:
         """The capture bar's generator line, from the panel (so it follows an edit at once, not the next read)."""

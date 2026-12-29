@@ -26,6 +26,15 @@ def file_has_changed(profile: IoProfile) -> bool:
     return text is not None and fingerprint(text) != profile.fingerprint
 
 
+def file_is_gone(profile: IoProfile) -> bool:
+    """There was a description file, and it was deleted, moved or renamed since. (Not: it cannot be read just now.)"""
+    path = Path(profile.source)
+    try:
+        return path.is_absolute() and path.parent.is_dir() and not path.exists()
+    except (OSError, ValueError):
+        return False
+
+
 def as_it_is_now(profile: IoProfile) -> IoProfile:
     """By its file, which may have been changed since this process has read it. `ValueError`: it cannot be used."""
     text = text_now(profile)

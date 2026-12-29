@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 _FORMAT = 1
 _WIN_PORT = re.compile(r"COM[1-9][0-9]{0,2}")
-_POSIX_PORT = re.compile(r"/dev/(?:tty|cu\.|serial/)[A-Za-z0-9._/-]+")
+_POSIX_PORT = re.compile(r"/dev/(?:(?:tty|cu\.|serial/)[A-Za-z0-9._/-]+|(?:serial|rfcomm|pts/)[0-9]+)")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _CHANGE_WAIT_S = 60.0          # an add, a remove or a scan waits this long for a lock, which a scan holds
 _SERVICE_ANSWER_S = 5.0         # a scan waits this long for a running service to say which ports it has

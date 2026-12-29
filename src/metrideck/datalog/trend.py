@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import math
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Callable
 
@@ -330,7 +331,7 @@ def _row_lines(records: dict[str, TrendRecord], channels: tuple[str, ...], meter
     for group, (dated, group_channels) in enumerate(groups):
         for channel in group_channels:
             record = records[channel]
-            for pair, (low, high) in enumerate(zip(record.minimum, record.maximum)):
+            for pair, (low, high) in enumerate(zip_longest(record.minimum, record.maximum, fillvalue=math.nan)):
                 offset = timedelta(seconds=pair * record.step_s)
                 if dated:
                     meter_when = record.meter_start + offset
@@ -559,7 +560,7 @@ def save_trend_log(meter: Fluke123, channels: str, folder: Path, *, instrument: 
                                              "identity": identity,
                                              "settings_at_start": {}}},
                 "channels": {channel: {"unit": records[channel].unit, "step_s": records[channel].step_s,
-                                       "pairs": len(records[channel].minimum),
+                                       "pairs": max(len(records[channel].minimum), len(records[channel].maximum)),
                                        "meter_start": None if records[channel].meter_start is None
                                        else records[channel].meter_start.isoformat(),
                                        "meter_stamp": None if records[channel].meter_stamp is None

@@ -98,7 +98,12 @@ def test_existing_measurements_unchanged(tr):
     ref = _old(tr)
     assert _close(tr.period(), ref["period"])
     assert _close(tr.duty(), ref["duty"])
-    assert _close(tr.rise_time(), ref["rise_time"])
+
+
+@pytest.mark.parametrize("tr", list(_traces())[:2] + list(_traces())[-2:])
+def test_rise_time_of_a_clean_signal_unchanged(tr):
+    """With noise it is meant to differ since v0.5.2: see tests/test_measured_right.py."""
+    assert _close(tr.rise_time(), _old(tr)["rise_time"])
 
 
 def _glitchy_trace():

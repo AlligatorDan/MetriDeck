@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import warnings
 from contextlib import ExitStack
@@ -144,6 +145,15 @@ def _failed(item) -> bool:
     return any(getattr(getattr(item, f"_metrideck_rep_{w}", None), "failed", False) for w in ("setup", "call"))
 
 
+def _file_stem(nodeid: str) -> str:
+    """The test's id as a file name. Two ids can look alike in one ("[+5]" and "[5]"), so such a name also gets a mark."""
+    stem = re.sub(r"[^\w.-]+", "_", nodeid).strip("_")
+    values = nodeid.partition("[")[2].removesuffix("]")
+    if re.fullmatch(r"([a-z0-9.-][a-z0-9_.-]*)?", values):
+        return stem
+    return f"{stem}_{hashlib.sha256(nodeid.encode()).hexdigest()[:6]}"
+
+
 def _save_evidence(scope: Scope, item, outdir: Path) -> list[Path]:
     cap = scope.last_capture
     if cap is None:
@@ -152,7 +162,7 @@ def _save_evidence(scope: Scope, item, outdir: Path) -> list[Path]:
         except Exception:  # noqa: BLE001 - evidence is best-effort
             return []
     outdir.mkdir(parents=True, exist_ok=True)
-    stem = re.sub(r"[^\w.-]+", "_", item.nodeid).strip("_")
+    stem = _file_stem(item.nodeid)
     saved = [outdir / f"{stem}.npz"]
     cap.save(saved[0])
     try:
@@ -166,6 +176,7 @@ def _save_evidence(scope: Scope, item, outdir: Path) -> list[Path]:
 @pytest.fixture
 def scope(metrideck_session: Scope, request):
     metrideck_session.last_capture = None
+    metrideck_session.not_restored = []
     stack = ExitStack()
     # before the yield a Preempted propagates: the setup hook stops the run (a fixture that swallowed it
     # would not yield, and pytest would error every remaining test)
@@ -180,6 +191,9 @@ def scope(metrideck_session: Scope, request):
                 for p in _save_evidence(metrideck_session, request.node, outdir):
                     request.node.add_report_section("teardown", "metrideck", f"MetriDeck: saved capture {p}")
                     print(f"MetriDeck: saved capture {p}")
+        if left := metrideck_session.not_restored:
+            pytest.fail("the scope did not take back every setting after this test, so the next one starts with another: "
+                        + "; ".join(f"{key} should be {want}, and is {got}" for key, want, got in left), pytrace=False)
     except Preempted as e:
         # MetriDeck took the scope: nothing left to restore or save; the next test's setup (or
         # sessionfinish, after the last test) stops the run
@@ -274,6 +288,9 @@ def instrument(request, _metrideck_meters, _metrideck_boards):
                     on_wait=_waiting_notice(config, f"the LCR meter ({id})")))
             else:
                 entry = find_instrument(id)
+                if fake and entry is None and id not in {*MODELS, *REGISTRY.all()}:
+                    raise pytest.UsageError(f"no instrument is called {id!r}. With --metrideck-fake it needs an entry in the "
+                                            "instrument list as well, or the name of a model such as 'fluke123' or 'openlcr'")
                 if fake and (entry.model if entry is not None else id) in _not_simulated():
                     raise pytest.UsageError(f"--metrideck-fake has no simulated {entry.model if entry else id} for "
                                             f"instrument({id!r}); a simulated Fluke 123 would answer for it")

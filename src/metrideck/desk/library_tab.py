@@ -61,13 +61,16 @@ class _ImportTask(QRunnable):
         super().__init__()
         self.library, self.path = library, path
         self.signals = _Opened()
+        self.notes: tuple[str, ...] = ()
 
     def run(self) -> None:
         from ..importers import import_capture
 
         record = error = None
+        notes: tuple[str, ...] = ()
         try:
             imported = import_capture(self.path)
+            notes = imported.notes
             record = self.library.save_capture(
                 imported.capture,
                 name=self.path.stem,
@@ -77,6 +80,7 @@ class _ImportTask(QRunnable):
             )
         except Exception as e:  # noqa: BLE001
             error = f"{type(e).__name__}: {e}"
+        self.notes = notes
         self.signals.done.emit(record, error, self)
 
 
@@ -459,17 +463,19 @@ class LibraryTab(QWidget):
                          (eng(tb, "s") + "/div" if tb else "", tb or 0.0),
                          ("" if rec.error else str(n), n),
                          (group_mark(group), _group_key(rec)),
-                         (rec.notes, rec.notes.lower()))
+                         ("Settings file damaged" if rec.damaged else rec.notes, rec.notes.lower()))
                 for c, (text, key) in enumerate(cells):
                     it = _Item(text)
                     it.setData(SORT_ROLE, key)
                     flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable
-                    if c in (NAME_COL, NOTES_COL) and not rec.error:
+                    if c in (NAME_COL, NOTES_COL) and not rec.error and not rec.damaged:
                         flags |= Qt.ItemIsEditable
                     it.setFlags(flags)
                     if rec.error:
                         it.setForeground(GREY)
                         it.setToolTip(rec.error)
+                    elif rec.damaged:
+                        it.setToolTip(rec.damaged)
                     elif c in (NAME_COL, NOTES_COL) and text:
                         it.setToolTip(text)                 # the whole text, even when the column is narrow
                     elif c == GROUP_COL and group is not None:
@@ -735,7 +741,8 @@ class LibraryTab(QWidget):
             self.message.emit(f"Could not import capture: {error}")
             return
         self.refresh()
-        self.message.emit(f"Imported {record.name} ({record.storage_format})")
+        said = f"Imported {record.name} ({record.storage_format})"
+        self.message.emit("; ".join((said, *task.notes)))
         self.open_requested.emit(record)
 
     def shutdown(self) -> None:

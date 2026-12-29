@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import functools
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Callable, Iterator, Literal
@@ -670,9 +671,16 @@ _SIDE_EFFECTS: dict[str, tuple[str, ...]] = {
 
 def _same_reply(a: str, b: str) -> bool:
     try:
-        return math.isclose(float(a), float(b), rel_tol=0.01, abs_tol=1e-9)
+        return math.isclose(float(a), float(b), rel_tol=0.01, abs_tol=1e-12)
     except ValueError:
         return a.strip().upper() == b.strip().upper()
+
+
+def _left_open(transport) -> None:
+    """A program ended, or forgot its scope, without closing it. It says so to the service: without a word it would
+    count as one that died, and the service would switch the generator off."""
+    transport.restore_depth_on_close = True
+    transport.close(total_s=2.0)
 
 
 class Scope:
@@ -687,6 +695,7 @@ class Scope:
         self.acquire = Acquire(self)
         self.last_capture: Capture | None = None
         self._journals: list[dict[str, str]] = []
+        self.not_restored: list[tuple[str, str, str]] = []      # (setting, wanted, is) of the last apply_settings()
         # a capture's transfer was abandoned and its own drain didn't finish (a second Ctrl-C). The depth to
         # restore once the next capture has finished that transfer (hardware-notes s.8).
         self._unfinished_restore: int | None = None
@@ -772,7 +781,9 @@ class Scope:
                 if attempt == 0 and str(e).startswith("lost connection to the scope service"):
                     continue
                 raise
-            return cls(t, strict=strict)
+            scope = cls(t, strict=strict)
+            weakref.finalize(scope, _left_open, t)
+            return scope
         raise AssertionError("unreachable")
 
     @property
@@ -1370,9 +1381,10 @@ class Scope:
         """Restore a snapshot from settings(). Retries dropped writes; tolerates small snapping.
 
         A setting that fails does not keep the others from being restored; the first failure is raised at the
-        end. A generator that was off goes off before anything else, and one that was on is only switched on
-        again if all of its settings were restored."""
+        end. A generator that was off goes off before anything else. One that was on is off while its settings
+        change, and is only switched on again if all of them were restored."""
         mismatches: list = []
+        self.not_restored = mismatches
         failures: list[tuple[str, DsoError]] = []
         in_a_row = 0
 
@@ -1394,6 +1406,9 @@ class Scope:
         generator_off = _GEN_SWITCH in snap and not _to_bool(snap[_GEN_SWITCH])
         if generator_off:
             restore(_GEN_SWITCH, snap[_GEN_SWITCH])
+        elif self._changes_live_output(snap):
+            snap = {_GEN_SWITCH: "ON", **snap}
+            restore(_GEN_SWITCH, "OFF")
         for key in SNAPSHOT_KEYS:
             if key == _DEPTH_KEY:       # one entry per modulation type, each written back under its type
                 for ek in [k for k in snap if k.startswith(_DEPTH_KEY + "@")]:
@@ -1418,6 +1433,26 @@ class Scope:
             key, want, got = mismatches[0]
             raise SettingMismatch(f"restore {key}", want, got)
 
+    def _changes_live_output(self, snap: dict[str, str]) -> bool:
+        """The generator is on, and restoring `snap` would change one of its settings. If that cannot be read: yes."""
+        wanted = {k: v for k, v in snap.items() if k.startswith(":DDS") and k != _GEN_SWITCH}
+        if not wanted:
+            return False
+        try:
+            if not _to_bool(self.transport.query(_query_cmd(_GEN_SWITCH))):
+                return False
+            for key, want in wanted.items():
+                key, _, kind = key.partition("@")       # a depth is only the one of its modulation type
+                if kind and not _same_reply(self.transport.query(_query_cmd(":DDS:MODE:TYPE")), kind):
+                    return True
+                if not _same_reply(self.transport.query(_query_cmd(key)).strip(), want):
+                    return True
+            return False
+        except (ServiceGone, Preempted):
+            raise
+        except DsoError:
+            return True
+
     def _restore_one(self, key: str, want: str, mismatches: list, label: str | None = None) -> bool:
         got = self.transport.query(_query_cmd(key)).strip()
         for _ in range(WRITE_RETRIES):
@@ -1437,7 +1472,9 @@ class Scope:
 
         Old values are recorded just before the library first changes each setting (plus settings that
         change as a side effect), so only touched settings are queried and restored. Writes made with
-        scope.raw() are tracked too; writes made directly on scope.transport are not.
+        scope.raw() are tracked too, if the command is one of the settings of settings(). Not restored: the
+        memory depth set with scope.raw() (capture(points=) puts it back by itself), and anything written
+        directly on scope.transport.
         """
         journal: dict[str, str] = {}
         self._journals.append(journal)

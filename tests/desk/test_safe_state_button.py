@@ -9,11 +9,11 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint, Qt, QThreadPool  # noqa: E402
-from PySide6.QtWidgets import QLabel, QPushButton  # noqa: E402
+from PySide6.QtCore import QPoint, Qt, QThreadPool, QTimer  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton  # noqa: E402
 
 from metrideck.desk import window as window_module  # noqa: E402
-from metrideck.desk.safe_state import SafeStateButton, SafeStateWindow  # noqa: E402
+from metrideck.desk.safe_state import SafeStateButton, SafeStateInReach, SafeStateWindow  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 from metrideck.service.bench import BenchResult, BenchStop  # noqa: E402
@@ -401,3 +401,23 @@ def test_all_can_be_read(qtbot, fonts, window):  # noqa: F811
     window.set_status(published(lock("spd3303x", 4), lock("fixture", 7, kind="io")))
     qtbot.wait(10)
     assert cut(window) == [] and len(seen(window, QLabel)) >= 12
+
+
+# ---- while a question is open ------------------------------------------------------------------------------------
+def test_a_question_that_has_to_be_answered_first_has_the_button_too(qtbot, desk, service):
+    """The window behind it takes no clicks until then."""
+    win, seen = desk(config(SUPPLY)), []
+
+    def while_it_is_open() -> None:
+        box = QApplication.activeModalWidget()
+        near = box.findChild(SafeStateInReach)
+        seen.append(near is not None and near.isVisible())
+        qtbot.mouseClick(near.button, Qt.LeftButton)
+        seen.append(box.isVisible())                        # the question stays
+        qtbot.waitUntil(lambda: service.names == ["MetriDeck"], timeout=2000)
+        box.reject()
+    QTimer.singleShot(150, while_it_is_open)
+    box = QMessageBox(QMessageBox.Question, "Delete capture", "Really?", QMessageBox.Yes | QMessageBox.No, win)
+    box.open()
+    qtbot.waitUntil(lambda: not box.isVisible(), timeout=4000)
+    assert seen == [True, True]

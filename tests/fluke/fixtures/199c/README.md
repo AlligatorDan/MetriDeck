@@ -19,7 +19,7 @@ Bench: input A on a 1 kHz, 2 V sine; input B on a 5 V, 1 kHz square; the meter i
 | `qm_table_meter.bin` | `QM` | meter mode: slot 11 = source 3 (the meter input), unit 3 (ohm); slot 19 = the relative reading (off, invalid) |
 | `qm11_meter.bin` | `QM 11` | meter mode: 727 ohm |
 | `qm_table_trend.bin` | `QM` | TrendPlot: only slots 11 and 21 |
-| `qw11_trend.bin`, `qw21_trend.bin` | `QW 11`, `QW 21` | TrendPlot of READING 1 (V rms) and READING 2 (Hz): 1825 steps of 0.2 s, signed 16-bit min/avg/max triplets (format 0xE2), trace_result 0x02 |
+| `qw11_trend.bin`, `qw21_trend.bin` | `QW 11`, `QW 21` | TrendPlot of READING 1 (V rms) and READING 2 (Hz): 1825 steps of 0.2 s, signed 16-bit min/max/avg triplets (format 0xE2), trace_result 0x02 |
 | `qw11_s_trend.bin` | `QW 11,S` | the same record's administration block only |
 | `qp_scope.bin` | `QP 0,0` | the scope-mode screen: Epson graphics, 352-dot bands, a 320 x 240 picture |
 | `01_Aprobe00_backup.fluke-setup.json` | `QS` | scope mode, AUTO off, 1:1 probes, 50 µs/div (copied from `tests/fluke/setup_map/199c/write-probe/`) |

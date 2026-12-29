@@ -171,6 +171,7 @@ class CaptureRecord:
     # Display only: never stored in the sidecar and never used to select a whole group (Report).
     hint_group: dict | None = field(default=None, repr=False, compare=False)
     warning: str | None = None
+    damaged: str = ""            # the sidecar is there, but cannot be read: what it said is not in this record
     math: list[dict] = field(default_factory=list)   # the math-channel definitions, raw JSON form
     storage_format: str = "npz"                      # "npz" | "parquet" | "hdf5"
     _file_version: tuple[int, int, int, int] | None = field(default=None, repr=False, compare=False)
@@ -371,11 +372,17 @@ def _sidecar_belongs_to(sidecar: Path, npz: Path) -> bool:
     return _sidecar_matches_file(d, npz)
 
 
+class _OfAnotherCapture(ValueError):
+    """The sidecar of that name belongs to a data file with another suffix."""
+
+
 def _parse_sidecar(npz: Path, raw: bytes) -> CaptureRecord:
     d = json.loads(raw.decode("utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("it is not a JSON object")
     # H1 / L-1: never attach a sidecar that belongs to a different data file sharing the same stem
-    if not isinstance(d, dict) or not _sidecar_matches_file(d, npz):
-        raise ValueError(f"sidecar data_file {d.get('data_file')!r} does not match {npz.name!r}")
+    if not _sidecar_matches_file(d, npz):
+        raise _OfAnotherCapture(f"sidecar data_file {d.get('data_file')!r} does not match {npz.name!r}")
     # Always derive storage format from the actual data file suffix so a mismatched sidecar cannot break loads
     fmt = detect_storage_format(npz)
     return CaptureRecord(
@@ -440,20 +447,24 @@ def _record_for(npz: Path, bare_cache: dict | None = None, *, tries: int = 1) ->
                     raise
                 time.sleep(READ_DELAY)
         return replace(_parse_sidecar(npz, raw), _file_version=version, _sidecar_version=stamp)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    except (_OfAnotherCapture, FileNotFoundError):
+        damaged = ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        damaged = (f"The settings file {side.name} cannot be read ({type(e).__name__}): the name, notes, settings and "
+                   "analyses of this capture are missing here")
     hit = bare_cache.get(npz) if bare_cache is not None else None
     if hit is not None and hit[0] == version:
         # copies, never the cache's own lists: a write on one read must not advance the next read
         # of the same bare .npz (final review round 2, R-A6)
         return replace(hit[1], channels=list(hit[1].channels), math=list(hit[1].math),
-                       analyses=list(hit[1].analyses))
+                       analyses=list(hit[1].analyses), damaged=damaged)
     rec = _from_npz(npz)
     rec._file_version = version
     if bare_cache is None:
+        rec.damaged = damaged
         return rec
     bare_cache[npz] = (version, rec)
-    return replace(rec, channels=list(rec.channels), math=list(rec.math), analyses=list(rec.analyses))
+    return replace(rec, channels=list(rec.channels), math=list(rec.math), analyses=list(rec.analyses), damaged=damaged)
 
 
 def reload(rec: CaptureRecord) -> CaptureRecord:

@@ -160,6 +160,7 @@ class IoPage(InstrumentTab):
         worker.failed.connect(panel.show_failure)
         worker.done.connect(panel.show_done)
         worker.file_changed.connect(panel.show_file_changed)
+        worker.file_gone.connect(panel.show_file_gone)
         panel.state_changed.connect(self._state_has_changed)
         panel.terminal_only.connect(partial(self._ask_for_the_port_of, config.id))
         self._tell(config.id, panel)

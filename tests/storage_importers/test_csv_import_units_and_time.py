@@ -35,7 +35,7 @@ def test_the_rate_of_a_rounded_time_column(tmp_path, n, digits):
     ("time_ms,ch1", 1e-3), ("Time [ms],ch1", 1e-3), ("Time (ms),CH1 (V)", 1e-3), ("Time/ms,CH1", 1e-3),
     ("Time (µs),CH1 (V)", 1e-6), ("Time (μs),CH1 (V)", 1e-6), ("time_us,ch1", 1e-6), ("Time (ns),CH1", 1e-9),
     ("time_s,ch1", 1.0), ("time_from_trigger,ch1", 1.0), ("Time (relative) (s),CH1", 1.0),
-    ("Time (relative) (ms),CH1", 1e-3), ("Time,Channel A\n(ms),(V)", 1e-3), ("Time,CH1\nms,V", 1e-3),
+    ("Time (min),CH1", 60.0), ("time_ps,ch1", 1e-12), ("Time (relative) (ms),CH1", 1e-3), ("Time,Channel A\n(ms),(V)", 1e-3), ("Time,CH1\nms,V", 1e-3),
 ])
 def test_time_units(tmp_path, header, scale):
     trace = _import(tmp_path, f"{header}\n" + _rows(lambda i: f"{i},{i * 0.1:.1f}")).ch1

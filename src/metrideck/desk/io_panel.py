@@ -502,6 +502,12 @@ class IoPanel(QWidget):
         self._file_has_changed = changed
         self._show_state()
 
+    @Slot(bool)
+    def show_file_gone(self, gone: bool) -> None:
+        if gone and self.profile is not None:
+            self._say(f"The description file {self.profile.source} is gone. MetriDeck goes on with what it said, but cannot "
+                      "open this board again without it", "amber")
+
     def _use_new_file(self) -> None:
         self._ask(self.worker.use_new_file(), lambda done: self._say(done.error, "amber"))
 

@@ -393,13 +393,13 @@ def test_report_labels_units_csv_header(tmp_path):
     for ch in (1, 2):
         csv = next(p for p in out.iterdir() if p.name.endswith(f"_ch{ch}.csv"))
         raw = csv.read_bytes()
-        assert raw.startswith(b"time_s,value_A\n"), raw[:24]         # the meter's unit, not 'volts'
+        assert raw.startswith(b"time_s,value_A,value_A_min,value_A_max\n"), raw[:40]    # the meter's unit, not 'volts'
         assert len(csv.read_bytes().splitlines()) == 4001            # every sample, plus the header
     wb, txt = _text(next(out.glob("*.xlsx")))
     for text in ("A", "B", "A, B", "Peak-to-peak (A)", "Minimum (A)", "Maximum (A)", "Frequency (Hz)"):
         assert text in txt, text
     assert "CH1" not in txt and "volts" not in txt.lower()
-    assert "computed on the envelope midpoint" in txt                # min/max: what the numbers are
+    assert "computed on the middle between them" in txt                # min/max: what the numbers are
     wb.close()
     _, vrec = _record(tmp_path / "scope", make_capture(), settings={})
     out2 = report.export_report([vrec], name="scope", sections=report.selection({}),

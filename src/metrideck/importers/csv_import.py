@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import math
 import re
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import numpy as np
 
 from ..waveform import Capture, Trace
 from ..units import parse_unit, plain_unit
-from .types import ImportedCapture, ImportFormatError
+from .types import ImportedCapture, ImportFormatError, with_notes
 
 _TIME_UNITS: dict[str, float] = {
     "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
@@ -117,8 +118,28 @@ def _time_scale(label: str, below: str) -> float:
     return 1.0 if scale is None else scale
 
 
-def _column_unit(label: str, below: str, declared: str) -> tuple[str, float]:
-    """The unit of a channel column: in its label, in the row under it, or in a "Vertical Units" line."""
+_COUPLING_RE = re.compile(r"(?<=[VAva])[ _]?(?:dc|ac|rms|pp|pk|p|avg)$", re.IGNORECASE)
+_NO_UNIT = frozenset((
+    "raw", "avg", "average", "mean", "min", "max", "peak", "pk", "pp", "rms", "ac", "dc", "gnd", "probe", "filtered",
+    "filter", "smoothed", "scaled", "analog", "digital", "math", "fft", "ref", "in", "out", "input", "output", "value",
+    "values", "signal", "x1", "x10", "x100", "1x", "10x", "100x", "none", "n/a", "unknown", "-", "a.u.", "arb"))
+
+
+def _unknown_unit(text: str) -> str:
+    """What stands where a unit does, and is neither one that is known nor a remark that is none."""
+    text = text.strip("()[] ")
+    words = _words(text)
+    if not text or _try_float(text) is not None or _channel_number(text) is not None or any(w in _NO_UNIT for w in words):
+        return ""
+    if any(w in _TIME_UNITS or w in _TIME_WORDS for w in words):
+        return ""                                           # under the time column, or a remark about it
+    return text if len(text) <= 12 else ""
+
+
+def _column_unit(label: str, below: str, declared: str, notes: list[str] | None = None, *,
+                 alone: bool = True) -> tuple[str, float]:
+    """The unit of a channel column: in its label, in the row under it, or in a "Vertical Units" line. One that is not
+    known is kept as it is written, with a word in `notes`. `alone`: the whole label may be the unit."""
     bracket = _BRACKET_RE.search(below)
     last = re.split(r"[\s_]+", _BRACKET_RE.sub(" ", label).strip())
     candidates = [(m.group(1), True) for m in _BRACKET_RE.finditer(label)]
@@ -126,11 +147,23 @@ def _column_unit(label: str, below: str, declared: str) -> tuple[str, float]:
         candidates.append((label.rpartition("_")[2], True))
     if len(last) > 1 and len(last[-1]) > 1:                 # "I_load_mA", "CH2 mV"; one letter may be a name
         candidates.append((last[-1], True))
-    candidates += [(label, False), (bracket.group(1) if bracket else below, True), (declared, True)]
+    if alone:
+        candidates.append((label, False))
+    candidates += [(bracket.group(1) if bracket else below, True), (declared, True)]
     for text, typed in candidates:
-        if text and (found := parse_unit(text, typed=typed)) is not None:
+        if text and (found := parse_unit(_COUPLING_RE.sub("", text), typed=typed)) is not None:
             return found
+    for text in (*(m.group(1) for m in _BRACKET_RE.finditer(label)), bracket.group(1) if bracket else below, declared):
+        if unknown := _unknown_unit(text):
+            if notes is not None:
+                notes.append(f"the unit {unknown!r} of {label or 'the channel'} is not known: its values are those of the file")
+            return unknown, 1.0
     return "V", 1.0
+
+
+def _letters_are_names(labels: list[str]) -> bool:
+    """"A", "B", "C": names of channels, though A and C are also units. "V", "A" are units."""
+    return any(len(label) == 1 and label.isalpha() and parse_unit(label) is None for label in labels)
 
 
 # ---- channels ------------------------------------------------------------------------------------
@@ -144,17 +177,29 @@ def _channel_number(label: str) -> int | None:
     return None
 
 
-def _number_channels(labels: list[str]) -> list[int]:
+def _envelope_columns(labels: list[str]) -> dict[int, tuple[int, int]]:
+    """MetriDeck's own CSV of a min/max record: "volts,volts_min,volts_max", "ch2 (A),ch2_min (A),ch2_max (A)"."""
+    names = [_BRACKET_RE.sub("", label).strip().lower() for label in labels]
+    return {at: (at + 1, at + 2) for at, name in enumerate(names)
+            if name and names[at + 1:at + 3] == [f"{name}_min", f"{name}_max"]}
+
+
+def _number_channels(labels: list[str], notes: list[str]) -> list[int]:
     """The number in each label, and the lowest free one for a label without its own (MATH, "volts")."""
     numbers: list[int | None] = []
-    for label in labels:
+    twice: dict[int, str] = {}
+    for i, label in enumerate(labels):
         number = _channel_number(label)
-        numbers.append(number if number not in numbers else None)
+        if number is not None and number in numbers:
+            twice[i], number = label, None
+        numbers.append(number)
     taken = {n for n in numbers if n is not None}
     for i, number in enumerate(numbers):
         if number is None:
             numbers[i] = next(n for n in range(1, len(labels) + len(taken) + 2) if n not in taken)
             taken.add(numbers[i])
+        if i in twice:
+            notes.append(f"{twice[i]} is in the file more than once: this one is imported as CH{numbers[i]}")
     return [n for n in numbers if n is not None]
 
 
@@ -327,7 +372,7 @@ def _rows_with_time(rows: list[list[str]], at: int, *, decimal_comma: bool = Fal
             if lost is not None:
                 break
             kept.append((value, row))
-        elif kept and _NO_READING_RE.fullmatch(text.strip()) and len(row) > at + 1 and any(
+        elif _NO_READING_RE.fullmatch(text.strip()) and len(row) > at + 1 and any(
                 _try_float(cell, decimal_comma=decimal_comma) is not None for cell in row[at + 1:]):
             lost = row
     if lost is not None:
@@ -356,8 +401,9 @@ def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime, *, decimal
     cols = [idx for idx in range(1, min(start_idx, inc_idx)) if hdr[idx]]
     if not cols:
         raise ImportFormatError("Rigol CSV contains no channel columns between X and Start")
-    numbers = _number_channels([hdr[idx] for idx in cols])
-    units = {ch: _column_unit(hdr[idx], sub[idx] if idx < len(sub) else "", "") for idx, ch in zip(cols, numbers)}
+    notes: list[str] = []
+    numbers = _number_channels([hdr[idx] for idx in cols], notes)
+    units = {ch: _column_unit(hdr[idx], sub[idx] if idx < len(sub) else "", "", notes) for idx, ch in zip(cols, numbers)}
 
     data = _rows_with_time(rows[2:], 0, decimal_comma=decimal_comma)
     if not data:
@@ -374,8 +420,8 @@ def _parse_rigol_csv(rows: list[list[str]], path: Path, ts: datetime, *, decimal
                          in_time or 1.0, channels, units={ch: unit for ch, (unit, _) in units.items()},
                          interval_hint=inc_s, exact=in_time is None, timestamp=ts,
                          keep=frozenset(ch for idx, ch in zip(cols, numbers) if _channel_number(hdr[idx]) == ch))
-    return ImportedCapture(capture=cap, settings=_common_settings("Rigol", "rigol", path, cap), format="csv",
-                           source_path=path)
+    return with_notes(ImportedCapture(capture=cap, settings=_common_settings("Rigol", "rigol", path, cap), format="csv",
+                                      source_path=path), notes)
 
 
 def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime, *,
@@ -401,7 +447,8 @@ def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime,
     interval = number("sample interval")
     trig_pt = number("trigger point")
     ch_num = _channel_number(meta.get("source", "CH1")) or 1
-    unit, scale = _column_unit("", "", meta.get("vertical units", ""))
+    notes: list[str] = []
+    unit, scale = _column_unit("", "", meta.get("vertical units", ""), notes)
     vdiv = number("vertical scale")
     voff = number("vertical offset") or 0.0
     cap = _build_capture(
@@ -421,7 +468,42 @@ def _parse_tektronix_inline_csv(rows: list[list[str]], path: Path, ts: datetime,
         settings["Model"] = meta.get("model number") or meta["model"]
     if meta.get("horizontal scale"):
         settings[":TIMebase:SCALe"] = meta["horizontal scale"]
-    return ImportedCapture(capture=cap, settings=settings, format="csv", source_path=path)
+    return with_notes(ImportedCapture(capture=cap, settings=settings, format="csv", source_path=path), notes)
+
+
+_FLUKE_TIME_RE = re.compile(r"([A-D]) time_s")
+
+
+def _parse_fluke_csv(rows: list[list[str]], path: Path, ts: datetime) -> ImportedCapture:
+    """What `metrideck fluke capture --csv` writes: "A time_s,A [V],A min [V],A max [V],B time_s,B [mV]". Each input has
+    its own times, and may have fewer rows than the others."""
+    header = [c.strip() for c in rows[0]]
+    starts = [i for i, label in enumerate(header) if _FLUKE_TIME_RE.fullmatch(label)]
+    notes: list[str] = []
+    traces: dict[int, Trace] = {}
+    for start, end in zip(starts, [*starts[1:], len(header)]):
+        letter = header[start][0]
+        ch = ord(letter) - ord("A") + 1
+        columns = {label.split(" [")[0]: at for at, label in enumerate(header[start:end], start)}
+        if ch in traces or letter not in columns:
+            raise ImportFormatError(f"{path.name}: the columns of input {letter} are not those of MetriDeck's Fluke CSV")
+        unit, scale = _column_unit(header[columns[letter]], "", "", notes)
+        columns = {label: at - start for label, at in columns.items()}
+        data = _rows_with_time([row[start:end] for row in rows[1:]], 0)
+        cap = _build_capture([row[0] for _, row in data], np.asarray([t for t, _ in data], dtype=np.float64), 1.0,
+                             {ch: np.asarray([_cell(row, columns[letter]) for _, row in data], dtype=np.float64) * scale},
+                             units={ch: unit}, keep=frozenset((ch,)), timestamp=ts)
+        trace = cap.traces[ch]
+        sides = [columns.get(f"{letter} {side}") for side in ("min", "max")]
+        if None not in sides:
+            if len(trace.volts) != len(data):
+                raise ImportFormatError(f"{path.name}: rows of input {letter} are missing")
+            trace = replace(trace, envelope=tuple(
+                np.asarray([_cell(row, at) for _, row in data], dtype=np.float64) * scale for at in sides))
+        traces[ch] = trace
+    cap = Capture(traces=traces, triggered=True, timestamp=ts, fresh=None)
+    return with_notes(ImportedCapture(capture=cap, settings=_common_settings("Fluke", "metrideck fluke", path, cap),
+                                      format="csv", source_path=path), notes)
 
 
 def _is_data_row(cells: list[str], *, decimal_comma: bool) -> bool:
@@ -505,6 +587,9 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
     if "start" in first_low and "increment" in first_low:
         return _parse_rigol_csv(rows, p, ts, decimal_comma=decimal_comma)
 
+    if _FLUKE_TIME_RE.fullmatch(rows[0][0].strip()):
+        return _parse_fluke_csv(rows, p, ts)
+
     # 2. Tektronix 5-column inline CSV dialect (columns 0-1 metadata, columns 3-4 numeric time/volts)
     if len(rows[0]) >= 5 and _is_data_row(rows[0][3:5], decimal_comma=decimal_comma) or (
             len(rows[0]) >= 5 and _is_row_without_reading(rows[0][3:5], decimal_comma=decimal_comma)):
@@ -519,6 +604,12 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
     data_width = len(rows[data_start])
     while data_start and _is_row_without_reading(rows[data_start - 1], decimal_comma=decimal_comma):
         data_start -= 1                                     # overloaded from the first sample on
+    lead = rows[data_start - 1] if data_start else []
+    if data_start and len(lead) == data_width and lead[0].strip().lower() in ("", "nan") and all(
+            _try_float(c, decimal_comma=decimal_comma) is not None for c in lead[1:]) and (
+            any(len(row) == data_width for row in rows[:data_start - 1])       # below the labels it is a sample, and
+            or not all(c.strip().isdigit() and 1 <= int(c) <= 64 for c in lead[1:])):      # without any ("",1,2) a label
+        raise ImportFormatError(f"CSV row {','.join(lead)!r} has no time: its place in the capture is not known")
     above = [[c.strip() for c in row] for row in rows[:data_start]]
     header_at = _find_header(above, data_width, decimal_comma=decimal_comma)
     header = above[header_at] if header_at is not None else None
@@ -557,7 +648,14 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
                 break
         if all(label.isdigit() for label in labels):
             labels = [f"CH{label}" for label in labels]
-    numbers = _number_channels(labels)
+    notes: list[str] = []
+    envelopes = _envelope_columns(labels)
+    sides = {col: (cols[low], cols[high]) for col, (low, high) in ((cols[at], pair) for at, pair in envelopes.items())}
+    of_a_pair = {at for pair in envelopes.values() for at in pair}
+    cols = [col for at, col in enumerate(cols) if at not in of_a_pair]
+    labels = [label for at, label in enumerate(labels) if at not in of_a_pair]
+    numbers = _number_channels(labels, notes)
+    names = _letters_are_names(labels)
 
     data = _rows_with_time(rows[data_start:], 0, decimal_comma=decimal_comma)
     kept = [row for _, row in data]
@@ -573,9 +671,12 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
     units: dict[int, str] = {}
     vdiv_hints: dict[int, float] = {}
     voff_hints: dict[int, float] = {}
+    scales: dict[int, float] = {}
     for pos, (col, ch) in enumerate(zip(cols, numbers)):
         named = header[col] if header is not None else ""
-        units[ch], scale = _column_unit(named, below[col] if col < len(below) else "", per_channel("vertical units", pos))
+        units[ch], scale = _column_unit(named, below[col] if col < len(below) else "", per_channel("vertical units", pos),
+                                        notes, alone=not names)
+        scales[ch] = scale
         channels[ch] = np.asarray([_cell(row, col, decimal_comma=decimal_comma) for row in kept], dtype=np.float64) * scale
         vdiv = _try_float(per_channel("vertical scale", pos), decimal_comma=decimal_comma)
         if vdiv is not None and vdiv > 0:
@@ -602,7 +703,17 @@ def import_csv_capture(path: str | Path) -> ImportedCapture:
         voff_hints=voff_hints,
         timestamp=ts,
     )
+    for col, ch in zip(cols, numbers):
+        if col in sides and (trace := cap.traces.get(ch)) is not None:
+            if len(trace.volts) != len(kept):
+                raise ImportFormatError(f"{p.name}: rows of CH{ch} are missing")
+            scale = scales[ch]
+            cap.traces[ch] = replace(trace, envelope=tuple(
+                np.asarray([_cell(row, at, decimal_comma=decimal_comma) for row in kept], dtype=np.float64) * scale
+                for at in sides[col]))
     settings = _common_settings(vendor, vendor.lower(), p, cap)
     if meta.get("model number") or meta.get("model"):
         settings["Model"] = meta.get("model number") or meta["model"]
-    return ImportedCapture(capture=cap, settings=settings, format="csv", source_path=p)
+    if labels == ["A"]:
+        notes.append("the column named only A is taken for amperes")
+    return with_notes(ImportedCapture(capture=cap, settings=settings, format="csv", source_path=p), notes)

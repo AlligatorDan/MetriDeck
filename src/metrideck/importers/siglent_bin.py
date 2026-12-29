@@ -21,7 +21,7 @@ from ..instruments.scpi_scopes.siglent_hd import WAVEDESC_LEN, decode_siglent_sa
 from ..units import parse_unit
 from ..waveform import Capture, Trace
 from .lecroy_trc import is_lecroy
-from .types import ImportedCapture, ImportFormatError
+from .types import ImportedCapture, ImportFormatError, unit_in_file, with_notes
 
 
 def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
@@ -45,6 +45,9 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
     if min(blocks) < 0 or start < WAVEDESC_LEN or start >= len(wd_block):
         raise ImportFormatError(f"{path.name}: WAVEDESC block sizes {blocks} do not fit the file ({len(raw)} bytes)")
     data = wd_block[start:]
+    in_block = struct.unpack_from(f"{endian}i", wd_block, 60)[0]
+    if 0 < in_block < len(data):
+        data = data[:in_block]                              # what follows is another block, and no samples of this one
     if desc.comm_type == 1:
         data = data[:len(data) // 2 * 2]                    # a line end may follow; the count is checked below
     volts = decode_siglent_samples(data, desc)
@@ -73,7 +76,8 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
     srate = 1.0 / dt_eff
     trig_idx = int(round((0.5 * len(volts) * dt_eff - desc.horiz_offset) / dt_eff))
     unit_text = wd_block[196:244].split(b"\x00", 1)[0].decode("ascii", "replace").strip()
-    unit, factor = parse_unit(unit_text) or ("V", 1.0)
+    notes: list[str] = []
+    unit, factor = parse_unit(unit_text) or (unit_in_file(unit_text, f"CH{ch_num}", notes), 1.0)
     if factor != 1.0:
         raise ImportFormatError(f"{path.name}: WAVEDESC with the vertical unit {unit_text!r} is not supported")
     eff_vdiv = desc.vdiv * desc.probe
@@ -99,7 +103,7 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
         f":CHANnel{ch_num}:OFFSet": f"{eff_voff:.6g}",
         f":CHANnel{ch_num}:PROBe": f"{desc.probe:g}",
     }
-    return ImportedCapture(capture=cap, settings=settings, format="siglent-bin", source_path=path)
+    return with_notes(ImportedCapture(capture=cap, settings=settings, format="siglent-bin", source_path=path), notes)
 
 
 def import_siglent_bin(path: str | Path) -> ImportedCapture:

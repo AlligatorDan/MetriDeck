@@ -45,6 +45,7 @@ from .capture_bar import CaptureMeta
 from .capture_tab import capture_style, live_style
 from .library import Library
 from .plot import WaveformView
+from .quantities import parse_typed
 from .status import instrument_view
 
 log = logging.getLogger(__name__)
@@ -268,14 +269,14 @@ class ScpiScopePanel(QWidget):
                 form, "V/div", "V", SIGLENT_VDIVS,
                 commit=lambda w, c=ch: self._commit_vdiv(c, w),
             )
-            vdiv.setText(setup_form.show(1.0, "V"))
+            self._show(vdiv, 1.0)
             self.vdiv_edits[ch] = vdiv
 
             offs = setup_form.edit(
                 form, "Offset", "V",
                 commit=lambda w, c=ch: self._commit_offset(c, w),
             )
-            offs.setText("0 V")
+            self._show(offs, 0.0)
             self.offset_edits[ch] = offs
 
             coup = setup_form.combo(
@@ -303,7 +304,7 @@ class ScpiScopePanel(QWidget):
             tb_form, "Scale", "s", SIGLENT_TIMEBASES,
             commit=self._commit_timebase,
         )
-        self.timebase_edit.setText(setup_form.show(500e-6, "s"))
+        self._show(self.timebase_edit, 500e-6)
         depth_choices = RIGOL_DEPTHS if self.config.model.startswith("rigol-") else SIGLENT_DEPTHS
         self.mdepth_combo = setup_form.combo(
             tb_form, "Memory", depth_choices,
@@ -323,7 +324,7 @@ class ScpiScopePanel(QWidget):
         )
         self.trig_source.setCurrentText("CH1")
         self.trig_slope = setup_form.combo(
-            trig_form, "Slope", ("Rising", "Falling"),
+            trig_form, "Slope", ("Rising", "Falling", "Alternate"),
             pick=lambda w: self._send_simple_cmd(f"Slope {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(slope=v)),
         )
         self.trig_slope.setCurrentText("Rising")
@@ -331,7 +332,7 @@ class ScpiScopePanel(QWidget):
             trig_form, "Level", "V",
             commit=self._commit_trig_level,
         )
-        self.trig_level.setText("0 V")
+        self._show(self.trig_level, 0.0)
         self.trig_mode = setup_form.combo(
             trig_form, "Mode", ("Auto", "Normal", "Single"),
             pick=lambda w: self._send_simple_cmd(f"Mode {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(mode=v)),
@@ -472,9 +473,11 @@ class ScpiScopePanel(QWidget):
         if error:
             self.last_failure = error
             self._status_label.setText("Error")
+            self._status_label.setToolTip(error)
             self.message.emit(f"{self._display_name}: {error}")
         else:
             self.last_failure = None
+            self._status_label.setToolTip("")
             self._status_label.setText("Simulated" if self._fake else "Connected")
 
         if on_done is not None:
@@ -535,12 +538,9 @@ class ScpiScopePanel(QWidget):
     def _on_live_tick(self) -> None:
         if not self._live or self._closed:
             return
-        cached_st = dict(self._last_capture_settings) if self._last_capture_settings else None
 
         def _do(drv: ScpiScopeBase):
-            cap = drv.capture(depth=4000)
-            st = cached_st if cached_st is not None else drv.settings()
-            return cap, st
+            return drv.capture_with_settings(depth=4000)       # with each frame: somebody may turn a knob
 
         def _done(result: Any, error: str) -> None:
             if error or not isinstance(result, tuple):
@@ -548,7 +548,7 @@ class ScpiScopePanel(QWidget):
                 self.stop_live()
                 return
             cap, st = result
-            self._present_capture(cap, st, rec=None)
+            self._present_capture(cap, st, rec=None, live=True)
             self.save_frame_button.setEnabled(True)
 
         self._enqueue("live", _do, _done)
@@ -567,21 +567,23 @@ class ScpiScopePanel(QWidget):
         def _done(rec: Any, error: str) -> None:
             if error or rec is None:
                 return
-            self._last_capture_record = rec
-            self._last_capture_name = rec.name
+            if self._last_capture is cap:                       # else Live has gone on to the next frame
+                self._last_capture_record = rec
+                self._last_capture_name = rec.name
+                self.view.set_capture_info(rec.name, cap, st)
             self.meta.advance(rec.name)
             self.capture_saved.emit(rec)
             self.message.emit(f"{self._display_name}: saved frame {rec.name}")
 
         self._enqueue("save", _save, _done, needs_driver=False)
 
-    def _present_capture(self, cap: Capture, st: dict[str, str], *, rec: object | None) -> None:
+    def _present_capture(self, cap: Capture, st: dict[str, str], *, rec: object | None, live: bool = False) -> None:
         self._last_capture = cap
         self._last_capture_settings = dict(st)
         self._last_capture_record = rec
         self._last_capture_name = getattr(rec, "name", None) or self._display_name
         self._update_summary(st)
-        self.view.set_capture_info(self._last_capture_name, cap, st)
+        self.view.set_capture_info(None if live else self._last_capture_name, cap, st, live=live)
         self.view.show_capture(cap)
 
     def _update_summary(self, st: dict[str, str]) -> None:
@@ -604,6 +606,7 @@ class ScpiScopePanel(QWidget):
 
     # ---- BenchView Capture All protocol ----------------------------------------------------------
     def request_bench_capture(self, tag: object, group: dict, *, captures_dir: Path | None = None) -> None:
+        self.stop_live()                    # as Capture does: the next frame would replace what was captured
         self._bench_saving = tag
         depth = self._selected_depth()
 
@@ -654,44 +657,24 @@ class ScpiScopePanel(QWidget):
             return
         self._update_summary(result)
         tb = result.get(":TIMebase:SCALe")
-        if tb:
-            try:
-                self.timebase_edit.setText(setup_form.show(float(tb), "s"))
-            except ValueError:
-                pass
-        md = result.get(":ACQuire:MDEPth")
-        if md and self.mdepth_combo.findText(md) >= 0:
-            with QSignalBlocker(self.mdepth_combo):
-                self.mdepth_combo.setCurrentText(md)
+        self._show_read(self.timebase_edit, tb)
+        if md := result.get(":ACQuire:MDEPth"):
+            self._show_choice(self.mdepth_combo, self._listed_depth(md.strip()))
         for ch in range(1, self._channel_count + 1):
             disp = result.get(f":CHANnel{ch}:DISPlay")
             if disp is not None:
                 with QSignalBlocker(self.ch_boxes[ch]):
                     self.ch_boxes[ch].setChecked(disp.upper() == "ON")
-            vd = result.get(f":CHANnel{ch}:SCALe")
-            if vd:
-                try:
-                    self.vdiv_edits[ch].setText(setup_form.show(float(vd), "V"))
-                except ValueError:
-                    pass
-            off = result.get(f":CHANnel{ch}:OFFSet")
-            if off:
-                try:
-                    self.offset_edits[ch].setText(setup_form.show(float(off), "V"))
-                except ValueError:
-                    pass
-            coup = result.get(f":CHANnel{ch}:COUPling")
-            if coup and self.coupling_combos[ch].findText(coup.upper()) >= 0:
-                with QSignalBlocker(self.coupling_combos[ch]):
-                    self.coupling_combos[ch].setCurrentText(coup.upper())
+            self._show_read(self.vdiv_edits[ch], result.get(f":CHANnel{ch}:SCALe"))
+            self._show_read(self.offset_edits[ch], result.get(f":CHANnel{ch}:OFFSet"))
+            if coup := result.get(f":CHANnel{ch}:COUPling"):
+                self._show_choice(self.coupling_combos[ch], coup.strip().upper())
             probe = result.get(f":CHANnel{ch}:PROBe")
             if probe:
                 try:
                     pval = float(probe)
                     ptxt = f"{int(round(pval))}x" if abs(pval - round(pval)) < 1e-6 else f"{pval:g}x"
-                    if self.probe_combos[ch].findText(ptxt) >= 0:
-                        with QSignalBlocker(self.probe_combos[ch]):
-                            self.probe_combos[ch].setCurrentText(ptxt)
+                    self._show_choice(self.probe_combos[ch], ptxt)
                 except ValueError:
                     pass
         tsrc = result.get(":TRIGger:EDGE:SOURce")
@@ -699,77 +682,138 @@ class ScpiScopePanel(QWidget):
             norm_src = tsrc.strip().upper().replace("CHAN", "CH")
             if norm_src.startswith("C") and norm_src[1:].isdigit():
                 norm_src = f"CH{norm_src[1:]}"
-            if self.trig_source.findText(norm_src) >= 0:
-                with QSignalBlocker(self.trig_source):
-                    self.trig_source.setCurrentText(norm_src)
+            self._show_choice(self.trig_source, norm_src)
         tslope = result.get(":TRIGger:EDGE:SLOPe")
         if tslope:
             su = tslope.strip().upper()
-            mapped_s = "Falling" if su.startswith(("FALL", "NEG")) else "Rising"
-            if self.trig_slope.findText(mapped_s) >= 0:
-                with QSignalBlocker(self.trig_slope):
-                    self.trig_slope.setCurrentText(mapped_s)
-        tlev = result.get(":TRIGger:EDGE:LEVel")
-        if tlev:
-            try:
-                self.trig_level.setText(setup_form.show(float(tlev), "V"))
-            except ValueError:
-                pass
+            self._show_choice(self.trig_slope, next((name for name, starts in (
+                ("Falling", ("FALL", "NEG")), ("Alternate", ("ALT", "RFAL")), ("Rising", ("RIS", "POS")))
+                if su.startswith(starts)), su))
+        self._show_read(self.trig_level, result.get(":TRIGger:EDGE:LEVel"))
         tmode = result.get(":TRIGger:MODE")
         if tmode:
             mu = tmode.strip().upper()
-            mapped_m = "Normal" if mu.startswith("NORM") else ("Single" if mu.startswith("SING") else "Auto")
-            if self.trig_mode.findText(mapped_m) >= 0:
-                with QSignalBlocker(self.trig_mode):
-                    self.trig_mode.setCurrentText(mapped_m)
+            self._show_choice(self.trig_mode, "Normal" if mu.startswith("NORM") else
+                              "Single" if mu.startswith("SING") else "Auto" if mu.startswith("AUTO") else mu)
         self.settings_state.setText("Settings synced")
         self.controls_changed.emit()
 
-    def _send_simple_cmd(self, label: str, fn: Callable[[ScpiScopeBase], Any]) -> None:
-        self._enqueue(
-            "user",
-            fn,
-            lambda _res, err, lbl=label: self.controls_changed.emit() if not err else None,
-        )
+    @staticmethod
+    def _show(field: Any, value: float) -> None:
+        """Put a value of the scope into a field. Leaving the field unchanged then sends nothing."""
+        field.setText(setup_form.show(value, field.unit))
+        field.shown = field.text().strip()
 
-    def _apply_channel(self, ch: int, **kwargs: Any) -> None:
-        self._enqueue(
-            "user",
-            lambda drv, c=ch, kw=kwargs: drv.set_channel(c, **kw),
-            lambda _res, err: self.controls_changed.emit() if not err else None,
-        )
+    def _show_read(self, field: Any, text: str | None) -> None:
+        try:
+            value = float(text)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return
+        self._show(field, value)
+
+    @staticmethod
+    def _show_choice(box: QComboBox, text: str) -> None:
+        """Show what the scope is set to, also if it is not one of the choices: another one would be untrue."""
+        with QSignalBlocker(box):
+            if box.findText(text) < 0:
+                box.addItem(text)
+            box.setCurrentText(text)
+
+    def _listed_depth(self, text: str) -> str:
+        """The scope's words for the memory depth ("1.0E+4", "10K") as the choice that means the same."""
+        def points(t: str) -> float | None:
+            try:
+                return parse_eng(t.lower().removesuffix("pts").replace("m", "M"))
+            except ValueError:
+                return None
+
+        want = points(text)
+        return next((t for i in range(self.mdepth_combo.count())
+                     if (t := self.mdepth_combo.itemText(i)) == text or want is not None and points(t) == want), text)
+
+    def _send_simple_cmd(self, label: str, fn: Callable[[ScpiScopeBase], Any], field: Any = None) -> None:
+        def _done(_res: Any, err: str) -> None:
+            if not err:
+                self.controls_changed.emit()
+            elif field is not None:
+                field.shown = ""                                # the same text can be sent again
+
+        self._enqueue("user", fn, _done)
+
+    def _apply_channel(self, ch: int, field: Any = None, **kwargs: Any) -> None:
+        self._send_simple_cmd(f"CH{ch}", lambda drv: drv.set_channel(ch, **kwargs), field)
+
+    def _typed(self, field: Any, what: str) -> float | None:
+        """The value of a field that was changed; None: unchanged (the focus only moved on), or not a value."""
+        text = field.text().strip()
+        if not text or text == field.shown:
+            return None
+        try:
+            value = parse_typed(text, field.unit)
+        except ValueError as exc:
+            self.message.emit(f"{what}: {exc}")
+            return None
+        field.shown = text
+        return value
 
     def _commit_vdiv(self, ch: int, widget: setup_form.StepCombo) -> None:
-        try:
-            val = parse_eng(widget.value_text())
-        except ValueError as exc:
-            self.message.emit(f"CH{ch} V/div: {exc}")
-            return
-        self._apply_channel(ch, vdiv=val)
+        if (val := self._typed(widget, f"CH{ch} V/div")) is not None:
+            self._apply_channel(ch, widget, vdiv=val)
 
     def _commit_offset(self, ch: int, widget: QLineEdit) -> None:
-        try:
-            val = parse_eng(widget.text().strip().rstrip("Vv"))
-        except ValueError as exc:
-            self.message.emit(f"CH{ch} Offset: {exc}")
-            return
-        self._apply_channel(ch, offset=val)
+        if (val := self._typed(widget, f"CH{ch} Offset")) is not None:
+            self._apply_channel(ch, widget, offset=val)
 
     def _commit_timebase(self, widget: setup_form.StepCombo) -> None:
-        try:
-            val = parse_eng(widget.value_text())
-        except ValueError as exc:
-            self.message.emit(f"Timebase: {exc}")
-            return
-        self._send_simple_cmd("Timebase", lambda drv, v=val: drv.set_timebase(v))
+        if (val := self._typed(widget, "Timebase")) is not None:
+            self._send_simple_cmd("Timebase", lambda drv: drv.set_timebase(val), widget)
 
     def _commit_trig_level(self, widget: QLineEdit) -> None:
-        try:
-            val = parse_eng(widget.text().strip().rstrip("Vv"))
-        except ValueError as exc:
-            self.message.emit(f"Trigger level: {exc}")
-            return
-        self._send_simple_cmd("Trigger level", lambda drv, v=val: drv.set_trigger(level=v))
+        if (val := self._typed(widget, "Trigger level")) is not None:
+            self._send_simple_cmd("Trigger level", lambda drv: drv.set_trigger(level=val), widget)
+
+    # ---- another program holds the scope ---------------------------------------------------------
+    def ask_release(self) -> None:
+        def _done(delivered: Any, error: str) -> None:
+            if not error:
+                self.message.emit(f"Asked for {self._display_name} to be released" if delivered else
+                                  f"The program that uses {self._display_name} doesn't respond to release requests: "
+                                  "use Override to take it")
+
+        self._ask_service("release", lambda link: link.ask_release(), _done)
+
+    def override(self) -> None:
+        self._ask_service("override", lambda link: link.override(), lambda _res, _err: None)
+
+    def _ask_service(self, what: str, ask: Callable[[Any], Any], on_done: Callable[[Any, str], None]) -> None:
+        """On a connection of its own and at once: this panel's own may be waiting for that very program."""
+        from ..service import launch
+        from ..service.client import RemoteScpiTransport
+
+        ident = self.instrument_id
+
+        def _do() -> Any:
+            found = launch.service_entry(ident)
+            if found is None:
+                raise RuntimeError("the MetriDeck service does not have this instrument any more")
+            link = RemoteScpiTransport.connect(found[0], ident, kind="gui")
+            try:
+                return ask(link)
+            finally:
+                link.close()
+
+        def _finished(_token: object, result: Any, error: str) -> None:
+            _IN_FLIGHT.discard(task)
+            if self._closed:
+                return
+            if error:
+                self.message.emit(f"{self._display_name}: {what}: {error}")
+            on_done(result, error)
+
+        task = _ScopeTask(object(), _do)
+        _IN_FLIGHT.add(task)
+        task.reports.done.connect(_finished, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(task)
 
     # ---- Lifecycle & theme -----------------------------------------------------------------------
     def stop_live(self) -> None:
@@ -782,7 +826,7 @@ class ScpiScopePanel(QWidget):
             self.live_button.setStyleSheet("")
 
     def capture_in_progress(self) -> bool:
-        return self._capturing
+        return self._capturing or self._bench_saving is not None
 
     def saves_pending(self) -> bool:
         return self._in_flight_count > 0

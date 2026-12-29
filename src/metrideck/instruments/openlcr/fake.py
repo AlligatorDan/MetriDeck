@@ -42,7 +42,7 @@ _HELP = ("HELP? *IDN? *CLS *OPC? READ? MEAS? MEAS:NEXT? MEAS:STAB? MEAS:HEAD? FR
          "LEV:AUTO? LEV:AUTO BIAS? BIAS BIAS:AUTO? BIAS:AUTO BIAS:FROM? BIAS:FROM SPEED? SPEED RANGE? RANGE AUTO:ALL FUNC? "
          "FUNC SEC? SEC CIRC? CIRC STREAM? STREAM REC? REC LOG? LOG:CLEAR SORT:COUNT? SORT:CLEAR MATCH:LIST? MATCH:CLEAR "
          "HIST? KEY KEY? SCREEN? SCREEN:DIFF? DISP:HOME SYST:ERR? SYST:INFO? SYST:USB? SYST:UART? SYST:REBOOT MEM? MEM:W "
-         "CAL:DUMP? FW:BEGIN? FW:DATA? FW:END? FW:APPLY")      # word for word from a v1.1.2 (it does not do all of them here)
+         "CAL:DUMP? FW:BEGIN? FW:DATA? FW:END? FW:APPLY")      # word for word from a v1.1.2; one that is not simulated says so
 _HOLD_ERR_CODE = -221
 _HOLD_ERR_MSG = "not measuring (HOLD, ESR meter, sweep or calibration)"
 _FREQ_TOKEN_TO_HZ = {
@@ -558,6 +558,8 @@ class FakeLCRLink:
                 self._set_err(-224, f"unknown key {key_name}")
             return None
 
+        if head in _HELP.split():
+            raise OpenLcrError(None, f"the simulated LC1020E does not do {head}: try it on the meter")
         self._set_err(-113, "undefined command")
         if allow_query and head.endswith("?"):
             return "ERR -113,undefined command"

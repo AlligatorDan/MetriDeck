@@ -803,13 +803,16 @@ class AnalyseTab(QWidget):
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
 
-    def _clear_results(self) -> None:
+    def _clear_results(self, keep: bool = False) -> None:
+        """`keep`: only what is on screen goes, not the result it belongs to."""
         self.message_label.hide()
         self._clear_table()
         self.aux_plot.clear()
         self._limit_aux_x(None)
         self.aux_plot.hide()
-        self.last_result, self._events, self._srate = None, [], None
+        self._events = []
+        if not keep:
+            self.last_result, self._srate = None, None
 
     def _limit_aux_x(self, span: tuple[float, float] | None) -> None:
         """Keep the spectrum's zoom and pan within its frequencies and show them all (None: no limits)."""
@@ -822,7 +825,7 @@ class AnalyseTab(QWidget):
         self.aux_plot.setXRange(lo, hi, padding=0)
 
     def _show_error(self, text: str) -> None:
-        self._clear_table()
+        self._clear_results(keep=True)                  # the plot and the events of the run before go too
         self.message_label.setText(text)
         self.message_label.show()
 
@@ -837,6 +840,8 @@ class AnalyseTab(QWidget):
 
     def _show_result(self, res) -> None:
         self._aux_channel = res.channel
+        self.message_label.setText(res.warning or "")
+        self.message_label.setVisible(bool(res.warning))
         unit = self._unit(res.channel)
         if res.events is not None:
             self._events = res.events

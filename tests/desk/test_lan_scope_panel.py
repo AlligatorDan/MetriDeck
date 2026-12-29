@@ -1,0 +1,347 @@
+"""The page of a LAN scope says what is true of the scope, and acts on that scope: K10, K74 to K76, K84 and K97."""
+import threading
+
+import pytest
+
+pytest.importorskip("PySide6")
+pytest.importorskip("pytestqt")
+
+from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+from metrideck.desk.library import Library  # noqa: E402
+from metrideck.desk.plot import WaveformView  # noqa: E402
+from metrideck.desk.scpi_scope_panel import ScpiScopePanel  # noqa: E402
+from metrideck.errors import ScopeTimeout  # noqa: E402
+from metrideck.instruments.registry import InstrumentConfig, add_instrument  # noqa: E402
+from metrideck.instruments.scpi_scopes.rigol_dho import FakeRigolDHO, RigolDHO  # noqa: E402
+from metrideck.instruments.scpi_scopes.siglent_hd import FakeSiglentHD, SiglentHD  # noqa: E402
+from metrideck.service.client import RemoteScpiTransport  # noqa: E402
+from metrideck.service.server import ScopeService  # noqa: E402
+from metrideck.transport import FakeScpiTransport  # noqa: E402
+
+from .conftest import make_capture  # noqa: E402
+from .test_window import made  # noqa: E402, F401 - the fixture
+
+ADDRESS = "tcp://192.0.2.88:5025"
+
+
+@pytest.fixture
+def page(qtbot, tmp_path):
+    """`page(make, handler)`: the panel, its simulator and what was sent."""
+    panels = []
+
+    def make(kind="siglent", wrap=None):
+        sim = {"siglent": FakeSiglentHD, "rigol": FakeRigolDHO}[kind](points=1000)
+        link = FakeScpiTransport(sim.handle if wrap is None else wrap(sim))
+        driver = {"siglent": SiglentHD, "rigol": RigolDHO}[kind](link)
+        model = {"siglent": "siglent-sds800x-hd", "rigol": "rigol-dho800"}[kind]
+        panel = ScpiScopePanel(InstrumentConfig("bench", model, address=ADDRESS), Library(tmp_path / "lib"), driver=driver)
+        panel.said = []
+        panel.message.connect(panel.said.append)
+        qtbot.addWidget(panel)
+        panels.append(panel)
+        return panel, sim, link
+
+    yield make
+    for panel in panels:
+        panel.shutdown()
+    assert QThreadPool.globalInstance().waitForDone(5000)
+
+
+def idle(qtbot, panel):
+    qtbot.waitUntil(lambda: not panel.saves_pending() and not panel._op_queue, timeout=5000)
+
+
+def leave(field, text=None):
+    if text is not None:
+        field.setText(text)
+    field.editingFinished.emit() if not hasattr(field, "lineEdit") else field.lineEdit().editingFinished.emit()
+
+
+# ---- the fields
+
+@pytest.mark.parametrize("kind", ["siglent", "rigol"])
+def test_values_as_they_are_shown_are_taken(page, qtbot, kind):
+    panel, sim, _link = page(kind)
+    leave(panel.vdiv_edits[1], "500 mV")
+    leave(panel.offset_edits[1], "-250 mV")
+    leave(panel.timebase_edit, "200 µs")
+    leave(panel.trig_level, "1.5 V")
+    idle(qtbot, panel)
+    assert (sim.ch_state[1]["vdiv"], sim.ch_state[1]["offset"], sim.timebase, sim.trig_level) == (0.5, -0.25, 2e-4, 1.5)
+    assert panel.said == []
+
+
+def test_leaving_a_field_unchanged_sends_nothing(page, qtbot):
+    panel, _sim, link = page()
+    fields = [*panel.vdiv_edits.values(), *panel.offset_edits.values(), panel.timebase_edit, panel.trig_level]
+    for field in fields:
+        leave(field)
+    panel.request_read_settings()
+    idle(qtbot, panel)
+    link.commands.clear()
+    for field in fields:
+        leave(field)
+    idle(qtbot, panel)
+    assert link.commands == []
+
+
+def test_a_value_that_failed_can_be_sent_again(page, qtbot):
+    fail = [True]
+
+    def wrap(sim):
+        def handler(cmd):
+            if fail and cmd.startswith(":CHANnel1:SCALe "):
+                fail.pop()
+                raise ScopeTimeout("no answer")
+            return sim.handle(cmd)
+        return handler
+
+    panel, sim, _link = page(wrap=wrap)
+    leave(panel.vdiv_edits[1], "2 V")
+    idle(qtbot, panel)
+    assert panel._status_label.text() == "Error" and "no answer" in panel._status_label.toolTip()
+    leave(panel.vdiv_edits[1])
+    idle(qtbot, panel)
+    assert sim.ch_state[1]["vdiv"] == 2 and panel._status_label.toolTip() == ""
+    leave(panel.vdiv_edits[1], "two")
+    assert "V/div" in panel.said[-1]
+
+
+@pytest.mark.parametrize("kind, slope", [("siglent", "ALTernate"), ("rigol", "RFAL")])
+def test_what_the_scope_is_set_to_is_shown_also_if_it_is_not_a_choice(page, qtbot, kind, slope):
+    panel, sim, link = page(kind)
+    sim.trig_slope, sim.mdepth, sim.ch_state[1]["probe"], sim.trig_source = slope, "7M", 20.0, "EXT"
+    panel.request_read_settings()
+    idle(qtbot, panel)
+    assert [w.currentText() for w in (panel.trig_slope, panel.mdepth_combo, panel.probe_combos[1], panel.trig_source)] \
+        == ["Alternate", "7M", "20x", "EXT"]
+    link.commands.clear()
+    panel.trig_slope.activated.emit(panel.trig_slope.currentIndex())        # and it can be chosen
+    idle(qtbot, panel)
+    assert link.commands == [f":TRIG{'ger' if kind == 'siglent' else ''}:EDGE:SLOP{'e' if kind == 'siglent' else ''} {slope}"]
+
+
+def test_the_depth_is_found_in_the_words_of_the_scope(page):
+    panel, _sim, _link = page("rigol")
+    listed = [panel.mdepth_combo.itemText(i) for i in range(panel.mdepth_combo.count())]
+    assert panel._listed_depth("1.0000E+04") == "10k" and "10k" in listed
+    assert panel._listed_depth("10K") == "10k" and panel._listed_depth("1Mpts") == next(t for t in listed if t.upper() == "1M")
+
+
+# ---- Live
+
+def test_live_shows_and_saves_the_settings_of_the_frame(page, qtbot):
+    panel, sim, _link = page()
+    saved = []
+    panel.capture_saved.connect(saved.append)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: panel.last_capture is not None, timeout=5000)
+    assert panel.view.title().startswith("Live (not saved)")
+    sim.ch_state[1]["coupling"] = "AC"                      # turned at the scope
+    qtbot.waitUntil(lambda: panel.last_capture_settings[":CHANnel1:COUPling"] == "AC", timeout=5000)
+    panel.stop_live()
+    idle(qtbot, panel)
+    panel.save_frame_button.click()
+    qtbot.waitUntil(lambda: len(saved) == 1, timeout=5000)
+    assert saved[0].settings[":CHANnel1:COUPling"] == "AC"
+    assert "not saved" not in panel.view.title()
+
+
+def test_live_goes_on_without_settings_and_reads_them_again(page, qtbot):
+    broken = [True]
+
+    def wrap(sim):
+        def handler(cmd):
+            if broken and "EDGE" in cmd.upper():
+                raise ScopeTimeout("settings timed out")
+            return sim.handle(cmd)
+        return handler
+
+    panel, _sim, _link = page(wrap=wrap)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: panel.last_capture is not None, timeout=5000)
+    assert "settings timed out" in panel.last_capture_settings["Settings not read"] and panel.live_button.isChecked()
+    broken.clear()
+    qtbot.waitUntil(lambda: ":TRIGger:EDGE:LEVel" in panel.last_capture_settings, timeout=5000)
+
+
+def test_capture_all_ends_live_and_counts_as_a_capture(page, qtbot):
+    go = threading.Event()
+
+    def wrap(sim):
+        def handler(cmd):
+            if cmd.upper() == ":WAVEFORM:DATA?":
+                go.wait(5)
+            return sim.handle(cmd)
+        return handler
+
+    panel, _sim, _link = page(wrap=wrap)
+    done = []
+    panel.bench_capture_done.connect(lambda *a: done.append(a))
+    panel.live_button.setChecked(True)
+    panel.request_bench_capture("t1", {"id": "g1"})
+    assert panel.capture_in_progress() and not panel.live_button.isChecked()
+    go.set()
+    qtbot.waitUntil(lambda: len(done) == 1, timeout=5000)
+    assert not panel.capture_in_progress()
+
+
+# ---- the plot
+
+@pytest.mark.parametrize("driver", [FakeSiglentHD, FakeRigolDHO])
+@pytest.mark.parametrize("source", ["CH1", "CH3"])
+def test_the_trigger_level_is_drawn(qtbot, driver, source):
+    scope = driver.create_driver(channel_count=4, points=1000)
+    scope.set_channel(3, enabled=True)
+    scope.set_trigger(source=source, level=0.5)
+    cap, st = scope.capture_with_settings()
+    view = WaveformView()
+    qtbot.addWidget(view)
+    view.show()
+    view.set_capture_info("x", cap, st)
+    view.show_capture(cap)
+    assert view.level_marker.isVisible() and view.level_marker.value() == 0.5
+    view.set_capture_info("x", cap, {**st, ":TRIGger:TYPE": "PULSe"})
+    view.show_capture(cap)
+    assert not view.level_marker.isVisible()
+
+
+def test_the_statistics_of_a_hidden_channel_go_with_it(qtbot):
+    view = WaveformView()
+    qtbot.addWidget(view)
+    cap = make_capture()
+    view.set_capture_info("x", cap, {})
+    view.show_capture(cap)
+    assert "CH1" in view._stats_label.text() and "CH2" in view._stats_label.text()
+    view.channel_buttons[1].click()
+    assert "CH1" not in view._stats_label.text() and "CH2" in view._stats_label.text()
+    view.channel_buttons[2].click()
+    assert view._stats_label.isHidden()
+    view.channel_buttons[1].click()
+    assert "CH1" in view._stats_label.text()
+
+
+# ---- another program holds it
+
+def test_ask_and_override_reach_the_scope_that_is_shown(made, qtbot, monkeypatch):  # noqa: F811
+    from metrideck.service.launch import service_dir
+
+    win, worker, _cfg = made
+    sim = FakeSiglentHD(points=1000)
+    add_instrument("siglent-sds800x-hd", address=ADDRESS, id="bench")
+    win.instruments_page.reload()
+    win.instruments_page.select("bench")
+    said, asked = [], []
+    win._scope_panel().message.connect(said.append)
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.Yes))
+    service = ScopeService(lambda _sn, _t: FakeScpiTransport(lambda _c: "Hantek,DSO2D15,0,3.0"),
+                           endpoint_dir=service_dir(), idle_s=60.0,
+                           instruments=[InstrumentConfig("bench", "siglent-sds800x-hd", address=ADDRESS)],
+                           open_fluke_link=lambda cfg: FakeScpiTransport(sim.handle, resource_name=cfg.endpoint))
+    service.start()
+    script = RemoteScpiTransport.connect(service.endpoint, "bench", name="script")
+    broker = service._slots["bench"].broker
+    try:
+        hold = script.hold()
+        hold.__enter__()
+        assert broker.holder is not None
+        win._on_ask_release()
+        qtbot.waitUntil(lambda: any("doesn't respond to release requests" in m for m in said), timeout=5000)
+        win._on_override()
+        qtbot.waitUntil(lambda: broker.holder is None, timeout=5000)
+        assert "take the scope" in asked[0]
+    finally:
+        script.close()
+        service.stop()
+    assert not {"ask_release", "override"} & set(worker.calls)
+
+
+# ---- the generator of the Hantek
+
+def _answer(monkeypatch, *answers):
+    asked, left = [], list(answers)
+
+    def question(*a, **_k):
+        asked.append(a[2])
+        return left.pop(0)
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(question))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **_k: asked.append(a[2])))
+    return asked
+
+
+ON = {":DDS:SWITch": "1", ":DDS:TYPE": "SINE", ":DDS:FREQ": "1000", ":DDS:AMP": "2"}
+Btn = QMessageBox.StandardButton
+
+
+def test_a_generator_that_could_not_be_switched_off_is_not_shown_as_off(made):  # noqa: F811
+    win, worker, _cfg = made
+    tab = win.capture_tab
+    worker.settings_read.emit(ON)
+    tab.gen_on.click()
+    worker.settings_failed.emit("scope not connected")
+    assert tab.gen_on.isChecked() and "may be on" in tab.gen_state.text() and tab.generator_may_be_on()
+    worker.settings_read.emit({":DDS:SWITch": "0"})
+    assert not tab.gen_on.isChecked() and tab.gen_state.text() == "Generator off" and not tab.generator_may_be_on()
+
+
+def test_a_list_goes_back_to_what_the_scope_has(made):  # noqa: F811
+    win, worker, _cfg = made
+    tab = win.capture_tab
+    worker.settings_read.emit({**ON, ":CHANnel1:COUPling": "DC"})
+    box = tab.coupling_combos[1]
+    box.setCurrentText("AC")
+    box.activated.emit(box.currentIndex())
+    worker.settings_failed.emit("refused")
+    assert box.currentText() == "DC" and tab.generator_may_be_on()
+    worker.settings_read.emit({":DDS:SWITch": "0"})             # the window closes without a question
+
+
+def test_closing_asks_while_the_generator_is_on(made, qtbot, monkeypatch):  # noqa: F811
+    win, worker, _cfg = made
+    win.show()
+    worker.settings_read.emit(ON)
+    asked = _answer(monkeypatch, Btn.Cancel, Btn.Yes)
+    win.close()
+    assert win.isVisible() and "generator of the Hantek is on" in asked[0]
+    worker.calls.clear()
+    win.close()                                                 # Yes: off first, and closed once the scope says so
+    qtbot.wait(300)
+    assert win.isVisible() and worker.calls.count("apply_settings") == 1 and "shutdown" not in worker.calls
+    worker.settings_read.emit({**ON, ":DDS:SWITch": "0"})
+    qtbot.waitUntil(lambda: not win.isVisible(), timeout=5000)
+    assert len(asked) == 2
+
+
+def test_closing_leaves_the_generator_on_if_asked_to(made, monkeypatch):  # noqa: F811
+    win, worker, _cfg = made
+    win.show()
+    worker.settings_read.emit(ON)
+    asked = _answer(monkeypatch, Btn.No)
+    win.close()
+    assert not win.isVisible() and len(asked) == 1 and "apply_settings" not in worker.calls
+
+
+def test_the_window_stays_if_the_generator_does_not_go_off(made, qtbot, monkeypatch):  # noqa: F811
+    win, worker, _cfg = made
+    win.show()
+    worker.settings_read.emit(ON)
+    asked = _answer(monkeypatch, Btn.Yes, Btn.No)
+    win.close()
+    worker.settings_failed.emit("scope not connected")
+    qtbot.waitUntil(lambda: len(asked) == 2, timeout=5000)
+    assert "could not be confirmed off" in asked[1] and win.isVisible()
+    win.close()
+    assert not win.isVisible()
+
+
+def test_closing_does_not_ask_while_the_generator_is_off(made, monkeypatch):  # noqa: F811
+    win, worker, _cfg = made
+    win.show()
+    worker.settings_read.emit({**ON, ":DDS:SWITch": "0"})
+    asked = _answer(monkeypatch)
+    win.close()
+    assert not win.isVisible() and asked == []

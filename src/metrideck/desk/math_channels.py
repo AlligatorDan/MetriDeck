@@ -244,15 +244,18 @@ def _align(t1: Trace, t2: Trace) -> np.ndarray:
 
 
 def _integrate(x: np.ndarray, srate: float) -> np.ndarray:
-    n = len(x)
-    if n == 0:
-        return np.array([], dtype=float)
-    gaps = np.isnan(x)
-    v = np.where(gaps, 0.0, x)
-    out = np.zeros(n)
-    if n > 1:
-        out[1:] = np.cumsum((v[1:] + v[:-1]) * (0.5 / srate))
-    out[gaps] = np.nan
+    """The running integral from the first sample with a value. It ends at the next gap: how much the signal added
+    in there is not known, so every value after it would be wrong."""
+    out = np.full(len(x), np.nan)
+    good = ~np.isnan(x)
+    if not good.any():
+        return out
+    a = int(np.argmax(good))
+    rest = ~good[a:]
+    b = a + int(np.argmax(rest)) if rest.any() else len(x)
+    v = x[a:b]
+    out[a] = 0.0
+    out[a + 1:b] = np.cumsum((v[1:] + v[:-1]) * (0.5 / srate))
     return out
 
 

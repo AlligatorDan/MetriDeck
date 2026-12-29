@@ -632,6 +632,17 @@ def test_closing_during_a_download_is_asked_about(qtbot, library, tmp_path):
     assert not panel.capture_in_progress()
 
 
+def test_closing_is_asked_about_until_the_last_download_is_over(qtbot, library, tmp_path):
+    panel, worker = build(qtbot, library, logs_dir=tmp_path / "logs")
+    worker.settings.emit({"TrendPlot": "on", "A": "on", "B": "on"})
+    panel.download_recording()
+    panel.download_recording()
+    worker.trend_log_ended.emit()
+    assert panel.capture_in_progress()
+    worker.trend_log_ended.emit()
+    assert not panel.capture_in_progress()
+
+
 def test_download_recording_tells_the_person_where_it_went(qtbot, library, tmp_path):
     """The saved log's path, and anything the meter's clock has to say about its times, come back to the
     panel, which stays ready for the next download."""

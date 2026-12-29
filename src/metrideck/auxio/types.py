@@ -17,7 +17,9 @@ def shown(value: Value | None) -> str:
     """A value as people write it: 40, not 40.0."""
     if value is None:
         return "-"
-    return value if isinstance(value, str) else f"{value:g}"
+    if isinstance(value, str):
+        return value
+    return f"{value:.0f}" if abs(value) < 1e15 and value == int(value) else f"{value:.7g}"
 
 
 def with_unit(value: Value | None, unit: str) -> str:
@@ -49,6 +51,8 @@ class Reading:
     def __str__(self) -> str:
         if self.fault is not None:
             return f"fault: {self.fault}"
+        if self.value is None:
+            return "not read yet"
         return f"{shown(self.value)} {self.unit}".rstrip()
 
 

@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 
 from ..waveform import Capture, Trace
-from .types import ImportedCapture, ImportFormatError
+from .types import ImportedCapture, ImportFormatError, with_notes
 
 _DS1000Z_MAGIC = b"\x01\xff\xff\xff"
 _RG_MAGICS = (b"RG01", b"RG03")
@@ -85,6 +85,8 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
         raise ImportFormatError(f"{path.name}: invalid Rigol RG01 waveform count {n_waveforms}")
 
     traces: dict[int, Trace] = {}
+    notes: list[str] = []
+    left_out: list[str] = []
     model = ""
     cursor = _SHORT_HDR_LEN if short else _FILE_HDR_LEN
     timebase_s: float | None = None
@@ -123,10 +125,6 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
             timebase_s = float(x_disp_range) / 10.0
 
         cursor += wf_hdr_size
-        ch_num = _channel_from_label(label_str, wf_idx + 1)
-        while ch_num in traces:
-            ch_num += 1
-
         normal_volts: np.ndarray | None = None
         env_min: np.ndarray | None = None
         env_max: np.ndarray | None = None
@@ -159,12 +157,21 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
         if normal_volts is None and env_min is not None and env_max is not None:
             normal_volts = 0.5 * (env_min + env_max)
         if normal_volts is None or len(normal_volts) == 0:
+            left_out.append(label_str or f"waveform {wf_idx + 1}")
             continue
+        named = _channel_from_label(label_str, 0)
+        ch_num = named or wf_idx + 1
+        while ch_num in traces:
+            ch_num += 1
+        if named and named != ch_num:
+            notes.append(f"CH{named} is in the file more than once: this one is imported as CH{ch_num}")
 
         srate = 1.0 / float(x_inc)
         trig_idx = int(round(float(x_orig) / float(x_inc)))
         vdiv = _estimate_vdiv(normal_volts)
-        unit = _Y_UNITS.get(int(y_units), "V") or "V"
+        unit = _Y_UNITS.get(int(y_units), "") or "V"
+        if int(y_units) not in _Y_UNITS or int(y_units) == 3:
+            notes.append(f"the unit of CH{ch_num} is not known (number {y_units}): its values are shown in volts")
         envelope = (env_min, env_max) if (env_min is not None and env_max is not None and len(env_min) == len(normal_volts)) else None
         traces[ch_num] = Trace(
             channel=ch_num,
@@ -184,6 +191,8 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
     if not traces:
         raise ImportFormatError(f"{path.name}: Rigol RG01 file contained no decodable analog float32 waveforms")
 
+    if left_out:
+        notes.append(f"left out, as they hold no analog samples: {', '.join(left_out)}")
     cap = Capture(traces=traces, triggered=True, timestamp=ts, fresh=None)
     first_tr = next(iter(traces.values()))
     tb = timebase_s if timebase_s is not None else (len(first_tr.volts) / first_tr.srate) / 10.0
@@ -197,7 +206,7 @@ def _parse_rg01_bin(raw: bytes, path: Path, ts: datetime) -> ImportedCapture:
     for ch, tr in sorted(traces.items()):
         settings[f":CHANnel{ch}:DISPlay"] = "ON"
         settings[f":CHANnel{ch}:SCALe"] = f"{tr.vdiv:.6g}"
-    return ImportedCapture(capture=cap, settings=settings, format="rigol-wfm", source_path=path)
+    return with_notes(ImportedCapture(capture=cap, settings=settings, format="rigol-wfm", source_path=path), notes)
 
 
 def import_rigol_wfm(path: str | Path) -> ImportedCapture:

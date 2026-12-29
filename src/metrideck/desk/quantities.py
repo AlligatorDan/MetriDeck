@@ -256,6 +256,24 @@ def digits_for(tool: str, key: str, summary: dict | None) -> int:
     return 4
 
 
+def edge_trigger(settings: dict, name: str) -> str:
+    """One setting of the edge trigger ("SOURce", "LEVel", "SLOPe"), "" if it is not there: the Hantek and the LAN scopes
+    spell it differently."""
+    for key in (f":TRIGger:EDGe:{name}", f":TRIGger:EDGE:{name}"):
+        if (value := str((settings or {}).get(key, "")).strip()):
+            return value
+    return ""
+
+
+def is_edge_trigger(settings: dict) -> bool:
+    """Whether the scope triggers on an edge, or does not say otherwise. The Hantek calls the kind of trigger its mode;
+    for the LAN scopes that is `:TRIGger:TYPE`, and the mode is AUTO, NORMal or SINGle."""
+    kind = settings.get(":TRIGger:TYPE")
+    if kind is None and ":TRIGger:EDGE:SOURce" not in settings:
+        kind = settings.get(":TRIGger:MODE")
+    return kind is None or str(kind).strip().upper().startswith("EDGE")
+
+
 def parse_typed(text: str, unit: str = "") -> float:
     """A typed number, as the app prints it or shorter: '100 µs', '100us', '100u', '1e-4' (unit `s`).
 

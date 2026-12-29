@@ -11,18 +11,22 @@ Implements the `WaveformSource` capability protocol with zero Qt dependencies:
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
 
-from ...errors import DsoError, ProtocolError
+from ...errors import ProtocolError
 from ...transport import FakeScpiTransport, Transport
 from ...units import NOT_A_NUMBER
 from ...waveform import Capture, Trace
 from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float
 from .siglent_hd import _ieee_block, _synth_waveform
+
+log = logging.getLogger(__name__)
 
 DEFAULT_WORD_CHUNK = 125_000   # 125k x 2 B = 250 KB (Rigol transfer buffer limit)
 DEFAULT_BYTE_CHUNK = 250_000   # 250k x 1 B = 250 KB
@@ -233,11 +237,9 @@ class RigolDHO(ScpiScopeBase):
         mode: Literal["AUTO", "NORM", "SING"] | str | None = None,
     ) -> None:
         if source is not None:
-            src = f"CHAN{int(source)}" if isinstance(source, int) else str(source).strip().upper()
-            if src.startswith("CH") and not src.startswith("CHAN"):
-                src = "CHAN" + src[2:]
-            elif src.startswith("C") and len(src) == 2 and src[1].isdigit():
-                src = "CHAN" + src[1]
+            src = str(source).strip().upper()
+            if m := re.fullmatch(r"(?:CHANNEL|CHAN|CH|C)?([1-9])", src):
+                src = f"CHAN{self._check_channel(int(m.group(1)))}"
             self.transport.write(f":TRIG:EDGE:SOUR {src}")
         if slope is not None:
             sl = str(slope).strip().upper()
@@ -287,6 +289,7 @@ class RigolDHO(ScpiScopeBase):
         - When `depth` is smaller than the transferred record, thins evenly across the full time window
           instead of truncating the front of the record (H1).
         """
+        depth = self._check_depth(depth)
         wf_mode = (
             ("NORM" if (depth is not None and int(depth) <= 4000) else "RAW")
             if mode is None
@@ -301,20 +304,11 @@ class RigolDHO(ScpiScopeBase):
         max_payload = getattr(self.transport, "max_payload_bytes", None)
 
         with self._hold_session():
-            if channels is None:
-                wanted = [ch for ch in range(1, self.channel_count + 1) if self.channel_enabled(ch)]
-                if not wanted:
-                    raise DsoError(f"{self.display_name}: no channels are enabled")
-            else:
-                wanted = [self._check_channel(c) for c in channels]
-
-            freeze, triggered, fresh = contextlib.nullcontext(), True, True
-            if wf_mode == "RAW":
-                status = self.transport.query(":TRIG:STAT?").strip().upper()
-                triggered = status != "AUTO"
-                fresh = status != "WAIT"                    # it waits for a trigger: the record is an older one
-                if status not in ("STOP", ""):
-                    freeze = self._stopped(":STOP", ":RUN")
+            wanted = self._wanted_channels(channels)
+            triggered, fresh, running = self._acquisition(":TRIG:STAT?", ("WAIT",))
+            # the memory can only be read while it is stopped, and several channels have to come from the same record
+            freeze = (self._stopped(":STOP", ":RUN") if running and (wf_mode == "RAW" or len(wanted) > 1)
+                      else contextlib.nullcontext())
 
             with freeze:
                 traces: dict[int, Trace] = {}
@@ -389,6 +383,7 @@ class RigolDHO(ScpiScopeBase):
         with self._hold_session():
             self._read_setting(out, ":TIMebase:SCALe", ":TIM:MAIN:SCAL?", parse_scpi_float)
             self._read_setting(out, ":ACQuire:MDEPth", ":ACQ:MDEP?")
+            self._read_setting(out, ":TRIGger:TYPE", ":TRIG:MODE?")         # its word for the kind of trigger
             self._read_setting(out, ":TRIGger:EDGE:SOURce", ":TRIG:EDGE:SOUR?")
             self._read_setting(out, ":TRIGger:EDGE:SLOPe", ":TRIG:EDGE:SLOP?")
             self._read_setting(out, ":TRIGger:EDGE:LEVel", ":TRIG:EDGE:LEV?", parse_scpi_float)
@@ -428,6 +423,7 @@ class FakeRigolDHO:
         self.trig_level = 0.0
         self.trig_sweep = "AUTO"
         self.running = True
+        self.unknown: list[str] = []
         self.wf_source = 1
         self.wf_mode = "NORM"
         self.wf_form = "WORD"
@@ -542,6 +538,8 @@ class FakeRigolDHO:
         if upper == ":AUT":
             self.timebase = 500e-6
             return None
+        if upper == ":TRIG:MODE?":
+            return "EDGE"
         if upper == ":TRIG:EDGE:SOUR?":
             return self.trig_source
         if upper.startswith(":TRIG:EDGE:SOUR "):
@@ -600,7 +598,10 @@ class FakeRigolDHO:
                     st["bwl"] = rest.split()[-1].upper()
                     return None
 
-        return "0" if upper.endswith("?") else None
+        # As on the scope: a question it does not know gets no answer. `unknown` lets a test see a misspelt command.
+        self.unknown.append(text)
+        log.warning("the simulated %s does not know %r", self.model_name, text)
+        return None
 
     @classmethod
     def create_driver(

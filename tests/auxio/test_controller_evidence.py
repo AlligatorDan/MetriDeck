@@ -339,6 +339,25 @@ def test_a_slow_disk_never_holds_up_a_safe_value(threaded_with_disk):
     assert took < 0.5 and board.outputs["dut_power"] == "off"
 
 
+def test_an_off_does_not_wait_for_a_disk_that_hangs(threaded_with_disk):
+    """The board has done it: the program that asked goes on, and the note follows once the disk is back."""
+    io, board, disk = threaded_with_disk(keepalive=None)
+    s = io.open_session("script")
+    io.set(s, "dut_power", "on")
+    disk.go_on.clear()
+    try:
+        at = time.perf_counter()
+        io.set(s, "dut_power", "off")
+        off_after = time.perf_counter() - at
+        at = time.perf_counter()
+        stop = io.safe_state("Pat")
+        stop_after = time.perf_counter() - at
+    finally:
+        disk.go_on.set()
+    assert board.outputs["dut_power"] == "off" and off_after < 1 and stop_after < 1.5
+    assert {r.outcome for r in stop.results} == {"confirmed"} and "disk does not answer" in stop.record_error
+
+
 def test_nothing_is_written_once_it_is_closed(threaded_with_disk):
     """The next controller of the same board writes there now."""
     io, board, disk = threaded_with_disk(keepalive=None)

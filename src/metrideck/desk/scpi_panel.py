@@ -1278,11 +1278,26 @@ class ScpiInstrumentPanel(QWidget):
 
     # ---- meter actions ---------------------------------------------------------------------------
     def _select_meter_field(self, field: str) -> None:
+        if field != self._selected_field:
+            self._forget_reading()              # it is not one of the new quantity
         self._selected_field = field
         for name, btn in self._field_buttons.items():
             btn.setChecked(name == field)
         if self._meter_field_label is not None:
             self._meter_field_label.setText(field.upper())
+
+    def _forget_reading(self) -> None:
+        if self._meter_value_label is not None:
+            self._meter_value_label.setText("–")
+        if self._meter_badge_label is not None:
+            self._meter_badge_label.setText("Not read yet")
+        self._last_summary = "idle"
+        self.readings_updated.emit({})
+
+    def _on_function_set(self, res: Any, err: str) -> None:
+        self._forget_reading()                  # after an error, too: the meter may have changed all the same
+        if not err:
+            self.message.emit(f"{self._display_name}: mode set to {res}")
 
     @Slot()
     def request_set_function(self) -> None:
@@ -1292,7 +1307,7 @@ class ScpiInstrumentPanel(QWidget):
         self._enqueue(
             "change",
             lambda drv, fn=fn_name: (drv.set_function(fn), fn)[1],
-            lambda res, err: self.message.emit(f"{self._display_name}: mode set to {res}") if not err else None,
+            self._on_function_set,
         )
 
     @Slot()
@@ -1305,11 +1320,19 @@ class ScpiInstrumentPanel(QWidget):
         )
 
     def _on_meter_read_done(self, result: Any, error: str) -> None:
-        if error or not isinstance(result, tuple) or len(result) != 2:
+        if error:
+            text = self._meter_value_label.text() if self._meter_value_label is not None else "–"
+            if text != "–" and not text.startswith("Last: "):
+                self._meter_value_label.setText(f"Last: {text}")
+                self.readings_updated.emit({})
+            if self._meter_badge_label is not None:
+                self._meter_badge_label.setText("No reading")
+            return
+        if not isinstance(result, tuple) or len(result) != 2:
             return
         field, meas = result
-        if not isinstance(meas, Measurement):
-            return
+        if not isinstance(meas, Measurement) or field != (self._selected_field or "primary"):
+            return                              # (another quantity was chosen while this one was read)
         val_text = "OL" if meas.overload else _format_value(meas.value, meas.unit)
         if self._meter_value_label is not None:
             self._meter_value_label.setText(val_text)

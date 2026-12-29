@@ -419,6 +419,14 @@ def _encode_timebase_190(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]
     return edits
 
 
+def _encode_trigger_position_190(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
+    edits = _encode_trigger_position(text, nodes)
+    screen = _number(nodes[_TIMEBASE_NODE])
+    if screen is not None and screen / _SCREEN_DIVISIONS >= Decimal("0.04") and _number(edits[_TRIGGER_POS_NODE]):
+        raise SettingUnavailable("Trigger position is fixed at 0 div at 40 ms/div and slower: choose a faster Timebase")
+    return edits
+
+
 def _encode_trigger_level_190(text: str, nodes: dict[int, bytes]) -> dict[int, bytes]:
     if nodes.get(_TRIGGER_SOURCE_NODE) == b"\x04":
         raise SettingUnavailable("Trigger level cannot be set while Trigger source is Ext")
@@ -665,7 +673,7 @@ WRITABLE_190: dict[str, WritableSetting] = {
     ),
     "Trigger position": WritableSetting(
         "Trigger position", "step", _TRIG_POS_PICKS,
-        _encode_trigger_position,
+        _encode_trigger_position_190,
         grid=(_TRIG_POS_MIN, _TRIG_POS_MAX, Decimal("0.04")),
     ),
     "Trigger type": WritableSetting(

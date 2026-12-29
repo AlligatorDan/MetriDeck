@@ -47,6 +47,7 @@ ConnectionKind = Literal["tcp", "serial", "visa"]
 _VALID_ARCHETYPES = frozenset({"scalar_meter", "power_stimulus", "electronic_load"})
 _VALID_CONNECTIONS = frozenset({"tcp", "serial", "visa"})
 _ALLOWED_TEMPLATE_FIELDS = frozenset({"ch", "value", "on_off", "on_10", "mode", "cmd"})
+_NUMBER_START_RE = re.compile(r"[+-]?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?")
 _UNIT_END_RE = re.compile(r"[^\d.]+$")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 LOAD_INPUT = "input"        # what an electronic load's one switch is called where a supply has a channel name
@@ -420,6 +421,8 @@ def _effective_scale_offset(spec: CommandSpec, identity: str | None) -> tuple[fl
 
 def _plain_reading(text: str, spec: CommandSpec, *, scaled: bool) -> float:
     """The number of a reply without a `regex`, in the unit of the profile. `scaled`: the profile converts it itself."""
+    if (number := _NUMBER_START_RE.match(text)) and abs(float(number[0])) >= NOT_A_NUMBER:
+        return float(number[0])                             # SCPI's "no reading" and overload: no unit turns them into one
     own = plain_unit(spec.unit)
     body = plain_unit(text)
     if own and body.lower().endswith(own.lower()) and parse_unit(own) is None:
@@ -474,7 +477,11 @@ def parse_scpi_measurement(
 
     scale, offset = _effective_scale_offset(spec, identity)
     scaled = raw_val * scale + offset
-    return Measurement(scaled, unit=spec.unit, mode=mode, overload=False, raw=text)
+    unit = spec.unit
+    if not unit and not spec.regex:
+        with contextlib.suppress(ValueError):
+            unit = parse_reply(plain_unit(text))[1]         # the profile does not know it, but the instrument says it
+    return Measurement(scaled, unit=unit, mode=mode, overload=False, raw=text)
 
 
 def _parse_bitmask_state(reply: str, bit: int, *, base: int = 16) -> bool:
@@ -846,8 +853,8 @@ def make_fake_profile_driver(
                 key = cmd_name.removeprefix("read_")
                 val = state["dmm_values"].get(key, state["dmm_values"]["primary"])
                 return _raw_for_cmd(spec, val)
-        # Never enqueue a bogus reply for an unrecognized write command (L7).
-        return "0" if upper.endswith("?") else None
+        tr.unknown.append(cmd.strip())          # as at the bench, a query that it does not know gets no answer
+        return None
 
     vclk = _FakeClock() if virtual_clock else None
     tr = FakeScpiTransport(

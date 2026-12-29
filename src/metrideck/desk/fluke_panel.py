@@ -301,7 +301,7 @@ class FlukePanel(QWidget):
         self._can_list_memory = False
         self._can_recall_capture = False
         self._can_download_recording = False    # this panel's worker can save a TrendPlot as a log
-        self._downloading = False               # ... and is at it, or has been asked to
+        self._downloading = 0                   # ... and how many it has been asked for, and has not ended yet
         self._can_live = False                  # this panel's worker supports Live waveform streaming
         self._can_dmm = False                   # this panel's worker supports 190-2ch dedicated DMM mode
         self._live_session = 0
@@ -1206,12 +1206,12 @@ class FlukePanel(QWidget):
         self._start_download(self._ask_save_trend_log, channels, folder)
 
     def _start_download(self, ask, channels: str, folder: str) -> None:
-        self._downloading = hasattr(self.worker, "trend_log_ended")     # else nothing says when it is over
+        self._downloading += hasattr(self.worker, "trend_log_ended")     # else nothing says when it is over
         ask.emit(channels, folder)
 
     @Slot()
     def _on_trend_log_ended(self) -> None:
-        self._downloading = False
+        self._downloading = max(0, self._downloading - 1)
 
     def _recording_off_reason(self) -> str | None:
         """Why "Download recording" would have nothing to download: no log folder to put one in, a meter
@@ -2823,7 +2823,7 @@ class FlukePanel(QWidget):
         return self._status
 
     def capture_in_progress(self) -> bool:
-        return bool(self._pending) or bool(self._saving) or self._downloading
+        return bool(self._pending) or bool(self._saving) or self._downloading > 0
 
     def saves_pending(self) -> bool:
         return bool(self._saving)

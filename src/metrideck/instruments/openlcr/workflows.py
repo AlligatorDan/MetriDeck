@@ -114,6 +114,11 @@ class SweepPoint:
         )
 
 
+def _cell(value: Any) -> Any:
+    """Of a CSV: a text that a spreadsheet would take for a formula gets an apostrophe before it."""
+    return "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
 @dataclass(frozen=True)
 class SweepResult:
     """Completed multi-frequency OpenLCR sweep with metadata and serialization helpers."""
@@ -170,7 +175,7 @@ class SweepResult:
     def to_csv_rows(self) -> list[list[Any]]:
         rows: list[list[Any]] = [list(_SWEEP_CSV_HEADER)]
         for p in self.points:
-            rows.append([
+            rows.append([_cell(v) for v in (
                 p.freq_hz,
                 p.state,
                 p.param,
@@ -181,7 +186,7 @@ class SweepResult:
                 p.sec_unit,
                 p.z_ohm,
                 p.theta_deg,
-            ])
+            )])
         return rows
 
 
@@ -287,7 +292,12 @@ class BatchSpec:
         return float(self.nominal) - delta, float(self.nominal) + delta
 
     def bounds(self) -> tuple[float, float]:
-        """Return `(low, high)` acceptance bounds for the primary quantity."""
+        """Return `(low, high)` acceptance bounds for the primary quantity. Raises `ValueError` if a value of the
+        spec is not a finite number: compared with one, every part passes."""
+        for name in ("nominal", "tol_pct", "tol_low", "tol_high", "sec_max", "sec_min"):
+            value = getattr(self, name)
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"{name} has to be a finite number, not {value} (leave it out for no limit)")
         if self.tol_low is None and self.tol_high is None and self.tol_pct is None:
             raise ValueError("BatchSpec requires tol_pct or tol_low/tol_high")
 
@@ -295,6 +305,8 @@ class BatchSpec:
             pct_low, pct_high = self._pct_bounds()
             low = float(self.tol_low) if self.tol_low is not None else pct_low
             high = float(self.tol_high) if self.tol_high is not None else pct_high
+            if not (math.isfinite(low) and math.isfinite(high)):
+                raise ValueError(f"the limits of {self.tol_pct:g} % around {self.nominal:g} are not finite numbers")
         else:
             low = float(self.tol_low) if self.tol_low is not None else -math.inf
             high = float(self.tol_high) if self.tol_high is not None else math.inf
@@ -305,6 +317,7 @@ class BatchSpec:
 
     def evaluate(self, reading: LcrReading) -> tuple[str, str]:
         """Evaluate `reading` against this spec, returning `('PASS'|'FAIL'|'OPEN', reason)`."""
+        low, high = self.bounds()
         if reading.is_open:
             return "OPEN", "open fixture"
         if reading.value is None:
@@ -322,7 +335,6 @@ class BatchSpec:
         if self.freq_hz is not None and reading.freq_hz != self.freq_hz:
             return "FAIL", f"frequency mismatch: expected {self.freq_hz} Hz, got {reading.freq_hz} Hz"
 
-        low, high = self.bounds()
         if reading.value < low or reading.value > high:
             return "FAIL", f"{reading.param}={reading.value:g} {reading.unit} outside [{low:g}, {high:g}]"
 
@@ -484,7 +496,7 @@ class BatchResult:
     def to_csv_rows(self) -> list[list[Any]]:
         rows: list[list[Any]] = [list(_BATCH_CSV_HEADER)]
         for r in self.rows:
-            rows.append([
+            rows.append([_cell(v) for v in (
                 r.part_number,
                 r.label,
                 r.timestamp,
@@ -499,7 +511,7 @@ class BatchResult:
                 r.theta_deg,
                 r.verdict,
                 r.reason,
-            ])
+            )])
         return rows
 
 
@@ -515,6 +527,7 @@ class BatchSession:
         notes: str = "",
         wait_stable_ms: int = 5000,
     ):
+        spec.bounds()                   # before the first part is measured, not after
         self._lcr = lcr
         self._spec = spec
         self._name = name
@@ -531,6 +544,14 @@ class BatchSession:
     @property
     def rows(self) -> tuple[BatchRow, ...]:
         return tuple(self._rows)
+
+    def go_on_with(self, lcr: OpenLCR) -> None:
+        """Go on through a new connection to the same meter."""
+        if lcr is self._lcr:
+            return
+        if self._rows and lcr.identity != self._lcr.identity:
+            raise ValueError("this is not the meter that the batch was started with: save the batch and start a new one")
+        self._lcr = lcr
 
     def _append_reading(self, reading: LcrReading, label: str | None) -> BatchRow:
         part_number = len(self._rows) + 1

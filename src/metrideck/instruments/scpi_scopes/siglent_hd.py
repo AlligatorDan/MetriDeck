@@ -10,17 +10,21 @@ Implements the `WaveformSource` capability protocol with zero Qt dependencies:
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
+import re
 import struct
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
 
-from ...errors import DsoError, ProtocolError
+from ...errors import ProtocolError
 from ...transport import FakeScpiTransport, Transport
 from ...waveform import Capture, Trace
 from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float
+
+log = logging.getLogger(__name__)
 
 WAVEDESC_LEN = 346
 DEFAULT_CHUNK_POINTS = 200_000
@@ -290,7 +294,9 @@ class SiglentHD(ScpiScopeBase):
         mode: Literal["AUTO", "NORMal", "SINGle"] | str | None = None,
     ) -> None:
         if source is not None:
-            src = f"C{int(source)}" if isinstance(source, int) else str(source).strip().upper().replace("CH", "C")
+            src = str(source).strip().upper()
+            if m := re.fullmatch(r"(?:CHANNEL|CHAN|CH|C)?([1-9])", src):
+                src = f"C{self._check_channel(int(m.group(1)))}"
             self.transport.write(f":TRIGger:EDGE:SOURce {src}")
         if slope is not None:
             sl = str(slope).strip().upper()
@@ -336,28 +342,20 @@ class SiglentHD(ScpiScopeBase):
         - Caps chunk sizes to fit cleanly below `RemoteScpiTransport.max_payload_bytes` (C1).
         - Uses `:WAVeform:INTerval` thinning when `depth < record_points` so the full horizontal
           window is preserved rather than truncated (H1).
-        - Freezes acquisition across multi-channel full-record (`depth=None`) reads and restores
+        - Freezes acquisition across full-record (`depth=None`) and multi-channel reads and restores
           the prior run state afterwards (M1).
         """
         w_mode = str(width).strip().upper()
         if w_mode not in ("WORD", "BYTE"):
             raise ValueError(f"width must be 'WORD' or 'BYTE', got {width!r}")
+        depth = self._check_depth(depth)
 
         with self._hold_session():
-            if channels is None:
-                wanted = [ch for ch in range(1, self.channel_count + 1) if self.channel_enabled(ch)]
-                if not wanted:
-                    raise DsoError(f"{self.display_name}: no channels are enabled")
-            else:
-                wanted = [self._check_channel(c) for c in channels]
-
-            freeze, triggered, fresh = contextlib.nullcontext(), True, True
-            if depth is None:
-                status = self.transport.query(":TRIGger:STATus?").strip().upper()
-                triggered = status != "AUTO"
-                fresh = status not in ("ARM", "READY")      # it waits for a trigger: the record is an older one
-                if status not in ("STOP", ""):
-                    freeze = self._stopped(":TRIGger:STOP", ":TRIGger:RUN")
+            wanted = self._wanted_channels(channels)
+            triggered, fresh, running = self._acquisition(":TRIGger:STATus?", ("ARM", "READY"))
+            # a whole record takes several messages, and several channels have to come from the same one
+            freeze = (self._stopped(":TRIGger:STOP", ":TRIGger:RUN")
+                      if running and (depth is None or len(wanted) > 1) else contextlib.nullcontext())
 
             with freeze:
                 tdiv = self._number(":TIMebase:SCALe?")
@@ -447,6 +445,7 @@ class SiglentHD(ScpiScopeBase):
         with self._hold_session():
             self._read_setting(out, ":TIMebase:SCALe", ":TIMebase:SCALe?", parse_scpi_float)
             self._read_setting(out, ":ACQuire:MDEPth", ":ACQuire:MDEPth?")
+            self._read_setting(out, ":TRIGger:TYPE", ":TRIGger:TYPE?")
             self._read_setting(out, ":TRIGger:EDGE:SOURce", ":TRIGger:EDGE:SOURce?")
             self._read_setting(out, ":TRIGger:EDGE:SLOPe", ":TRIGger:EDGE:SLOPe?")
             self._read_setting(out, ":TRIGger:EDGE:LEVel", ":TRIGger:EDGE:LEVel?", parse_scpi_float)
@@ -513,6 +512,7 @@ class FakeSiglentHD:
         self.trig_level = 0.0
         self.trig_mode = "AUTO"
         self.running = True
+        self.unknown: list[str] = []
         self.wf_source = 1
         self.wf_width = "WORD"
         self.wf_start = 0
@@ -631,6 +631,8 @@ class FakeSiglentHD:
         if upper == ":AUTOSET":
             self.timebase = 500e-6
             return None
+        if upper == ":TRIGGER:TYPE?":
+            return "EDGE"
         if upper == ":TRIGGER:EDGE:SOURCE?":
             return self.trig_source
         if upper.startswith(":TRIGGER:EDGE:SOURCE "):
@@ -691,7 +693,10 @@ class FakeSiglentHD:
                     st["bwlimit"] = rest.split()[-1].upper()
                     return None
 
-        return "0" if upper.endswith("?") else None
+        # As on the scope: a question it does not know gets no answer. `unknown` lets a test see a misspelt command.
+        self.unknown.append(text)
+        log.warning("the simulated %s does not know %r", self.model_name, text)
+        return None
 
     @classmethod
     def create_driver(

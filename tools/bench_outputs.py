@@ -62,6 +62,16 @@ APART = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREAT
     else {"start_new_session": True}
 
 
+def another_python(*args: str, **kw) -> subprocess.Popen:
+    """Python in a process of its own. In a virtual environment on Windows `python.exe` only starts the real one: its
+    process number would be another one than that of the service, and what is killed would be the starter. So the real
+    one is started, as `multiprocessing` does it."""
+    exe = sys.executable
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        exe, kw["env"] = sys._base_executable, {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
+    return subprocess.Popen([exe, *args], **APART, **kw)
+
+
 # ---- the service, with every exchange written down -------------------------------------------------------------
 class Logged:
     """A transport that writes down what goes over it."""
@@ -499,7 +509,7 @@ class Bench:
         from metrideck.service.endpoint import read_endpoint
 
         self.endpoint = None
-        self.host = subprocess.Popen([sys.executable, str(HERE), "serve", str(self.folder), *self.simulated], **APART)
+        self.host = another_python(str(HERE), "serve", str(self.folder), *self.simulated)
         self.endpoint = self.wait_for(lambda: (ep := read_endpoint()) and ep.pid == self.host.pid and ep, 30)
         if not self.endpoint:
             raise Stop("the service did not start: see service/service.log in the results folder")
@@ -533,8 +543,7 @@ class Bench:
     def script(self, value: float) -> subprocess.Popen:
         """Another process that has switched it on."""
         wants = json.dumps({"model": self.model, **self.it.wants(value)})
-        p = subprocess.Popen([sys.executable, str(HERE), "program", self.id, wants], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True, **APART)
+        p = another_python(str(HERE), "program", self.id, wants, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.others.append(p)
         if (said := p.stdout.readline().strip()) != "on":
             raise Stop(f"the test script could not switch it on: {said}")
@@ -1169,7 +1178,7 @@ def desktop(b: Bench) -> None:
         return
     with b.client() as c:
         b.it.must_be_within(b.it.set(c, b.hi))
-    p = subprocess.Popen([sys.executable, "-m", "metrideck.desk"], **APART)
+    p = another_python("-m", "metrideck.desk")
     b.others.append(p)
     shows = b.it.shows(b.hi)
     b.person.do(f"The desktop app opens. Choose the instrument at {b.at} and connect. Change no setting, and switch nothing on "

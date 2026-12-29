@@ -163,3 +163,15 @@ def test_once_the_demos_service_is_stopped_another_may_start(qtbot):
         assert not service_app._over(folder)
         RemoteTransport.connect(find_service(), name="stop", kind="gui").shutdown(True)
         qtbot.waitUntil(lambda: service_app._over(folder), timeout=5000)
+
+
+def test_open_parts_do_not_lower_the_yield(tmp_path, lcr):
+    """Nothing was in the fixture: that is no bad part."""
+    from dataclasses import replace
+
+    session = lcr.batch_session(BatchSpec(nominal=100e-6, unit="F", tol_pct=10.0), name="Batch")
+    session.record_manual(label="C1")
+    row = session.result().rows[0]
+    rows = tuple(replace(row, part_number=i + 1, verdict=v) for i, v in enumerate(("PASS", "PASS", "PASS", "FAIL", "OPEN")))
+    cells = _export(tmp_path, lcr_batches=[replace(session.result(), rows=rows)])
+    assert [c for c in cells if "3 PASS, 1 FAIL, 1 OPEN (yield 75.0%)" in c]

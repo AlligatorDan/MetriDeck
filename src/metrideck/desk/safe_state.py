@@ -83,6 +83,31 @@ class SafeStateButton(QPushButton):
             self.finished.emit(stop)
 
 
+class SafeStateInReach(QWidget):
+    """The same button below a question that has to be answered first: the window behind it, with its own, takes no
+    clicks until then. It goes with the question."""
+
+    def __init__(self, question: QWidget, button: SafeStateButton) -> None:
+        super().__init__(question, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.button = QPushButton(_TEXT)
+        self.button.setStyleSheet(colours.danger_button("3px 14px"))
+        self.button.setToolTip(button.toolTip())
+        self.button.setFocusPolicy(Qt.NoFocus)
+        self.button.clicked.connect(lambda: button.click())
+        row.addWidget(self.button)
+        self.adjustSize()
+        self._place(question)
+
+    def _place(self, question: QWidget) -> None:
+        """Below it, or above if there is no room."""
+        frame, screen = question.frameGeometry(), question.screen().availableGeometry()
+        y = frame.bottom() + 4 if frame.bottom() + 4 + self.height() <= screen.bottom() else frame.top() - 4 - self.height()
+        self.move(max(screen.left(), frame.right() - self.width()), max(screen.top(), y))
+
+
 class SafeStateWindow(Notice):
     """What became of each output, and a way back for each instrument. `enable`: its id, and the number of the lock that is
     shown (up to 48 bits, which a Qt `int` cannot hold)."""

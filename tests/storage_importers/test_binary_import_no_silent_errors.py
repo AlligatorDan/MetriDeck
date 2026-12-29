@@ -134,3 +134,10 @@ def test_a_parquet_capture_without_one_of_its_columns_is_damaged(tmp_path):
     pq.write_table(table.drop_columns(["ch2_volts"]), path)
     with pytest.raises(ValueError, match="channel 2 lacks ch2_volts.*damaged"):
         load_capture_data(path)
+
+
+def test_an_unknown_unit_of_a_siglent_file_is_said(tmp_path):
+    path = tmp_path / "unit.bin"
+    path.write_bytes(_siglent(unit=b"furlong"))
+    got = import_capture(path)
+    assert next(iter(got.capture.traces.values())).unit == "furlong" and any("furlong" in n for n in got.notes)

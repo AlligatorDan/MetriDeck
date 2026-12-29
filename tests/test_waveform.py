@@ -3,6 +3,7 @@ import struct
 import numpy as np
 import pytest
 
+from metrideck import hardware as hw
 from metrideck.errors import NoTrigger, ProtocolError
 from metrideck.fake import FakeTransport
 from metrideck.waveform import (Capture, Trace, build_capture, counts_to_volts, deinterleave,
@@ -268,8 +269,8 @@ def test_spectrum_refuses_non_voltage_trace():
 
 def test_non_voltage_trace_is_never_clipped():
     # the Hantek ADC rails mean nothing for another unit
-    assert not Trace(1, np.array([-10.0, 10.0]), 1000.0, 1.0, 0.0, unit="A").clipped
-    assert Trace(1, np.array([-10.0, 10.0]), 1000.0, 1.0, 0.0).clipped
+    assert not Trace(1, np.array([-1.0, hw.ADC_MAX / hw.COUNTS_PER_DIV]), 1000.0, 1.0, 0.0, unit="A").clipped
+    assert Trace(1, np.array([-1.0, hw.ADC_MAX / hw.COUNTS_PER_DIV]), 1000.0, 1.0, 0.0).clipped
 
 
 def _plotted_figure(cap, path, monkeypatch):
@@ -324,3 +325,12 @@ def test_plot_of_a_long_envelope_keeps_the_extremes(tmp_path, monkeypatch):
     points = fig.axes[0].collections[0].get_paths()[0].vertices
     assert (points[:, 1].min(), points[:, 1].max()) == (-7.0, 9.0)
     assert len(points) <= 2 * 50 + 3                      # decimated
+
+
+@pytest.mark.parametrize("offset", [0.0, 1.5, -1.5])
+def test_the_rails_of_the_adc_move_with_the_offset(offset):
+    step = 1.0 / hw.COUNTS_PER_DIV
+    inside = np.array([hw.ADC_MIN + 5, 0, hw.ADC_MAX - 5]) * step - offset
+    for rail, clips in ((None, False), (hw.ADC_MAX, True), (hw.ADC_MIN, True)):
+        volts = inside if rail is None else np.append(inside, rail * step - offset)
+        assert Trace(1, volts, 1e6, vdiv=1.0, offset=offset).clipped is clips

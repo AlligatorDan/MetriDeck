@@ -818,6 +818,7 @@ class FakeScpiTransport:
         self._clock = clock or time.monotonic
         self._queue: list[bytes] = []
         self.commands: list[str] = []
+        self.unknown: list[str] = []            # for a handler to note what its instrument does not know
         self.timestamps: list[float] = []
         self.closed = False
         self.lost = False

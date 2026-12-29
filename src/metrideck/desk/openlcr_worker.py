@@ -25,7 +25,7 @@ class _Cancelled(Exception):
     """Raised when the worker is shutting down before or during a meter call."""
 
 
-def _batch_params_from_dict(params: Mapping[str, Any]) -> tuple[BatchSpec, str, str, int, str | None]:
+def batch_params(params: Mapping[str, Any]) -> tuple[BatchSpec, str, str, int, str | None]:
     raw_spec = params.get("spec")
     if isinstance(raw_spec, BatchSpec):
         spec = raw_spec
@@ -67,9 +67,10 @@ class OpenLcrWorker(QObject):
     sweep_point = Signal(object)     # SweepPoint
     sweep_finished = Signal(object)  # SweepResult
     batch_row = Signal(object)       # BatchRow
-    batch_finished = Signal(object)  # BatchResult
+    batch_finished = Signal(object, int)  # BatchResult so far, and the number of the batch (`batch_no` of its params)
     auto_batch_ended = Signal(int)   # the auto-batch run start_auto_batch numbered has stopped
     screen_ready = Signal(bytes)     # BMP bytes
+    contact_lost = Signal()          # the last reading is not a present one any more
     busy = Signal(bool)
     failed = Signal(str)
     message = Signal(str)
@@ -90,6 +91,7 @@ class OpenLcrWorker(QObject):
         self._poll_interval_ms = POLL_MIN_MS
         self._lcr: OpenLCR | None = None
         self._batch_session: BatchSession | None = None
+        self._batch_no = 0
         self._state_lock = threading.Lock()
         self._stopping = threading.Event()
         self._cancel = threading.Event()
@@ -201,13 +203,13 @@ class OpenLcrWorker(QObject):
 
     def _drop(self) -> None:
         with self._state_lock:
-            lcr, self._lcr = self._lcr, None
-            self._batch_session = None
+            lcr, self._lcr = self._lcr, None        # (the batch goes on with the next connection)
         if lcr is not None:
             try:
                 lcr.close()
             except Exception:  # noqa: BLE001
                 pass
+        self._emit(self.contact_lost)
 
     def _emit(self, signal: Any, *args: object) -> None:
         if self._stopping.is_set():
@@ -400,20 +402,18 @@ class OpenLcrWorker(QObject):
         name: str,
         notes: str,
         wait_stable_ms: int,
+        batch_no: int,
     ) -> BatchSession:
         session = self._batch_session
-        if (
-            session is None
-            or session._lcr is not lcr  # noqa: SLF001 - track session ownership per active link
-            or session.spec != spec
-        ):
+        if session is None or session.spec != spec or batch_no != self._batch_no:
             session = lcr.batch_session(
                 spec,
                 name=name,
                 notes=notes,
                 wait_stable_ms=wait_stable_ms,
             )
-            self._batch_session = session
+            self._batch_session, self._batch_no = session, batch_no
+        session.go_on_with(lcr)                 # the connection may be a new one: the parts so far are kept
         return session
 
     @Slot("QVariant")
@@ -431,11 +431,12 @@ class OpenLcrWorker(QObject):
 
         def act() -> None:
             lcr = self._ensure()
-            spec, name, notes, wait_stable_ms, label = _batch_params_from_dict(params)
-            session = self._get_or_create_batch_session(lcr, spec, name, notes, wait_stable_ms)
+            spec, name, notes, wait_stable_ms, label = batch_params(params)
+            batch_no = int(params.get("batch_no", 0))
+            session = self._get_or_create_batch_session(lcr, spec, name, notes, wait_stable_ms, batch_no)
             row = session.record_manual(label=label)
             self._emit(self.batch_row, row)
-            self._emit(self.batch_finished, session.result())
+            self._emit(self.batch_finished, session.result(), batch_no)
 
         self._run(act)
 
@@ -487,8 +488,9 @@ class OpenLcrWorker(QObject):
             if not active or self._stopping.is_set():
                 return
             lcr = self._ensure()
-            spec, name, notes, wait_stable_ms, label = _batch_params_from_dict(params)
-            session = self._get_or_create_batch_session(lcr, spec, name, notes, wait_stable_ms)
+            spec, name, notes, wait_stable_ms, label = batch_params(params)
+            batch_no = int(params.get("batch_no", 0))
+            session = self._get_or_create_batch_session(lcr, spec, name, notes, wait_stable_ms, batch_no)
             while True:
                 with self._state_lock:
                     active = self._batch_running and gen == self._batch_gen
@@ -499,7 +501,7 @@ class OpenLcrWorker(QObject):
                 except ScopeTimeout:
                     continue
                 self._emit(self.batch_row, row)
-                self._emit(self.batch_finished, session.result())
+                self._emit(self.batch_finished, session.result(), batch_no)
 
         try:
             self._run(act)

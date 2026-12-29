@@ -452,6 +452,16 @@ class AddInstrumentDialog(QDialog):
         ident = self._current_configured()
         if self._busy or ident is None or ident == HANTEK.id:
             return
+        whole = self.parent().window() if self.parent() is not None else None
+        ask = getattr(whole, "before_removal", None)        # (the main window: it knows what is on)
+        if ask is None:
+            self._remove(ident)
+        else:
+            ask(ident, lambda: self._remove(ident))
+
+    def _remove(self, ident: str) -> None:
+        if self._busy:
+            return
         task = ChangeTask(lambda: AddInstrumentDialog._removed(ident))
         task.reports.done.connect(self._on_change_done)
         self._change = task

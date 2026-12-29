@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ..waveform import Capture, Trace
-from .types import ImportedCapture, ImportFormatError
+from .types import ImportedCapture, ImportFormatError, unit_in_file, with_notes
 
 TEMPLATE = b"LECROY_2_3"
 _DESCRIPTOR_LEN = 346
@@ -71,10 +71,11 @@ def import_lecroy_trc(path: str | Path) -> ImportedCapture:
     source = int(get("H", 344))
     ch = source + 1 if source <= 3 else 1
     span = float(volts.max() - volts.min())
+    notes: list[str] = []
     trace = Trace(
         channel=ch, volts=volts, srate=1.0 / dt, vdiv=max(span / 6.0, abs(gain)), offset=0.0,
         trigger_offset=int(round(-t_first / dt)), sample_resolution=abs(gain),
-        unit=raw[196:244].split(b"\x00", 1)[0].decode("ascii", "replace").strip() or "V")
+        unit=unit_in_file(raw[196:244].split(b"\x00", 1)[0].decode("ascii", "replace").strip(), f"CH{ch}", notes))
     model = raw[76:92].split(b"\x00", 1)[0].decode("ascii", "replace").strip()
     settings = {
         "Vendor": "LeCroy",
@@ -86,5 +87,5 @@ def import_lecroy_trc(path: str | Path) -> ImportedCapture:
         f":CHANnel{ch}:SCALe": f"{trace.vdiv:.6g}",
     }
     ts = datetime.fromtimestamp(p.stat().st_mtime).astimezone()
-    return ImportedCapture(capture=Capture(traces={ch: trace}, triggered=True, timestamp=ts, fresh=None),
-                           settings=settings, format="lecroy-trc", source_path=p)
+    return with_notes(ImportedCapture(capture=Capture(traces={ch: trace}, triggered=True, timestamp=ts, fresh=None),
+                                      settings=settings, format="lecroy-trc", source_path=p), notes)

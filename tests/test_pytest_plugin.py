@@ -308,6 +308,45 @@ def test_no_simulated_meter_answers_for_another_instrument(pytester, tmp_path, m
     result.stdout.fnmatch_lines([f"*no simulated {model}*"])
 
 
+def test_a_name_that_nobody_has_gets_no_simulated_meter(pytester, tmp_path, monkeypatch):
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
+    pytester.makepyfile("""
+        def test_meter(instrument):
+            instrument("fluke132")
+    """)
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
+    assert r.parseoutcomes().get("passed", 0) == 0
+    r.stdout.fnmatch_lines(["*no instrument is called 'fluke132'*"])
+
+
+def test_a_test_whose_settings_the_scope_does_not_take_back_fails(pytester):
+    pytester.makepyfile("""
+        def test_one(scope):
+            scope.ch1.scale = 2
+            send = scope.transport.write
+            scope.transport.write = lambda cmd: None if ":SCALe " in cmd else send(cmd)
+
+        def test_two(scope):
+            pass
+    """)
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
+    r.assert_outcomes(passed=2, errors=1)
+    r.stdout.fnmatch_lines(["*did not take back*CHANnel1:SCALe*"])
+
+
+def test_evidence_of_two_parameters_does_not_share_a_file(pytester):
+    pytester.makepyfile("""
+        import pytest
+
+        @pytest.mark.parametrize("volts", ["+5", "5", "-5", "A", "a", "1 2", "1_2"])
+        def test_board(scope, volts):
+            assert False
+    """)
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
+    r.assert_outcomes(failed=7)
+    assert len(list((pytester.path / "metrideck-artifacts").glob("*.npz"))) == 7
+
+
 # ---- I/O boards -------------------------------------------------------------------------------------------------
 def test_a_board_is_back_at_safe_for_the_next_test(pytester, board_files):
     pytester.makepyfile("""

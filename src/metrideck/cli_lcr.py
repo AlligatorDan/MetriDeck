@@ -281,8 +281,8 @@ def measure(ctx: click.Context, meter: OpenLCR, stable: bool, wait_next: bool, t
 
 
 @lcr.command()
-@click.option("--interval", default=0.5, show_default=True, type=float, help="Seconds between readings.")
-@click.option("--count", default=0, show_default=True, type=int, help="Number of readings (0 = until Ctrl+C).")
+@click.option("--interval", default=0.5, show_default=True, type=click.FloatRange(min=0), help="Seconds between readings.")
+@click.option("--count", default=0, show_default=True, type=click.IntRange(min=0), help="Number of readings (0 = until Ctrl+C).")
 @_lcr_command
 def watch(ctx: click.Context, meter: OpenLCR, interval: float, count: int) -> None:
     """Continuously print live OpenLCR readings."""
@@ -499,7 +499,7 @@ def sweep(
 @click.option("--sec-param", default=None, help="Optional secondary parameter check (ESR, D, Q, THETA, X).")
 @click.option("--sec-max", default=None, type=float, help="Maximum passing secondary value.")
 @click.option("--sec-min", default=None, type=float, help="Minimum passing secondary value.")
-@click.option("--count", default=1, show_default=True, type=int, help="Number of parts to log.")
+@click.option("--count", default=1, show_default=True, type=click.IntRange(min=1), help="Number of parts to log.")
 @click.option("--manual", is_flag=True, help="Capture immediately via record_manual() instead of waiting for part changes.")
 @click.option("--wait-ms", default=5000, show_default=True, type=int, help="Stabilization wait timeout (ms).")
 @click.option("--timeout-s", default=30.0, show_default=True, type=float, help="Per-part timeout in auto mode (s).")
@@ -531,9 +531,9 @@ def batch(
     save: bool,
     xlsx_dir: str | None,
 ) -> None:
-    """Log a batch of components (Part #1, Part #2, ...) with PASS/FAIL screening."""
-    if count < 1:
-        raise ValueError("--count must be at least 1")
+    """Log a batch of components (Part #1, Part #2, ...) with PASS/FAIL screening.
+
+    Exit code 1 if a part did not pass."""
     try:
         base, scale = meter_unit(unit)
     except ValueError as exc:
@@ -587,6 +587,8 @@ def batch(
         out_info["report"] = str(folder)
         lines.append(f"  report {folder}")
     _emit(ctx, out_info, "\n".join(lines))
+    if res.pass_count != len(res.rows):
+        ctx.exit(1)
 
 
 @lcr.command()

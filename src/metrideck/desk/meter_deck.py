@@ -505,6 +505,8 @@ def _tile_title(tile_cfg: MeterTileConfig, configs: Mapping[str, InstrumentConfi
         meter_name = desc.display_name
     else:
         meter_name = tile_cfg.instrument
+    if config is not None and any(c.model == config.model and c.id != config.id for c in configs.values()):
+        meter_name = f"{meter_name} ({config.id})"          # there are two of them
     short = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
     return f"{meter_name} · {short}"
 
@@ -1051,6 +1053,13 @@ class MeterReadoutTile(QFrame):
         self.secondary_label.setText(self._secondary)
         self.secondary_label.setVisible(bool(self._secondary))
 
+    def mark_old(self) -> None:
+        """The value is the last one that was read, and nobody reads it any more: say so until the next one."""
+        if self._last_value is not None:
+            self._badge = "LAST VALUE"
+            self.badge_label.setText(self._badge)
+            self.badge_label.setVisible(True)
+
     def _refresh_stats_text(self, unit: str | None) -> None:
         mn = format_reading_value(self.sparkline.min_val, unit)
         av = format_reading_value(self.sparkline.avg_val, unit)
@@ -1182,6 +1191,7 @@ class MeterWatchDeck(QWidget):
     ) -> None:
         super().__init__(parent)
         self._configs_list: list[InstrumentConfig] = []
+        self._models_seen: dict[str, str] = {}
         self._configs: dict[str, InstrumentConfig] = {}
         self._tiles: list[MeterTileConfig] = []
         # Custom-layout tiles for an instrument not in the list (yet): kept out of sight with their place in
@@ -1538,7 +1548,10 @@ class MeterWatchDeck(QWidget):
 
     def set_instruments(self, configs: list[InstrumentConfig]) -> None:
         meters = [c for c in configs if get_model(c.model) is not None and _is_meter_model(c.model)]
-        everything = self._all_tiles()
+        # a tile belongs to one instrument: not to another model that got its name later
+        others = {c.id for c in meters if self._models_seen.get(c.id, c.model) != c.model}
+        self._models_seen.update((c.id, c.model) for c in meters)
+        everything = [t for t in self._all_tiles() if t.instrument not in others]
         self._configs_list = list(meters)
         self._configs = {c.id: c for c in meters}
 
@@ -2181,6 +2194,7 @@ class MeterWatchDeck(QWidget):
                 continue
             entry = values.get(tile_cfg.reading)
             if entry is None:
+                widget.mark_old()               # the panel reads something else now, or nothing
                 continue
             val, unit = entry
             widget.update_reading(val, unit=unit, badge="SCPI")

@@ -16,6 +16,7 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -26,7 +27,7 @@ import click
 
 from . import hardware as hw
 from .analysis import WINDOWS, UNITS, UnusableSignal
-from .cli_fluke import FLUKE_VARIANTS, _exit_codes, _fake_mode, fluke, fluke_channel
+from .cli_fluke import FLUKE_VARIANTS, CliError, _exit_codes, _fake_mode, fluke, fluke_channel
 from .auxio.driver import open_io_driver
 from .cli_io import bench_safe, io
 from .cli_lcr import lcr
@@ -183,7 +184,7 @@ def _refuse_big_csv(fn):
             try:
                 actual_fmt, _ = resolve_storage_format(use_fmt, pts or 0, path_hint=data_target)
             except (ImportError, ValueError) as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise CliError(str(exc)) from exc
             if csv_path:
                 target = Path(data_target)
                 want_ext = format_extension(actual_fmt)
@@ -411,11 +412,15 @@ def gen(ctx, scope: Scope, shape, freq, amp, offset, duty, on):
     """Built-in generator: metrideck gen sine 1k 2 | metrideck gen square 5k 3.3 --duty 25 | metrideck gen off"""
     shape = shape.lower()
     if shape in ("off", "on"):
+        if ctx.get_parameter_source("on") is click.core.ParameterSource.COMMANDLINE and on != (shape == "on"):
+            raise ValueError(f"gen {shape} and --{'on' if on else 'off'} contradict each other")
         scope.gen.enabled = shape == "on"
         out = {"enabled": scope.gen.enabled}
     else:
         if freq is None or amp is None:
             raise ValueError("usage: metrideck gen SHAPE FREQ AMP (e.g. metrideck gen sine 1k 2)")
+        if not on:
+            scope.gen.enabled = False           # first: the new settings are not for a live output
         out = scope.gen.set(shape, parse_eng(freq), parse_eng(amp), parse_eng(offset),
                             None if duty is None else parse_eng(duty))
         scope.gen.enabled = on
@@ -455,10 +460,10 @@ def arb(ctx, scope: Scope, slot, file):
 
 def _parse_int(v: str) -> int:
     """Whole number: decimal, engineering (115k) or hex (0x55)."""
-    t = v.strip().lower()
-    if t.startswith("0x"):
+    t = v.strip()
+    if t.lower().startswith("0x"):
         return int(t, 16)
-    x = parse_eng(t)
+    x = parse_eng(t[:-1] + "k" if t.endswith("K") else t)       # (1M is a million, and 1m a thousandth)
     if x != int(x):
         raise ValueError(f"expected a whole number, got {v!r}")
     return int(x)
@@ -651,7 +656,7 @@ def capture(ctx, scope: Scope, csv_path, npz_path, out_path, storage_format, plo
         try:
             resolve_storage_format(use_fmt, points or 0, path_hint=data_target)
         except (ImportError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
 
     cap = _live_capture(ctx, scope, points, wait)
     saved_data_path: str | None = None
@@ -661,7 +666,7 @@ def capture(ctx, scope: Scope, csv_path, npz_path, out_path, storage_format, plo
         try:
             saved_p, saved_fmt, fmt_notice = save_capture_data(cap, data_target, fmt=use_fmt)
         except (ImportError, ValueError) as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise CliError(str(exc)) from exc
         saved_data_path = str(saved_p)
     if plot_path:
         cap.plot(plot_path)
@@ -904,8 +909,8 @@ def check(ctx, scope: Scope, channel, item, limits, computed, enable, wait):
 @main.command()
 @click.argument("channel", callback=_channel_arg)
 @click.argument("items", nargs=-1, required=True)
-@click.option("--every", default=0.5, show_default=True, help="Seconds between readings.")
-@click.option("--count", default=0, help="Stop after N readings (0 = until Ctrl-C).")
+@click.option("--every", default=0.5, show_default=True, type=click.FloatRange(min=0), help="Seconds between readings.")
+@click.option("--count", default=0, type=click.IntRange(min=0), help="Stop after N readings (0 = until Ctrl-C).")
 @click.option("--computed", is_flag=True, help="Compute from captured waveforms.")
 @command
 def watch(ctx, scope: Scope, channel, items, every, count, computed):
@@ -1264,7 +1269,7 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
 @main.command()
 @click.option("--read", "reads", metavar="INSTR:READING", multiple=True,
               help="One reading to log (hantek:ch1.freq, fluke123:A.main, fixture:t_board); repeat for more.")
-@click.option("--every", type=float, default=None, metavar="S",
+@click.option("--every", type=click.FloatRange(min=0, min_open=True), default=None, metavar="S",
               help="Seconds between rows (default: 1, or the preset's).")
 @click.option("--duration", callback=_log_duration, default=None, metavar="2h|90m|30s",
               help="Stop after this long: 2h, 90m, 30s.")
@@ -1412,7 +1417,9 @@ def _tell_service() -> None:
     """Have a running service read the instrument list again. The change is saved whether or not it can be told."""
     try:
         ep = launch.find_service()
-        current = None if ep is None else launch.fetch_status(ep, protocol=2)
+        if ep is None:                              # none is running: the next one reads the new list when it starts
+            return
+        current = launch.fetch_status(ep, protocol=2)
         # an older service would take this hello for the scope's, and queue it for the scope's lock
         if current is not None and current.get("protocol", 1) >= 2:
             connection = RemoteTransport.connect(ep, name="metrideck instruments", share=True, protocol=2)
@@ -1528,6 +1535,8 @@ def instruments_add(ctx: click.Context, model, port, address, raw_options, ident
     with _exit_codes(ctx):
         if port is None and address is None:
             raise click.UsageError("specify a COM port argument or --address", ctx)
+        if port is not None and address is not None:
+            raise click.UsageError(f"{port} and --address {address}: an instrument has one of them", ctx)
         opts: dict[str, object] = {}
         for item in raw_options:
             if "=" not in item:
@@ -1538,13 +1547,14 @@ def instruments_add(ctx: click.Context, model, port, address, raw_options, ident
             if v_str.lower() in ("true", "false"):
                 opts[k] = v_str.lower() == "true"
             else:
-                try:
-                    opts[k] = int(v_str)
-                except ValueError:
-                    try:
-                        opts[k] = float(v_str)
-                    except ValueError:
-                        opts[k] = v_str
+                opts[k] = v_str
+                with contextlib.suppress(ValueError):       # "00123" is no number: its zeros mean something
+                    if str(number := int(v_str)) == v_str.removeprefix("+"):
+                        opts[k] = number
+                    continue
+                with contextlib.suppress(ValueError):
+                    if math.isfinite(number := float(v_str)):
+                        opts[k] = number
         new = add_instrument(model, port, id=ident, address=address, options=opts or None)
         _emit(ctx, _instrument_json(new), _added(new))
         _tell_service()

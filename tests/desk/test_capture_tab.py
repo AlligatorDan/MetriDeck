@@ -349,6 +349,7 @@ def test_setup_panel_reads_only_panel_keys(rig):
     spy = Spy({k: "1" for k in PANEL_KEYS})
     rig.tab.populate(spy)
     assert spy.asked and spy.asked <= set(PANEL_KEYS)
+    rig.tab.populate({":DDS:SWITch": "0"})              # or the window asks about the generator as it closes
 
 
 def test_capture_controls_are_outside_the_scrolling_setup_panel(rig):

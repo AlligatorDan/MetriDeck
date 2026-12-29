@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import importlib.resources
+import math
 import os
 import re
 import sys
 import tempfile
+import time
 
 from collections import ChainMap
 from dataclasses import replace
 from datetime import datetime
 
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QByteArray, QCoreApplication, QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPainter,
@@ -41,7 +44,7 @@ from .log_worker import LogWorker
 from .meters_page import MetersPage
 from .report import app_version
 from .report_tab import ReportTab
-from .safe_state import SafeStateButton, SafeStateWindow, can_be_switched
+from .safe_state import SafeStateButton, SafeStateInReach, SafeStateWindow, can_be_switched
 from .status import StatusView
 from .supplies_page import SuppliesPage
 
@@ -61,6 +64,14 @@ OUTPUTS_ONLY_SENT_OFF = ("{outputs}\n\nOFF was sent, but this instrument cannot 
 BOARDS_ONLY_TOLD = ("{outputs}\n\nNobody but you can see whether they are. Look at the instruments.\n\nIs everything off, or "
                     "at its safe value? Yes closes MetriDeck. Cancel keeps it open.")
 SWITCHING_OFF_RETRY_MS = 100
+CLOSE_WITH_GENERATOR_ON = ("The generator of the Hantek {is_on}.\n\nSwitch it off before closing?\n\nYes switches it off "
+                           "and closes once the scope has confirmed it. No closes and leaves it as it is. Cancel keeps "
+                           "MetriDeck open.")
+GENERATOR_NOT_OFF = ("The generator could not be confirmed off, so MetriDeck stays open. Look at the scope. To close all the "
+                     "same, close again and answer No.")
+REMOVE_WITH_OUTPUTS_ON = ("{name}: {outputs}.\n\nSwitch it off before it is removed?\n\nYes switches it off and removes it "
+                          "once that is confirmed. No removes it as it is. Cancel keeps it in the list.")
+GENERATOR_OFF_S = 15.0                  # how long the scope has for it
 CLOSE_DURING_LOG = ("A log is running. Close anyway? Yes stops the log and closes once its files are "
                     "written; No keeps this window open and the log running.")
 CLOSE_RETRY_MS = 1000                 # a meter thread that will not stop: the window asks it again this often
@@ -228,6 +239,7 @@ class MainWindow(QMainWindow):
         self._close_answers = None              # what was said about a running log and a running capture
         self._close_waiting = False             # a meter thread has not stopped: the window waits for it
         self._log_stopping = False              # ... and so does a log the person asked to stop by closing
+        self._close_generator: float | None = None      # until when it has to be off; inf: settled
         self._close_outputs: str | None = None  # closing over what is on, in sight: "looking", "off", "boards",
                                                 # "confirming", "settled" (see `_outputs_settled`)
         self._close_said = ""                   # the last waiting message, said once
@@ -414,6 +426,8 @@ class MainWindow(QMainWindow):
         last = getattr(worker, "last_view", None)
         self._on_status(last if last is not None else StatusView(
             "red", "Scope service not running", None, False, "scope service not running", None))
+        if config.problem:
+            self.show_message(config.problem)
 
     # ---- structure ------------------------------------------------------------------------
     def fit_to_screen(self) -> None:
@@ -452,6 +466,10 @@ class MainWindow(QMainWindow):
         """Plain letters and Space go to a focused list or table (type-ahead, ticking a row), not to the window-wide
         single-key shortcuts (L = Live, F = Fit, Space = Capture). Space also ticks a focused check box or presses a
         focused button. Ctrl/Alt shortcuts and Esc still work."""
+        # (not in an `event` of its own: Qt would then delete this window through Python, with Python's lock held,
+        # and wait for threads of the window that need the lock: for ever)
+        if event.type() == QEvent.WindowBlocked and obj is self:
+            QTimer.singleShot(0, self, self._keep_safe_state_in_reach)      # (the question is not in sight yet)
         if (event.type() == QEvent.ShortcutOverride and len(event.text()) == 1 and event.text().isprintable()
                 and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
                 and isinstance(obj, QWidget)
@@ -1062,26 +1080,73 @@ class MainWindow(QMainWindow):
         self.show_message(msg)
 
     def _on_ask_release(self) -> None:
-        panel = self._meter_panel()
+        panel = self._meter_panel() or self._scope_panel()
         if panel is not None:
-            panel.ask_release()                       # queued onto this meter's worker
+            panel.ask_release()                       # of this very instrument; off the GUI thread
         else:
             self._ask_release.emit()
 
     def _on_override(self) -> None:
-        panel = self._meter_panel()
+        meter = self._meter_panel()
+        panel = meter or self._scope_panel()
         Btn = QMessageBox.StandardButton
         view = self._shown_status()
         holder = view.holder or {}
-        what = "meter" if panel is not None else "scope"
+        what = "meter" if meter is not None else "scope"
         text = (f"Stop {holder.get('name', '?')} (PID {holder.get('pid', '?')}) and take the {what}? "
                 "Its run will be marked interrupted.")
         answer = QMessageBox.question(self, "Override", text, Btn.Yes | Btn.No, Btn.No)
         if answer == QMessageBox.StandardButton.Yes:
             if panel is not None:
-                panel.override()                      # queued onto this meter's worker
+                panel.override()                      # of this very instrument; off the GUI thread
             else:
                 self._override.emit()
+
+    # ---- the Safe State button while a question is open ------------------------------------
+    def _keep_safe_state_in_reach(self) -> None:
+        question = QApplication.activeModalWidget()
+        if question is None or not question.isVisible() or self.safe_state_button.isHidden():
+            return
+        if question.findChild(SafeStateInReach) is None:
+            SafeStateInReach(question, self.safe_state_button).show()
+
+    # ---- a supply or load is taken out of the instrument list ------------------------------
+    def before_removal(self, ident: str, go_on: Callable[[], None]) -> None:
+        """Offer to switch it off first, as closing does. `go_on`: remove it."""
+        panel = self.supplies_page.panels.get(ident)
+        if panel is None:
+            go_on()
+            return
+        panel.assess()
+        self._once(lambda: not panel.assessing(), lambda: self._ask_before_removal(ident, panel, go_on))
+
+    def _ask_before_removal(self, ident: str, panel, go_on: Callable[[], None]) -> None:
+        Btn = QMessageBox.StandardButton
+        if left := panel.outputs_left_on(unconfirmed=False):
+            answer = QMessageBox.question(self, "Remove instrument", REMOVE_WITH_OUTPUTS_ON.format(
+                name=panel.title, outputs=", ".join(left)), Btn.Yes | Btn.No | Btn.Cancel, Btn.Yes)
+            if answer == Btn.Cancel:
+                return
+            if answer == Btn.Yes:
+                panel.switch_off_for_closing()
+                self._once(lambda: not panel.switching_off(), lambda: self._removal_after_off(panel, go_on))
+                return
+        go_on()
+
+    def _removal_after_off(self, panel, go_on: Callable[[], None]) -> None:
+        if left := panel.outputs_left_on(unconfirmed=False):
+            QMessageBox.warning(self, "Remove instrument", f"{panel.title}: {', '.join(left)}. It could not be switched off, "
+                                "so it was not removed.")
+            return
+        go_on()
+
+    def _once(self, ready: Callable[[], bool], then: Callable[[], None], until: float | None = None) -> None:
+        """`then`, once `ready`, or after 15 s in any case."""
+        until = time.monotonic() + 15.0 if until is None else until
+        if ready() or time.monotonic() > until:
+            then()
+        else:
+            QTimer.singleShot(50, self, lambda: self._once(ready, then, until))
 
     # ---- geometry / close -----------------------------------------------------------------
     def _restore_geometry(self) -> None:
@@ -1110,7 +1175,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not self._close_asked and not self._log_stopping and self._close_answers is None:
-            if not self._outputs_settled():
+            if not self._outputs_settled() or not self._generator_settled():
                 event.ignore()
                 return
             self._close_answers = self._ask_close_questions()
@@ -1256,6 +1321,32 @@ class MainWindow(QMainWindow):
             self._close_outputs = "settled"
         return True
 
+    def _generator_settled(self) -> bool:
+        """The same for the generator of the Hantek, which goes on by itself when nobody uses it any more."""
+        tab, Btn = self.capture_tab, QMessageBox.StandardButton
+        if self._close_generator is None:
+            if not tab.generator_may_be_on():
+                return True
+            is_on = "is on" if not tab.generator_unsure() else "may be on"
+            answer = QMessageBox.question(self, "Close MetriDeck", CLOSE_WITH_GENERATOR_ON.format(is_on=is_on),
+                                          Btn.Yes | Btn.No | Btn.Cancel, Btn.Yes)
+            if answer == Btn.Cancel:
+                return self._end_output_close()
+            if answer == Btn.No:
+                self._close_generator = math.inf            # settled: not asked again while this close goes on
+                return True
+            tab.switch_generator_off()
+            self._close_generator = time.monotonic() + GENERATOR_OFF_S
+        if self._close_generator == math.inf:
+            return True
+        if tab.change_under_way() and time.monotonic() < self._close_generator:
+            return self._wait_for_outputs("Switching the generator off. MetriDeck closes once that is confirmed.")
+        if tab.change_under_way() or tab.generator_may_be_on():
+            QMessageBox.warning(self, "Close MetriDeck", GENERATOR_NOT_OFF)
+            return self._end_output_close()
+        self._close_generator = math.inf
+        return True
+
     def _wait_for_outputs(self, message: str) -> bool:
         if self._close_said != message:
             self._close_said = message
@@ -1265,7 +1356,7 @@ class MainWindow(QMainWindow):
 
     def _end_output_close(self) -> bool:
         """The close is off: supplies, loads and boards may be changed again, and the next close starts afresh."""
-        self._close_outputs, self._close_said = None, ""
+        self._close_outputs, self._close_said, self._close_generator = None, "", None
         self._close_answers = None
         self.supplies_page.unfence_outputs()
         self.io_page.unfence_outputs()
