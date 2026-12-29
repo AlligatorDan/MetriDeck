@@ -76,8 +76,9 @@ class _VirtualClock(RunClock):
 
 
 class _VirtualStop:
-    def __init__(self, clock: _VirtualClock) -> None:
+    def __init__(self, clock: _VirtualClock, wakes_late_s: float = 0.0) -> None:
         self._clock = clock
+        self._late = wakes_late_s
         self._set = False
 
     def is_set(self) -> bool:
@@ -88,7 +89,7 @@ class _VirtualStop:
 
     def wait(self, timeout: float | None = None) -> bool:
         if not self._set and timeout is not None and timeout > 0:
-            self._clock.t += timeout
+            self._clock.t += timeout + self._late
         return self._set
 
 
@@ -553,16 +554,17 @@ def test_overrun_reschedules_without_burst(tmp_path, read_call, row_work):
 def test_small_jitter_keeps_cadence(tmp_path):
     """A row that wakes a few milliseconds late never resets the schedule, so 100 rows never drift."""
     interval_s = 1.0
-    clock = RunClock()
-    clock.row_work_s = 0.95 * interval_s                # each row wakes ~5 % late on the next one
+    clock = _VirtualClock()                             # one stall of the disk must not count as drift
+    clock.row_work_s = 0.9 * interval_s
     definition = make_definition(interval_s=interval_s, max_rows=100)
     writer, runner = make_run(tmp_path, clock, definition)
+    runner.stop_event = _VirtualStop(clock, wakes_late_s=0.02)
     assert runner.run() == "rows"
 
     starts = starts_of(writer)
     assert len(starts) == 100
     drift = [start - index * interval_s for index, start in enumerate(starts)]
-    assert all(abs(d) < 0.4 * interval_s for d in drift)   # bounded by the jitter, never accumulating
+    assert max(drift) == pytest.approx(0.02, abs=2e-3) and min(drift) >= 0     # the jitter, never accumulating
     assert not [e for e in journal_events(writer) if e["kind"] == "delay"]
 
 
