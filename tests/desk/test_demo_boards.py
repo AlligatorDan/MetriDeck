@@ -195,14 +195,21 @@ def test_the_script_switches_the_relay_too_and_the_supply_off_first(owner, comma
 
 
 def test_the_relay_goes_off_too_if_somebody_switches_ch1_off(owner, qtbot, capsys):  # noqa: F811
+    said = []
+
+    def has_said(what: str) -> bool:
+        said.append(capsys.readouterr().out)
+        return what in "".join(said)
+
     with demo.session():
         script = threading.Thread(target=demo_script._use_them, args=(30.0,))
         script.start()
-        qtbot.waitUntil(lambda: is_on(SUPPLY, "CH1"), timeout=10000)
+        # (not as soon as CH1 is on: a Safe State before the script has been told so ends its call with `Interrupted`)
+        qtbot.waitUntil(lambda: has_said("CH1 at 5 V"), timeout=10000)
         with open_instrument(demo.SIMULATED_SUPPLY) as psu:
             psu.safe_state()
         script.join(10)
-        assert not script.is_alive() and "CH1 is off" in capsys.readouterr().out and board()["dut_power"] == "off"
+        assert not script.is_alive() and has_said("CH1 is off") and board()["dut_power"] == "off"
 
 
 def test_stopping_it_from_the_tab_switches_the_supply_off_first(commands, tab, window, qtbot):  # noqa: F811

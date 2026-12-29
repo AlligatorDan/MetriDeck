@@ -7,6 +7,7 @@ import os
 import select
 import socket
 import threading
+import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -128,8 +129,14 @@ class IoRig:
         return self.slot.board
 
     def note(self) -> dict:
-        path = self.tmp_path / BOARDS_FILE
-        return json.loads(path.read_text("utf-8")) if path.exists() else {}
+        path, until = self.tmp_path / BOARDS_FILE, time.monotonic() + 2
+        while True:
+            try:
+                return json.loads(path.read_text("utf-8")) if path.exists() else {}
+            except (PermissionError, FileNotFoundError):    # Windows: being replaced this very moment
+                if time.monotonic() > until:
+                    raise
+                time.sleep(0.01)
 
     # ---- programs --------------------------------------------------------------------------------------------
     def client(self, name: str = "script", *, instrument: str = ID, **kw) -> IoClient:

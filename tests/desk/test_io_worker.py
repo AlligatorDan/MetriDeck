@@ -58,6 +58,7 @@ class Window:
 
     def switches_on(self) -> None:
         assert self.does("dut_power", ON) == Done(self.done[-1].number, "dut_power", "on")
+        wait_until(lambda: self.control and self.control[-1], timeout=5)    # (it is said just after the change is)
 
     def lets_go(self) -> None:
         wait_until(lambda: self.rig.io.view().controller is None and not self.worker.in_control()
