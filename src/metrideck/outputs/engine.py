@@ -1231,6 +1231,11 @@ class OutputEngine:
                     raise ScopeTimeout(f"{self.instrument_id}: its time ran out before it could be enabled again: "
                                        "nothing was changed")
                 self._rearmable(revision)
+                if not self._latched:
+                    # somebody was first: it is enabled, and on record as such. Nothing changes for the program in
+                    # control, and what it has on is not shown as latched while something is written
+                    s.ended_why = None
+                    return Auth(session, self._epoch)
                 self._latched = False
                 self._rearm_unwritten = True
                 s.ended_why = None

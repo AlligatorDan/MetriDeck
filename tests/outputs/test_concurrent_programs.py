@@ -65,10 +65,11 @@ def _program(b: Bench, model: str, seed: int, n: int, out: dict) -> None:
                         b.engine.apply_load(s, b.auth(s), mode="CR", level=rng.choice([2, 7]))
                 elif op == "safe":
                     revs.append(b.engine.safe_state(s).revision)
-                    out["events"].append(("safe", len(b.sim.trace)))
+                    out["stops"].append((revs[-1], len(b.sim.trace)))           # (it was done by then)
                 elif op == "rearm":
-                    b.engine.rearm(s, max(revs) if revs else 0)
-                    out["events"].append(("rearm", len(b.sim.trace)))
+                    revision, begun = max(revs) if revs else 0, len(b.sim.trace)
+                    b.engine.rearm(s, revision)
+                    out["rearms"].append((revision, begun))                     # (it cannot have counted before that)
                 elif op == "override":
                     st = b.engine.status(s, measure=False)
                     if st.controller:
@@ -109,7 +110,7 @@ def run_seed(model: str, seed: int) -> tuple[Bench, dict, list[str]]:
     if rng.random() < 0.3:
         cmd = b.engine.profile.switch_command(CHANNELS[model][0] if model == SUPPLY else LOAD_INPUT, False)
         b.sim.ignore(cmd, 1)
-    out = {"sessions": [], "refused": [], "unexpected": [], "events": [], "watch": []}
+    out = {"sessions": [], "refused": [], "unexpected": [], "stops": [], "rearms": [], "watch": []}
     done = threading.Event()
     watcher = threading.Thread(target=_watch, args=(b, out, done), daemon=True)
     watcher.start()
@@ -127,15 +128,15 @@ def run_seed(model: str, seed: int) -> tuple[Bench, dict, list[str]]:
     problems = [f"hang: {hung}"] if hung else []
     problems += out["unexpected"]
     problems += sorted(set(out["watch"]))[:10]
-    # Safe State must hold: no ON reaches the instrument after a completed Safe State (returned to its program) until
-    # a rearm that returned before it. Events and trace positions are taken at return, so this never flags early.
-    marks = sorted(out["events"], key=lambda e: e[1])
+    # Safe State must hold: no ON reaches the instrument after a Safe State until a rearm of that one, or of a later one.
+    # A program can be held up between a call and its note of it. So a Safe State is noted after its call and a rearm
+    # before, and they are told apart by their revisions, not by the order of the notes.
     for e in b.sim.trace:
         if e.kind == "physical" and e.on:
-            last = [m for m in marks if m[1] < e.seq]
-            if last and last[-1][0] == "safe":
-                problems.append(f"ON reached {e.channel} (trace seq {e.seq}) after a Safe State returned at {last[-1][1]} "
-                                f"and before any rearm")
+            stopped = max((rev for rev, done_at in out["stops"] if done_at < e.seq), default=0)
+            if stopped > max((rev for rev, begun in out["rearms"] if begun <= e.seq), default=0):
+                problems.append(f"ON reached {e.channel} (trace seq {e.seq}) after Safe State {stopped} and before a rearm "
+                                f"of it: stops {out['stops']}, rearms {out['rearms']}")
     if not hung:
         # the programs end, one by one (not clean), then look at what is left on
         for s in out["sessions"]:

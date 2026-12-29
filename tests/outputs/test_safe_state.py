@@ -279,6 +279,26 @@ def test_a_rearm_whose_session_ended_while_it_was_written_is_on_record_as_it_is_
         assert bench.engine.view().latched == engine.view().latched
 
 
+def test_a_second_rearm_changes_nothing_for_the_program_that_goes_on(stopped):
+    """Two people click Enable again. What the first one switched on by then is not latched, not even for a moment, and
+    a disk that is full does not latch it again."""
+    a, b, engine = stopped.session("A"), stopped.session("B"), stopped.engine
+    engine.apply(a, engine.rearm(a, stopped.stop.revision), "CH1", on=True)
+    seen, decided = [], engine.auth(a)
+    engine.add_listener(lambda view: seen.append(view.latched))
+
+    def full(_records, _latch):
+        seen.append(engine.view().latched)
+        raise OSError("disk full")
+    engine._on_state = full
+    auth = engine.rearm(b, stopped.stop.revision)
+    view = engine.view()
+    assert not view.latched and True not in seen and auth.epoch == view.epoch
+    assert stopped.sim.is_on("CH1") and view.controller == a and view.output("CH1").state == "on"
+    engine._on_state = lambda _records, _latch: None
+    engine.apply(a, decided, "CH1", volts=4)                # what it had decided still counts
+
+
 # ---- an answer that proves nothing confirms nothing -----------------------------------------------------------------
 def test_an_incomplete_safe_state_answer_confirms_nothing():
     stop = checked_stop_from({"revision": 1, "results": [], "by": "x", "at": 0.0}, ["CH1", "CH2"])

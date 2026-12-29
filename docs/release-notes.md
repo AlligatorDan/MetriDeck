@@ -10,7 +10,7 @@ Built on `v0.5.1`. A maintenance release without new features. It brings Python 
 
 - **Stop the old service:** close MetriDeck and your scripts, update, then run `metrideck service --stop`.
 - **Python 3.12 to 3.15.** On Python 3.10 and 3.11, `pip` goes on installing `v0.5.1`. On 3.15 the `[hdf5]` extra cannot be installed yet, as `h5py` has no package for it.
-- **The desktop needs PySide6 6.10.1 and pyqtgraph 0.14 or newer.** Older ones could crash or not draw a capture, and `pip` did not know that. It updates them now.
+- **The desktop needs PySide6 6.10.2 and pyqtgraph 0.14 or newer.** Older ones could crash or not draw a capture, and `pip` did not know that. It updates them now.
 - **Rise and fall times can differ from before.** They are now measured between the two levels at which the signal rests, as an oscilloscope does. Overshoot and noise spikes no longer count.
 - **Scripts and tests that used to pass can now fail:**
   - `metrideck lcr batch` ends with exit code 1 if a part did not pass (also one that was open);
@@ -27,7 +27,7 @@ Built on `v0.5.1`. A maintenance release without new features. It brings Python 
 - **Runts:** the last one in a record was missed if the record ended inside the next pulse.
 - **LCR batch:** a limit that is `nan` or infinite is refused. **Sec Max** says which value it is for, and a part without that value fails. **Clear** while a part is being recorded no longer leaves an old PASS standing.
 - **LAN scopes:** a fast capture says whether the scope really triggered. `fresh` and `triggered` used to be `True` in any case. A capture and its settings now belong together, as no other program can change the scope in between.
-- **Safe State of supplies:** "confirmed" comes from the last look at the outputs, not from the one before.
+- **Safe State of supplies:** "confirmed" comes from the last look at the outputs, not from the one before. A second **Enable again** no longer shows a supply or load as locked for a moment while another program is using it.
 
 ### Imports say what they did
 
