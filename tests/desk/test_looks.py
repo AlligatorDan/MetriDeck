@@ -70,6 +70,16 @@ def scrolls_across(page: QWidget) -> list[str]:
             if area.widget() is not None and area.horizontalScrollBar().maximum() > 0 and not in_strip(area)]
 
 
+def stays_cut_off(qtbot, page: QWidget) -> list[str]:
+    """What cannot be read once the page has settled. The values of a board arrive in steps, and a row that gets wider
+    ("not confirmed") needs some rounds of events until its panel has made room."""
+    for _ in range(100):
+        if not (wrong := [*scrolls_across(page), *cut(page)]):
+            break
+        qtbot.wait(20)
+    return wrong
+
+
 @pytest.mark.parametrize("theme", ["dark", "light"])
 @pytest.mark.parametrize("board", BOARDS)
 def test_nothing_is_cut_off_and_safe_state_is_in_sight_on_every_tab(qtbot, make_window, make_io, theme, board):  # noqa: F811
@@ -85,5 +95,5 @@ def test_nothing_is_cut_off_and_safe_state_is_in_sight_on_every_tab(qtbot, make_
         QApplication.processEvents()
         left, right = (button.mapTo(win, QPoint(x, 0)).x() for x in (0, button.width()))
         assert button.isVisible() and 0 <= left < right <= win.width(), name
-        wrong += [f"{name}: {what}" for what in (*scrolls_across(page), *cut(page))]
+        wrong += [f"{name}: {what}" for what in stays_cut_off(qtbot, page)]
     assert not wrong, "\n".join(wrong)
