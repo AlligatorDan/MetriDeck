@@ -1,8 +1,8 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.5.0` (MIT, Python 3.10+, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
-> **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR v1.0.0`) on Windows 11 (x64). The Arduino Mega 2560 and STM32 Nucleo-F446RE passed a [USB readback check](guides/bench-io.md#checked-on-the-bench) as I/O boards, without external loads.
+> **Current Baseline:** `v0.5.1` (MIT, Python 3.10 to 3.14, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR v1.0.0` and `v1.1.2`) on Windows 11 (x64). The Arduino Mega 2560 and STM32 Nucleo-F446RE passed a [USB readback check](guides/bench-io.md#checked-on-the-bench) as I/O boards, without external loads.
 > **Last reviewed:** 2026-12-28, against the code on `main`, the [known issues](known-issues.md), the bench results, and the external sources cited here.
 
 ---
@@ -57,7 +57,7 @@ Every PR or feature implementation must enforce these nine rules:
    * **Python Plugin Drivers** (`pyproject.toml` `entry_points` under `metrideck.drivers`) for stateful, binary, or non-standard protocols: Hantek USB, Fluke optical serial, OpenLCR, and Rigol/Siglent waveform transfers.
    * **Declarative YAML/TOML Profiles** for simple SCPI or text-serial DMMs, programmable DC supplies/loads, and auxiliary I/O (text commands or Modbus RTU/TCP). Profiles **must** support real-world firmware quirk fields—specifically per-command settling/pacing delays (e.g., Siglent SPD series needing ~300 ms delays after SCPI output toggles) and field scale/transform hooks (e.g., OWON XDM1041 SCPI `FREQ` scaling bug).
 5. **Defensive Isolation for Moving-Target Firmware (OpenLCR):**
-   * OpenLCR is still a beta and changes quickly: `v1.0.0` came out on 2026-11-09 and `v1.1.2` on 2026-12-23, with new serial commands, reworked range switching and a changed `CAL:DUMP?` reply. MetriDeck has been checked on `v1.0.0` only. Its source code is announced as *"Coming later"* ([Merulab OpenLCR](https://merulab.com/projects/openlcr)), and the USB ID may change with it.
+   * OpenLCR is still a beta and changes quickly: `v1.0.0` came out on 2026-11-09 and `v1.1.2` on 2026-12-23, with new serial commands, reworked range switching and a changed `CAL:DUMP?` reply. MetriDeck has been checked on both. Its source code is announced as *"Coming later"* ([Merulab OpenLCR](https://merulab.com/projects/openlcr)), and the USB ID may change with it.
    * **Rule:** Never bind device discovery solely to OpenLCR's current generic USB VID/PID. Always support explicit manual COM/serial port selection, probe/version handshake verification, and strict response parsing.
 6. **Cross-Platform Hygiene:** Avoid Windows-only runtime assumptions (`%LOCALAPPDATA%`, Win32 Recycle Bin calls, `.pyw`-only launches). Use `platformdirs`, `send2trash`, and OS-neutral subprocess/service handling so Linux/macOS HIL `pytest` runners work cleanly. CI covers Windows and Linux; macOS is untested.
 7. **Guaranteed Asymmetric Safe-State & Watchdog Semantics (Workflows & Aux I/O):**
@@ -95,11 +95,11 @@ As of 2026-12-28:
 | Phase | Version | Software | On real hardware |
 | --- | --- | --- | --- |
 | 1: Beta readiness, packaging & positioning | `v0.2.0` | ✅ Released | Not needed |
-| 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Released | ✅ Checked, except one OpenLCR step and `v1.1.2` |
+| 2: Meter workspace, Fluke expansion & OpenLCR | `v0.2.1`, 199C capture depth & Replay in `v0.3.1` | ✅ Released | ✅ Checked |
 | 3A: SCPI drivers, LAN scopes, storage & importers | `v0.3.0` | ✅ Released | ❌ None: simulators and sample files only |
 | 3A follow-up: output control for supplies & loads | `v0.4.0` | ✅ Released | ❌ None: simulators only |
 | 3B: Auxiliary bench I/O | `v0.5.0` | ✅ Released | 🟡 USB readback from the CLI on Mega & Nucleo |
-| Maintenance: correct data and a current base | `v0.5.1` | **Next** | OpenLCR `v1.1.2` |
+| Maintenance: correct data and a current base | `v0.5.1` | ✅ Released | ✅ OpenLCR `v1.1.2` checked. The rest with simulators only |
 | 4: Test workflows, live monitoring & reports | `v0.6.0` | Planned | On the instruments already tested first |
 | 5: Bus decoders, handoff exports & MCP | `v0.7.0` | Planned | - |
 
@@ -108,10 +108,9 @@ As of 2026-12-28:
 **Bench checks still open** (each needs the instrument; a model moves to *Tested Hardware* only after its check), in order of what they hold up:
 
 1. **I/O boards:** USB readback passed on the Mega (text and Modbus RTU) and Nucleo (text) on 2026-12-26, `io check` included. Still open: an external LED in place of a relay, switch-off timed by a clock, the service killed, the cable pulled, whether the board restarts when it is connected, the desktop **I/O** tab with **Check board…**, and everything on the Pi Zero (text and Modbus TCP). Follow [`tools/io_boards`](../tools/io_boards/README.md), with the results in the [guide's tables](guides/bench-io.md#checked-on-the-bench).
-2. **FNIRSI LC1020E:** Auto-Stab keeps running after a **Screen BMP**; and the whole driver on OpenLCR `v1.1.2`.
-3. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
-4. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
-5. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
+2. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
+3. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
+4. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
 
 **Decided by the owner on 2026-12-28:**
 
@@ -123,13 +122,14 @@ As of 2026-12-28:
 
 ---
 
-### Next: Maintenance Release (`v0.5.1`)
+### Maintenance Release (`v0.5.1`) — ✅ Completed
 **Objective:** Stop the errors that give wrong data without a word, and bring the base up to date before Phase 4 builds on it. Small on purpose: no new features.
 
-* **Imports that are wrong without a warning:** `t (ms)` headings (10 mA becomes 10 V), missing or repeated rows, and unknown time units (K1 to K5 in the [known issues](known-issues.md#imports)).
-* **Python versions:** the package claims 3.10 to 3.13, but CI runs 3.10 only. Test the oldest and the newest supported version, and add 3.14. This is the last version for 3.10.
-* **OpenLCR `v1.1.2`:** check the driver on it, and correct the simulator and the tested version where they differ.
-* **Already on `main`:** the demo can no longer start a real service beside its simulated one (`56e7624`).
+* ✅ **Imports that are wrong without a warning:** headings, missing or repeated rows, unknown time units, and binary files that contradict themselves (K1 to K6).
+* ✅ **A review of the whole code for the same kind of error** (2026-12-28): replies, analysis, logs, reports, the service and Modbus. What had a small fix is fixed. The rest is in the [known issues](known-issues.md) as K58 to K69.
+* ✅ **Python versions:** CI runs the oldest and the newest supported version, 3.10 and 3.14. This is the last version for 3.10.
+* ✅ **The demo** can no longer start a real service beside its simulated one (`56e7624`).
+* ✅ **OpenLCR `v1.1.2`:** checked on the meter on 2026-12-28 ([what was seen](hardware-notes.md#fnirsi-lc1020e-with-openlcr-v112)), and the simulator corrected. **Auto-Stab** keeps running after a **Screen BMP**, which was the last open step for this meter.
 
 **Exit Criteria:** K1 to K5 are fixed or refused with a clear message, CI is green on the oldest and newest supported Python, and the tested OpenLCR version is stated.
 

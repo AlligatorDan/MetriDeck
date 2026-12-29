@@ -25,7 +25,7 @@ body:
         - **Power supply or load:** please do not start with the ordinary commands. Use the [guided bench test](https://github.com/AlligatorDan/MetriDeck/blob/main/CONTRIBUTING.md#a-real-supply-or-load) and start with `--only look`, which only asks questions and switches nothing.
         - **Fluke ScopeMeter:** `metrideck instruments add fluke124 COM6 --id dut`, then `metrideck -i dut fluke id` and `metrideck -i dut fluke readings`.
         - **OpenLCR:** `metrideck lcr --port COM7 info`, then `metrideck lcr --port COM7 measure` with a known part.
-        - **I/O board or Modbus module:** follow [I/O boards](https://github.com/AlligatorDan/MetriDeck/blob/main/docs/guides/bench-io.md), with an LED or nothing connected, then `metrideck io check`.
+        - **I/O board or Modbus module:** follow [I/O boards](https://github.com/AlligatorDan/MetriDeck/blob/main/docs/guides/bench-io.md), with an LED or nothing connected, then `metrideck io check BOARD OUTPUT=VALUE`, such as `metrideck io check fixture dut_power=on`. **It really switches** the outputs you name.
 
   - type: dropdown
     id: family
@@ -67,7 +67,7 @@ body:
     id: environment
     attributes:
       label: MetriDeck version, OS and Python version
-      placeholder: "MetriDeck 0.5.0, Windows 11 24H2, Python 3.12 (or: standalone Windows zip)"
+      placeholder: "MetriDeck 0.5.1, Windows 11 24H2, Python 3.12 (or: standalone Windows zip)"
     validations:
       required: true
 

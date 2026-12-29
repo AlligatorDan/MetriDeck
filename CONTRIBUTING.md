@@ -4,7 +4,7 @@
 
 ## Development setup (editable install)
 
-MetriDeck targets Python 3.10+ on Windows 11 (x64) and Linux (automated `--fake` CI runs across both Windows and Linux runners). From a clone of the repository (`https://github.com/AlligatorDan/MetriDeck`):
+MetriDeck targets Python 3.10 to 3.14 on Windows 11 (x64) and Linux. CI runs the simulator tests with 3.10 and 3.14 on Windows, and with 3.14 on Linux. From a clone of the repository (`https://github.com/AlligatorDan/MetriDeck`):
 
 ```powershell
 python -m venv .venv

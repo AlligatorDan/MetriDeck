@@ -11,7 +11,7 @@
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Supplies & Loads -> I/O Boards -> Safe State -> Analyse & Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.5.0` · **Platforms:** Python 3.10+ on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Latest release:** `v0.5.1` · **Platforms:** Python 3.10 to 3.14 on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md) · [I/O Boards](docs/guides/bench-io.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
@@ -28,7 +28,7 @@ MetriDeck strictly separates **hardware-verified** instruments from **protocol-c
 | **Fluke 123** | Optical Serial | Firmware `V02.04` — live readings, traces, min/max, TrendPlot, screenshots, verified setup writes |
 | **Fluke 199C** | Optical Serial | Firmware `V08.04` — waveforms up to 3,000 16-bit samples per input (glitch detect off), `RP` replay, `R1`/`R2` readings, TrendPlot + recording guard, register 15 AUTO exit |
 | **Fluke 190-202** (`fluke190-2ch`) | USB VCP | Firmware `V11.46` — 2-ch waveforms (`300`/`3k`/`10k`/`30k`), `R1`–`R4` slots, 4 mm DMM (11 modes), 23 writable settings, `RP` replay, color `FBRLE2D` screenshots |
-| **FNIRSI LC1020E (OpenLCR)** | USB-CDC Serial | Firmware `OpenLCR v1.0.0` — 100 Hz–100 kHz sweeps, component batching, BMP screen capture |
+| **FNIRSI LC1020E (OpenLCR)** | USB-CDC Serial | Firmware `OpenLCR v1.0.0` and `v1.1.2` — 100 Hz–100 kHz sweeps, component batching, BMP screen capture |
 
 ### Protocol-compatible / untested hardware
 
@@ -123,7 +123,7 @@ metrideck drivers list
 metrideck meter read owon-xdm1041 --fake
 metrideck psu set siglent-spd3303x --channel CH1 --voltage 5.0 --current 0.5 --on --fake
 metrideck io set fixture dut_power on --fake       # control a YAML-described I/O board
-metrideck safe --fake                              # every supply, load & I/O board safe in order
+metrideck safe                                     # every supply, load & I/O board safe in order
 metrideck import bench_capture.wfm --name "3V3 Rail" --storage parquet
 ```
 
@@ -190,9 +190,9 @@ To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
 | **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
 | **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
-| **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15 and Fluke 123 / 199C / 190-202 |
-| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (Phase 3B Aux I/O done → Phase 4 Workflows) |
+| **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15, Fluke 123 / 199C / 190-202 and the LC1020E with OpenLCR `v1.1.2` |
+| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (`v0.5.1` maintenance done → Phase 4 Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

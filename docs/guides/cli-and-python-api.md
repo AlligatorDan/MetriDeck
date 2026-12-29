@@ -50,7 +50,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
 | `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say) |
 | `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification). `--off` is sent first, `--on` last |
-| `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CH1]` | Switch one output on (default `CH1`), or off (default: every output, one ordinary OFF each) |
+| `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CHANNEL]` | Switch one output on (default `CH1`), or off (default: every output, one ordinary OFF each) |
 | `metrideck psu safe <target>` | Safe State: every output off now, ahead of anything queued, and a result for each (exit `2` if one may still be on). Nothing is switched on or changed again until `psu rearm` |
 | `metrideck psu rearm <target>` | Allow changes again after a Safe State |
 | `metrideck psu confirm-off <target> --ch CH3` | Say, having looked at the supply, that an output which cannot report itself is off |

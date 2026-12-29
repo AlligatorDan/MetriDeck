@@ -2,7 +2,7 @@
 
 Open gaps in what is already committed, for whoever picks them up. Remove an entry in the commit that fixes it. Ideas for new features are in [planned-features.md](planned-features.md).
 
-The entries below apply to `v0.5.0`. K1 to K15 are from the review of 2026-12-19. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the output engine, tested with simulators only. The I/O board entries (K31 on) are from the auxiliary I/O controller and desktop tabs.
+The entries below apply to `v0.5.1`. K7 to K15 are from the review of 2026-12-19, and K58 on from the one of 2026-12-28. K1 to K6, on imports, are fixed in `v0.5.1`. "Reproduced" means with simulators or sample files: no Siglent or Rigol scope has been on the bench for these. The supply and load entries (K16 on) are from the output engine, tested with simulators only. The I/O board entries (K31 on) are from the auxiliary I/O controller and desktop tabs.
 
 **In `v0.4.0` only (fixed in `v0.5.0`):** with a real supply, load or SCPI meter in the instrument list, the background service ended right after its start if the desktop packages were installed, because its tray icon did not know the model. Programs then said `lost connection to the scope service`, and `service.log` said nothing. On `v0.4.0`, start the service without the icon: set the environment variable `METRIDECK_SERVICE_EXTRA_ARGS` to `--no-tray` (in PowerShell `setx METRIDECK_SERVICE_EXTRA_ARGS "--no-tray"`, then open a new window). Simulated instruments were not affected.
 
@@ -10,12 +10,9 @@ The entries below apply to `v0.5.0`. K1 to K15 are from the review of 2026-12-19
 
 | # | Gap | What happens | Basis |
 | --- | --- | --- | --- |
-| K1 | A time heading that is only `t (ms)` or `X (ms)` is not recognised, so all the headings are ignored | `t (ms),CH2 (mA)` imports as CH1, in volts and seconds: 10 mA becomes 10 V. No warning. `Time (ms)` works | Reproduced |
-| K2 | Missing or repeated rows can go unnoticed when the times are printed with few digits | `0, 1, 2, 4, 5` imports as five even samples at 0.8 Hz; `0, 0, 1, 2` as four at 1.5 Hz | Reproduced |
-| K3 | A gap in the `X` sequence of a Rigol CSV goes unnoticed | `0, 1, 3, 4` closes up to four neighbouring samples | Reproduced |
-| K4 | Unknown time units without brackets are read as seconds | `Time_hours`, or a units row `hours,V`. `Time (hours)` is refused | Reproduced |
-| K5 | A first row without any number in its samples is dropped | `0,NaN` before valid rows: the capture starts one sample late | Reproduced |
-| K6 | Binary files whose lengths contradict each other are accepted | Rigol `.bin`: fewer samples than the header says are imported. LeCroy `.trc`: the size of the sample block is not compared with the sample count | Found by reading the code |
+| K58 | Two CSV columns with the same channel number | `CH2,CH2`: the second one is imported as CH1, without a warning | Reproduced |
+| K59 | A word in brackets that is no known unit | `CH1 (mX)` is imported in volts, without scaling | Reproduced |
+| K60 | Buffers of a Rigol `.bin` file that hold no analog samples, such as digital channels, are left out | The import does not say so. A file with nothing else is refused | Found by reading the code |
 
 ## LAN scopes
 
@@ -91,9 +88,31 @@ The entries below apply to `v0.5.0`. K1 to K15 are from the review of 2026-12-19
 | K56 | A board that another program uses without having it in the instrument list has no place in the I/O tab | `metrideck status` and `metrideck io status` show it, and a Safe State covers it | By design, for now |
 | K57 | A question of the window that has to be answered first, such as **Delete capture**, holds up the **Safe State** button as well | Answer it, or run `metrideck safe` in a terminal window. The popups of the new tabs do not have this gap | By design of the older questions |
 
+## Meters, logs and analysis
+
+| # | Gap | What happens | Basis |
+| --- | --- | --- | --- |
+| K61 | Rise and fall time are measured between the lowest and the highest sample | Overshoot or a noise spike moves the 10 % and 90 % levels, and with them the result | Reproduced |
+| K62 | The `primary` column of a SCPI multimeter in a log has no unit | What the meter measures is set at the meter. Log a named quantity such as `vdc` to get a unit | Reproduced |
+| K63 | If the lists of minimum and maximum of a Fluke trend record differ in length, the longer one is cut | The rest is missing in the CSV, without a warning. No meter has sent this so far | Found by reading the code |
+| K64 | A label of an LCR part that begins with `=` is written to the CSV as it is | A spreadsheet can take it for a formula | Reproduced |
+| K65 | A settings file beside a capture that is damaged is not mentioned in the Library | The capture is listed with what the other files say | Found by reading the code |
+| K66 | `instrument("...")` in `pytest` with `--metrideck-fake` and a name that is not in the instrument list | The test gets a simulated Fluke 123, so a misspelt name goes unnoticed | Reproduced |
+
+## Simulators and random tests
+
+| # | Gap | What happens | Basis |
+| --- | --- | --- | --- |
+| K67 | The simulated LAN scopes and SCPI meters answer `0` to a query they do not know, and ignore unknown commands | A misspelt command passes the tests and fails on the bench | Reproduced |
+| K68 | The simulated LC1020E lists every command of `v1.1.2` in `HELP?`, but answers only those that MetriDeck uses | `CAL:DUMP?` and `SYST:INFO?`, for example, can be tried only on the meter | Reproduced |
+| K69 | The random tests of supplies and loads run one request at a time, with at most one wrong reply per run and on two models | Two programs that act at the same moment, and a slow disk, are covered only by the tests written for them | Found by reading the tests |
+
 ## Not checked on a real instrument
 
 - The I/O desktop tab, bench-wide Safe State, external outputs, timed service and cable failures, and the Raspberry Pi Zero. The USB-only Mega and Nucleo passed the CLI text checks by readback on 2026-12-26. The Mega also passed Modbus RTU with a two-second startup delay. See the [bench results](guides/bench-io.md#checked-on-the-bench).
 - Siglent trigger position with a delay: the two programming guides disagree on the sign, and MetriDeck follows the newer one.
 - Siglent 16-bit sample order, and everything else changed for Siglent and Rigol scopes in `v0.4.0`.
 - Every supply and load change in `v0.4.0`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators. So has the new tab for them.
+- The OWON XDM1041 multimeter: reports by users say that it does not know `MEAS:VOLT:DC?` and the like, which the named quantities (`vdc`, `vac`, `idc`, `res`, `freq`) use. The main reading uses `MEAS1?`.
+- The Siglent SDL1020X-E load: MetriDeck allows up to 7.5 kΩ in CR mode, and the data sheet says 10 kΩ. Values between are refused.
+- On OpenLCR `v1.1.2`: the reply for an ESR too small to measure, which the meter shows as `--` (no part on the bench caused it; MetriDeck takes `--` as no value), and the state `overload`.

@@ -897,3 +897,15 @@ Observed on one Fluke 190-202 with firmware `V11.46` (`ID`: `FLUKE 190-202;V11.4
 | Dedicated DMM input | `40=02`, `60`, `63`, `64`, `66`, `67` | `n60`: `0x40` auto-range, `0x80` relative (`QM 19`); `n63`: meter probe (`02` 1:1, `0b` 1 V/A, `0e` °C, `0f` °F); `n64`: range (`00000005ff` for V/A/Temp, `00000c35ff` for Ω/Cont/Diode); `n66`: scale (`00 00 00` + `n67[3:5]`, must match `n67` or firmware falls back to AUTO); `n67`: 3-byte function prefix + 2-byte live auto-range scale; `n70` bit `0x80` (cursors) must be clear | All 11 DMM functions wired (`set_dmm()` / `dmm_reading()` / `exit_dmm()` and `fluke dmm functions\|set\|read\|exit`) and bench-verified live (`QM 11` source 5 = External, `QM 19` = Relative): `V DC` (`01010110ff`), `V AC` (`02010110ff`), `V AC+DC` (`03010110ff`), `A DC` (`01020210ff`), `A AC` (`02020210ff`), `A AC+DC` (`03020210ff`), `Temp C` (`010c0610ff`), `Temp F` (`010d0610ff`), `Ohms` (`0103030103`), `Continuity` (`1003030103`), `Diode` (`0f01010103`). Capacitance is not supported (`0000010103`). |
 | AUTO | `115` | `0x00` MANUAL, `0x73` Scope AUTO, `0x33` TrendPlot AUTO | Cleared automatically to `0x00` on `set_settings` / `configure_reading`. |
 | Not yet sent | — | `SS`/`RS`, `DS`, `RI`, `GD`/`SO`, `CM` | `CM` stays blocked (`has_clear_memory=False`). |
+
+# FNIRSI LC1020E with OpenLCR v1.1.2
+
+Checked over USB on 2026-12-28, with the same steps on `v1.0.0` just before the update.
+
+- **Every command MetriDeck uses is still there and answers in the same form.** New are `HELP?` (all commands in one line) and `SYST:UART?` (`115200,0,0,0`). `v1.0.0` answers both with `ERR -113,undefined command`.
+- **The update kept the measurement settings and the calibration:** `CAL:DUMP?` gave the same 4096 bytes. Its first line has changed from `##OLCR-CALDUMP-BEGIN 0807F000##` to `##OLCR-CALDUMP-BEGIN##`. The last one is still `##OLCR-CALDUMP-END##`.
+- **States seen:** `stable`, `settling`, `charging`, `open` and `short`. Only `stable` is a reading: while a 929 µF capacitor was charging, the meter reported 9.5 F (`v1.0.0`) and 9.9 F (`v1.1.2`).
+- **`BIAS AUTO`** starts with the bias off, and turns it on once it has seen a capacitor above `BIAS:FROM?`. A level of 0.6 V then drops to 0.3 V. With a 9.9 kOhm resistor or a 43 nF capacitor the bias stays off. `LEV 0.6` with the bias on is refused: `-221,0.6 V is not available with bias`.
+- **`MEAS:STAB? 3000` with nothing connected** answers after the 3 s, with the open reading.
+- **`STREAM 1`** sends the header line first, and then rows that can arrive between two commands. No reply was lost or broken in 119 questions.
+- **Not seen:** `--` for an ESR too small to measure, and the state `overload`.

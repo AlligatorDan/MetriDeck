@@ -52,7 +52,7 @@ metrideck fluke memory recall 15 --npz mem15.npz         # recall register 15 & 
 
 metrideck fluke screen meter.png                         # monochrome (123/199C) or color FBRLE2D (190-202)
 
-metrideck fluke setup show                               # also --raw, --register 1..10 (1..15 on 190)
+metrideck fluke setup show                               # also --raw, --register 1..10 (1..15 on 190 and 199C)
 metrideck fluke setup save bench                         # writes bench.fluke-setup.json
 metrideck fluke setup load bench.fluke-setup.json        # strict model + firmware match required
 metrideck fluke setup store 1                            # store/recall meter registers
@@ -130,18 +130,20 @@ Fluke123.connect(direct=True, port="COM6")              # bypass service
 
 ## OpenLCR (`FNIRSI LC1020E`)
 
-Bench-verified on `OpenLCR v1.0.0` (`115200 8N1 DTR=True`, USB-CDC serial). Add it via **+ Add instrument…** or `metrideck instruments add openlcr COM7`.
+Bench-verified on `OpenLCR v1.0.0` and `v1.1.2` (`115200 8N1 DTR=True`, USB-CDC serial). Add it via **+ Add instrument…** or `metrideck instruments add openlcr COM7`.
 
 ```powershell
 metrideck --fake lcr info
 metrideck --fake lcr measure
-metrideck --fake lcr watch --every 1
+metrideck --fake lcr watch --interval 1
 metrideck --fake lcr set --freq 10K --level 0.6
-metrideck --fake lcr sweep --freqs 100,1000,10000 --csv sweep.csv --xlsx sweep.xlsx
-metrideck --fake lcr batch --nominal 1e-4 --unit F --tol-pct 10 --count 3 --manual --csv batch.csv
-metrideck --fake lcr screen --out screen.bmp            # 320x240 RGB565 BMP
+metrideck --fake lcr sweep --freqs 100,1000,10000 --csv sweep.csv --xlsx reports   # a folder
+metrideck --fake lcr batch --nominal 100 --unit uF --tol-pct 10 --count 3 --manual --csv batch.csv
+metrideck --fake lcr screen screen.bmp                  # 320x240 RGB565 BMP
 ```
 
 - `lcr set` reads every setting back and warns if the meter rounded or rejected a value (e.g. unsupported frequency).
+- `lcr batch` takes `--nominal`, `--tol-low` and `--tol-high` in `--unit` (`uF`, `nF`, `kOhm`, `mH`, …). A part passes only on a reading that the meter calls stable.
 - `lcr sweep` holds the meter for the full sweep and restores all settings (bias last) when finished or on error.
+- The component batch in the desktop has the same units in a list beside **Nominal**: `pF`, `nF`, `µF`, `F`, `µH`, `mH`, `H`, `Ohm`, `kOhm` and `MOhm`. A nominal value of 0 is refused.
 - In the Desk **Meters** tab, OpenLCR provides live readouts, automated 100 Hz–100 kHz log-frequency sweeps, **Record Part** / **Auto-Stab** PASS/FAIL component batching, **Save to Library**, and Excel **Report** export.

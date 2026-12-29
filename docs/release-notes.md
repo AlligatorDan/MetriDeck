@@ -1,5 +1,58 @@
 # MetriDeck release notes
 
+## v0.5.1 — No wrong numbers without a word
+
+Built on `v0.5.0`. A maintenance release without new features: we went through the code for places where MetriDeck gives a wrong number, or lets a check pass, without saying so. Those with a small fix are fixed here, and the others are in the [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.1/docs/known-issues.md). Where MetriDeck cannot know what is right, it now refuses and says why.
+
+**Hardware verification status:** The FNIRSI LC1020E was checked with OpenLCR `v1.1.2` on 2026-12-28: driver, CLI, and **Auto-Stab** in the desktop ([what was seen](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.1/docs/hardware-notes.md#fnirsi-lc1020e-with-openlcr-v112)). Everything else in this version was tested with simulators and sample files only.
+
+### Before you update
+
+- **Stop the old service:** close MetriDeck and your scripts, update, then run `metrideck service --stop`.
+- **Python 3.10 to 3.14.** This is the last version for Python 3.10: `v0.6.0` will need 3.11.
+- **Scripts and tests that used to pass can now fail,** where the result meant nothing:
+  - a limit that is NaN raises `ValueError`; the check used to pass;
+  - `period_outliers` raises `UnusableSignal` if the record has no complete cycle;
+  - `thd()` and harmonics raise `ValueError` if the record has too few cycles, or no harmonic lies below half the sample rate;
+  - an LCR batch no longer passes a part on a reading that the meter calls unstable, held, or out of range;
+  - `--metrideck-fake` refuses a registered instrument that has no simulator. It used to give the test a simulated Fluke 123.
+- **Your own YAML files** are refused if they have the same key twice in one table, `on` or `yes` as a limit, or `scale`/`offset` on a voltage, current or level that is set. For I/O boards also: a number with a colon (YAML reads `10:00` as 600), and a fault value of an input that lies inside its `min` and `max`.
+
+### Fixed: imports
+
+- **CSV headings:** `t (ms),CH2 (mA)` was imported as CH1 in volts and seconds, so 10 mA became 10 V. MetriDeck now knows many more headings for time and units, and refuses a time unit that it does not know, also without brackets (`Time_hours`).
+- **Missing and repeated rows:** `0, 1, 2, 4, 5` was imported as five even samples at a wrong rate. A missing row is now a gap, and a repeated one is refused. The same holds for the `X` sequence of a Rigol CSV.
+- **Rows without a reading** at the start of a file keep their place, so the capture no longer starts late.
+- **Semicolons or tabs with a decimal comma** are told apart from commas between columns, also in files with a footer.
+- **Binary files** of Siglent, LeCroy, Rigol and Tektronix whose lengths contradict each other are refused, and so are records that are not a voltage or current over time.
+
+### Fixed: instruments
+
+- **Replies of SCPI meters and LAN scopes** are read with their unit: `5.12 mV` is no longer 5.12 V, and `CH2:SCAL 0.5` no longer 2. An error message, an empty reply or two values where one is expected is an error, not a reading.
+- **Waveforms from LAN scopes:** an error message in place of the samples, a block with a wrong length, or half a 16-bit sample is refused. It used to be shown as a voltage.
+- **Late replies:** a timeout could make the service give a late answer to the next question of another program.
+- **Modbus RTU:** a late refusal of an earlier command could count as the refusal of the current one, which MetriDeck then called not done. And a late answer could count as the answer to `identify`.
+- **LC1020E:** `--bias-from` leaves an automatic bias on AUTO, the warning about a lower test level also comes when the bias causes it, and `lcr batch --unit uF` works.
+- **LC1020E batches in the desktop** can check parts in pF, nF, µF, µH, mH, kOhm and MOhm. Until now a capacitor below 1 µF could not be entered and always failed. A nominal value of 0, or a unit that the meter does not have, is refused.
+- **LC1020E with "Stream readings" on:** rows that the meter sends by itself are no longer taken for the answer to a command.
+
+### Fixed: logs, analysis and reports
+
+- **Logs** journal what an LCR meter measures and in which unit, mark readings that are not stable, and take the unit of a SCPI meter from its file. A reading that is not a finite number is an error in the journal. The time of a row is from before the instruments are asked.
+- **Saved captures:** a CSV has full precision, and `Capture.save` leaves no half-written file behind.
+- **Reports and Library:** channels in amperes no longer show volts in the setup table, a sweep that goes from capacitance to inductance no longer mixes both in one column and one curve, and a damaged LCR file is named. It used to be left out, or stopped the report.
+- **Meters:** minimum, average and maximum start again when the unit changes.
+
+### Fixed: service and demo
+
+- **`metrideck service --stop`** no longer hangs on the service of a demo, and the demo can no longer start a real service beside its simulated one.
+- On Linux, only you can read the file with the key of the service.
+
+### Known limitations
+
+- Those of [v0.5.0](#v050--io-boards-one-safe-state-for-the-whole-bench-and-two-new-tabs) still hold.
+- What was found and not fixed is new in the [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.1/docs/known-issues.md) as K58 to K69.
+
 ## v0.5.0 — I/O boards, one Safe State for the whole bench, and two new tabs
 
 Built on `v0.4.0`. MetriDeck now controls relays, fans, probes and switches on custom microcontroller/Pi boards and Modbus RTU/TCP modules under the same single-controller and Safe State rules as power supplies and electronic loads, adds dedicated **Supplies & Loads** and **I/O** tabs with a live terminal and Modbus register inspector, and adds a bench-wide **Safe State** button and `metrideck safe` command.
