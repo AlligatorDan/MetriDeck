@@ -55,6 +55,10 @@ python -m pytest -m hardware -v
 
 Slow deep-capture tests (4M/8M transfers taking several minutes) are marked `slow`; exclude them during fast iteration with `-m "hardware and not slow"`.
 
+### Reporting a hardware check
+
+If you have an instrument from the untested list in the [README](README.md#protocol-compatible--untested-hardware), the [hardware verification form](https://github.com/AlligatorDan/MetriDeck/issues/new?template=hardware_verification.yml) says what to run and what to send. A model moves to **Tested hardware** only with its exact firmware version and a report behind it.
+
 ### A real supply or load
 
 No supply or load profile has been checked on real hardware yet. `tools/bench_outputs.py` goes through it step by step with a person at the instrument: whether it answers as its profile says, how fast its report follows a switch, and what happens when a script or the service is killed, a cable is pulled, or ON is pressed at the front panel. It sets 3.3 V / 0.1 A (`--volts`, `--amps`), or 0.05 A on a load, and asks what you see instead of trusting the instrument. Nothing is switched on while the instrument says that it is set to more than 5 V or 0.5 A.

@@ -32,7 +32,7 @@ MetriDeck strictly separates **hardware-verified** instruments from **protocol-c
 
 ### Protocol-compatible / untested hardware
 
-Built against published vendor SCPI/protocol specifications and verified against deterministic loopback simulators (`--fake`). Reports and hardware-verification PRs are welcome! For a supply or load, `tools/bench_outputs.py` walks you through [a bench test](CONTRIBUTING.md#a-real-supply-or-load).
+Built against published vendor SCPI/protocol specifications and verified against deterministic loopback simulators (`--fake`). If you own one of these, please send a [hardware verification report](https://github.com/AlligatorDan/MetriDeck/issues/new?template=hardware_verification.yml): a failure is as useful as a pass. For a supply or load, `tools/bench_outputs.py` walks you through [a bench test](CONTRIBUTING.md#a-real-supply-or-load).
 
 | Instrument / Family | Model ID(s) | Connection | Notes |
 | --- | --- | --- | --- |

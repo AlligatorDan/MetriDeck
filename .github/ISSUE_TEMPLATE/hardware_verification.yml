@@ -1,0 +1,137 @@
+name: Hardware verification
+description: Report how MetriDeck works with a real instrument or I/O board, whether it passed or failed
+title: "[Hardware]: <model> - "
+labels: ["hardware-verification"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Several drivers were written from programming guides and have only run against simulators. Your report decides whether a model moves to **Tested hardware**. **A partial test or a failure is as useful as a pass.**
+
+        **Safety first:** disconnect anything that could be damaged, and keep the instrument's own OFF key in reach. Software cannot guarantee that an output is off.
+
+        **What to run** (replace the address or port with yours, and `siglent-sds802x-hd` and the like with your model from `metrideck drivers list`):
+
+        Instruments on a serial port need `pip install "metrideck[fluke]"`; I/O boards need `metrideck[io]`. LAN instruments need nothing extra.
+
+        - **LAN scope:** connect a known signal, such as the probe compensation output.
+          ```
+          metrideck instruments add siglent-sds802x-hd --address tcp://192.168.1.50:5025 --id dut
+          metrideck -i dut capture --npz check.npz
+          metrideck -i dut measure ch1 freq vpp
+          ```
+          Rigol DHO scopes use port `5555`.
+        - **Bench multimeter:** add it the same way (a serial one with its port, such as `COM5`), then `metrideck meter read dut`.
+        - **Power supply or load:** please do not start with the ordinary commands. Use the [guided bench test](https://github.com/AlligatorDan/MetriDeck/blob/main/CONTRIBUTING.md#a-real-supply-or-load) and start with `--only look`, which only asks questions and switches nothing.
+        - **Fluke ScopeMeter:** `metrideck instruments add fluke124 COM6 --id dut`, then `metrideck -i dut fluke id` and `metrideck -i dut fluke readings`.
+        - **OpenLCR:** `metrideck lcr --port COM7 info`, then `metrideck lcr --port COM7 measure` with a known part.
+        - **I/O board or Modbus module:** follow [I/O boards](https://github.com/AlligatorDan/MetriDeck/blob/main/docs/guides/bench-io.md), with an LED or nothing connected, then `metrideck io check`.
+
+  - type: dropdown
+    id: family
+    attributes:
+      label: Instrument family
+      options:
+        - Siglent HD oscilloscope (SDS800X HD, SDS1000X HD, SDS3000X HD, SDS7000A)
+        - Rigol DHO oscilloscope (DHO800, DHO900)
+        - Hantek DSO2000 oscilloscope
+        - Fluke ScopeMeter
+        - Bench multimeter (OWON XDM1041, Siglent SDM3000X)
+        - Power supply (OWON SPE6103, Siglent SPD3303X)
+        - Electronic load (Siglent SDL1000X)
+        - FNIRSI LC1020E with OpenLCR
+        - I/O board with my own firmware (Arduino, STM32, Raspberry Pi, ...)
+        - Modbus RTU or TCP module
+        - Something else (my own YAML profile or plugin)
+    validations:
+      required: true
+
+  - type: input
+    id: model_firmware
+    attributes:
+      label: Exact model and firmware version
+      description: From the instrument's About page or its `*IDN?` reply. Leave out the serial number.
+      placeholder: "Siglent SDS804X HD, firmware 1.1.3.8"
+    validations:
+      required: true
+
+  - type: input
+    id: connection
+    attributes:
+      label: Connection
+      placeholder: "LAN (TCP 5025), USB, USB-serial at 115200 baud, optical cable, RS-485 adapter, ..."
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: MetriDeck version, OS and Python version
+      placeholder: "MetriDeck 0.5.0, Windows 11 24H2, Python 3.12 (or: standalone Windows zip)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall result
+      options:
+        - Everything I tried worked
+        - Some things worked
+        - It connected, but the values or behaviour were wrong
+        - It did not connect or was not recognised
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What worked
+      description: Tick only what you tried and saw working.
+      options:
+        - label: Connecting and identifying the instrument
+        - label: Readings or measurements agree with the instrument's own display
+        - label: A captured waveform agrees with the screen (volts, time, and trigger position)
+        - label: Changing settings
+        - label: Switching an output on and off, checked with a second instrument
+        - label: Safe State, checked with a second instrument
+        - label: Logging over several minutes
+        - label: The desktop app
+        - label: Pulling the cable and connecting again
+
+  - type: textarea
+    id: comparison
+    attributes:
+      label: What you compared
+      description: The signal or part you used, what the instrument showed, and what MetriDeck said. Numbers help the most.
+      placeholder: |
+        Probe compensation output, 1 kHz, 3 Vpp
+        Scope screen: 1.000 kHz, 3.04 Vpp
+        MetriDeck:    999.98 Hz, 3.03 Vpp
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Commands and output
+      description: What you ran and what it printed, errors included. Please remove serial numbers, user names and local paths. For the guided bench test, paste `results.json` after checking it for the same things.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Oddities, screenshots, or where the programming guide disagrees with the instrument.
+
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have removed serial numbers, local paths and service tokens.
+          required: true
+        - label: MetriDeck may list this model and firmware as tested, with a link to this issue.
+          required: false
