@@ -1,5 +1,7 @@
 # MetriDeck
 
+<img src="https://raw.githubusercontent.com/AlligatorDan/MetriDeck/main/docs/images/metrideck-icon.png" alt="MetriDeck icon" width="112" align="right">
+
 **Open-source Python bench automation suite for electronics test instrumentation** — unify bench oscilloscopes, **Fluke ScopeMeters**, **OpenLCR impedance bridges**, SCPI multimeters, programmable DC supplies/loads, relays and sensors on your own I/O boards, synchronized logging, waveform analysis, `pytest` board verification, and Excel reporting under one headless-first architecture (`GUI` + `CLI` + `Python API` + `pytest` + `--demo` / `--fake` simulator).
 
 - **Multi-vendor oscilloscopes & zero-driver LAN support:** Drive **Hantek DSO2D15** over USB alongside zero-driver TCP/LXI drivers for **Siglent HD** (`SDS800X/1000X/3000X HD`) and **Rigol DHO** (`DHO800/900`), plus external capture importers (Rigol/Siglent/Tektronix/European CSV, Rigol `RG01`/`RG03` `.bin`, Tektronix `:WFM#003`, Siglent `WAVEDESC`, Teledyne LeCroy `.trc`).
