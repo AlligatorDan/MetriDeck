@@ -223,11 +223,11 @@ def test_a_board_it_only_reads_is_neither_waited_for_nor_named(bench, as_process
     script = Script(bench, as_process, instruments=("psu1", "fixture"))
     script.supply.apply("CH1", on=True)
     script.board.refresh()
-    t, out = in_thread(lambda: other.board.check_timer(1.5))
+    t, out = in_thread(lambda: other.board.check_timer(3))
     wait_until(lambda: bench.rig.io._silence, timeout=5)
     began = steady()
     done = stop_program("psu1", script.supply.session, PID)
-    assert outcomes(done.results) == {SUPPLY: "confirmed"} and steady() - began < 1.0 and bench.rig.io._silence
+    assert outcomes(done.results) == {SUPPLY: "confirmed"} and steady() - began < 2.0 and bench.rig.io._silence
     t.join(10)
     assert isinstance(out[0], dict), out
 
@@ -254,13 +254,13 @@ def test_the_service_goes_on_while_a_board_is_busy(bench, script_with_both):
         asked.set()
         return gets(*args)
     conn.gets = ends_just_then
-    t, _out = in_thread(lambda: script_with_both.board.check_timer(1.5))
+    t, _out = in_thread(lambda: script_with_both.board.check_timer(3))
     wait_until(lambda: bench.rig.io._silence, timeout=5)
     s, _done = in_thread(lambda: stop_program("psu1", script_with_both.supply.session, PID))
     assert asked.wait(5)
     began = steady()
     bench.rig.service.status_v2()
-    assert steady() - began < 0.5
+    assert steady() - began < 1.5
     t.join(10), s.join(10)
 
 

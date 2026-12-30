@@ -1,4 +1,5 @@
 """The generator when a program is interrupted or dies, and while its settings are put back (K11, K12, K13)."""
+import contextlib
 import os
 import select
 import signal
@@ -178,50 +179,56 @@ def test_a_generator_with_a_setting_that_could_not_be_put_back_stays_off(caplog)
 
 # ---- a signal handler with the same connection
 
-def test_a_signal_handler_does_not_get_the_answer_to_another_question(served):
-    fake, connect = served
-    transport, write, said = connect(), fake.write, []
+@contextlib.contextmanager
+def signal_while_it_is_asked(fake, question: str, handler):
+    """Ctrl+C comes once the scope has been asked `question`, which it answers after `handler` has run."""
+    asked, handled, write = threading.Event(), threading.Event(), fake.write
 
     def slow(cmd):
-        if cmd.strip().upper() == ":TIM:SCAL?":
-            time.sleep(0.6)
+        if cmd.strip().upper() == question:
+            asked.set()
+            handled.wait(10)
         return write(cmd)
 
-    def handler(*_a):
+    def handle(*_a):
+        try:
+            handler()
+        finally:
+            handled.set()
+
+    def press():
+        if asked.wait(10):
+            signal.raise_signal(signal.SIGINT)
+    fake.write, before = slow, signal.signal(signal.SIGINT, handle)
+    presses = threading.Thread(target=press, daemon=True)
+    presses.start()
+    try:
+        yield
+    finally:
+        presses.join()
+        signal.signal(signal.SIGINT, before)
+        fake.write = write
+
+
+def test_a_signal_handler_does_not_get_the_answer_to_another_question(served):
+    fake, connect = served
+    transport, said = connect(), []
+
+    def handler():
         with pytest.raises(DsoError, match="in the middle of another request"):
             transport.query(":CHAN1:SCAL?")
         said.append("refused")
 
-    fake.write = slow
-    before = signal.signal(signal.SIGINT, handler)
-    timer = threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,))
-    timer.start()
-    try:
+    with signal_while_it_is_asked(fake, ":TIM:SCAL?", handler):
         assert float(transport.query(":TIM:SCAL?")) == fake.state["TIM:SCAL"]
-    finally:
-        timer.join()
-        signal.signal(signal.SIGINT, before)
     assert said == ["refused"]
     assert float(transport.query(":CHAN1:SCAL?")) == fake.state["CHAN1:SCAL"]
 
 
 def test_an_error_of_a_signal_handler_does_not_cost_the_connection(served):
     fake, connect = served
-    transport, write = connect(), fake.write
-
-    def slow(cmd):
-        if cmd.strip().upper() == ":TIM:SCAL?":
-            time.sleep(0.6)
-        return write(cmd)
-
-    fake.write = slow
-    before = signal.signal(signal.SIGINT, lambda *_a: transport.query(":CHAN1:SCAL?"))
-    timer = threading.Timer(0.1, signal.raise_signal, (signal.SIGINT,))
-    timer.start()
-    try:
+    transport = connect()
+    with signal_while_it_is_asked(fake, ":TIM:SCAL?", lambda: transport.query(":CHAN1:SCAL?")):
         with pytest.raises(DsoError, match="in the middle of another request"):
             transport.query(":TIM:SCAL?")
-    finally:
-        timer.join()
-        signal.signal(signal.SIGINT, before)
     assert float(transport.query(":CHAN1:SCAL?")) == fake.state["CHAN1:SCAL"]

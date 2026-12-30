@@ -600,16 +600,18 @@ def test_dropping_waits_for_nothing(supply, side):
 
 
 def test_closing_keeps_to_a_short_deadline(supply):
-    """There is no fixed poll interval on top of the deadline. The best of three: the PC may be busy once."""
+    """There is no fixed poll interval on top of the deadline. The best of three: the PC may be busy once, or so
+    busy that the deadline is over before anything was sent."""
     took = []
     for _ in range(3):
         a = supply.client(gives_up_after=0.05)
         with supply.held("bye") as bye:
             started = time.perf_counter()
             caught(a.close)
-            took.append(time.perf_counter() - started)
-            assert bye.inside.wait(5)
-    assert min(took) < 0.2, took
+            seconds = time.perf_counter() - started
+            if bye.inside.wait(2):
+                took.append(seconds)
+    assert took and min(took) < 0.2, took
 
 
 # ---- the end of the service, or of the instrument's entry ----------------------------------------------

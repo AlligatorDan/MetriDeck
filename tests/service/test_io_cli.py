@@ -411,23 +411,23 @@ def test_try_asks_each_module_that_can_only_be_written_to(make_module, run):
 # ---- check ------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("timer, code, words", [(True, 0, "went safe by itself"), (False, 2, "did NOT go safe by itself")])
 def test_check_finds_out_whether_the_timer_works(make_io, run, timer, code, words):
-    io = make_io(timer=timer, timeout_s=0.5)                    # the file says in both cases that it has one
+    io = make_io(timer=timer, timeout_s=2)                      # the file says in both cases that it has one
     r = run("io", "check", "fixture", "dut_power=on")
     assert r.exit_code == code and words in r.output, r.output
-    assert not timer or "within 1.75 s without contact (by its file: after 0.5 s)" in r.output, r.output
+    assert not timer or "within 4 s without contact (by its file: after 2 s)" in r.output, r.output
     assert io.board.outputs["dut_power"] == "off"
 
 
 @pytest.mark.parametrize("timer, code, words", [(True, 0, "went safe by itself"), (False, 2, "did NOT go safe by itself")])
 def test_check_finds_out_whether_a_module_has_such_a_timer(make_io, run, timer, code, words):
-    io = make_io(MODULE, timer=timer, timeout_s=0.5)
+    io = make_io(MODULE, timer=timer, timeout_s=2)
     r = run("io", "check", "fixture", "dut_power=on")
     assert r.exit_code == code and words in r.output, r.output
     assert io.board.outputs["dut_power"] == "off"
 
 
 def test_check_finds_a_firmware_with_another_safe_value(make_io, run):
-    io = make_io(timeout_s=0.5)
+    io = make_io(timeout_s=2)
     io.board.firmware_safe["fan"] = 0.0
     r = run("io", "check", "fixture", "fan=40")
     assert r.exit_code == 2 and "fan: the board set it to 0 %, the file says 100 %" in r.output

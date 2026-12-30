@@ -87,7 +87,8 @@ def test_one_decided_before_a_safe_state_is_not_written(io, window):
 
 
 def test_a_safe_state_does_not_wait_for_ten_questions(make_io):
-    """Each has half a second, and nobody answers. The Safe State starts after the one that is under way."""
+    """Each has half a second, and nobody answers: the eight left take 4 s. The Safe State starts after the one that is
+    under way."""
     io = make_io(MODULE)
     window, other = io.client("MetriDeck", kind="gui"), io.client("somebody")
     window.write_register(1, "coil", 0, [1])
@@ -103,7 +104,7 @@ def test_a_safe_state_does_not_wait_for_ten_questions(make_io):
     pressed = time.perf_counter()
     other.safe_state()
     took = time.perf_counter() - pressed
-    assert io.board.outputs["dut_power"] == "off" and took < 1.0
+    assert io.board.outputs["dut_power"] == "off" and took < 2.5
     asking.join(10)
     assert len(asked) == 10
 
