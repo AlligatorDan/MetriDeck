@@ -395,7 +395,7 @@ def test_a_board_that_is_removed_goes_safe_and_another_one_is_shown(make_page, c
     two.remove("fixture")
     began = time.perf_counter()
     page.set_instruments(load_instruments())
-    assert time.perf_counter() - began < 0.5, "the window waits for nothing"
+    assert time.perf_counter() - began < 2, "the window waits for nothing"
     assert list(page.panels) == ["relays"] and not panel.isVisible()
     qtbot.waitUntil(lambda: board.outputs["dut_power"] == "off", timeout=5000)
     connected(page, "relays")
@@ -407,7 +407,7 @@ def test_a_removed_board_with_a_change_under_way_is_waited_for_at_the_end(page, 
     assert pause.inside.wait(5)
     began = time.perf_counter()
     page.set_instruments([])
-    assert time.perf_counter() - began < 0.5
+    assert time.perf_counter() - began < 1.5                  # (`shutdown` waits 2 s)
     assert page.stop_workers() is False
     pause.go.set()
     wait_until(page.stop_workers, timeout=10)

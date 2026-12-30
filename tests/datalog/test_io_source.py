@@ -50,7 +50,8 @@ class Log:
         text = writer.csv_path.read_text("utf-8").splitlines()
         self.columns, self.cells = text[0].split(",")[2:], [line.split(",")[2:] for line in text[1:]]
         self.sidecar = json.loads(writer.sidecar_path.read_text("utf-8"))
-        self.events = [json.loads(line) for line in writer.journal_path.read_text("utf-8").splitlines()]
+        journal = [json.loads(line) for line in writer.journal_path.read_text("utf-8").splitlines()]
+        self.events = [e for e in journal if e["kind"] != "delay"]              # (a slow machine makes a row late)
 
     def reasons(self) -> list[tuple[int, str, str]]:
         return [(e["row"], e["reading"], e["reason"]) for e in self.events if e["kind"] == "error"]

@@ -291,9 +291,12 @@ def test_it_does_not_try_all_the_time(monkeypatch):
     b = Cable()
     try:
         _script_is_gone(b)
-        before = b.tries
+        began, before = time.monotonic(), b.tries
         time.sleep(0.6)
-        assert 2 <= b.tries - before <= 4
+        while b.tries - before < 2 and time.monotonic() - began < 5.0:      # a busy machine may need longer
+            time.sleep(0.02)
+        tries = b.tries - before
+        assert 2 <= tries <= 3 + (time.monotonic() - began) / 0.4           # four in 0.6 s, then one in 0.4 s
     finally:
         b.engine.close()
 

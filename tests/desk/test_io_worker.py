@@ -118,10 +118,14 @@ def holds_up(rig, line: str) -> Pause:
 # ---- looking -----------------------------------------------------------------------------------------------------
 def test_it_says_what_the_board_is_and_then_how_it_is_five_times_a_second(window):
     window.looks()
-    began, before = time.perf_counter(), len(window.seen)
-    time.sleep(1.5)
-    rate = (len(window.seen) - before) / (time.perf_counter() - began)
-    assert 3 < rate < 5.5
+    for _ in range(4):                          # a machine that stands still for a moment sees fewer, never more
+        began, before = time.perf_counter(), len(window.seen)
+        time.sleep(1.5)
+        rate = (len(window.seen) - before) / (time.perf_counter() - began)
+        assert rate < 5.5
+        if rate > 3:
+            break
+    assert rate > 3
     assert [p.id for p in window.described] == ["bench-fixture"] and window.failed == [] == window.control
     assert window.view.output("fan").value == 100.0
     numbers = [m.number for s in window.seen for m in s.messages]

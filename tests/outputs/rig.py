@@ -132,18 +132,23 @@ class Raw:
     def times_out(self, session: str, **kw) -> None:
         """A change that is done, whose caller stops waiting just before that is decided."""
         e, inside, go, real = self.engine, threading.Event(), threading.Event(), self.engine._commit
+        wait = e._wait
 
         def held(job, ch):
             inside.set()
             assert go.wait(5)
             return real(job, ch)
-        e._commit = held
+
+        def gives_up(future, timeout, **options):
+            assert inside.wait(5)               # not by the clock: a busy machine may need long to get there
+            return wait(future, 0.01, **options)
+        e._commit, e._wait = held, gives_up
         try:
-            out = caught(lambda: self.apply(session, timeout=0.05, **kw))
+            out = caught(lambda: self.apply(session, timeout=5, **kw))
             assert inside.is_set() and isinstance(out, UncertainExecution), out
         finally:
             go.set()
-            e._commit = real
+            e._commit, e._wait = real, wait
         self.settle()
 
     def settle(self) -> None:

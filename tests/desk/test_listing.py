@@ -35,7 +35,7 @@ def slow_win(qtbot, tmp_path, monkeypatch):
 
     def slow(self):
         calls.append(threading.current_thread() is threading.main_thread())
-        time.sleep(0.3)
+        time.sleep(1)
         return real(self)
     monkeypatch.setattr(Library, "list_captures", slow)
     win = MainWindow(cfg, StubWorker())
@@ -54,7 +54,7 @@ def test_listing_never_blocks_the_gui_thread(slow_win, qtbot):
     win.library_tab.refresh()
     win.analyse_tab.refresh()
     win.report_tab.refresh()
-    assert time.monotonic() - t0 < 0.1
+    assert time.monotonic() - t0 < 0.8
     qtbot.waitUntil(lambda: win.library_tab.captures_table.rowCount() == 1, timeout=5000)
     qtbot.waitUntil(lambda: win.report_tab.capture_list.count() == 1, timeout=5000)
     qtbot.waitUntil(lambda: win.analyse_tab.capture_combo.count() == 2, timeout=5000)

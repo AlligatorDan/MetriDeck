@@ -129,13 +129,13 @@ def test_opening_a_capture_does_not_block_the_window(rig, monkeypatch, qtbot):
     real = lib_mod.Capture.load
 
     def slow_load(path):
-        time.sleep(0.5)                       # a deep capture takes seconds to decompress
+        time.sleep(2)                         # a deep capture takes seconds to decompress
         return real(path)
     monkeypatch.setattr(lib_mod.Capture, "load", staticmethod(slow_load))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(ext.npz), "")))
     t0 = time.perf_counter()
     rig.tab.open_button.click()
-    assert time.perf_counter() - t0 < 0.2     # the click did not wait for the file to be read
+    assert time.perf_counter() - t0 < 1.5     # the click did not wait for the file to be read
     qtbot.waitUntil(lambda: rig.win.current_record is not None, timeout=10000)
     assert rig.win.current_record.npz == ext.npz
 

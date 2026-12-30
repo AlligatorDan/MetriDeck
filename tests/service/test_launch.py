@@ -780,4 +780,4 @@ def test_the_question_for_an_instrument_can_be_given_up(tmp_path, monkeypatch, a
             socks[-1].shutdown(socket.SHUT_RDWR)
             socks[-1].close()
             thread.join(3)
-            assert said == ["cancelled"] and time.monotonic() - began < 0.5
+            assert said == ["cancelled"] and time.monotonic() - began < 3

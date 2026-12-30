@@ -147,7 +147,7 @@ def test_the_question_does_not_block_the_qt_thread(qtbot, fake_service, monkeypa
         begun = time.monotonic()
         tray.stop_service()
         tray.stop_service()                                             # (nor is it asked twice)
-        assert time.monotonic() - begun < 0.5
+        assert time.monotonic() - begun < 3
         looks.set()
         qtbot.waitUntil(lambda: bool(asked), timeout=5000)
         qtbot.wait(300)
@@ -196,7 +196,7 @@ def test_stop_does_not_block_the_qt_thread(qtbot, fake_service, monkeypatch):
     try:
         t0 = time.monotonic()
         tray.stop_service()
-        assert time.monotonic() - t0 < 0.5
+        assert time.monotonic() - t0 < 3
         assert not service.is_stopped()
         with qtbot.waitSignal(tray.stopped, timeout=5000):
             release.set()

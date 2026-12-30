@@ -61,7 +61,7 @@ def test_a_serial_port():
     t = time.perf_counter()
     for _ in range(50):
         assert stream.read(0) == b""                # looked at before every command: it must not wait
-    assert time.perf_counter() - t < 0.5
+    assert time.perf_counter() - t < 2              # (50 times 0.1 s if it did)
     stream.close()
     with pytest.raises(ExchangeFailed) as e:
         stream.write(b"x")

@@ -546,7 +546,7 @@ def test_serial_an_off_does_not_wait_for_a_late_reply(monkeypatch):
     tr, port = _slow_serial(monkeypatch, None, knows_idn=False)
     t0 = time.monotonic()
     tr.write("OUTP OFF")
-    assert time.monotonic() - t0 < 0.1
+    assert time.monotonic() - t0 < 1            # (a question waits 2 s)
     assert port.sent[-1] == b"OUTP OFF\n"
 
 

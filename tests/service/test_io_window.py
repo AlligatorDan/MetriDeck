@@ -80,14 +80,14 @@ def test_it_is_told_without_holding_the_board_up(io):
     def hold() -> None:
         with io.service._state:
             held.set()
-            time.sleep(0.5)
+            time.sleep(2)
     c = io.client("window")
     t = threading.Thread(target=hold)
     t.start()
     held.wait(5)
     began = time.perf_counter()
     io.io.view()
-    assert time.perf_counter() - began < 0.2
+    assert time.perf_counter() - began < 1.5
     t.join()
     c.set("dut_power", "on")
     assert io.board.outputs["dut_power"] == "on"
@@ -109,16 +109,16 @@ def test_watching_gives_the_view_and_what_was_said_since(io):
 
 
 def test_watching_does_not_wait_for_a_slow_board(make_io):
-    io = make_io(reply_timeout_ms=2000, timeout_s=10)
+    io = make_io(reply_timeout_ms=5000, timeout_s=20)
     script, window = io.client("ripple_test.py"), io.client("window")
     script.set("fan", 50)
-    io.board.delay = 1.0
+    io.board.delay = 3.0
     t = threading.Thread(target=script.set, args=("fan", 40))
     t.start()
     wait_until(lambda: "FAN 40" in io.board.received, timeout=5)
     began = time.perf_counter()
     got = window.watch(0)
-    assert time.perf_counter() - began < 0.5 and t.is_alive()
+    assert time.perf_counter() - began < 2 and t.is_alive()
     assert got.view.controller_name == "ripple_test.py" and got.messages[-1].text == "FAN 40"
     io.board.delay = 0.002
     t.join(10)

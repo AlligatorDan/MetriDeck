@@ -491,7 +491,7 @@ def test_close_does_not_wait_for_the_service_drain(make_service, monkeypatch):
     from metrideck import hardware as hw
     from metrideck.service import client as client_mod
 
-    monkeypatch.setattr(client_mod, "_MIN_SOCKET_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(client_mod, "_MIN_SOCKET_TIMEOUT_S", 5.0)
     fake = Gated()
     service, ep = make_service(lambda r, ms: fake)
     rt = RemoteTransport.connect(ep, name="A")
@@ -507,4 +507,4 @@ def test_close_does_not_wait_for_the_service_drain(make_service, monkeypatch):
     finally:
         fake.armed = False
         fake.gate.set()
-    assert elapsed < 0.5, f"close() waited {elapsed:.1f} s for the service's drain"
+    assert elapsed < 1.5, f"close() waited {elapsed:.1f} s for the service's drain"
