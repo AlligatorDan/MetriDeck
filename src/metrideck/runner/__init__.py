@@ -1,0 +1,1 @@
+"""Test plans: a YAML file that says what to do with the bench and which readings are good (no Qt here)."""
