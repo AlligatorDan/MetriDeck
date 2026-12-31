@@ -3,8 +3,8 @@ import json
 import numpy as np
 import pytest
 
-from metrideck.desk import analyses, report
-from metrideck.desk.math_channels import evaluate, parse_defs
+from metrideck.records import analyses, report
+from metrideck.records.math_channels import evaluate, parse_defs
 from metrideck.waveform import Trace
 from .conftest import make_capture
 

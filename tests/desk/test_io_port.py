@@ -15,8 +15,8 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from metrideck.auxio.profile import io_profile_from_text  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck import colours  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.io_page import ADD_LABEL, OPEN_LABEL  # noqa: E402
 from metrideck.desk.io_port import ONLY, OpenPortDialog, PortTerminal, PortWorker  # noqa: E402
 from metrideck.desk.io_terminal import WARNING  # noqa: E402

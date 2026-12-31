@@ -28,21 +28,21 @@ from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to metrideck.qt_gc)
 from ..service.theme import apply_dark, apply_light, desk_stylesheet
-from . import colours
+from .. import colours
 from . import status as st
 from .analyse_tab import AnalyseTab
 from .busy_popup import Busy
 from .capture_tab import CaptureTab
-from .config import DeskConfig, DeviceMath
+from ..config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
 from .io_page import IoPage
-from .library import CaptureRecord, Library, reload_verified, sidecar_absent
+from ..records.library import CaptureRecord, Library, reload_verified, sidecar_absent
 from .library_tab import LibraryTab
 from .listing import CaptureLister
 from .log_tab import LogTab
 from .log_worker import LogWorker
 from .meters_page import MetersPage
-from .report import app_version
+from ..records.report import app_version
 from .report_tab import ReportTab
 from .safe_state import SafeStateButton, SafeStateInReach, SafeStateWindow, can_be_switched
 from .status import StatusView

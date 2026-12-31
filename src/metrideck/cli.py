@@ -1196,8 +1196,8 @@ def _run_log(ctx: click.Context, definition: LogDefinition, out_dir: Path | None
     """The run: open every instrument the readings name, log one row at a time, and close them all
     whatever happens in between - an `ExitStack`, so a later failure lets go of everything opened before
     it, and the meter's session always ends through its client."""
-    from .desk.config import DeskConfig        # the log and captures folders, as `trend download --log` does
-    from .desk.library import Library
+    from .config import DeskConfig        # the log and captures folders, as `trend download --log` does
+    from .records.library import Library
 
     if parquet and not parquet_available():
         raise DsoError('Parquet export requires pyarrow. Install with: pip install "metrideck[parquet]"')

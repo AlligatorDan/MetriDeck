@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from metrideck.auxio.profile import load_io_profile  # noqa: E402
 from metrideck.auxio.sim import SimBoard  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.io_page import IoPage, is_board  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402

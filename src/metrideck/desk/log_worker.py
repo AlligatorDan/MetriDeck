@@ -46,7 +46,7 @@ from ..instruments.scpi_scopes import ScpiScopeBase
 from ..scope import Scope
 from ..service.protocol import is_cancelled
 from . import io_worker
-from .library import Library
+from ..records.library import Library
 
 log = logging.getLogger("metrideck.desk")
 

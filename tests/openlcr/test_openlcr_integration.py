@@ -12,9 +12,9 @@ from click.testing import CliRunner
 
 from metrideck import FakeLCR, OpenLCR, TriggerRule, cli
 from metrideck.datalog import CsvLogWriter, HantekSource, LogDefinition, LogRunner, OpenLcrSource, ReadingRef, Waveform
-from metrideck.desk.config import DeskConfig
-from metrideck.desk.library import Library
-from metrideck.desk.report import export_group_report, export_report
+from metrideck.config import DeskConfig
+from metrideck.records.library import Library
+from metrideck.records.report import export_group_report, export_report
 from metrideck.errors import DsoError
 from metrideck.fake import FakeTransport
 from metrideck.instruments.openlcr import BatchSpec, CapacitorDut, FakeLCRLink
@@ -235,8 +235,8 @@ def test_core_headless_modules_import_zero_pyside6():
         "import metrideck; "
         "import metrideck.instruments.openlcr; "
         "import metrideck.datalog; "
-        "import metrideck.desk.library; "
-        "import metrideck.desk.report; "
+        "import metrideck.records.library; "
+        "import metrideck.records.report; "
         "import metrideck.cli_lcr; "
         "bad = [m for m in sys.modules if m.startswith('PySide6') or m.startswith('shiboken6')]; "
         "assert not bad, f'PySide6 imported in headless core: {bad}'"

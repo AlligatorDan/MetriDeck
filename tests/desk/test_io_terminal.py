@@ -14,7 +14,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton  # noqa: E402
 
 from metrideck.auxio.messages import Message  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.io_terminal import KEEPS, WARNING, Terminal  # noqa: E402
 from metrideck.service.theme import apply_dark, apply_light, desk_stylesheet  # noqa: E402
 

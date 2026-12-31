@@ -40,12 +40,13 @@ from ..instruments.scpi_scopes.rigol_dho import RIGOL_DEPTHS
 from ..instruments.scpi_scopes.siglent_hd import SIGLENT_DEPTHS, SIGLENT_TIMEBASES, SIGLENT_VDIVS
 from ..units import format_eng, parse_eng
 from ..waveform import Capture
-from . import colours, setup_form
+from .. import colours
+from . import setup_form
 from .capture_bar import CaptureMeta
 from .capture_tab import capture_style, live_style
-from .library import Library
+from ..records.library import Library
 from .plot import WaveformView
-from .quantities import parse_typed
+from ..quantities import parse_typed
 from .status import instrument_view
 
 log = logging.getLogger(__name__)

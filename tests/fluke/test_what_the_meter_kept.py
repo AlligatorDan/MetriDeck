@@ -92,7 +92,7 @@ def test_mega_is_not_milli(text, value):
 
 
 def test_the_cli_refuses_mega(monkeypatch, tmp_path):
-    monkeypatch.setattr("metrideck.desk.config.DeskConfig.load",
+    monkeypatch.setattr("metrideck.config.DeskConfig.load",
                         lambda: type("Cfg", (), {"captures_dir": tmp_path, "logs_dir": tmp_path})())
     assert CliRunner().invoke(cli, ["fluke", "--fake", "set", "A range", "5 MV/div"]).exit_code == 2
 

@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QLabel, QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk import busy_popup  # noqa: E402
 from metrideck.desk.busy_popup import Busy, BusyPopup, Holder, StoppedBar, also_controlled, holder_of  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.supplies_page import SuppliesPage  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 from metrideck.errors import DsoError, StaleDecision  # noqa: E402

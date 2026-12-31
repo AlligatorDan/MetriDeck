@@ -11,7 +11,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtWidgets import QApplication, QScrollArea, QWidget  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import TABS, MainWindow  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 from metrideck.service.theme import apply_dark  # noqa: E402

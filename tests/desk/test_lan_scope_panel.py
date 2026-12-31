@@ -9,7 +9,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
 from metrideck.desk.scpi_scope_panel import ScpiScopePanel  # noqa: E402
 from metrideck.errors import ScopeTimeout  # noqa: E402

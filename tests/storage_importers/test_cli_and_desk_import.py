@@ -144,8 +144,8 @@ def test_desk_library_tab_import_button_and_async_import(qtbot, tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
 
-    from metrideck.desk.config import DeskConfig
-    from metrideck.desk.library import Library
+    from metrideck.config import DeskConfig
+    from metrideck.records.library import Library
     from metrideck.desk.library_tab import LibraryTab
 
     lib = Library(tmp_path / "lib")

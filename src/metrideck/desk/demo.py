@@ -16,9 +16,9 @@ from ..errors import DsoError
 from ..instruments.registry import HANTEK, InstrumentConfig, instruments_path
 from ..waveform import Capture, Trace
 from . import demo_script
-from .config import DeskConfig
+from ..config import DeskConfig
 from .demo_boards import SimulatedBoards, write_files
-from .library import Library
+from ..records.library import Library
 
 # The demo's instrument list: its own service simulates all of them. The ports and addresses are labels only (192.0.2.x
 # belongs to nobody), and the demo's list and its folder of descriptions are separate from the owner's.

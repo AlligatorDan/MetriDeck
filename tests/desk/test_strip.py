@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.strip import Strip  # noqa: E402
 
 from .looks import buttons, press, seen  # noqa: E402

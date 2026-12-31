@@ -14,9 +14,9 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
-from metrideck.desk import library as lib_mod  # noqa: E402
+from metrideck.records import library as lib_mod  # noqa: E402
 from metrideck.desk import library_tab as lt  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.instruments.registry import HANTEK, InstrumentConfig  # noqa: E402
 

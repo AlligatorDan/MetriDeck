@@ -7,9 +7,9 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from . import colours
+from .. import colours
 from .busy_popup import Busy, StoppedBar
-from .config import DeskConfig
+from ..config import DeskConfig
 from .strip import Strip
 
 

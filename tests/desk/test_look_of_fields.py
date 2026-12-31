@@ -10,7 +10,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLineEdit  # noqa: E402
 
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.service.theme import apply_dark, apply_light, desk_stylesheet  # noqa: E402
 
 

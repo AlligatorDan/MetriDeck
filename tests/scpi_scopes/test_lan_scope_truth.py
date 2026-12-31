@@ -7,8 +7,8 @@ import inspect
 import pytest
 
 from metrideck.datalog.sources import ScpiScopeSource
-from metrideck.desk import quantities as qty
-from metrideck.desk.report import setup_rows
+from metrideck import quantities as qty
+from metrideck.records.report import setup_rows
 from metrideck.errors import DsoError, ScopeTimeout, ServiceGone
 from metrideck.instruments.scpi_scopes.rigol_dho import FakeRigolDHO, RigolDHO
 from metrideck.instruments.scpi_scopes.siglent_hd import FakeSiglentHD, SiglentHD

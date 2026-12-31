@@ -769,8 +769,8 @@ def import_cmd(
     """Import an external oscilloscope capture (.csv, .wfm, .bin) into the MetriDeck Library."""
     from pathlib import Path
 
-    from .desk.config import DeskConfig
-    from .desk.library import Library
+    from .config import DeskConfig
+    from .records.library import Library
     from .importers import ImportFormatError, import_capture
 
     src = Path(file)

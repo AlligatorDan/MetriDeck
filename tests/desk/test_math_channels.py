@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 
-from metrideck.desk.math_channels import (
+from metrideck.records.math_channels import (
     MATH_IDS, MathDef, default_def, display_name, evaluate, next_free_id, parse_defs, result_unit,
     to_json, users_of, OPS, MAX_MATH, UNIT_MAX,
 )

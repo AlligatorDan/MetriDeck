@@ -9,8 +9,8 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtWidgets import QGroupBox  # noqa: E402
 
-from metrideck.desk import colours  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck import colours  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.status import StatusView  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 

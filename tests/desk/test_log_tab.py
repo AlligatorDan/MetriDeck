@@ -27,9 +27,9 @@ from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 from metrideck.datalog.definition import LogDefinition, ReadingRef  # noqa: E402
-from metrideck.desk import library as library_mod  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records import library as library_mod  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk import log_tab as log_tab_mod  # noqa: E402
 from metrideck.desk.log_tab import MAX_VIEW_NOTICES, STOP_ROWS, LogTab  # noqa: E402
 from metrideck.desk.log_worker import MAX_NOTICES, LogState, LogWorker, notice_text  # noqa: E402

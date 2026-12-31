@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from metrideck import Scope
-from metrideck.desk.library import Library
+from metrideck.records.library import Library
 from metrideck.waveform import Capture
 
 from .conftest import make_capture
@@ -75,7 +75,7 @@ def test_report_names_newest_checked_capture_with_mixed_dates(tmp_path, request)
 def test_report_keeps_timezone_with_excel_datetime(tmp_path):
     openpyxl = pytest.importorskip("openpyxl")
     pytest.importorskip("xlsxwriter")
-    from metrideck.desk.report import export_report
+    from metrideck.records.report import export_report
 
     cap = make_capture()
     cap.timestamp = cap.timestamp.replace(tzinfo=timezone(timedelta(hours=-5)))

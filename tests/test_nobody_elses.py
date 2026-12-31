@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from metrideck.desk import config
+from metrideck import config
 from metrideck.drivers import loader
 from metrideck.instruments.registry import instruments_path
 from metrideck.service.endpoint import service_dir

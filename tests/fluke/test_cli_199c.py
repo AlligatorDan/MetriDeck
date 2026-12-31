@@ -45,7 +45,7 @@ def _serve_fakes(monkeypatch, shape: str):
     the documents folder are redirected, and a test that looks for a service of its own is refused. Returns
     (`started`, `make`): `make(mode)` starts the service, with `sim199c` links in `mode`, and the list every link
     the service opens is put in; `started` is stopped at teardown by the fixture that calls this."""
-    from metrideck.desk import config as desk_config
+    from metrideck import config as desk_config
     from metrideck.fake import FakeTransport
     from metrideck.service import app as service_app
     from metrideck.service import launch
@@ -581,8 +581,8 @@ def _serve_manual_199c(monkeypatch, captures_dir: Path):
     does, and a test that looks for a service of its own is refused. The desk config is a real file written
     here, with `captures_dir` set explicitly to `captures_dir` (review I6: the config is never the defaults
     a missing file would give). Returns (`service`, `port`); the fixture that calls this stops the service."""
-    from metrideck.desk import config as desk_config
-    from metrideck.desk.config import DeskConfig
+    from metrideck import config as desk_config
+    from metrideck.config import DeskConfig
     from metrideck.fake import FakeTransport
     from metrideck.service import app as service_app
     from metrideck.service import launch
@@ -777,7 +777,7 @@ def test_set_direct_backup_id_is_the_port_the_opener_used(monkeypatch, tmp_path)
     entry's port at the moment it opened the meter. A registry change after the open (a concurrent
     `instruments add` moving the meter to COM10) must not move the backup folder."""
     from metrideck import cli_fluke
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.instruments import registry
     from metrideck.instruments.registry import InstrumentConfig
 

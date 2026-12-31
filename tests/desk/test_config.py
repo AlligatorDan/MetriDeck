@@ -1,6 +1,6 @@
 import json
 
-from metrideck.desk.config import DeskConfig, DeviceMath
+from metrideck.config import DeskConfig, DeviceMath
 
 MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
 
@@ -38,7 +38,7 @@ def test_device_math_save_failure_is_swallowed(tmp_path):
 
 
 def test_default_config_path_uses_env_or_platformdirs(tmp_path, monkeypatch):
-    from metrideck.desk import config
+    from metrideck import config
 
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(tmp_path / "custom.json"))
     assert config.default_config_path() == tmp_path / "custom.json"

@@ -8,11 +8,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from metrideck.desk import demo, report
-from metrideck.desk.config import DeskConfig
-from metrideck.desk.library import Library
+from metrideck.desk import demo
+from metrideck.records import report
+from metrideck.config import DeskConfig
+from metrideck.records.library import Library
 from metrideck.desk.meter_deck import MeterReadoutTile, MeterTileConfig
-from metrideck.desk.quantities import parse_typed
+from metrideck.quantities import parse_typed
 from metrideck.desk.report_tab import ReportTab
 from metrideck.errors import DsoError
 from metrideck.instruments.openlcr import OpenLCR

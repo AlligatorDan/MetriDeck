@@ -28,7 +28,7 @@ from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
 from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import InstrumentsPage  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.log_worker import LogWorker  # noqa: E402
 from metrideck.instruments.fluke import sim199c  # noqa: E402
 from metrideck.instruments.fluke.scopemeter import MeterStatus  # noqa: E402
@@ -36,7 +36,7 @@ from metrideck.instruments.fluke.scopemeter import FlukeScopeMeter  # noqa: E402
 from metrideck.instruments.models import MODELS  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig, instruments_path  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 
 from .test_fluke_panel import StubFlukeWorker  # noqa: E402

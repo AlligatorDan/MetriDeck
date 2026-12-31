@@ -6,8 +6,8 @@ import pytest
 from metrideck import analysis
 from metrideck import hardware as hw
 from metrideck.analysis import UnusableSignal
-from metrideck.desk import analyses
-from metrideck.desk.math_channels import _integrate
+from metrideck.records import analyses
+from metrideck.records.math_channels import _integrate
 from metrideck.errors import ProtocolError
 from metrideck.fake import FakeTransport
 from metrideck.waveform import Capture, Trace, read_transfer

@@ -9,7 +9,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from metrideck.desk import worker as worker_mod  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.desk.worker import ScopeWorker  # noqa: E402
 from metrideck.errors import DsoError, ScopeNotFound  # noqa: E402

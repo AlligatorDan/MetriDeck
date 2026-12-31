@@ -186,7 +186,7 @@ def test_a_setting_that_makes_no_sense_is_left_out(model):
 def test_a_frame_that_was_to_be_saved_is_saved_when_the_panel_closes(qtbot, tmp_path):
     """Save frame during a Live read waits its turn behind it; closing then threw it away without a word."""
     pytest.importorskip("PySide6")
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
     from metrideck.desk.scpi_scope_panel import ScpiScopePanel
 
     sim, reading, go_on = FakeSiglentHD(points=1000), threading.Event(), threading.Event()

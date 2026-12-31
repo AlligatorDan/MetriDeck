@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
 from .busy_popup import Busy
-from .config import DeskConfig
+from ..config import DeskConfig
 from .instrument_tab import InstrumentTab
 from .notice import see_through
 from .scpi_panel import ScpiInstrumentPanel

@@ -953,7 +953,7 @@ def test_fluke_file_outputs_refuse_a_directory(tmp_path, args):
 def _own_desk_config(monkeypatch, tmp_path):
     """A desk config of this test's own, with its captures folder in `tmp_path`, so a `set`'s backup is
     never filed under the user's folders (review I6, as the 199C's CLI tests do)."""
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     config_path = tmp_path / "metrideck.json"
     DeskConfig(path=config_path, captures_dir=tmp_path / "captures").save()
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(config_path))

@@ -51,7 +51,7 @@ from ..instruments.fluke.setup_map_199c import (
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
-from . import colours
+from .. import colours
 from .status import instrument_view, view as scope_status_view
 
 PRESETS: tuple[tuple[str, str], ...] = (

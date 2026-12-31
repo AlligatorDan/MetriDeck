@@ -9,9 +9,10 @@ import numpy as np
 import openpyxl
 import pytest
 
-from metrideck.desk import analyses, config, report
-from metrideck.desk.config import DeskConfig
-from metrideck.desk.library import Library
+from metrideck import config
+from metrideck.records import analyses, report
+from metrideck.config import DeskConfig
+from metrideck.records.library import Library
 from metrideck.importers import import_capture
 from metrideck.waveform import Capture, Trace
 

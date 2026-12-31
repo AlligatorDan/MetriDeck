@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QGroupBox, QLabel, QPlainTextEdit, Q
 
 from metrideck.auxio.profile import load_io_profile  # noqa: E402
 from metrideck.auxio.types import ErrorEntry, IoView, Lock, OutputView, Reading, Watched  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.io_panel import IoPanel  # noqa: E402
 from metrideck.desk.io_terminal import WARNING  # noqa: E402
 from metrideck.desk.io_worker import Done  # noqa: E402

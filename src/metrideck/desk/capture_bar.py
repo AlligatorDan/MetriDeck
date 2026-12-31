@@ -10,7 +10,7 @@ import re
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QProgressBar, QSizePolicy, QWidget
 
-from . import colours
+from .. import colours
 
 DEFAULT_NAME = "Capture 1"
 NAME_TIP = "Name of the next capture in the library. A number at the end counts up after each capture."

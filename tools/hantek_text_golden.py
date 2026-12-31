@@ -28,8 +28,8 @@ for p in (str(ROOT / "src"), str(ROOT / "tests")):
 import openpyxl  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from metrideck.desk import report  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records import report  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.plot import WaveformView, capture_title  # noqa: E402
 
 from desk.conftest import make_capture  # noqa: E402  (the capture the desk tests use)

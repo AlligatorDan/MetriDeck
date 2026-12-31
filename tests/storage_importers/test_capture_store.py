@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 import numpy as np
 import pytest
 
-from metrideck.desk.library import Library, capture_fingerprint
-from metrideck.desk.report import DEEP_CSV_LIMIT, export_report
+from metrideck.records.library import Library, capture_fingerprint
+from metrideck.records.report import DEEP_CSV_LIMIT, export_report
 from metrideck.storage import (
     CaptureStore,
     load_capture_data,
@@ -219,7 +219,7 @@ def test_auto_unequal_lengths_fallback_explicit_suffix_and_stem_collision_h1_m1_
     assert by_name["copied_stem.npz"].points == 100
     assert by_name["copied_stem.parquet"].name == "copied_stem"
     assert by_name["copied_stem.parquet"].points == 600
-    monkeypatch.setattr("metrideck.desk.trash.to_recycle_bin", lambda ps: [x.unlink() for x in ps])
+    monkeypatch.setattr("metrideck.records.trash.to_recycle_bin", lambda ps: [x.unlink() for x in ps])
     lib_l1.delete(by_name["copied_stem.parquet"])
     assert not pq_path.exists()
     assert legacy_json.exists() and npz_path.exists()
@@ -385,7 +385,7 @@ def test_two_formats_never_share_a_stem_when_saved_at_the_same_time(tmp_path, mo
     pytest.importorskip("pyarrow")
     import threading
 
-    from metrideck.desk import library as library_mod
+    from metrideck.records import library as library_mod
 
     both_looked = threading.Barrier(2, timeout=2)
     real_exists, looked = library_mod.Path.exists, threading.local()

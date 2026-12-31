@@ -25,14 +25,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from metrideck.desk import report  # noqa: E402
+from metrideck.records import report  # noqa: E402
 from PySide6.QtCore import QPoint  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import InstrumentsPage  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.log_worker import LogWorker  # noqa: E402
 from metrideck.instruments.fluke.scopemeter import HELD_MESSAGE  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402
@@ -441,7 +441,7 @@ def test_the_capture_tab_lists_the_190_the_service_reports(qtbot, fake_190_servi
     registry_file = Path(os.environ["METRIDECK_INSTRUMENTS"])
     before = registry_file.read_bytes() if registry_file.exists() else None
 
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.meters_page import MetersPage
 
     started: list[FlukeWorker] = []

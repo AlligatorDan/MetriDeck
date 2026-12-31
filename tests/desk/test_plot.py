@@ -230,7 +230,7 @@ def test_view_mode_buttons_show_which_is_active(qtbot):
 
 @pytest.mark.parametrize("dark", [True, False])
 def test_active_view_mode_is_filled(qtbot, dark):
-    from metrideck.desk import colours
+    from metrideck import colours
     v = WaveformView()
     qtbot.addWidget(v)
     v.apply_theme(dark)
@@ -345,8 +345,8 @@ def test_hantek_text_unchanged(qtbot, tmp_path):
     openpyxl = pytest.importorskip("openpyxl")
     import re
     import zipfile
-    from metrideck.desk import report
-    from metrideck.desk.library import Library
+    from metrideck.records import report
+    from metrideck.records.library import Library
     from metrideck.desk.plot import capture_title
 
     golden = _golden_sections()
@@ -426,7 +426,7 @@ def test_fluke_scope_view_uses_recorded_scale_centered_on_zero(qtbot):
 
 def test_fluke_title_shows_capture_time_and_keeps_channel_labels_when_fresh_is_none(qtbot):
     from metrideck.desk.plot import capture_title
-    from metrideck.desk.quantities import is_fluke_settings
+    from metrideck.quantities import is_fluke_settings
 
     ts = datetime(2026, 12, 1, 19, 39, 20)
     cap = Capture({
@@ -900,7 +900,7 @@ def test_math_sub_values_and_fluke_labels(qtbot):
 
 def test_math_colour_curve_dashed_and_follows_theme(qtbot):
     from PySide6.QtCore import Qt
-    from metrideck.desk.colours import math_colour
+    from metrideck.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1148,7 +1148,7 @@ def test_readout_grid_stays_compact_on_left_at_wide_width(qtbot):
 
 def test_fluke_division_range_snaps_to_screen_pixel_and_clean_ticks(qtbot):
     from metrideck.desk.plot import division_range
-    from metrideck.desk.quantities import readable_fluke_settings
+    from metrideck.quantities import readable_fluke_settings
 
     tr_a = Trace(1, np.array([0.0, 1.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
     tr_b = Trace(2, np.array([-2.0, 2.0]), 1e6, 0.0, 0.0, sample_resolution=1e-3, unit="V")
@@ -1767,7 +1767,7 @@ def _vi_capture(points=200):
 
 
 def test_set_math_draws_curve_and_readout(qtbot):
-    from metrideck.desk.colours import math_colour
+    from metrideck.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1890,7 +1890,8 @@ def test_live_skip_rule(qtbot, monkeypatch):
         now[0] += 5.0                               # one evaluation "takes" 5 s
         return real(*a, **k)
 
-    from metrideck.desk import math_channels, plot
+    from metrideck.desk import plot
+    from metrideck.records import math_channels
     real = math_channels.evaluate
     monkeypatch.setattr(plot.mc, "evaluate", slow_evaluate)
 
@@ -1920,7 +1921,8 @@ def test_live_skip_rule(qtbot, monkeypatch):
 def test_live_skip_recovers_at_a_steady_cadence(qtbot, monkeypatch):
     """One slow evaluation must not freeze the math: at most one frame in a row is skipped, and the cost
     is measured again each time it evaluates."""
-    from metrideck.desk import math_channels, plot
+    from metrideck.desk import plot
+    from metrideck.records import math_channels
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1958,7 +1960,7 @@ def test_math_names_follow_channel_names(qtbot):
 
 
 def test_math_emphasis_and_four_channels(qtbot):
-    from metrideck.desk.colours import math_colour
+    from metrideck.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -1990,7 +1992,7 @@ def test_clear_keeps_math_definitions(qtbot):
 
 
 def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
-    from metrideck.desk.colours import math_colour
+    from metrideck.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -2007,7 +2009,7 @@ def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
 
 
 def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
-    from metrideck.desk.colours import math_colour
+    from metrideck.colours import math_colour
 
     v = WaveformView()
     qtbot.addWidget(v)
@@ -2021,7 +2023,8 @@ def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
 
 
 def test_show_saved_capture_evaluates_math_once(qtbot, monkeypatch):
-    from metrideck.desk import math_channels, plot
+    from metrideck.desk import plot
+    from metrideck.records import math_channels
 
     v = WaveformView()
     qtbot.addWidget(v)

@@ -27,8 +27,8 @@ from ..storage import (
 )
 from ..waveform import Capture
 from . import trash
-from ._record_lock import record_lock
-from .config import atomic_write_text
+from .._record_lock import record_lock
+from ..config import atomic_write_text
 from .math_channels import parse_defs, to_json
 
 if TYPE_CHECKING:

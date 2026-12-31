@@ -24,13 +24,13 @@ from ..auxio.profile import CAPABILITY, IoProfile
 from ..datalog.definition import LogDefinition, ReadingRef, TriggerRule, validate
 from ..datalog.parquet import export_log_parquet, parquet_available
 from ..instruments.models import get_model
-from . import colours
-from .config import DeskConfig
-from .library import Library
+from .. import colours
+from ..config import DeskConfig
+from ..records.library import Library
 from .capture_tab import capture_style
 from .io_rows import unit_shown
 from .log_worker import LogWorker
-from .quantities import reading_label
+from ..quantities import reading_label
 
 log = logging.getLogger("metrideck.desk")
 

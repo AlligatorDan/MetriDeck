@@ -13,7 +13,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Slot  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from metrideck.desk.library import LcrBatchRecord, LcrSweepRecord, Library  # noqa: E402
+from metrideck.records.library import LcrBatchRecord, LcrSweepRecord, Library  # noqa: E402
 from metrideck.desk.openlcr_panel import OpenLcrPanel  # noqa: E402
 from metrideck.desk.openlcr_worker import POLL_MIN_MS, OpenLcrWorker  # noqa: E402
 from metrideck.instruments.openlcr import OpenLCR  # noqa: E402

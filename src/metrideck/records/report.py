@@ -16,8 +16,9 @@ from xlsxwriter.exceptions import FileCreateError
 
 from metrideck.waveform import Capture, Trace
 
-from . import analyses, colours
-from . import quantities as qty
+from .. import colours
+from . import analyses
+from .. import quantities as qty
 from .library import CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library, safe_name, snapshot_sidecar
 from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
 

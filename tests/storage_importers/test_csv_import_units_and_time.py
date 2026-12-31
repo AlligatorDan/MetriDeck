@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from metrideck.desk.report import write_trace_csv
+from metrideck.records.report import write_trace_csv
 from metrideck.importers import ImportFormatError, import_capture
 from metrideck.waveform import Capture, Trace
 

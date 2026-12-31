@@ -11,7 +11,7 @@ pytest.importorskip("pytestqt")
 
 from metrideck.desk import capture_bar, capture_tab  # noqa: E402
 from metrideck.desk.capture_bar import CaptureMeta  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 
 
 def test_next_name_moved():

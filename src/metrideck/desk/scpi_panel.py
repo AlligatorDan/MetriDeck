@@ -55,7 +55,7 @@ from ..outputs.driver import OutputDriver
 from ..outputs.engine import Auth, EngineStatus, OutputView
 from ..outputs.wire import status_from
 from ..units import format_eng
-from . import colours
+from .. import colours
 from .busy_popup import WaitingNote
 from .capture_tab import capture_style
 from .engine_tracker import EngineTracker

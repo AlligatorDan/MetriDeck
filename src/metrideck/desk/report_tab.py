@@ -10,12 +10,12 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from .capture_tab import capture_style
-from .config import DeskConfig
-from .library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
+from ..config import DeskConfig
+from ..records.library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
-from .math_channels import available_math_ids
-from .quantities import points, short_channel_label
-from .report import SECTIONS, export_report, selection
+from ..records.math_channels import available_math_ids
+from ..quantities import points, short_channel_label
+from ..records.report import SECTIONS, export_report, selection
 
 
 class _Done(QObject):

@@ -45,7 +45,7 @@ def main(argv=None) -> int:
         return 2
     if args.demo:
         from . import demo
-    from .config import DeskConfig
+    from ..config import DeskConfig
     session = demo.session() if args.demo else nullcontext(DeskConfig.load())
     with session as config:
         if not args.demo:

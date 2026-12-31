@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK
-from . import colours
+from .. import colours
 from .meter_deck import _HANTEK_METRICS, _MISSING, _trace_metric, format_reading_value
 from .plot import WaveformView
 

@@ -34,7 +34,7 @@ from ..auxio.types import ErrorEntry, IoView, Value, Watched
 from ..errors import DsoError
 from ..instruments.registry import InstrumentConfig
 from ..service.bench import BenchResult
-from . import colours
+from .. import colours
 from .busy_popup import COMMAND, WaitingNote, result_text
 from .io_check import CheckDialog
 from .io_rows import CommandRow, InputRow, OutputRow

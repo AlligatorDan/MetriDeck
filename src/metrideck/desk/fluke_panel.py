@@ -27,15 +27,15 @@ from ..instruments.fluke.units import _VOLT_UNITS, _eng
 from ..instruments.fluke.writable import format_divs, parse_unit_value
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig
-from . import colours
+from .. import colours
 from . import setup_form
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
 from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style, live_style
-from .library import Library
+from ..records.library import Library
 from .math_keeper import MathKeeper
 from .plot import WaveformView
-from .quantities import format_fluke_identity, reading_text
+from ..quantities import format_fluke_identity, reading_text
 from .status import StatusView, instrument_view
 
 CLIENT = "Fluke 123"

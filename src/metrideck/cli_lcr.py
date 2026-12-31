@@ -473,15 +473,15 @@ def sweep(
         out_info["csv"] = str(csv_path)
         lines.append(f"  saved {csv_path}")
     if save:
-        from .desk.config import DeskConfig
-        from .desk.library import Library
+        from .config import DeskConfig
+        from .records.library import Library
 
         lib = Library(DeskConfig.load().captures_dir)
         rec = lib.save_lcr_sweep(res, instrument=ctx.obj.get("lcr_instrument_id") or _MODEL)
         out_info["library"] = str(rec.path)
         lines.append(f"  library {rec.path}")
     if xlsx_dir:
-        from .desk.report import export_report
+        from .records.report import export_report
 
         folder = export_report([], name=res.name, sections={}, reports_dir=Path(xlsx_dir), lcr_sweeps=[res])
         out_info["report"] = str(folder)
@@ -573,15 +573,15 @@ def batch(
         out_info["csv"] = str(csv_path)
         lines.append(f"  saved {csv_path}")
     if save:
-        from .desk.config import DeskConfig
-        from .desk.library import Library
+        from .config import DeskConfig
+        from .records.library import Library
 
         lib = Library(DeskConfig.load().captures_dir)
         rec = lib.save_lcr_batch(res, instrument=ctx.obj.get("lcr_instrument_id") or _MODEL)
         out_info["library"] = str(rec.path)
         lines.append(f"  library {rec.path}")
     if xlsx_dir:
-        from .desk.report import export_report
+        from .records.report import export_report
 
         folder = export_report([], name=res.name, sections={}, reports_dir=Path(xlsx_dir), lcr_batches=[res])
         out_info["report"] = str(folder)

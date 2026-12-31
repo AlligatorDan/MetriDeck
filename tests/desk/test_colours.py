@@ -1,6 +1,6 @@
 import pytest
 
-from metrideck.desk import colours as c
+from metrideck import colours as c
 
 KEYS = ("ch1", "ch2", "gen", "green", "amber", "red")
 

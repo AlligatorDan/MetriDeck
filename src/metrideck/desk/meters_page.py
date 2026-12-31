@@ -30,12 +30,12 @@ from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_read
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
-from . import colours
+from .. import colours
 from .add_instrument import AddInstrumentDialog
-from .config import DeskConfig
+from ..config import DeskConfig
 from .fluke_panel import FlukePanel
 from .hantek_meter_panel import HantekMeterPanel
-from .library import Library
+from ..records.library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
 from .scpi_panel import ScpiInstrumentPanel
 from .status import StatusView, instrument_view, is_me, view as scope_status_view

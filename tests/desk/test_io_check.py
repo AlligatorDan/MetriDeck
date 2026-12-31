@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton  # no
 
 from metrideck.auxio.check import CheckResult  # noqa: E402
 from metrideck.auxio.types import Lock  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.io_check import CheckDialog  # noqa: E402
 from metrideck.desk.io_worker import Done  # noqa: E402
 

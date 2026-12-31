@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 
 from metrideck.desk import demo
-from metrideck.desk.library import Library
+from metrideck.records.library import Library
 from metrideck.instruments.registry import load_instruments
 
 from .looks import closes
@@ -64,7 +64,7 @@ def test_demo_logs_redirected(tmp_path, monkeypatch, qtbot):
 
     import os
 
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.window import MainWindow
     from .test_fluke_panel import StubFlukeWorker
     from .test_library_tab import write_log

@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
-from . import colours
+from .. import colours
 
 WIDTH = 480
 _AT_MOST = 360          # so high the lines get; more of them are scrolled

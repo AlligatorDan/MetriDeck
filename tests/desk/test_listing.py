@@ -14,9 +14,9 @@ pytest.importorskip("pytestqt")
 
 from PySide6.QtCore import QTimer  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
-from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
-from metrideck.desk import library as lib_mod  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
+from metrideck.records.library import Library, capture_fingerprint  # noqa: E402
+from metrideck.records import library as lib_mod  # noqa: E402
 from metrideck.desk import listing as listing_mod  # noqa: E402
 from metrideck.desk.listing import _group_notes  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
