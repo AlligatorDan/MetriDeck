@@ -19,6 +19,7 @@ from metrideck.waveform import Capture, Trace
 from .. import colours
 from . import analyses
 from .. import quantities as qty
+from .find import logs_of
 from .library import CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library, safe_name, snapshot_sidecar
 from .math_channels import MATH_IDS, all_traces, display_name, parse_defs
 
@@ -1238,15 +1239,7 @@ def export_group_report(
         rec for rec in library.list_lcr_batches()
         if isinstance(rec.group, dict) and rec.group.get("id") == group_id
     ]
-    logs: list[Path] = []
-    if log_csv is not None and Path(log_csv).is_file():
-        logs.append(Path(log_csv))
-    else:
-        for rec in captures:
-            if isinstance(rec.group, dict) and rec.group.get("log"):
-                candidate = Path(rec.group["log"])
-                if candidate.is_file() and candidate not in logs:
-                    logs.append(candidate)
+    logs = [Path(log_csv)] if log_csv is not None and Path(log_csv).is_file() else logs_of(captures)
     return export_report(
         captures,
         name=name,

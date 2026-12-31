@@ -1,6 +1,7 @@
 """The capture library: one .npz per capture plus a .json sidecar with name, notes, settings, analyses."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import csv
 import hashlib
@@ -41,8 +42,8 @@ GROUPS_DIR = "groups"
 LCR_SWEEPS_DIR = "lcr_sweeps"
 LCR_BATCHES_DIR = "lcr_batches"
 SCREENSHOTS_DIR = "screenshots"
-_SWEEP_SUFFIX = ".lcr-sweep.json"
-_BATCH_SUFFIX = ".lcr-batch.json"
+SWEEP_SUFFIX = ".lcr-sweep.json"
+BATCH_SUFFIX = ".lcr-batch.json"
 _GROUP_ID = re.compile(r"[0-9a-fA-F]{8,64}\Z")
 # a log's own group id: the stem `datalog.writer.reserve_stem` claims for a log's three files - the instant
 # it started, then its name (never empty), then "_2", "_3", ... when that name was already taken
@@ -240,7 +241,7 @@ class LcrSweepRecord:
 
     @property
     def csv_path(self) -> Path:
-        base = self.path.name[:-len(_SWEEP_SUFFIX)] if self.path.name.endswith(_SWEEP_SUFFIX) else self.path.stem
+        base = self.path.name[:-len(SWEEP_SUFFIX)] if self.path.name.endswith(SWEEP_SUFFIX) else self.path.stem
         return self.path.with_name(f"{base}.csv")
 
     @property
@@ -276,7 +277,7 @@ class LcrBatchRecord:
 
     @property
     def csv_path(self) -> Path:
-        base = self.path.name[:-len(_BATCH_SUFFIX)] if self.path.name.endswith(_BATCH_SUFFIX) else self.path.stem
+        base = self.path.name[:-len(BATCH_SUFFIX)] if self.path.name.endswith(BATCH_SUFFIX) else self.path.stem
         return self.path.with_name(f"{base}.csv")
 
     @property
@@ -292,6 +293,55 @@ class LcrBatchRecord:
 
         data = json.loads(self.path.read_text(encoding="utf-8"))
         return BatchResult.from_dict(data["batch"])
+
+
+def sweep_record(path: Path) -> LcrSweepRecord:
+    """The sweep in a file; one that cannot be read has an `error`. FileNotFoundError: it is gone."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sweep = data["sweep"]
+        return LcrSweepRecord(
+            path=path,
+            name=str(data.get("name") or path.stem),
+            notes=str(data.get("notes", "")),
+            created=_parse_iso_datetime(data.get("created") or sweep.get("started"), path),
+            instrument=str(data.get("instrument") or "openlcr"),
+            points=len(sweep.get("points") or ()),
+            func=str(sweep.get("func") or "AUTO"),
+            sec=str(sweep.get("sec") or "AUTO"),
+            group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
+        )
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return LcrSweepRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, "", "",
+                              error=f"cannot be read: {type(exc).__name__}: {exc}")
+
+
+def batch_record(path: Path) -> LcrBatchRecord:
+    """The batch in a file; one that cannot be read has an `error`. FileNotFoundError: it is gone."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        batch = data["batch"]
+        rows = batch.get("rows") or ()
+        verdicts = [r.get("verdict") for r in rows if isinstance(r, dict)]
+        return LcrBatchRecord(
+            path=path,
+            name=str(data.get("name") or path.stem),
+            notes=str(data.get("notes", "")),
+            created=_parse_iso_datetime(data.get("created") or batch.get("started"), path),
+            instrument=str(data.get("instrument") or "openlcr"),
+            total=len(rows),
+            pass_count=verdicts.count("PASS"),
+            fail_count=verdicts.count("FAIL"),
+            open_count=verdicts.count("OPEN"),
+            group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
+        )
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return LcrBatchRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, 0, 0, 0,
+                              error=f"cannot be read: {type(exc).__name__}: {exc}")
 
 
 def _write_csv_rows_atomic(path: Path, rows: list[list]) -> None:
@@ -423,7 +473,7 @@ def _check_current(rec: CaptureRecord) -> None:
         raise OSError(f"{rec.npz.name} changed on disk. Reopen it from the library and try again.")
 
 
-def _record_for(npz: Path, bare_cache: dict | None = None, *, tries: int = 1) -> CaptureRecord:
+def capture_record(npz: Path, bare_cache: dict | None = None, *, tries: int = 1) -> CaptureRecord:
     """`tries`: how often a sidecar that is there but cannot be opened (it is being replaced, or locked for a
     moment) is read, `READ_DELAY` apart. More than once is not for the GUI thread."""
     try:
@@ -471,7 +521,7 @@ def reload(rec: CaptureRecord) -> CaptureRecord:
     """`rec` as stored now (a caller's record may predate analyses or a rename). Unreadable: `rec` itself."""
     if rec.error or not rec.npz.exists():
         return rec
-    fresh = _record_for(rec.npz)
+    fresh = capture_record(rec.npz)
     return rec if fresh.error else fresh
 
 
@@ -499,7 +549,7 @@ def reload_verified(rec: CaptureRecord) -> CaptureRecord | None:
     """`rec` as stored now, but only when the sidecar read is verified: None when it could not be
     read or parsed. A bare .npz record is not the capture's content - caching it as the latest
     saved would let Analyse's next edit erase what the disk holds (math F1)."""
-    fresh = _record_for(rec.npz)
+    fresh = capture_record(rec.npz)
     return fresh if not fresh.error and sidecar_current(fresh) else None
 
 
@@ -694,12 +744,12 @@ class Library:
             p for suffix in CAPTURE_SUFFIXES for p in self.dir.glob(f"*{suffix}")
             if p not in saving and p.is_file() and not _reserved(p) and not p.name.startswith(TMP_PREFIX)
         ]
-        recs = [_record_for(p, self._bare, tries=READ_TRIES) for p in candidates]
+        recs = [capture_record(p, self._bare, tries=READ_TRIES) for p in candidates]
         recs.sort(key=lambda r: (r.created_epoch_seconds, r.npz.name), reverse=True)
         return recs
 
     def open_external(self, path: Path) -> CaptureRecord:
-        return _record_for(Path(path))
+        return capture_record(Path(path))
 
     def _fresh(self, rec: CaptureRecord) -> CaptureRecord:
         """The record as stored on disk now (callers may hold a stale object). Without a sidecar: the
@@ -854,7 +904,7 @@ class Library:
         created = _parse_iso_datetime(sweep.started, self.dir)
         folder = self.lcr_sweeps_dir(captures_dir)
         stem = f"{created:%Y-%m-%d_%H%M%S}_{safe_name(title)}"
-        target = _reserve_unique_stem(folder, stem, _SWEEP_SUFFIX)
+        target = _reserve_unique_stem(folder, stem, SWEEP_SUFFIX)
         payload = {
             "format": 1,
             "kind": "lcr_sweep",
@@ -890,28 +940,10 @@ class Library:
         if not folder.is_dir():
             return []
         records: list[LcrSweepRecord] = []
-        for path in folder.glob(f"*{_SWEEP_SUFFIX}"):
-            if not path.is_file():
-                continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                sweep = data["sweep"]
-                records.append(LcrSweepRecord(
-                    path=path,
-                    name=str(data.get("name") or path.stem),
-                    notes=str(data.get("notes", "")),
-                    created=_parse_iso_datetime(data.get("created") or sweep.get("started"), path),
-                    instrument=str(data.get("instrument") or "openlcr"),
-                    points=len(sweep.get("points") or ()),
-                    func=str(sweep.get("func") or "AUTO"),
-                    sec=str(sweep.get("sec") or "AUTO"),
-                    group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
-                ))
-            except FileNotFoundError:
-                continue                                # deleted just now
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                records.append(LcrSweepRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, "", "",
-                                              error=f"cannot be read: {type(exc).__name__}: {exc}"))
+        for path in folder.glob(f"*{SWEEP_SUFFIX}"):
+            if path.is_file():
+                with contextlib.suppress(FileNotFoundError):        # deleted just now
+                    records.append(sweep_record(path))
         records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
         return records
 
@@ -931,7 +963,7 @@ class Library:
         created = _parse_iso_datetime(batch.started, self.dir)
         folder = self.lcr_batches_dir(captures_dir)
         stem = f"{created:%Y-%m-%d_%H%M%S}_{safe_name(title)}"
-        target = _reserve_unique_stem(folder, stem, _BATCH_SUFFIX)
+        target = _reserve_unique_stem(folder, stem, BATCH_SUFFIX)
         payload = {
             "format": 1,
             "kind": "lcr_batch",
@@ -968,33 +1000,10 @@ class Library:
         if not folder.is_dir():
             return []
         records: list[LcrBatchRecord] = []
-        for path in folder.glob(f"*{_BATCH_SUFFIX}"):
-            if not path.is_file():
-                continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                batch = data["batch"]
-                rows = batch.get("rows") or ()
-                pass_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "PASS")
-                fail_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "FAIL")
-                open_count = sum(1 for r in rows if isinstance(r, dict) and r.get("verdict") == "OPEN")
-                records.append(LcrBatchRecord(
-                    path=path,
-                    name=str(data.get("name") or path.stem),
-                    notes=str(data.get("notes", "")),
-                    created=_parse_iso_datetime(data.get("created") or batch.get("started"), path),
-                    instrument=str(data.get("instrument") or "openlcr"),
-                    total=len(rows),
-                    pass_count=pass_count,
-                    fail_count=fail_count,
-                    open_count=open_count,
-                    group=dict(data["group"]) if isinstance(data.get("group"), dict) else None,
-                ))
-            except FileNotFoundError:
-                continue                                # deleted just now
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                records.append(LcrBatchRecord(path, path.name, "", _parse_iso_datetime(None, path), "openlcr", 0, 0, 0, 0,
-                                              error=f"cannot be read: {type(exc).__name__}: {exc}"))
+        for path in folder.glob(f"*{BATCH_SUFFIX}"):
+            if path.is_file():
+                with contextlib.suppress(FileNotFoundError):        # deleted just now
+                    records.append(batch_record(path))
         records.sort(key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
         return records
 

@@ -358,7 +358,7 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
 
     # the save's read fails transiently: the record read comes back unreadable, as a OneDrive lock
     # or a busy disk would; once the report lands, reads recover.
-    real_record_for = library_mod._record_for
+    real_record_for = library_mod.capture_record
     during_report = {"on": False}
 
     def flaky_record_for(npz, bare_cache=None):
@@ -367,7 +367,7 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
                                              error="OSError: the capture could not be read")
         return real_record_for(npz, bare_cache)
 
-    monkeypatch.setattr(library_mod, "_record_for", flaky_record_for)
+    monkeypatch.setattr(library_mod, "capture_record", flaky_record_for)
     during_report["on"] = True
     win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does: its read fails
     during_report["on"] = False
