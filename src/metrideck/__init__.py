@@ -27,6 +27,7 @@ from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, Exchang
                      VerificationFailed, WaitsForItself)
 from .importers import ImportFormatError, ImportedCapture, import_capture
 from .instruments import registry as _registry
+from .instruments.fluke.profiles import PROFILES as _FLUKES
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeHantek2xx2, FakeRigolDHO, FakeSiglentHD, Hantek2xx2, RigolDHO, ScpiScopeBase, SiglentHD
 from .names import program_name
@@ -66,9 +67,17 @@ def open_instrument(
             endpoint = address
             merged_opts = dict(options or {})
     if model_id == "dso2d15":
-        return Scope.connect(fake=fake)
+        return Scope.open(fake=fake, timeout_ms=timeout_ms)
     if model_id == "openlcr":
-        return OpenLCR.connect(fake=fake, port=endpoint)
+        return OpenLCR.connect(inst_id, fake=fake, expect_port=endpoint if inst_id else None)
+    if model_id in _FLUKES:
+        if fake:
+            from .instruments.fluke.simulated import simulated_meter
+
+            return simulated_meter(model_id)
+        from .instruments.fluke import Fluke123
+
+        return Fluke123.connect(inst_id or model_id, expect_port=endpoint if inst_id else None)
     return DRIVER_REGISTRY.open_driver(
         model_id,
         endpoint,
