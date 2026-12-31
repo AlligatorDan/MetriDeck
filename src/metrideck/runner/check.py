@@ -89,7 +89,7 @@ def check_plan(plan: Plan | str | Path, binding: Mapping[str, str] | None = None
         return found
 
     steps, done = tuple(map(checked, planned)), tuple(map(checked, teardown))
-    captured = {roles[s.action.role].instrument for s in steps
+    captured = {roles[s.action.role].unit for s in steps
                 if s is not None and isinstance(s.action, Capture) and s.action.role in roles}
     guards = tuple(collect(_guard, guard, walk, captured) for guard in plan.guards)
     if problems:
@@ -115,7 +115,7 @@ def _step(step: PlannedStep, walk: Walk) -> CheckedStep:
 def _guard(guard: Guard, walk: Walk, captured: set[str]) -> CheckedGuard:
     reading = walk.reading(guard.read)
     bound = walk.role(Word(reading.role, guard.line), "io", "meter", "supply", "load")
-    if bound.is_fluke and bound.instrument in captured:
+    if bound.is_fluke and bound.unit in captured:
         raise Wrong(guard.line, f"the guard on {guard.read}: {bound.instrument} also takes captures, and cannot be read "
                                 "meanwhile")
     fits(guard.limits, reading, guard.read)

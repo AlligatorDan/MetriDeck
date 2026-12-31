@@ -1,7 +1,7 @@
 # Test plans and the headless runner: design
 
-Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Step 1 of [building it](#building-it)
-(the plan and `--check`) is built; the runner itself is not. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
+Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 and 2 of [building it](#building-it)
+(the plan, `--check`, and the runner on simulators) are built. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
 
 ## In short
 
@@ -131,6 +131,14 @@ known, `--check` shows them all, and each result has its values in its name: `lo
 only. A step that switches is never repeated by itself, as nobody knows what became of the first try. A step that passed
 only on a retry says so in the record. `retry` and `continue` at a step that has no limits are refused: they would do nothing there.
 
+**Units.** A limit with a unit is compared in base units. One without a unit is in whatever the reading is in. A limit with a unit on
+a reading whose instrument never says its unit (`dmm.primary` of the XDM1041) is refused; the named functions of a multimeter
+(`dmm.vdc`, `vac`, `idc`, `res`, `freq`) select what they read and have one. `compute` works in base units. A held display of a Fluke, and
+an open or unstable reading of the OpenLCR, are no value.
+
+**Settings that an instrument does not take** end the run as an `ERROR`: the plan would measure something else than it says. The level
+of a trigger and the offset of a channel may differ by a tenth of a division, as the Hantek has them only in steps.
+
 **Only `on_fail: continue` is about failed limits.** An instrument that does not answer, a refused ON, or a Safe State from
 somebody else ends the run whatever `on_fail` says.
 
@@ -197,13 +205,17 @@ One folder for each run in `Documents\MetriDeck\runs`: `2026-12-31_143000_5 V bu
 - `journal.jsonl`: a line for each event as it happens, written through at once. If the PC dies, this is what there is.
 - `run.json`: the result, written at the end. A folder with a journal and no `run.json` is a run that did not end properly, and
   is shown as such, never as passed.
-- `plan.yaml`: the plan as it was, with its SHA-256 in the record; and the binding of the roles.
-- `junit.xml` with `--junit`: each step is a test case; `FAIL` is a failure, `ERROR`, `TRIPPED` and `ABORTED` are errors.
+- `plan.yaml`: the plan as it was, with its SHA-256 in the record; and `bench.yaml` with the binding of the roles, which `--bench` takes again.
+
+`--junit FILE` writes the result as JUnit XML, too: each step is a test case, and so is the run as a whole; `FAIL` is a failure, `ERROR`, `TRIPPED` and `ABORTED` are errors.
 
 `run.json` has a `format` number and holds: name, UUT, operator, start and end with UTC offset, MetriDeck's version, `simulated:
 true` on `--fake`; model, serial number and firmware of each instrument; each step with its values, limits, unit, verdict,
 attempts and times; what each guard read (first, last, lowest, highest); what became of every output at the end; the files of
-captures and sweeps. Captures and sweeps go into the Library with the run's id as their group.
+captures and sweeps. Captures and sweeps go into the Library with the run's id as their group. Those of a simulated run stay in the folder of the run
+(`captures`): made-up waveforms do not belong among real ones.
+
+The journal is written by a thread of its own, so that a disk that stalls does not hold up a run that has something switched on.
 
 It is a class of its own, `RunRecord`, in `metrideck.records`, without Qt. P4.5 makes its HTML and Excel reports from this class
 alone, so a report can be made again later from the folder.
@@ -258,9 +270,11 @@ def test_goes_safe_when_it_overheats():
 | `plan.py` | Read it into frozen dataclasses, with the line number in every error | `fields` |
 | `expand.py` | Write out sweeps, fill in values | `plan` |
 | `bind.py` | Roles to instruments, and what each can do there; bench files | `plan`, the registry, profiles |
-| `actions.py` | One small class for each action: check, carry out, what it switched | `bind`, the public drivers only |
+| `actions.py` | One small class for each action: what it says, and whether that can be done | `bind` |
 | `check.py` | All of that together: everything that is wrong with a plan, at once | all above |
 | `guards.py` | The thread that reads and trips | drivers, `bench_safe_state` |
+| `opened.py` | The instruments of a run: opened once each, read, switched, switched off | the public drivers only |
+| `steps.py` | One function for each action: carry it out, judge what was read | `actions`, `opened` |
 | `run.py` | Order, `on_fail`, abort, teardown, verdict | all above |
 | `faults.py` | Simulation files | the simulators |
 | `junit.py` | `RunRecord` to XML | `RunRecord` |
@@ -276,7 +290,7 @@ does not have, the design has to be looked at again.
 Each step ends with something that works, tests first.
 
 1. **Plan and `--check`** (built on 2026-12-31): format, sweeps, binding, all refusals including K18. No instrument is switched yet.
-2. **Runner on simulators:** actions, `on_fail`, teardown, verdicts, exit codes, `RunRecord` with journal, `--json`, `--junit`.
+2. **Runner on simulators** (built on 2026-12-31): actions, `on_fail`, teardown, verdicts, exit codes, `RunRecord` with journal, `--json`, `--junit`.
 3. **Guards and faults:** shared clock, simulation files, trips, Emergency Abort. Tests for every row of "How a run ends", and for
    each fault at each step of one plan: whatever happens, every output is off, or the record says that it may not be.
 4. **Python API, guide, examples:** `run_plan`, a guide, two plans that also run in CI.

@@ -415,6 +415,8 @@ class LibraryTab(QWidget):
         group = display_group(rec)
         if group is None:
             return ""
+        if "run" in group:
+            return f"Taken in the test run {group.get('id')}: its record is in {group['run']}"
         if is_log_group(group):
             # A waveform a log saved: its own files are the log's three, and there is no run manifest. The
             # log's path came with the capture, so the row says where that log is - a log written with

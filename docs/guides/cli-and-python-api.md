@@ -63,6 +63,8 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck io try <file> <port>` / `io check <target> [output=value ...]` | Try a description file while writing it; test a finished board, its timer included |
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck report <record> ... [--group] [--name ...] [--out DIR]` | Excel report of saved captures, LCR sweeps and batches, and logs ([below](#reports-of-saved-records)). `metrideck report --list` shows what there is |
+| `metrideck run <plan.yaml> --check [--bind ROLE=INSTRUMENT] [--bench FILE]` | Look for mistakes in a test plan, each with its line. Nothing is opened or switched |
+| `metrideck run <plan.yaml> --fake [--uut NAME] [--operator NAME] [--out DIR] [--junit FILE]` | Carry out a test plan on simulators; on real instruments it is not possible yet. Exit `0` passed or nothing checked, `1` a limit was not met, `2` something did not work, `130` stopped by a person. Ctrl-C stops it and switches everything off; a second one is an Emergency Abort |
 | `metrideck log --read hantek:ch1.freq --read fixture:t_board --every 8 --duration 30m` | Synchronized logging of scopes, meters, supplies, loads and I/O boards (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
 For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).

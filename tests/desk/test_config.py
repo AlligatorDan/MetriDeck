@@ -48,3 +48,14 @@ def test_default_config_path_uses_env_or_platformdirs(tmp_path, monkeypatch):
                         lambda *a, **kw: calls.append((a, kw)) or (tmp_path / "cfg" / "MetriDeck"))
     assert config.default_config_path() == tmp_path / "cfg" / "MetriDeck" / "metrideck.json"
     assert calls == [(("MetriDeck",), {"appauthor": False, "roaming": True})]
+
+
+def test_the_folders_are_kept(tmp_path):
+    config = DeskConfig.load(tmp_path / "metrideck.json")
+    assert config.runs_dir.name == "runs" and config.runs_dir.parent == config.captures_dir.parent
+    for name in ("captures_dir", "reports_dir", "logs_dir", "runs_dir"):
+        setattr(config, name, tmp_path / name)
+    config.save()
+    again = DeskConfig.load(tmp_path / "metrideck.json")
+    assert [getattr(again, n) for n in ("captures_dir", "reports_dir", "logs_dir", "runs_dir")] == [
+        tmp_path / n for n in ("captures_dir", "reports_dir", "logs_dir", "runs_dir")]

@@ -552,6 +552,13 @@ def test_a_group_without_an_id_is_not_labelled_a_log():
     assert library.group_mark(GROUP) == "Capture all 09:30"
 
 
+def test_the_group_of_a_test_run_is_not_labelled_a_log():
+    """The folder of a run is named like the files of a log: the instant it started, then its name."""
+    group = {"id": "2026-12-31_143000_5 V buck board_SN-001", "started": "2026-12-31T14:30:00+01:00", "run": "C:/runs/x"}
+    assert library.is_log_group(group) is False
+    assert library.group_mark(group) == "Test run 2026-12-31_143000_5 V buck board_SN-001"
+
+
 def test_only_the_stem_a_log_names_its_files_by_is_labelled_a_log(tmp_path):
     """A group is a log's when its id has the shape the log writer gives its files - the instant the log
     started, then its name - so a stray word in a capture's group is not shown as a log, and a bench run's

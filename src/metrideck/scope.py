@@ -41,6 +41,9 @@ COMPUTED_ITEMS: dict[str, str] = {
 }
 
 
+SAMPLE_ITEMS = {**COMPUTED_ITEMS, "fall": "fall_time"}      # what `sample_item` can compute
+
+
 _VOLTAGE_ITEMS = frozenset({"vmax", "vmin", "vpp", "vtop", "vbase", "vamp", "vavg", "vmid", "vrms",
                             "overshoot", "preshoot"})
 _CLIPPED = "signal clipped (beyond the ADC range at this V/div); increase the scale"
@@ -64,6 +67,16 @@ def _frame_mismatch(meta, enabled: dict[int, bool], scales: dict[int, float], to
         return (f"frame is {meta.srate:.4g} Sa/s but the timebase gives "
                 f"{expected_srates[0]:.4g} Sa/s")
     return ""
+
+
+def sample_item(trace, item: str) -> tuple[float | None, str]:
+    """An item of `SAMPLE_ITEMS` computed from the samples of a trace, or None and why there is none."""
+    if trace.clipped and item in _VOLTAGE_ITEMS:
+        return None, _CLIPPED
+    value = getattr(trace, SAMPLE_ITEMS[item])()
+    if value is None:
+        return None, "no edges in captured waveform"
+    return (float(value), "") if math.isfinite(value) else (None, "no valid samples in captured waveform")
 
 
 @dataclass(frozen=True)
@@ -1216,14 +1229,7 @@ class Scope:
             out: dict[str, float | None] = {}
             for it in items:
                 name = it.lower()
-                if tr.clipped and name in _VOLTAGE_ITEMS:
-                    v = None
-                    why = _CLIPPED
-                else:
-                    v = getattr(tr, COMPUTED_ITEMS[name])()
-                    why = "no edges in captured waveform"
-                if v is not None and not math.isfinite(v):
-                    v, why = None, "no valid samples in captured waveform"
+                v, why = sample_item(tr, name)
                 if v is None and invalid == "raise":
                     raise InvalidMeasurement(name, channel, why)
                 out[name] = v
@@ -1467,7 +1473,7 @@ class Scope:
 
     @_held_cm
     @contextmanager
-    def preserved(self) -> Iterator["Scope"]:
+    def preserved(self, *, but_not: str | None = None) -> Iterator["Scope"]:
         """Run the block, then restore every setting it changed - even if the block raised.
 
         Old values are recorded just before the library first changes each setting (plus settings that
@@ -1475,12 +1481,17 @@ class Scope:
         scope.raw() are tracked too, if the command is one of the settings of settings(). Not restored: the
         memory depth set with scope.raw() (capture(points=) puts it back by itself), and anything written
         directly on scope.transport.
+
+        `but_not`: settings whose command begins with this stay as the block left them (":DDS": a generator that was on
+        before is then not switched on again).
         """
         journal: dict[str, str] = {}
         self._journals.append(journal)
 
         def drop() -> None:   # by identity: equal (e.g. empty) journals must not be confused
             self._journals[:] = [j for j in self._journals if j is not journal]
+            for key in [k for k in journal if but_not is not None and k.startswith(but_not)]:
+                del journal[key]
 
         try:
             yield self
