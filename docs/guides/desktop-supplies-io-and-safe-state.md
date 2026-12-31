@@ -34,8 +34,8 @@ MetriDeck separates measurement tools from live outputs with zero duplicated pan
 
 | Shortcut | Tab | Role |
 | --- | --- | --- |
-| `Ctrl+1` | **Waveforms** | Bench oscilloscopes (**Hantek**, **Siglent HD**, **Rigol DHO**) and **All instruments** |
-| `Ctrl+2` | **Meters** | **Live Watch Deck** (can also show supply/load tiles), **Fluke ScopeMeters**, **OpenLCR**, SCPI DMMs |
+| `Ctrl+1` | **Waveforms** | Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**, **Hantek 2C/2D** with hantek2xx2-fw) and **All instruments** |
+| `Ctrl+2` | **Meters** | **Live Watch Deck** (can also show supply/load tiles), **Fluke ScopeMeters**, **OpenLCR**, SCPI DMMs, the multimeter of a **Hantek 2C/2D** handheld |
 | `Ctrl+3` | **Supplies & Loads** | Every DC power supply and electronic load on one page |
 | `Ctrl+4` | **I/O** | One I/O board at a time: outputs, inputs, commands, live terminal / Modbus registers, and port tools |
 | `Ctrl+5` | **Log** | Synchronized multi-instrument CSV/Parquet logging, including supplies, loads, and I/O boards |

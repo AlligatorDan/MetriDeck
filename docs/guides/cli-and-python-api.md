@@ -8,7 +8,9 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 
 ## Command-line reference
 
-### Bench oscilloscopes (Hantek default, or `-i <scope>` for LAN Siglent HD / Rigol DHO)
+### Bench oscilloscopes (Hantek default, or `-i <scope>`)
+
+`-i <scope>` is a Siglent HD, a Rigol DHO or a Hantek 2C/2D handheld from your instrument list. Of the commands below, these take `measure` and `capture`.
 
 | Command | What it does |
 | --- | --- |
@@ -25,7 +27,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck arb 1 wave.csv` | Upload one period (`-1..1`, `.csv`/`.txt`/`.npy`) into ARB slot 1–4, then `metrideck gen arb1 1k 2` |
 | `metrideck mod am freq=200 depth=100` / `fm ...` / `off` | Generator modulation |
 | `metrideck burst 3` / `infinite` / `fire` / `off` | Generator burst |
-| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | Scope or computed measurements (works with `-i <lan-scope>`, without `--computed`) |
+| `metrideck measure ch1 freq vpp duty [--computed] [--enable]` | Scope or computed measurements (works with `-i <scope>`, without `--computed`) |
 | `metrideck capture --out rec --format auto\|npz\|parquet\|hdf5` | Capture enabled channels into pluggable storage (`--npz`, `--csv`, `--plot` also supported; `--points 4k\|40k\|400k\|4M\|8M` for deep reads) |
 | `metrideck find ch1 pulses width_lt=400u [--points 400k] [--captures 10]` | Event search (exit `0` none, `1` found): `pulses`, `gaps`, `runts`, `outside`, `period_outliers` |
 | `metrideck spectrum ch1 [--window flattop] [--unit dBV] [--peaks 5] [--csv spec.csv]` | Amplitude spectrum, strongest peaks, and THD |
@@ -42,7 +44,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | Command | What it does |
 | --- | --- |
 | `metrideck drivers list` | List built-in, YAML-profile, LAN-scope, and entry-point drivers with hardware-tested vs. protocol-compatible status |
-| `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
+| `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), a Hantek 2C/2D handheld (`COM7`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
 | `metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. `--model` says which one, if several have had that port. It switches nothing |
 | `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
@@ -60,9 +62,30 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck io status\|set\|read\|run\|safe\|rearm\|errors <target> ...` | Relays, fans and sensors on a microcontroller or a Raspberry Pi, by a description file (see [I/O boards](bench-io.md)) |
 | `metrideck io try <file> <port>` / `io check <target> [output=value ...]` | Try a description file while writing it; test a finished board, its timer included |
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
+| `metrideck report <record> ... [--group] [--name ...] [--out DIR]` | Excel report of saved captures, LCR sweeps and batches, and logs ([below](#reports-of-saved-records)). `metrideck report --list` shows what there is |
 | `metrideck log --read hantek:ch1.freq --read fixture:t_board --every 8 --duration 30m` | Synchronized logging of scopes, meters, supplies, loads and I/O boards (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
 For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).
+
+### Reports of saved records
+
+`metrideck report` writes the same Excel report as the **Report** tab, without the desktop app:
+
+```powershell
+metrideck report --list                               # what there is, newest first
+metrideck report "3V3 Rail"                           # by its name in the Library
+metrideck report "3V3 Rail" --group                   # and everything from the same Capture all or log
+metrideck report sweep.lcr-sweep.json bench.csv --name "Board 7" --out reports
+```
+
+- A record is a file, or the name of a capture, sweep, batch or log. Upper and lower case are the same. If two records have
+  that name, the command lists their files and stops: name the file instead.
+- The log that a capture was taken in is added by itself, as in the Report tab.
+- The sections are the ones ticked in the Report tab. `--with SECTION` and `--without SECTION` change them for this report.
+- `metrideck --json report ...` prints the folder, the workbook and what is in it.
+- Exit code 2: a record was not found or cannot be read, or the report could not be written. No half-written folder is left behind.
+
+From Python: `metrideck.records.library.Library`, `metrideck.records.find` and `metrideck.records.report.export_report`.
 
 ### Outputs and safe state
 
@@ -235,6 +258,39 @@ window = metrideck.load_capture_data(path, start=100_000, stop=110_000)
 imported = metrideck.import_capture("bench_dump.wfm")
 print(imported.format, imported.capture.ch1.vpp(), imported.settings)
 ```
+
+### Hantek 2C/2D handhelds with hantek2xx2-fw
+
+The Hantek 2C42, 2C72, 2D42 and 2D72 work with MetriDeck if they run the open firmware [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), which speaks SCPI over USB. Hantek's own firmware speaks another protocol and is not supported. MetriDeck does not install the firmware: that is up to you, by the instructions of its author. The driver was checked with firmware `v0.1.0` in its author's [simulator](https://github.com/anarsoul/hantek2xx2-fw/blob/main/docs/SIMULATOR.md), which runs the real firmware, but not yet on an instrument.
+
+> **USB is not isolated from the inputs.** The probe ground is connected to the ground of the computer. Do not measure a circuit at another ground potential, with the scope or the multimeter, while the cable is connected.
+
+```bash
+metrideck instruments add hantek-2xx2 COM7 --id handheld     # `metrideck instruments scan` finds the port
+metrideck -i handheld capture --npz check.npz
+metrideck -i handheld measure ch1 freq vpp
+metrideck meter read handheld --function VDC                 # switches the instrument to its multimeter
+```
+
+```python
+from metrideck import Hantek2xx2
+
+with Hantek2xx2.open("COM7") as scope:          # fake=True: a simulator
+    scope.set_channel(1, vdiv=0.5, probe=10)
+    scope.set_timebase(1e-3)
+    cap = scope.capture()                       # both channels of the same capture, 3072 points each
+    scope.set_function("RES")                   # the multimeter; the scope is stopped meanwhile
+    print(scope.read_measurement().value)
+    scope.run()                                 # back to the scope
+```
+
+- **Scope or multimeter:** the instrument does one at a time. While the multimeter is selected, a capture is refused. Press **Scope** on the instrument, click **Run** in **Waveforms** or **Back to oscilloscope** in **Meters**, or call `run()`.
+- **Multimeter functions:** `VDC`, `VAC`, `MVDC`, `RES`, `CONT`, `DIODE`, `CAP`, `ADC`, `AAC` (A input), `MADC`, `MAAC` (mA input). In the desktop, choose one in **Meters** and click **Switch to multimeter**.
+- **Live readings and logs never switch the instrument.** While the oscilloscope is selected, the tile in **Meters** is empty, and so is `handheld:primary` in a log. While the multimeter is selected, readings such as `handheld:ch1.vpp` are empty. The journal of the log says why, and in which unit the multimeter measured.
+- **Steps:** V/div and time base only take the steps of the instrument. It would silently round another value, so MetriDeck refuses it.
+- **Slow time bases:** a capture is 30.7 divisions long. MetriDeck waits for a whole one, up to 20 s, which is enough up to 500 ms/div. For slower ones, press **Run/Stop** once the capture is there, and capture then.
+- **No trigger:** you get the capture from before with `fresh=False`, as with the LAN scopes. A log writes no value then.
+- **Generator of the 2D models:** MetriDeck does not control it. It would have to go off by itself when a program dies, as the one of the DSO2D15 does.
 
 ### Deep capture & analysis
 

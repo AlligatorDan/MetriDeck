@@ -9,19 +9,19 @@
 1. **Scope-First Canvas:** The active measurement surface (oscilloscope plot, live digital readout, or bench overview) owns the full left-hand workspace (`stretch = 1`). Configuration controls live in a collapsible right-hand inspector (`360 px` max starting width) that can be hidden with one click (`Hide controls` / `Show controls`) for edge-to-edge viewing.
 2. **Data-Model Split ([ADR 001](adr/001-meter-workspace.md)):**
    - **Waveforms** owns bench oscilloscopes and the **All instruments** (`BenchView`) overview. Selecting a ScopeMeter in Waveforms borrows its single live panel from Meters rather than duplicating controls or workers.
-   - **Meters** owns the live watch deck (`MeterWatchDeck`), ScopeMeter digital/DMM views, SCPI bench DMMs, and OpenLCR sweep/batch workflows.
+   - **Meters** owns the live watch deck (`MeterWatchDeck`), ScopeMeter digital/DMM views, SCPI bench DMMs, the multimeter of a handheld scope (whose oscilloscope is in Waveforms), and OpenLCR sweep/batch workflows.
    - **Supplies & Loads** owns every panel of a power supply or electronic load, and **I/O** owns the I/O boards with their terminal (see 4.7).
    - **Log**, **Analyse**, **Report**, and **Library** consume shared readings, captures, logs, sweeps, and batches from all of them.
-3. **Cross-Scope Uniformity:** Switching between a Hantek DSO2D15, a Fluke 190-202, or a future Siglent HD / Rigol DHO scope keeps the exact same spatial muscle memory: top instrument pill strip → acquisition action bar (`Capture` / `Live` / `Depth` / `Hide controls`) → wide waveform canvas + quick-stats footer → right-hand channel/trigger inspector cards.
+3. **Cross-Scope Uniformity:** Switching between a Hantek DSO2D15, a Fluke 190-202, a Siglent HD, a Rigol DHO or a Hantek 2C/2D handheld keeps the exact same spatial muscle memory: top instrument pill strip → acquisition action bar (`Capture` / `Live` / `Depth` / `Hide controls`) → wide waveform canvas + quick-stats footer → right-hand channel/trigger inspector cards.
 4. **Zero Spreadsheet Chrome for Instrument Readouts:** Key-value instrument readouts and secondary settings must match the visual style of option selections (muted form labels on the left, rounded recessed value pills on the right inside elevated cards)—never raw Excel-like gridlines or harsh spreadsheet headers.
 5. **1280×800 Baseline Fit Budget:** Every primary view (Waveforms, Meters with deck collapsed, BenchView with two populated lanes, Analyse, Library, Log, Report) must fit a `1280×800` window cleanly with zero horizontal scrollbars in control columns and zero clipped footer labels.
-6. **Headless-First Separation:** Visual tokens live in `src/metrideck/service/theme.py` (`desk_stylesheet(dark)`) and `src/metrideck/desk/colours.py`. Applying `desk_stylesheet(dark)` happens on `MainWindow._apply_theme()` (never globally on `QApplication` in `apply_dark`/`apply_light`), keeping `ServiceTray`'s Fusion `QStyle` identity untouched.
+6. **Headless-First Separation:** Visual tokens live in `src/metrideck/service/theme.py` (`desk_stylesheet(dark)`) and `src/metrideck/colours.py`. Applying `desk_stylesheet(dark)` happens on `MainWindow._apply_theme()` (never globally on `QApplication` in `apply_dark`/`apply_light`), keeping `ServiceTray`'s Fusion `QStyle` identity untouched.
 
 ---
 
 ## 2. Color Tokens (Dark & Light)
 
-Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py) (`desk_stylesheet`) and [`src/metrideck/desk/colours.py`](../src/metrideck/desk/colours.py).
+Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py) (`desk_stylesheet`) and [`src/metrideck/colours.py`](../src/metrideck/colours.py).
 
 ### Surfaces, Borders & Typography
 

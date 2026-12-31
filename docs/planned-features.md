@@ -5,6 +5,7 @@
 | Feature | What it would let you do |
 | --- | --- |
 | Acquisition presets | Save and reuse channel, trigger, timebase, and memory-depth settings. Preview changes before applying them, including any change to generator output. |
+| The generator of the Hantek 2D handhelds | Control the generator of a 2D42 or 2D72 with hantek2xx2-fw. It first needs the rule that the generator goes off when a program dies. |
 | Reference-trace overlays | Align a known-good trace with a new capture at the trigger, label each trace, and toggle them independently. Shares its alignment with the roadmap's mask testing (P4.3). |
 | Shareable capture bundles | Move waveforms, notes, settings, and analysis results together. Keep existing NPZ captures readable. |
 | Ready-made packages for I/O boards | Load matching firmware and a description file for common boards (Arduino, STM32, Raspberry Pi) instead of writing both yourself. |

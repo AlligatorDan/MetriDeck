@@ -29,7 +29,7 @@ An unrelated physical exhibit manufacturer launched a trade-show booth structure
 Agents must **reject or defer** proposals that pull MetriDeck into losing battles:
 * **No GPU/C++ real-time DSP rewrite:** Do not chase live-throughput or filter-graph parity with `ngscopeclient` (C++/Vulkan, targeting high-speed Ethernet/PCIe).
 * **No logic-analyzer replacement:** Do not rebuild `PulseView`. Export `.sr` / `.vcd` files to hand off complex multi-channel digital captures instead.
-* **No Turing-complete YAML scripting or node-graph spaghetti:** Workflows are structured sequences + sweeps with declarative limits. Complex branching or math belongs in a `python_hook` step or `pytest`, never custom YAML control-flow syntax.
+* **No Turing-complete YAML scripting or node-graph spaghetti:** Workflows are structured sequences + sweeps with declarative limits. Complex branching or math belongs in the runner's Python API or `pytest`, never custom YAML control-flow syntax.
 * **No unverified driver sprawl or bespoke USB gadget drivers:** Prove the driver contract on **5 distinct hardware archetypes** first (see Section 2). Do not write one-off core drivers for dozens of proprietary USB relay/thermocouple dongles.
 * **No PC-based real-time PID control or legacy Pi GPIO dependencies:** Do not implement tight closed-loop PID controllers in Python, and do not depend on `RPi.GPIO` or `pigpio` (broken on Raspberry Pi 5). Do not use Firmata/Telemetrix as the core I/O contract (keep it strictly as an optional external plugin if ever added).
 
@@ -44,14 +44,14 @@ Every PR or feature implementation must enforce these nine rules:
    * Python API (`Scope` / `Instrument` / `WorkflowRunner`, with `preserved()` rollback for scopes; supplies and loads [deliberately have none](design/output-safety.md#deliberately-out-of-scope-preserved))
    * `pytest` plugin (`pytest11` entry point)
    * Deterministic `--fake` / `--demo` simulator
-   * **Known gap:** the Library and the Excel report have no `PySide6` imports, but live in `metrideck.desk`, and the CLI builds a report only for LCR sweeps and batches. P4.0 closes this.
+   * The Library and the Excel report live in `metrideck.records`, and `metrideck report` makes a report of any saved record.
 2. **No UI Tab Duplication (Locked by ADR 001):** Resolved in [`docs/adr/001-meter-workspace.md`](adr/001-meter-workspace.md) as **Option B (Data-Model Split)**:
    * **Waveforms** holds bench oscilloscopes (and borrows a ScopeMeter's single live panel on demand for waveform captures) using the Scope-First Canvas layout (top instrument pill strip, wide waveform canvas, collapsible right-hand inspector).
    * **Meters** holds the live watch deck, Fluke ScopeMeters (including dedicated 4 mm DMM mode on `190-2ch`), and OpenLCR sweeps/batches.
    * Both feed one shared **Log**, **Analyse**, **Library**, and **Report** pipeline.
    * *Forbidden:* Duplicating a meter's panel or worker across both tabs.
 3. **5-Archetype Hardware Contract:** Validate the driver layer across five distinct hardware archetypes before accepting broad community profiles. As of 2026-12-29, archetypes 2 and 3 are proven on real instruments, 1 over USB only, 5 by USB readback only, and 4 not at all:
-   1. USB / LAN Bench Oscilloscope (Hantek DSO2D15 -> Siglent HD / Rigol DHO LAN SCPI)
+   1. USB / LAN Bench Oscilloscope (Hantek DSO2D15 -> Siglent HD / Rigol DHO LAN SCPI -> Hantek 2C/2D handhelds with hantek2xx2-fw)
    2. Optical-Serial Handheld ScopeMeter (Fluke 120 / 190C series)
    3. Frequency-Sweep LCR Meter (OpenLCR on FNIRSI LC1020E)
    4. Standard SCPI Bench DMM / Stimulus (OWON XDM1041, Siglent SDM3045X, OWON SPE6103, Siglent SPD3303X-E, Siglent SDL1020X-E via YAML profile)
@@ -112,6 +112,7 @@ The details are in the [release notes](release-notes.md); the former task lists 
 3. **A power supply or electronic load:** the [bench test](../CONTRIBUTING.md#a-real-supply-or-load) with `tools/bench_outputs.py`, starting with `--only look`. Needed before any workflow may be called tested with a supply or load.
 4. **A Siglent HD or Rigol DHO scope:** above all the trigger position with a delay and the 16-bit sample order ([known issues](known-issues.md#not-checked-on-a-real-instrument)).
 5. **A SCPI bench DMM** (OWON XDM1041 or Siglent SDM3045X).
+6. **A Hantek 2C/2D handheld with [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw)** (driver new in `v0.6.0`).
 
 ### Decisions by the Owner
 
@@ -119,6 +120,7 @@ The details are in the [release notes](release-notes.md); the former task lists 
 * **2026-12-29, versions:** MetriDeck moves to current, fully supported versions of Python and of all other languages, frameworks and tools. **Python 3.12 is the minimum since `v0.5.2`.**
 * **2026-12-29, order:** a second maintenance release, `v0.5.2`, comes before Phase 4. It brings the versions up to date and resolves known issues.
 * **2026-12-29, review before `v0.5.2`:** everything it found goes into this one release. `lcr batch` ends with exit code 1 if a part failed. MetriDeck asks before it closes while the Hantek generator is on, and before a changed limit starts a new LCR batch. Live on a LAN scope goes on when its tab is left. The checks on the real Fluke meters come last.
+* **2026-12-31, test plans:** a guard trip makes the whole bench safe. The captures of a run go into the Library as a group. A plan cannot call Python in the first version; a `python_hook` step may come later.
 
 **Deferred on purpose:** ready-made packages of commands and matching firmware for common I/O boards (the user writes both), a keypress or footswitch trigger for component batches, and `preserved()` for supplies and loads ([why](design/output-safety.md#deliberately-out-of-scope-preserved)). More ideas without a date are in the [planned features](planned-features.md).
 
@@ -155,11 +157,11 @@ If `v0.6.0` gets too large, it can be released after step 2, and the rest follow
 * **[P4.0] What Has to Be Right First**
   * ✅ **Done in `v0.5.2`:** captures that can carry a verdict, and a generator that goes off after an interrupted run (on the simulator; the check on the real Hantek is [open](#open-bench-checks)).
   * **Only outputs under the engine:** a plan that switches a supply or load from a plugin driver (K18) is refused before it starts.
-  * **Reports and Library out of the desktop package:** move the Qt-free core of `metrideck.desk.report` and `metrideck.desk.library` into packages of their own, with a CLI command for any saved record (Invariant #1).
-* **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner**
+  * ✅ **Done, for `v0.6.0`:** the Qt-free core of the Library and the report moved from `metrideck.desk` to `metrideck.records`, with `metrideck report` for any saved record (Invariant #1).
+* **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner** ([design](superpowers/specs/2026-12-31-test-plans-and-runner-design.md), approved; the plan format and `metrideck run --check` are built, the runner itself is next)
   * Define versioned YAML/TOML test-plan schema (`*.metrideck.yaml`) separating:
     * **Bench Binding (Logical Roles):** Maps abstract roles (`rail_psu`, `main_scope`, `dmm_vout`, `lcr`, `fixture_io`) to physical or `--fake` instruments/channels so the same board test runs across different benches without editing steps.
-    * **Ordered Steps & Sweeps:** Typed built-in actions (`set_output`, `set_generator`, `wait_settle`, `capture_scope`, `measure_scope`, `measure_meter`, `lcr_sweep`, `log_window`, `set_io`, `run_io`, `read_io`, `assert_io`, `wait_until` with mandatory `timeout_s`, `check_limit`, `check_mask`, `operator_prompt`, `python_hook`) plus deterministic parameter-sweep loops (e.g., input voltage / load current / thermal soak grids). The I/O steps take the channel names, values and units of the board's description file, as `metrideck io set`, `run` and `read` do.
+    * **Ordered Steps & Sweeps:** Typed built-in actions (`set_output`, `set_generator`, `wait_settle`, `capture_scope`, `measure_scope`, `measure_meter`, `lcr_sweep`, `log_window`, `set_io`, `run_io`, `read_io`, `assert_io`, `wait_until` with mandatory `timeout_s`, `check_limit`, `check_mask`, `operator_prompt`) plus deterministic parameter-sweep loops (e.g., input voltage / load current / thermal soak grids). The I/O steps take the channel names, values and units of the board's description file, as `metrideck io set`, `run` and `read` do.
     * **Continuous Background `monitors`:**
       * *Fault/Interlock Guards:* Continuously poll temperature probes and digital interlocks throughout execution; trip immediately to safe-state teardown on over-temp, a sensor fault (`open`, `range`, `stale`), lost contact with a board, or an open interlock, recording a typed trip reason (`THERMAL_TRIP`, `INTERLOCK_OPEN`, `SENSOR_FAULT`).
       * *Simple Threshold Rules:* Support deterministic threshold triggers (e.g., ramp `cooling_fan` PWM when `dut_heatsink_c` crosses configured bands) without embedding a full PID loop.

@@ -14,7 +14,7 @@ MetriDeck supports two ways to add new bench instruments — both are **headless
 
 On startup (or `REGISTRY.reload()`), `DriverRegistry` loads drivers in this order (later sources override earlier ones, except built-in core models in `MODELS`, which are always reserved):
 
-1. Built-in LAN oscilloscopes (`siglent-sds800x-hd`, `siglent-sds802x-hd`, `rigol-dho800`, `rigol-dho802`)
+1. Built-in SCPI oscilloscopes (`siglent-sds800x-hd`, `siglent-sds802x-hd`, `rigol-dho800`, `rigol-dho802`, `hantek-2xx2`)
 2. Bundled YAML profiles in `src/metrideck/drivers/profiles/*.yaml`
 3. User YAML profiles in your local profiles folder:
    - **Windows:** `%APPDATA%\MetriDeck\profiles\`

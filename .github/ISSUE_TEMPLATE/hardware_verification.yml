@@ -21,6 +21,7 @@ body:
           metrideck -i dut measure ch1 freq vpp
           ```
           Rigol DHO scopes use port `5555`.
+        - **Hantek 2C/2D handheld with hantek2xx2-fw:** the same with `metrideck instruments add hantek-2xx2 COM7 --id dut`, then `metrideck meter read dut --function VDC`. Its USB port is not isolated from the inputs: only measure something that may be connected to the ground of the computer.
         - **Bench multimeter:** add it the same way (a serial one with its port, such as `COM5`), then `metrideck meter read dut`.
         - **Power supply or load:** please do not start with the ordinary commands. Use the [guided bench test](https://github.com/AlligatorDan/MetriDeck/blob/main/CONTRIBUTING.md#a-real-supply-or-load) and start with `--only look`, which only asks questions and switches nothing.
         - **Fluke ScopeMeter:** `metrideck instruments add fluke124 COM6 --id dut`, then `metrideck -i dut fluke id` and `metrideck -i dut fluke readings`.
@@ -35,6 +36,7 @@ body:
         - Siglent HD oscilloscope (SDS800X HD, SDS1000X HD, SDS3000X HD, SDS7000A)
         - Rigol DHO oscilloscope (DHO800, DHO900)
         - Hantek DSO2000 oscilloscope
+        - Hantek 2C42, 2C72, 2D42 or 2D72 with hantek2xx2-fw
         - Fluke ScopeMeter
         - Bench multimeter (OWON XDM1041, Siglent SDM3000X)
         - Power supply (OWON SPE6103, Kiprim DC310S, Siglent SPD3303X)

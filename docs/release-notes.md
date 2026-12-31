@@ -1,5 +1,21 @@
 # MetriDeck release notes
 
+## v0.6.0 — In development
+
+### Before you update
+
+- **Scripts that import from `metrideck.desk`:** `library`, `report`, `analyses`, `math_channels` and `trash` are in `metrideck.records` now, and `config`, `colours` and `quantities` directly in `metrideck`. The old names are gone.
+
+### New
+
+- **`metrideck report`** makes an Excel report of any saved capture, LCR sweep, LCR batch or log, without the desktop app ([guide](https://github.com/AlligatorDan/MetriDeck/blob/v0.6.0/docs/guides/cli-and-python-api.md#reports-of-saved-records)). Until now only the Report tab could, except for a sweep or batch just taken.
+- **Hantek 2C42, 2C72, 2D42 and 2D72 handhelds with the open firmware [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw)** (`hantek-2xx2`): captures, measurements and the multimeter, in the desktop, from the command line, in logs and from Python. The instrument is an oscilloscope or a multimeter, one at a time: live readings and logs never switch it, only **Switch to multimeter** in **Meters** does. The generator is not controlled ([guide](https://github.com/AlligatorDan/MetriDeck/blob/v0.6.0/docs/guides/cli-and-python-api.md#hantek-2c2d-handhelds-with-hantek2xx2-fw)). Checked with the real firmware `v0.1.0` in its author's simulator, not yet on an instrument.
+- **Profiles for the Kiprim DC310S supply and the OWON OEL3015 load**. Their commands come from programs of people who own these or related models. Tested on simulators only so far.
+
+### Fixed
+
+- **Siglent and Rigol pages in the desktop show what the scope is set to.** After **Auto**, a capture, or a change of the probe, V/div or a channel, the fields follow the scope. If it refuses a choice, the list or tick box goes back. Error messages name the scope once, not twice.
+
 ## v0.5.2 — Current versions, and the known issues that could spoil a result
 
 Built on `v0.5.1`. A maintenance release without new features. It brings Python and all packages up to date, and fixes what a second review found: checks that passed by mistake, numbers under the wrong name or unit, and things that went missing without a word. The [known issues](https://github.com/AlligatorDan/MetriDeck/blob/v0.5.2/docs/known-issues.md) list what is left.
