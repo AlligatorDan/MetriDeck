@@ -75,4 +75,6 @@ The entries below apply to `v0.5.2`. "Reproduced" means with simulators or sampl
 - Every supply and load change since `v0.4.0`: the output engine, Safe State and its latch, control by one program, CH3 confirmation, and the closing questions have run only against simulators. So has the new tab for them.
 - The OWON XDM1041 multimeter: reports by users say that it does not know `MEAS:VOLT:DC?` and the like, which the named quantities (`vdc`, `vac`, `idc`, `res`, `freq`) use. The main reading uses `MEAS1?`.
 - The Siglent SDL1020X-E load: MetriDeck allows up to 7.5 kΩ in CR mode, and the data sheet says 10 kΩ. Values between are refused.
+- The Kiprim DC310S supply: its commands come from owners' own programs. Two of them report that a new current limit, sent while current flows, can trip the over-current protection of this family.
+- The OWON OEL3015 load: its commands come from owners of an OEL1530. It starts in local mode, and may not answer until it is in remote mode. MetriDeck does not send the command for that (`SYST:REM`) yet, as it also locks the keys of the load except SHIFT + On/Off.
 - On OpenLCR `v1.1.2`: the reply for an ESR too small to measure, which the meter shows as `--` (no part on the bench caused it; MetriDeck takes `--` as no value), and the state `overload`.

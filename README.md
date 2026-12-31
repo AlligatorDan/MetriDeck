@@ -43,8 +43,10 @@ Built against published vendor SCPI/protocol specifications and verified against
 | **OWON XDM1041** (Bench DMM) | `owon-xdm1041` | USB-Serial (`115200`) | Bundled YAML profile with conditional `V3.0–V3.8` `FREQ` 1000× quirk fix |
 | **Siglent SDM3045X** (`SDM3055`/`3065X` DMM) | `siglent-sdm3045x` | LAN TCP (`5025`) | Bundled YAML profile |
 | **OWON SPE6103** (DC Power Supply) | `owon-spe6103` | USB-Serial (`115200`) | Bundled YAML profile with setpoint limits, readback verify & Safe State |
+| **Kiprim DC310S** (DC Power Supply) | `kiprim-dc310s` | USB-Serial (`115200`) | Bundled YAML profile with setpoint limits, readback verify & Safe State |
 | **Siglent SPD3303X-E** (`SPD3303X` DC PSU) | `siglent-spd3303x` | LAN TCP (`5025`) | Bundled YAML profile with 300 ms relay settle delay & `SYST:STAT?` bitmask; CH3 cannot report its state, so you confirm it is off |
 | **Siglent SDL1020X-E** (`SDL1030X-E` DC Load) | `siglent-sdl1020x` | LAN TCP (`5025`) | Bundled YAML profile (`CC`/`CV`/`CR`/`CP` modes, limits & Safe State) |
+| **OWON OEL3015** (DC Load) | `owon-oel3015` | USB-Serial (`115200`) | Bundled YAML profile (`CC`/`CV`/`CR`/`CP` modes, limits & Safe State); may have to be put in remote mode first |
 | **Fluke 124 / 125** | `fluke124`, `fluke125` | Optical Serial | Shares Fluke 120 serial protocol |
 | **Fluke 192C / 196C / 215C / 225C** | `fluke192c`, `fluke196c`, `fluke215c`, `fluke225c` | Optical Serial | Shares Fluke 190C protocol & TrendPlot guard |
 | **Fluke 190 Series II (4-ch)** | `fluke190` | Simulator only | 4-channel protocol support (`METRIDECK_FAKE_FLUKE190=4`); not addable until hardware-verified |

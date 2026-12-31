@@ -146,7 +146,8 @@ def test_a_closed_connection_cannot_be_used():
         link.write("OUTPut CH1,OFF")
 
 
-@pytest.mark.parametrize("model", ["siglent-spd3303x", "siglent-sdl1020x", "owon-spe6103"])
+@pytest.mark.parametrize("model", ["siglent-spd3303x", "siglent-sdl1020x", "owon-spe6103", "kiprim-dc310s",
+                                   "owon-oel3015"])
 def test_every_query_of_a_bundled_profile_is_answered(model):
     sim = _sim(model)
     link = sim.connect()

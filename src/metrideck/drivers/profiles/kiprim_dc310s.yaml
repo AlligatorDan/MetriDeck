@@ -1,0 +1,50 @@
+format: 1
+id: kiprim-dc310s
+display_name: Kiprim DC310S (PSU)
+archetype: power_stimulus
+connection: serial
+baudrate: 115200
+idn_match: "(?i)KIPRIM\\s*,\\s*DC310S\\b"   # DC605S, DC620S and DC310Pro have other limits: each needs its own profile
+tested_firmware: null
+pacing_ms: 40
+channels: ["CH1"]
+notes: >
+  Budget USB-serial programmable DC power supply (30 V / 10 A, 300 W), a relative of the OWON SPE3103 with the
+  same commands. Protocol-compatible (not yet hardware-verified): the commands come from owners who use them on
+  their own units. Two of them report that a new current limit, sent while current flows, can trip the
+  over-current protection of this family. The supply does not block current from outside: never connect a
+  battery directly.
+
+limits:
+  CH1:
+    v_max: 30.0
+    i_max: 10.0
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_voltage:
+    write: "VOLTage {value:.3f}"
+    query: "VOLTage?"
+    unit: "V"
+    settle_ms: 80
+    readback_verify: true
+  set_current:
+    write: "CURRent {value:.3f}"
+    query: "CURRent?"
+    unit: "A"
+    settle_ms: 80
+    readback_verify: true
+  set_output:
+    write: "OUTPut {on_10}"
+    query: "OUTPut?"
+    settle_ms: 150
+  read_voltage:
+    query: "MEASure:VOLTage?"
+    unit: "V"
+  read_current:
+    query: "MEASure:CURRent?"
+    unit: "A"
+
+safe_state:
+  outputs: off

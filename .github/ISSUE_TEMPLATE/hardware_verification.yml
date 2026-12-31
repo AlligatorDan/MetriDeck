@@ -37,8 +37,8 @@ body:
         - Hantek DSO2000 oscilloscope
         - Fluke ScopeMeter
         - Bench multimeter (OWON XDM1041, Siglent SDM3000X)
-        - Power supply (OWON SPE6103, Siglent SPD3303X)
-        - Electronic load (Siglent SDL1000X)
+        - Power supply (OWON SPE6103, Kiprim DC310S, Siglent SPD3303X)
+        - Electronic load (Siglent SDL1000X, OWON OEL3015)
         - FNIRSI LC1020E with OpenLCR
         - I/O board with my own firmware (Arduino, STM32, Raspberry Pi, ...)
         - Modbus RTU or TCP module

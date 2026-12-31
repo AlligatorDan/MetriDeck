@@ -1,0 +1,81 @@
+format: 1
+id: owon-oel3015
+display_name: OWON OEL3015 (Load)
+archetype: electronic_load
+connection: serial
+baudrate: 115200
+idn_match: "(?i)OWON\\s*,\\s*OEL3015(?![0-9])"   # the other OEL15/30 models have other limits: each needs its own profile
+tested_firmware: null
+pacing_ms: 80
+readings: ["voltage", "current", "power"]
+notes: >
+  Budget USB-serial programmable DC electronic load (300 V / 15 A, 150 W). Protocol-compatible (not yet
+  hardware-verified): the commands come from owners of its sister model OEL1530, the limits from the user manual.
+  It starts in local mode, and owners report that it may not answer until it is in remote mode (SYSTem:REMote),
+  which MetriDeck does not send yet. FUNCtion? says CC also while the load runs its battery test: leave that and
+  the OCP and OPP tests on its own menu before you use it from here.
+
+modes:
+  CC: "CURRent"
+  CV: "VOLTage"
+  CR: "RESistance"
+  CP: "POWer"
+
+limits:
+  CC:
+    max: 15.0
+  CV:
+    max: 300.0
+  CR:
+    max: 7500.0
+  CP:
+    max: 150.0
+
+commands:
+  identify:
+    query: "*IDN?"
+  set_mode:
+    write: "FUNCtion {mode}"
+    query: "FUNCtion?"
+    settle_ms: 200
+    readback_verify: true
+  set_level_cc:
+    write: "CURRent {value:.3f}"
+    query: "CURRent?"
+    unit: "A"
+    settle_ms: 150
+    readback_verify: true
+  set_level_cv:
+    write: "VOLTage {value:.3f}"
+    query: "VOLTage?"
+    unit: "V"
+    settle_ms: 150
+    readback_verify: true
+  set_level_cr:
+    write: "RESistance {value:.3f}"
+    query: "RESistance?"
+    unit: "Ω"
+    settle_ms: 150
+    readback_verify: true
+  set_level_cp:
+    write: "POWer {value:.3f}"
+    query: "POWer?"
+    unit: "W"
+    settle_ms: 150
+    readback_verify: true
+  set_input:
+    write: "INPut {on_10}"
+    query: "INPut?"
+    settle_ms: 150
+  read_voltage:
+    query: "MEASure:VOLTage?"
+    unit: "V"
+  read_current:
+    query: "MEASure:CURRent?"
+    unit: "A"
+  read_power:
+    query: "MEASure:POWer?"
+    unit: "W"
+
+safe_state:
+  input: off

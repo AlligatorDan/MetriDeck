@@ -25,7 +25,9 @@ BUNDLED_IDS = (
     "siglent-sdm3045x",
     "siglent-spd3303x",
     "owon-spe6103",
+    "kiprim-dc310s",
     "siglent-sdl1020x",
+    "owon-oel3015",
 )
 
 
@@ -33,6 +35,49 @@ def _fresh_registry() -> DriverRegistry:
     reg = DriverRegistry()
     reg.reload(include_user_profiles=False, include_entry_points=False)
     return reg
+
+
+@pytest.mark.parametrize(("model", "own", "others"), [
+    ("kiprim-dc310s", ["KIPRIM,DC310S,24170001,FV:V5.2.0"],
+     ["KIPRIM,DC605S,1,FV:V5.2.0", "KIPRIM,DC310Pro,1,FV:V1.0.0", "KIPRIM,DC620S,1,FV:V2.3.0", "OWON,SPE3103,1,FV:V1.0.0"]),
+    ("owon-oel3015", ["OWON,OEL3015,25400385,FV:V1.3.0", "OWON,OEL3015_T,1,FV:V1.5.0"],
+     ["OWON,OEL3020,1,FV:V1.5.0", "OWON,OEL1515,1,FV:V1.5.0", "OWON,OEL30150,1,FV:V1.5.0"]),
+])
+def test_a_relative_with_other_limits_is_not_taken_for_this_model(model, own, others):
+    from metrideck.outputs.profile import compiled
+
+    profile = compiled(_fresh_registry().get(model).profile)
+    assert all(profile.identity_ok(idn) for idn in own)
+    assert not any(profile.identity_ok(idn) for idn in others)
+
+
+def test_the_oel3015_answers_in_its_own_words():
+    """As owners of an OEL1530 saw it: the mode as a whole word in small letters, the input as ON or OFF."""
+    from metrideck.outputs.profile import compiled
+
+    load = compiled(_fresh_registry().get("owon-oel3015").profile)
+    words = {"CC": "current", "CV": "voltage", "CR": "resistance", "CP": "power"}
+    assert {mode: load.parse_mode(word) for mode, word in words.items()} == {mode: mode for mode in words}
+    with pytest.raises(DsoError):
+        load.parse_mode("dynamic")
+    assert load.parse_state("input", "ON") is True and load.parse_state("input", "OFF") is False
+    with pytest.raises(DsoError):
+        load.parse_state("input", "ERR")
+    assert load.parse_setpoint("set_level_cr", "100.00") == 100.0
+
+
+@pytest.mark.parametrize(("model", "wanted"), [
+    ("kiprim-dc310s", {"volts": 30.01}), ("kiprim-dc310s", {"amps": 10.01}),
+    ("owon-oel3015", {"mode": "CC", "level": 15.1}), ("owon-oel3015", {"mode": "CV", "level": 301.0}),
+    ("owon-oel3015", {"mode": "CR", "level": 7501.0}), ("owon-oel3015", {"mode": "CP", "level": 151.0}),
+])
+def test_more_than_the_instrument_can_do_is_refused(model, wanted):
+    drv = make_fake_profile_driver(_fresh_registry().get(model).profile)
+    try:
+        with pytest.raises(ValueError):
+            drv.apply_input(**wanted) if "mode" in wanted else drv.apply_output("CH1", **wanted)
+    finally:
+        drv.close()
 
 
 def test_all_bundled_profiles_load_and_match_protocols():

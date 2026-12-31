@@ -806,6 +806,10 @@ def _fake_idn_for_profile(profile: ScpiProfile) -> str:
         return "OWON,SPE6103,SIM-001,V1.0.0-fake"
     if "sdl1020x" in pid:
         return "Siglent Technologies,SDL1020X-E,SIM-001,1.1.1-fake"
+    if "dc310s" in pid:
+        return "KIPRIM,DC310S,SIM-001,FV:V0.0.0-fake"
+    if "oel3015" in pid:
+        return "OWON,OEL3015,SIM-001,FV:V0.0.0-fake"
     return f"MetriDeckFake,{profile.display_name},SIM-001,0.0-fake"
 
 
