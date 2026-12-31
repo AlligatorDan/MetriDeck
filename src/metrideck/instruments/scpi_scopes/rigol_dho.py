@@ -108,6 +108,7 @@ class RigolDHO(ScpiScopeBase):
     default_port = 5555
     idn_match = r"(?i)RIGOL.*DHO[89][0-9]{2}"
     channel_count = 4
+    memory_depths = RIGOL_DEPTHS
 
     def __init__(
         self,

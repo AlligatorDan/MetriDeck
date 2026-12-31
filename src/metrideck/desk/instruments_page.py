@@ -615,6 +615,13 @@ class InstrumentsPage(QWidget):
         elif self._selected != BENCH:
             self.select(HANTEK.id)
 
+    @Slot(str)
+    def stop_live(self, ident: str) -> None:
+        """Of one scope: it is about to stop, and the next frame would be an error."""
+        panel = self.panels.get(ident)
+        if isinstance(panel, ScpiScopePanel):
+            panel.stop_live()
+
     @staticmethod
     def _is_lan_scope(model: str) -> bool:
         if model == HANTEK.model or model in PROFILES:

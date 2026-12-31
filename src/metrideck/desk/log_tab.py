@@ -365,9 +365,13 @@ class LogTab(QWidget):
             self._picker_layout.addWidget(QLabel(header), 0, column)
             board = description if isinstance(description, IoProfile) else None
             readings = description.readings if board is None else (*board.outputs, *board.inputs)
+            multimeter = "primary" if board is None and description.has_multimeter else None
             for row, reading in enumerate(readings, start=1):
                 key = f"{ident}:{reading}"        # the key is the reading's own name: presets and CSVs use it
-                box = QCheckBox(reading_label(reading))
+                box = QCheckBox("Multimeter" if reading == multimeter else reading_label(reading))
+                if reading == multimeter:
+                    box.setToolTip("Only while the instrument is a multimeter. Its other readings are only there "
+                                   "while it is an oscilloscope.")
                 if board is not None:
                     self._describe(box, key, board, reading)
                 box.setChecked(checked.get(key, False))

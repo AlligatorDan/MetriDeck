@@ -35,10 +35,11 @@ def start_service(tmp_path, monkeypatch):
     monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     running = []
 
-    def start(model: str, handler, *, address: str = ADDRESS) -> ScopeService:
+    def start(model: str, handler, *, address: str = ADDRESS, port: str | None = None) -> ScopeService:
+        config = InstrumentConfig("bench", model, port, None if port else address)
         service = ScopeService(lambda _sn, _t: FakeScpiTransport(lambda _cmd: "Hantek,DSO2D15,0,3.0"),
                                endpoint_dir=tmp_path / "svc", idle_s=60.0,
-                               instruments=[InstrumentConfig("bench", model, address=address)],
+                               instruments=[config],
                                open_fluke_link=lambda cfg: FakeScpiTransport(handler, resource_name=cfg.endpoint))
         service.start()
         running.append(service)

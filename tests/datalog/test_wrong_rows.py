@@ -13,6 +13,7 @@ import pytest
 from metrideck.datalog import CsvLogWriter, LogDefinition, LogRunner, ReadingRef, export_log_parquet, header_units
 from metrideck.datalog.definition import TriggerRule
 from metrideck.datalog.sources import OpenLcrSource, ScpiProfileSource, ScpiScopeSource
+from metrideck.drivers.scpi_profile import CommandSpec, ScpiProfile
 from metrideck.instruments.openlcr.driver import OpenLCR
 from metrideck.instruments.openlcr.fake import CapacitorDut, FakeLCRLink, InductorDut
 
@@ -97,8 +98,9 @@ def test_a_reading_that_is_not_stable_is_logged_with_a_note():
 
 # ---- profiles and scopes --------------------------------------------------------------------------------------------------
 def _driver(transport=None, **commands):
-    specs = {name: SimpleNamespace(unit=unit) for name, unit in commands.items()}
-    return SimpleNamespace(profile=SimpleNamespace(id="psu", commands=specs), transport=transport or SimpleNamespace())
+    profile = ScpiProfile("psu", "PSU", "power_stimulus", "serial",
+                          commands={name: CommandSpec(query="?", unit=unit) for name, unit in commands.items()})
+    return SimpleNamespace(profile=profile, transport=transport or SimpleNamespace())
 
 
 def test_the_unit_in_a_profile_beats_the_usual_one():

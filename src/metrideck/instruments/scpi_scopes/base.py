@@ -1,8 +1,8 @@
-"""Shared base class and connection helpers for pure-Python LAN/TCP SCPI oscilloscopes.
+"""Shared base class and connection helpers for pure-Python SCPI oscilloscopes, over LAN or a serial port.
 
 Zero Qt dependencies. Routes through a running `ScopeService` slot (`RemoteScpiTransport`) when a
 configured `instrument_id` is active on the service, and falls back to `TcpSocketTransport` (or
-`VisaTransport` when given a VISA resource string) otherwise. A service that is started later is followed.
+`VisaTransport` when given a VISA resource string, or `SerialScpiTransport` for a scope on a serial port) otherwise. A service that is started later is followed.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from ...errors import DsoError, ProtocolError, ServiceGone
-from ...transport import TcpSocketTransport, Transport, VisaTransport
+from ...transport import SerialScpiTransport, TcpSocketTransport, Transport, VisaTransport
 from ...units import NOT_A_NUMBER, parse_reply
 from ...waveform import Capture
 
@@ -24,6 +24,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _VISA_RESOURCE_RE = re.compile(r"^(?:TCPIP|USB|GPIB|ASRL|PXI|VXI)\d*::", re.IGNORECASE)
+
+
+def steps_1_2_5(smallest: float, largest: float) -> tuple[float, ...]:
+    """1, 2 and 5 of every decade from `smallest` to `largest`, as the knobs of a scope have them."""
+    return tuple(value for power in range(-12, 5) for digit in (1, 2, 5)
+                 if smallest * 0.999 <= (value := float(f"{digit}e{power}")) <= largest * 1.001)
+
+
+STEPS_500UV_TO_10V = steps_1_2_5(500e-6, 10.0)
+STEPS_1NS_TO_10S = steps_1_2_5(1e-9, 10.0)
 
 _TRACE_METRICS: dict[str, str] = {
     "vrms": "rms",
@@ -75,8 +85,9 @@ def open_scope_transport(
     options: dict[str, Any] | None = None,
     instrument_id: str | None = None,
     model: str | None = None,
+    connection: str = "tcp",
 ) -> Transport:
-    """Open a service-backed, raw TCP, or VISA transport for a LAN oscilloscope.
+    """Open a service-backed, raw TCP, VISA, or (`connection="serial"`) serial transport for a SCPI oscilloscope.
 
     Direct only if no service runs, or if it does not have the instrument: one that does not answer may be using it,
     and one that knows another instrument by this name (`model`, `endpoint`) is an error.
@@ -88,7 +99,7 @@ def open_scope_transport(
         from ...service import launch
         from ...service.client import RemoteScpiTransport
 
-        expect = {"model": model, "endpoint": _registered_endpoint(endpoint, default_port)}
+        expect = {"model": model, "endpoint": _registered_endpoint(endpoint, default_port, connection)}
         if opening := opts.get("_log_connection"):
             return opening.scpi(instrument_id, expect, eff_timeout)
         found = launch.service_entry(instrument_id, **expect)
@@ -101,28 +112,47 @@ def open_scope_transport(
                 expect=expect,          # it may change between the question and the hello
             )
 
+    if not endpoint and connection == "serial":
+        raise ValueError("this oscilloscope requires the serial port it is on (e.g. COM6 or /dev/ttyACM0)")
     if not endpoint:
         raise ValueError("LAN oscilloscope requires a TCP address (e.g. tcp://192.168.1.50:5025) or VISA resource")
+    return open_direct_link(endpoint, default_port=default_port, timeout_ms=eff_timeout, options=opts,
+                            connection=connection)
+
+
+def open_direct_link(endpoint: Any, *, default_port: int, timeout_ms: int, options: dict[str, Any], connection: str = "tcp",
+                     query_idn: bool = False) -> Transport:
+    """The scope itself, without a service: this program is then the only one that speaks to it."""
     text = str(endpoint).strip()
+    if connection == "serial" and "://" not in text:        # (tcp://: a simulator of the scope)
+        return SerialScpiTransport.open(text, timeout_ms=timeout_ms, dtr=options.get("dtr", True), query_idn=query_idn)
     if _VISA_RESOURCE_RE.match(text):
-        return VisaTransport.open(text, timeout_ms=eff_timeout, backend=opts.get("backend", "auto"), eol="\n")
-    return TcpSocketTransport.open(text, timeout_ms=eff_timeout, default_port=default_port)
+        return VisaTransport.open(text, timeout_ms=timeout_ms, backend=options.get("backend", "auto"), eol="\n",
+                                  query_idn=query_idn)
+    return TcpSocketTransport.open(text, timeout_ms=timeout_ms, default_port=default_port, query_idn=query_idn)
 
 
-def _registered_endpoint(endpoint: str | None, default_port: int) -> str | None:
+def _registered_endpoint(endpoint: str | None, default_port: int, connection: str = "tcp") -> str | None:
     from ..registry import normal_endpoint
 
-    return normal_endpoint(endpoint, connection="tcp", default_port=default_port)
+    return normal_endpoint(endpoint, connection=connection, default_port=default_port)
 
 
 class ScpiScopeBase:
-    """Common `WaveformSource` implementation shared by Siglent HD and Rigol DHO drivers."""
+    """Common `WaveformSource` implementation shared by the SCPI scope drivers."""
 
     model_id: str = ""
     display_name: str = ""
+    connection: str = "tcp"             # "tcp" (or VISA), or "serial"
     default_port: int = 5025
     idn_match: str = ""
     channel_count: int = 4
+    # what the desktop offers; `max_points`: of one record, None if it can be more than any choice of depth
+    vdiv_choices: tuple[float, ...] = STEPS_500UV_TO_10V
+    timebase_choices: tuple[float, ...] = STEPS_1NS_TO_10S
+    memory_depths: tuple[str, ...] = ()
+    probe_choices: tuple[int, ...] = (1, 10, 100)
+    max_points: int | None = None
 
     def __init__(
         self,
@@ -155,6 +185,11 @@ class ScpiScopeBase:
     def transport(self, link: Transport) -> None:
         self._transport = link
 
+    @property
+    def link_lost(self) -> bool:
+        """The connection can no longer be used."""
+        return self._link_lost or bool(getattr(self._transport, "lost", False))
+
     def _verify_identity(self) -> None:
         idn = self.identify()
         if self.idn_match and not re.search(self.idn_match, idn):
@@ -175,7 +210,8 @@ class ScpiScopeBase:
         """The link, and what prepares a driver for going through a service that is started later."""
         def open_link() -> Transport:
             return open_scope_transport(endpoint, default_port=cls.default_port, timeout_ms=timeout_ms,
-                                        options=options, instrument_id=instrument_id, model=model)
+                                        options=options, instrument_id=instrument_id, model=model,
+                                        connection=cls.connection)
 
         def follow_service(driver: ScpiScopeBase) -> None:
             if instrument_id and not options.get("direct", False):
@@ -183,7 +219,8 @@ class ScpiScopeBase:
 
                 driver._reopen = open_link
                 driver._watch = ServiceWatch(instrument_id, model=model,
-                                             endpoint=_registered_endpoint(endpoint, cls.default_port))
+                                             endpoint=_registered_endpoint(endpoint, cls.default_port,
+                                                                            cls.connection))
 
         return open_link(), follow_service
 
@@ -224,6 +261,10 @@ class ScpiScopeBase:
                 yield
         finally:
             self._holds -= 1
+
+    def hold(self) -> contextlib.AbstractContextManager[None]:
+        """Several requests that belong together: no other program gets in between."""
+        return self._hold_session()
 
     def _wanted_channels(self, channels) -> list[int]:
         """The channels to capture: those asked for, or all that are on. One that is off has no signal, only what is

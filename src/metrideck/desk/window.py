@@ -369,6 +369,7 @@ class MainWindow(QMainWindow):
             lambda: self.supplies_page.set_instruments(self.meters_page.followed())
         )
         self.meters_page.supply_selected.connect(self.show_instrument)
+        self.meters_page.scope_stops.connect(self.instruments_page.stop_live)
         self.meters_page.supplies_watched.connect(self.supplies_page.set_watched)
         self.meters_page.add_requested.connect(self.instruments_page.open_add_dialog)
         self.supplies_page.readings_updated.connect(self.meters_page.deck.update_scpi_readings)

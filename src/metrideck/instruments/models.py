@@ -23,6 +23,11 @@ class ModelDescription:
     tested_firmware: str | None = None   # None: protocol-compatible sibling, not hardware-verified
     capabilities: frozenset[str] = frozenset()
 
+    @property
+    def has_multimeter(self) -> bool:
+        """An oscilloscope that is a multimeter, too, one at a time. (A ScopeMeter's readings are of its own kind.)"""
+        return {"waveform_source", "scalar_meter"} <= self.capabilities
+
 
 _FLUKE_120_ACTIONS = frozenset({"capture", "measure", "watch", "fluke", "log"})
 _FLUKE_190C_ACTIONS = frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"})

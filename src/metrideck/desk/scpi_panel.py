@@ -541,6 +541,10 @@ class ScpiInstrumentPanel(QWidget):
         self._cards.append(card)
         return card
 
+    def _meter_functions(self) -> list[str]:
+        """What the meter can be told to measure."""
+        return list(self._profile.functions) if self._profile and self._profile.functions else []
+
     def _build_meter_section(self, parent_layout: QVBoxLayout) -> None:
         card = self._make_card()
         lay = QVBoxLayout(card)
@@ -583,9 +587,9 @@ class ScpiInstrumentPanel(QWidget):
             self._pill_buttons.append(btn)
             pills_row.addWidget(btn)
 
-        if self._profile and self._profile.functions:
+        if functions := self._meter_functions():
             self._func_combo = QComboBox()
-            self._func_combo.addItems(list(self._profile.functions.keys()))
+            self._func_combo.addItems(functions)
             set_fn_btn = QPushButton("Set Mode")
             set_fn_btn.setCursor(Qt.PointingHandCursor)
             set_fn_btn.clicked.connect(self.request_set_function)
@@ -593,6 +597,7 @@ class ScpiInstrumentPanel(QWidget):
             pills_row.addSpacing(8)
             pills_row.addWidget(self._func_combo)
             pills_row.addWidget(set_fn_btn)
+            self._set_mode_button = set_fn_btn
 
         pills_row.addStretch(1)
 
@@ -603,6 +608,7 @@ class ScpiInstrumentPanel(QWidget):
         self._primary_buttons.append(self.read_button)
         pills_row.addWidget(self.read_button)
         lay.addLayout(pills_row)
+        self._meter_card, self._meter_row = card, pills_row
 
         parent_layout.addWidget(card)
 
@@ -834,20 +840,7 @@ class ScpiInstrumentPanel(QWidget):
             self._close_driver_locked()             # it is of no further use: connect again
         if self._driver is not None:
             return self._driver
-        if self._fake:
-            if self._profile is None:
-                raise RuntimeError(f"no SCPI profile registered for {self.config.model!r}")
-            drv = make_fake_profile_driver(self._profile)
-        else:
-            inst = REGISTRY.open_driver(
-                self.config.model,
-                self.config.endpoint,
-                options=self.config.options_dict,
-                instrument_id=self.config.id,
-            )
-            if not isinstance(inst, (ScpiProfileDriver, OutputDriver)):
-                raise RuntimeError(f"expected a SCPI profile driver for {self.config.model!r}")
-            drv = inst
+        drv = self._open_driver()
         if self._closed and not allow_closed:
             try:
                 drv.close()
@@ -858,6 +851,21 @@ class ScpiInstrumentPanel(QWidget):
         if isinstance(drv, OutputDriver) and self._fenced:
             drv.refuse_to_switch_on(True)
         return self._driver
+
+    def _open_driver(self) -> ScpiProfileDriver | OutputDriver:
+        if self._fake:
+            if self._profile is None:
+                raise RuntimeError(f"no SCPI profile registered for {self.config.model!r}")
+            return make_fake_profile_driver(self._profile)
+        inst = REGISTRY.open_driver(
+            self.config.model,
+            self.config.endpoint,
+            options=self.config.options_dict,
+            instrument_id=self.config.id,
+        )
+        if not isinstance(inst, (ScpiProfileDriver, OutputDriver)):
+            raise RuntimeError(f"expected a SCPI profile driver for {self.config.model!r}")
+        return inst
 
     def _close_driver_locked(self) -> None:
         if self._driver is not None and self._owns_driver:

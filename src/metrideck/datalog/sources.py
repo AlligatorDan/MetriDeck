@@ -426,20 +426,7 @@ class ScpiProfileSource:
         return contextlib.nullcontext()
 
     def units(self, readings: list[str]) -> dict[str, str | None]:
-        out: dict[str, str | None] = {}
-        cmds = self._driver.profile.commands
-        for name in readings:
-            own = cmds.get(f"read_{name}") or cmds.get(name) or cmds.get(f"read_{name.rpartition('.')[2]}")
-            if own is not None and own.unit:
-                out[name] = own.unit                    # what its file says the numbers are in
-            elif name.endswith(".voltage") or name == "voltage":
-                out[name] = "V"
-            elif name.endswith(".current") or name == "current":
-                out[name] = "A"
-            elif name == "power":
-                out[name] = "W"
-            else:
-                out[name] = None
+        out = {name: self._driver.profile.reading_unit(name) for name in readings}
         self._units = out
         return out
 
@@ -560,13 +547,18 @@ _SCPI_SCOPE_UNITS: dict[str, str] = {
 
 
 class ScpiScopeSource:
-    """Datalog `Source` backed by any `ScpiScopeBase` LAN oscilloscope (Siglent HD / Rigol DHO)."""
+    """Datalog `Source` backed by any `ScpiScopeBase` oscilloscope (Siglent HD, Rigol DHO, Hantek 2C/2D handhelds).
+
+    A handheld is an oscilloscope or a multimeter, one at a time. A log never switches it: what the other half would
+    have measured is an empty cell with a reason."""
 
     def __init__(self, driver: Any, id: str | None = None, *, depth: int | None = 4000) -> None:  # noqa: A002 - Source protocol uses `id`
         self._driver = driver
         self.model = getattr(driver, "model_id", "scpi-scope")
         self.id = id or self.model
         self._depth = depth
+        self._meter_fields: tuple[str, ...] = getattr(driver, "reading_fields", ())
+        self._shown: dict[str, tuple[str, str | None]] = {}
 
     def identity(self) -> str:
         return self._driver.identify()
@@ -585,6 +577,30 @@ class ScpiScopeSource:
         return out
 
     def read(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
+        if not self._meter_fields:
+            return self._read_scope(readings)
+        self._shown = {}
+        if (mode := self._driver.selected()) == "SCOP":
+            asked = [name for name in readings if name not in self._meter_fields]
+            off = "the oscilloscope is selected, not the multimeter"
+            return {**dict.fromkeys(readings, (None, off)), **(self._read_scope(asked) if asked else {})}
+        off = f"the {'multimeter' if mode == 'DMM' else 'signal generator'} is selected, not "
+        out: dict[str, tuple[float | None, str | None]] = {
+            name: (None, off + ("the multimeter" if name in self._meter_fields else "the oscilloscope"))
+            for name in readings}
+        if mode == "DMM":
+            for name in set(readings) & set(self._meter_fields):
+                m = self._driver.read_measurement(name)
+                out[name] = (m.value, "overload" if m.overload else "no reading" if m.value is None else None)
+                if m.value is not None:
+                    self._shown[name] = (m.mode, m.unit)
+        return out
+
+    def slot_sources(self) -> dict[str, tuple[str, str | None]]:
+        """What the multimeter measured, and in which unit: neither can be in the heading."""
+        return dict(self._shown)
+
+    def _read_scope(self, readings: list[str]) -> dict[str, tuple[float | None, str | None]]:
         max_ch = int(getattr(self._driver, "channel_count", 4))
         wanted_chs: list[int] = []
         bad_reasons: dict[str, str] = {}
