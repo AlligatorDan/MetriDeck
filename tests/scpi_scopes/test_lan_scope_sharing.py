@@ -35,10 +35,11 @@ def start_service(tmp_path, monkeypatch):
     monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(tmp_path / "instruments.json"))
     running = []
 
-    def start(model: str, handler, *, address: str = ADDRESS) -> ScopeService:
+    def start(model: str, handler, *, address: str = ADDRESS, port: str | None = None) -> ScopeService:
+        config = InstrumentConfig("bench", model, port, None if port else address)
         service = ScopeService(lambda _sn, _t: FakeScpiTransport(lambda _cmd: "Hantek,DSO2D15,0,3.0"),
                                endpoint_dir=tmp_path / "svc", idle_s=60.0,
-                               instruments=[InstrumentConfig("bench", model, address=address)],
+                               instruments=[config],
                                open_fluke_link=lambda cfg: FakeScpiTransport(handler, resource_name=cfg.endpoint))
         service.start()
         running.append(service)
@@ -186,7 +187,7 @@ def test_a_setting_that_makes_no_sense_is_left_out(model):
 def test_a_frame_that_was_to_be_saved_is_saved_when_the_panel_closes(qtbot, tmp_path):
     """Save frame during a Live read waits its turn behind it; closing then threw it away without a word."""
     pytest.importorskip("PySide6")
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
     from metrideck.desk.scpi_scope_panel import ScpiScopePanel
 
     sim, reading, go_on = FakeSiglentHD(points=1000), threading.Event(), threading.Event()

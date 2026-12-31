@@ -15,13 +15,14 @@ pytest.importorskip("pytestqt")
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QMetaObject, Qt  # noqa: E402
 
-from metrideck.desk import analyses, colours  # noqa: E402
+from metrideck import colours
+from metrideck.records import analyses  # noqa: E402
 from metrideck.desk.capture_tab import TriggerModeDialog  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.library_tab import NAME_COL, NOTES_COL, SORT_ROLE  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
-from metrideck.desk.report import export_report  # noqa: E402
+from metrideck.records.report import export_report  # noqa: E402
 from metrideck.desk.status import StatusView  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.desk.worker import ScopeWorker  # noqa: E402

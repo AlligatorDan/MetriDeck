@@ -5,7 +5,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QWidget
 
-from . import colours
+from .. import colours
 
 READOUT = "font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12pt; font-weight: 700;"
 _LEAST_SIDE = 47            # pixels

@@ -12,7 +12,7 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
 
 from metrideck.desk import supplies_page  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.meter_deck import MeterTileConfig  # noqa: E402
 from metrideck.desk.supplies_page import SuppliesPage, is_supply  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402

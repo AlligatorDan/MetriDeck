@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from ..instruments.models import get_model
 from ..service.bench import BenchStop, ask_the_service
-from . import colours
+from .. import colours
 from .busy_popup import GOES_ON_TRYING, result_colour, result_text
 from .notice import Notice
 

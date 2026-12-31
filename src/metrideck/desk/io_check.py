@@ -12,7 +12,7 @@ from ..auxio.check import CheckResult, silence_s
 from ..auxio.profile import IoProfile
 from ..auxio.types import Value, shown
 from ..instruments.registry import InstrumentConfig
-from . import colours
+from .. import colours
 from .io_rows import Entry, with_unit
 from .notice import Notice
 

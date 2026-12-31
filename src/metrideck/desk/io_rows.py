@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButto
 
 from ..auxio.profile import Action, Channel, Output
 from ..auxio.types import OutputView, Reading, Value, shown
-from . import colours
+from .. import colours
 from .rows import BAR_WIDTH, READOUT, Bar, Column, OneLine, Side, bar_colour, row_style, side_style
 from .setup_form import NoWheelCombo
 

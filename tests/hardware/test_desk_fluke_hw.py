@@ -90,7 +90,7 @@ def desk(qtbot, tmp_path, monkeypatch):
 
     It is only closed once every capture has landed: a capture still running at close time asks "close
     anyway?" in a modal box that nobody is there to answer in an offscreen run."""
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.window import MainWindow
 
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(tmp_path / "desk.json"))

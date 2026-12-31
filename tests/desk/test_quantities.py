@@ -1,7 +1,7 @@
 """Units and labels of analysis results depend on the tool and kind that produced them."""
 import pytest
 
-from metrideck.desk import quantities as q
+from metrideck import quantities as q
 
 
 def test_period_statistics_are_seconds():

@@ -23,6 +23,11 @@ class ModelDescription:
     tested_firmware: str | None = None   # None: protocol-compatible sibling, not hardware-verified
     capabilities: frozenset[str] = frozenset()
 
+    @property
+    def has_multimeter(self) -> bool:
+        """An oscilloscope that is a multimeter, too, one at a time. (A ScopeMeter's readings are of its own kind.)"""
+        return {"waveform_source", "scalar_meter"} <= self.capabilities
+
 
 _FLUKE_120_ACTIONS = frozenset({"capture", "measure", "watch", "fluke", "log"})
 _FLUKE_190C_ACTIONS = frozenset({"capture", "measure", "watch", "fluke", "log", "freeze"})
@@ -56,7 +61,7 @@ MODELS: dict[str, ModelDescription] = {m.id: m for m in (
         # listed here, not read from `cli.main`: importing the CLI from this module would invite a cycle
         actions=frozenset({"acquire", "arb", "burst", "capture", "check", "demo-script", "drivers", "find", "fluke", "gen",
                            "get", "import", "info", "instruments", "io", "lcr", "load", "log", "measure", "meter", "mod",
-                           "psu", "raw", "safe", "service", "set", "spectrum", "stats", "status", "trigger", "watch"}),
+                           "psu", "raw", "report", "run", "safe", "service", "set", "spectrum", "stats", "status", "trigger", "watch"}),
         has_generator=True, decodable_setup=False, addable=False,
         tested_firmware="3.0.0(230831.00)"),
     # Fluke 120 ScopeMeter family: 123 is hardware-tested (V02.04); 124 and 125 are protocol-compatible siblings

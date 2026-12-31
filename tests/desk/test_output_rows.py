@@ -12,7 +12,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtWidgets import QAbstractSpinBox, QLabel, QPushButton, QWidget  # noqa: E402
 
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.rows import Side  # noqa: E402
 from metrideck.drivers.scpi_profile import LOAD_INPUT  # noqa: E402
 

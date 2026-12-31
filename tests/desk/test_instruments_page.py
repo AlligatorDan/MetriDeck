@@ -13,11 +13,11 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Signal  # noqa: E402
 from PySide6.QtWidgets import QPushButton, QWidget  # noqa: E402
 
-from metrideck.desk import colours  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck import colours  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.instruments_page import (ADD_LABEL, BENCH, BENCH_LABEL, WORKER_TRIES,  # noqa: E402
                                              InstrumentsPage)
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402

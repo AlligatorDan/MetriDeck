@@ -9,11 +9,13 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
+from metrideck.desk import setup_form  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
 from metrideck.desk.scpi_scope_panel import ScpiScopePanel  # noqa: E402
 from metrideck.errors import ScopeTimeout  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig, add_instrument  # noqa: E402
+from metrideck.instruments.scpi_scopes.hantek_2xx2 import FakeHantek2xx2, Hantek2xx2  # noqa: E402
 from metrideck.instruments.scpi_scopes.rigol_dho import FakeRigolDHO, RigolDHO  # noqa: E402
 from metrideck.instruments.scpi_scopes.siglent_hd import FakeSiglentHD, SiglentHD  # noqa: E402
 from metrideck.service.client import RemoteScpiTransport  # noqa: E402
@@ -32,11 +34,12 @@ def page(qtbot, tmp_path):
     panels = []
 
     def make(kind="siglent", wrap=None):
-        sim = {"siglent": FakeSiglentHD, "rigol": FakeRigolDHO}[kind](points=1000)
+        sim = {"siglent": FakeSiglentHD, "rigol": FakeRigolDHO, "handheld": FakeHantek2xx2}[kind](points=1000)
         link = FakeScpiTransport(sim.handle if wrap is None else wrap(sim))
-        driver = {"siglent": SiglentHD, "rigol": RigolDHO}[kind](link)
-        model = {"siglent": "siglent-sds800x-hd", "rigol": "rigol-dho800"}[kind]
-        panel = ScpiScopePanel(InstrumentConfig("bench", model, address=ADDRESS), Library(tmp_path / "lib"), driver=driver)
+        driver = {"siglent": SiglentHD, "rigol": RigolDHO, "handheld": Hantek2xx2}[kind](link)
+        model = {"siglent": "siglent-sds800x-hd", "rigol": "rigol-dho800", "handheld": "hantek-2xx2"}[kind]
+        where = {"port": "COM7"} if kind == "handheld" else {"address": ADDRESS}
+        panel = ScpiScopePanel(InstrumentConfig("bench", model, **where), Library(tmp_path / "lib"), driver=driver)
         panel.said = []
         panel.message.connect(panel.said.append)
         qtbot.addWidget(panel)
@@ -61,7 +64,7 @@ def leave(field, text=None):
 
 # ---- the fields
 
-@pytest.mark.parametrize("kind", ["siglent", "rigol"])
+@pytest.mark.parametrize("kind", ["siglent", "rigol", "handheld"])
 def test_values_as_they_are_shown_are_taken(page, qtbot, kind):
     panel, sim, _link = page(kind)
     leave(panel.vdiv_edits[1], "500 mV")
@@ -121,6 +124,110 @@ def test_what_the_scope_is_set_to_is_shown_also_if_it_is_not_a_choice(page, qtbo
     panel.trig_slope.activated.emit(panel.trig_slope.currentIndex())        # and it can be chosen
     idle(qtbot, panel)
     assert link.commands == [f":TRIG{'ger' if kind == 'siglent' else ''}:EDGE:SLOP{'e' if kind == 'siglent' else ''} {slope}"]
+
+
+def test_a_handheld_offers_only_what_it_has(page, qtbot):
+    panel, sim, link = page("handheld")
+    choices = lambda box: [box.itemText(i) for i in range(box.count())]     # noqa: E731
+    assert choices(panel.depth_combo) == ["Full record"] and choices(panel.mdepth_combo) == ["3072"]
+    assert choices(panel.probe_combos[1]) == ["1x", "10x", "100x", "1000x"] and list(panel.ch_boxes) == [1, 2]
+    assert panel.settings_state.text() == "COM7"
+    panel.request_capture()
+    idle(qtbot, panel)
+    assert panel.said == [] and sorted(panel.last_capture.traces) == [1, 2]
+    leave(panel.vdiv_edits[1], "300 mV")                    # not one of its steps
+    idle(qtbot, panel)
+    assert "nearest is 200 mV" in panel.said[-1] and sim.ch_state[1]["vdiv"] == 1.0
+    sim.mode = "DMM"
+    panel.live_button.setChecked(True)
+    idle(qtbot, panel)
+    assert "multimeter is selected" in panel.said[-1] and not panel.live_button.isChecked()
+    panel.run_button.click()                                # the way back to the scope
+    idle(qtbot, panel)
+    assert sim.mode == "SCOP" and sim.unknown == []
+
+
+def test_the_name_of_a_handheld_fits_on_its_chip_and_is_said_once(page, qtbot):
+    from metrideck.desk.strip import chip_text
+    panel, sim, _link = page("handheld")
+    shown, full = chip_text(panel._display_name, "COM7")
+    assert shown == full == "Hantek 2C/2D (hantek2xx2-fw) · COM7"
+    sim.mode = "DMM"
+    panel.request_capture()
+    idle(qtbot, panel)
+    assert panel.said[-1].count(panel._display_name) == 1 and "with Run" in panel.said[-1]
+
+
+def pick(box, text):
+    box.setCurrentText(text)
+    box.activated.emit(box.currentIndex())
+
+
+def test_a_choice_that_the_scope_refuses_is_not_shown_as_its_setting(page, qtbot):
+    panel, sim, _link = page("handheld")
+    panel.ch_boxes[2].setChecked(False)
+    idle(qtbot, panel)
+    assert not sim.ch_state[2]["on"] and panel.said == []
+    pick(panel.trig_source, "CH2")                          # which is off
+    idle(qtbot, panel)
+    assert panel.trig_source.currentText() == "CH1" and "has to be on" in panel.said[-1]
+    panel.ch_boxes[1].setChecked(False)                     # one channel is always on
+    idle(qtbot, panel)
+    assert panel.ch_boxes[1].isChecked() and sim.ch_state[1]["on"] and "always on" in panel.said[-1]
+
+
+def test_the_controls_follow_a_handheld_that_changes_one_setting_with_another(page, qtbot):
+    panel, sim, _link = page("handheld")
+    leave(panel.offset_edits[1], "1 V")
+    leave(panel.vdiv_edits[1], "2 V")
+    idle(qtbot, panel)
+    assert panel.offset_edits[1].text() == "2 V" and sim.ch_state[1]["offset"] == 2
+    pick(panel.probe_combos[1], "10x")
+    idle(qtbot, panel)
+    assert (panel.vdiv_edits[1].text(), panel.offset_edits[1].text()) == ("20 V", "20 V")
+    panel.ch_boxes[1].setChecked(False)
+    idle(qtbot, panel)
+    assert panel.trig_source.currentText() == "CH2" and panel.said == []
+
+
+@pytest.mark.parametrize("kind", ["siglent", "rigol", "handheld"])
+def test_a_refused_tick_and_list_go_back(page, qtbot, kind):
+    refuse = []
+
+    def wrap(sim):
+        def handler(cmd):
+            if refuse:
+                raise ScopeTimeout("no answer")
+            return sim.handle(cmd)
+        return handler
+
+    panel, _sim, _link = page(kind, wrap=wrap)
+    pick(panel.coupling_combos[1], "AC")
+    idle(qtbot, panel)
+    refuse.append(True)
+    pick(panel.coupling_combos[1], "GND")
+    panel.ch_boxes[2].setChecked(False)
+    idle(qtbot, panel)
+    assert panel.coupling_combos[1].currentText() == "AC" and panel.ch_boxes[2].isChecked()
+
+
+@pytest.mark.parametrize("kind", ["siglent", "rigol", "handheld"])
+def test_the_controls_follow_what_the_scope_changes_by_itself(page, qtbot, kind):
+    panel, sim, _link = page(kind)
+    leave(panel.timebase_edit, "2 ms")
+    sim.ch_state[1]["vdiv"] = 2.0
+    panel.auto_button.click()
+    idle(qtbot, panel)
+    assert (panel.timebase_edit.text(), panel.vdiv_edits[1].text()) == (setup_form.show(sim.timebase, "s"), "2 V")
+    sim.ch_state[1]["vdiv"] = 5.0
+    pick(panel.probe_combos[1], "10x")
+    idle(qtbot, panel)
+    assert panel.vdiv_edits[1].text() != "2 V" and panel.probe_combos[1].currentText() == "10x"
+    sim.ch_state[1]["offset"] = 1.0                         # turned at the scope
+    panel.vdiv_edits[1].setText("20")                       # and somebody is typing
+    panel.request_capture()
+    idle(qtbot, panel)
+    assert panel.offset_edits[1].text() == "1 V" and panel.vdiv_edits[1].text() == "20"
 
 
 def test_the_depth_is_found_in_the_words_of_the_scope(page):

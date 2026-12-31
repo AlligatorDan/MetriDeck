@@ -40,6 +40,7 @@ Built against published vendor SCPI/protocol specifications and verified against
 | --- | --- | --- | --- |
 | **Siglent HD Oscilloscopes** (`SDS802X/804X HD`, shared dialect across `SDS1000X/3000X HD`, `SDS7000A`) | `siglent-sds800x-hd`, `siglent-sds802x-hd` | LAN TCP (`5025`) / VISA | Zero-driver TCP SCPI; `WAVEDESC` + chunked `:WAV:DATA?` + `:WAV:INT` thinning |
 | **Rigol DHO Oscilloscopes** (`DHO802`, `DHO804`, `DHO900`) | `rigol-dho800`, `rigol-dho802` | LAN TCP (`5555`) / VISA | Zero-driver TCP SCPI; IEEE 488.2 block reads with STOP-and-restore capture |
+| **Hantek 2C42 / 2C72 / 2D42 / 2D72** with the open firmware [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw) | `hantek-2xx2` | USB-Serial | Handheld scope and multimeter; not with Hantek's own firmware. The generator is not controlled. USB is not isolated from the inputs ([guide](docs/guides/cli-and-python-api.md#hantek-2c2d-handhelds-with-hantek2xx2-fw)) |
 | **OWON XDM1041** (Bench DMM) | `owon-xdm1041` | USB-Serial (`115200`) | Bundled YAML profile with conditional `V3.0–V3.8` `FREQ` 1000× quirk fix |
 | **Siglent SDM3045X** (`SDM3055`/`3065X` DMM) | `siglent-sdm3045x` | LAN TCP (`5025`) | Bundled YAML profile |
 | **OWON SPE6103** (DC Power Supply) | `owon-spe6103` | USB-Serial (`115200`) | Bundled YAML profile with setpoint limits, readback verify & Safe State |
@@ -88,7 +89,7 @@ python -m pip install metrideck                  # Headless CLI, Python API, pyt
 | `[parquet]` | `pyarrow` for Apache Parquet capture & log storage (auto-used above 1M pts) |
 | `[hdf5]` | `h5py` for chunked HDF5 deep-capture storage with slice-on-read (not on Python 3.15 yet) |
 
-Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metrideck`, or `metrideck-gui`). Hantek DSO2D15 on Windows requires a one-time WinUSB install via Zadig; LAN scopes and serial meters need no driver swap (see [Hardware Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)).
+Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metrideck`, or `metrideck-gui`). Hantek DSO2D15 on Windows requires a one-time WinUSB install via Zadig; LAN scopes and serial instruments need no driver swap (see [Hardware Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)).
 
 ---
 
@@ -96,8 +97,8 @@ Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metri
 
 MetriDeck has eight tabs ([ADR 001](docs/adr/001-meter-workspace.md)). The red **Safe State** button at the top right is in sight on all of them: it switches every supply, load and I/O board off in order (supplies, loads and fans first, relays after). See **[Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md)** for a full walkthrough.
 
-- **Waveforms (`Ctrl+1`):** Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**) with a Scope-First Canvas layout (top instrument pill strip, collapsible right-hand inspector, **+ Math** `M1`–`M4` channels, draggable **A**/**B** cursors, **Scope view / Fit signals**) plus **All instruments** for parallel **Capture all**.
-- **Meters (`Ctrl+2`):** Dedicated workspace for **Fluke ScopeMeters**, **OpenLCR**, and **SCPI bench DMMs** beneath a configurable **Live Watch Deck** (presets, adjustable columns, sparklines, **Live All**, plus optional supply/load tiles), saved memory recall, impedance sweeps, and component batch grading.
+- **Waveforms (`Ctrl+1`):** Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**, **Hantek 2C/2D** with hantek2xx2-fw) with a Scope-First Canvas layout (top instrument pill strip, collapsible right-hand inspector, **+ Math** `M1`–`M4` channels, draggable **A**/**B** cursors, **Scope view / Fit signals**) plus **All instruments** for parallel **Capture all**.
+- **Meters (`Ctrl+2`):** Dedicated workspace for **Fluke ScopeMeters**, **OpenLCR**, **SCPI bench DMMs** and the multimeter of a **Hantek 2C/2D** handheld beneath a configurable **Live Watch Deck** (presets, adjustable columns, sparklines, **Live All**, plus optional supply/load tiles), saved memory recall, impedance sweeps, and component batch grading.
 - **Supplies & Loads (`Ctrl+3`):** Every power supply and electronic load on one page, with its settings, readouts, switches, and **Confirm OFF** for unreportable channels. If a script controls the one you want to change, MetriDeck asks whether to wait for it or to stop it.
 - **I/O (`Ctrl+4`):** One of your [I/O boards](docs/guides/bench-io.md) at a time: switches, input fields and readouts for what its description file names, buttons for its commands, **Check board…** timeout verification, and a live terminal beside them (register/coil read & write for Modbus, plus **Open a port…** without a description file).
 - **Log (`Ctrl+5`):** Multi-instrument synchronized CSV/Parquet logging of scopes, meters, supplies, loads and I/O boards, with **Correlation triggers** (`>`, `<`, `outside`, and `is` for the named values of a board) that bookmark events or trigger synchronized scope captures into one Library group.
@@ -129,6 +130,7 @@ metrideck psu set siglent-spd3303x --channel CH1 --voltage 5.0 --current 0.5 --o
 metrideck io set fixture dut_power on --fake       # control a YAML-described I/O board
 metrideck safe                                     # every supply, load & I/O board safe in order
 metrideck import bench_capture.wfm --name "3V3 Rail" --storage parquet
+metrideck report "3V3 Rail" --out reports          # an Excel report of any saved record
 ```
 
 ```python

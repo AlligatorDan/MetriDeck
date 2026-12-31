@@ -24,13 +24,13 @@ from ..auxio.profile import CAPABILITY, IoProfile
 from ..datalog.definition import LogDefinition, ReadingRef, TriggerRule, validate
 from ..datalog.parquet import export_log_parquet, parquet_available
 from ..instruments.models import get_model
-from . import colours
-from .config import DeskConfig
-from .library import Library
+from .. import colours
+from ..config import DeskConfig
+from ..records.library import Library
 from .capture_tab import capture_style
 from .io_rows import unit_shown
 from .log_worker import LogWorker
-from .quantities import reading_label
+from ..quantities import reading_label
 
 log = logging.getLogger("metrideck.desk")
 
@@ -365,9 +365,13 @@ class LogTab(QWidget):
             self._picker_layout.addWidget(QLabel(header), 0, column)
             board = description if isinstance(description, IoProfile) else None
             readings = description.readings if board is None else (*board.outputs, *board.inputs)
+            multimeter = "primary" if board is None and description.has_multimeter else None
             for row, reading in enumerate(readings, start=1):
                 key = f"{ident}:{reading}"        # the key is the reading's own name: presets and CSVs use it
-                box = QCheckBox(reading_label(reading))
+                box = QCheckBox("Multimeter" if reading == multimeter else reading_label(reading))
+                if reading == multimeter:
+                    box.setToolTip("Only while the instrument is a multimeter. Its other readings are only there "
+                                   "while it is an oscilloscope.")
                 if board is not None:
                     self._describe(box, key, board, reading)
                 box.setChecked(checked.get(key, False))

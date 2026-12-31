@@ -249,7 +249,7 @@ def _smoke_cli_only(wheel: Path, repo_root: Path, temp_root: Path, *, pip_args: 
     check_import = f"""
 import importlib.util, pathlib, metrideck
 import xlsxwriter, platformdirs, send2trash
-import metrideck.desk.report
+import metrideck.records.report
 pkg = pathlib.Path(metrideck.__file__).resolve()
 repo = pathlib.Path({str(repo_root)!r}).resolve()
 venv_dir = pathlib.Path({str(venv_dir)!r}).resolve()

@@ -20,9 +20,9 @@ from ..drivers.loader import REGISTRY
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
 from ..service.bare_port import PortSettings
-from . import colours
+from .. import colours
 from .busy_popup import Busy
-from .config import DeskConfig
+from ..config import DeskConfig
 from .instrument_tab import InstrumentTab
 from .io_closing import LeftOn
 from .io_panel import IoPanel, open_file

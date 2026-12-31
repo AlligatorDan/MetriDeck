@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ..desk.library import safe_name
+from ..records.library import safe_name
 from .definition import LogDefinition, ReadingRef
 
 RECENT_LIMIT = 200                      # per kind, in memory and in the sidecar

@@ -1,4 +1,4 @@
-"""Shared Option B Scope-First Desk panel for LAN/TCP SCPI oscilloscopes (Siglent HD & Rigol DHO).
+"""Shared Option B Scope-First Desk panel for SCPI oscilloscopes (Siglent HD, Rigol DHO, Hantek 2xx2 handhelds).
 
 Follows `docs/design-system.md` identically to `CaptureTab`:
 - Left full-bleed `WaveformView` canvas (`index 0`, stretch `1`) with top action bar (primary blue
@@ -35,17 +35,16 @@ from ..drivers.loader import REGISTRY
 from ..errors import DsoError
 from ..instruments.models import get_model
 from ..instruments.registry import InstrumentConfig
-from ..instruments.scpi_scopes import ScpiScopeBase
-from ..instruments.scpi_scopes.rigol_dho import RIGOL_DEPTHS
-from ..instruments.scpi_scopes.siglent_hd import SIGLENT_DEPTHS, SIGLENT_TIMEBASES, SIGLENT_VDIVS
+from ..instruments.scpi_scopes import ScpiScopeBase, scope_class
 from ..units import format_eng, parse_eng
 from ..waveform import Capture
-from . import colours, setup_form
+from .. import colours
+from . import setup_form
 from .capture_bar import CaptureMeta
 from .capture_tab import capture_style, live_style
-from .library import Library
+from ..records.library import Library
 from .plot import WaveformView
-from .quantities import parse_typed
+from ..quantities import parse_typed
 from .status import instrument_view
 
 log = logging.getLogger(__name__)
@@ -84,7 +83,7 @@ class _ScopeTask(QRunnable):
 
 
 class ScpiScopePanel(QWidget):
-    """Waveforms workspace panel for any `ScpiScopeBase` LAN oscilloscope (Siglent HD / Rigol DHO)."""
+    """Waveforms workspace panel for any `ScpiScopeBase` oscilloscope."""
 
     capture_saved = Signal(object)                           # CaptureRecord
     record_changed = Signal(object)                          # CaptureRecord
@@ -137,6 +136,7 @@ class ScpiScopePanel(QWidget):
         self._abandoned_tags: set[object] = set()
 
         desc = get_model(config.model)
+        self._scope = scope_class(config.model)
         self._display_name = desc.display_name if desc is not None else config.model
         self._channel_names: tuple[str, ...] = (
             desc.channels if (desc is not None and desc.channels) else ("CH1", "CH2", "CH3", "CH4")
@@ -151,6 +151,7 @@ class ScpiScopePanel(QWidget):
         self.offset_edits: dict[int, QLineEdit] = {}
         self.coupling_combos: dict[int, QComboBox] = {}
         self.probe_combos: dict[int, QComboBox] = {}
+        self._confirmed: dict[QWidget, str | bool] = {}     # what a list or tick box goes back to if the scope refuses
 
         self._build_ui()
         self.primary_capture_button = self.capture_button
@@ -202,7 +203,8 @@ class ScpiScopePanel(QWidget):
 
         self.depth_combo = setup_form.NoWheelCombo()
         for label, pts in _DEPTH_CHOICES:
-            self.depth_combo.addItem(label, pts)
+            if pts is None or self._scope.max_points is None or pts < self._scope.max_points:
+                self.depth_combo.addItem(label, pts)
         self.depth_combo.setToolTip("Points per channel to transfer on Capture")
 
         self.run_button = QPushButton("Run")
@@ -212,7 +214,7 @@ class ScpiScopePanel(QWidget):
         self.single_button = QPushButton("Single")
         self.single_button.clicked.connect(lambda: self._send_simple_cmd("Single", lambda d: d.single()))
         self.auto_button = QPushButton("Auto")
-        self.auto_button.clicked.connect(lambda: self._send_simple_cmd("Auto", lambda d: d.auto()))
+        self.auto_button.clicked.connect(lambda: self._send_simple_cmd("Auto", lambda d: d.auto(), reread=True))
 
         bar.addWidget(self.capture_button)
         bar.addWidget(self.live_button)
@@ -261,12 +263,12 @@ class ScpiScopePanel(QWidget):
 
             en = QCheckBox("Enabled")
             en.setChecked(ch <= 2)
-            en.toggled.connect(lambda checked, c=ch: self._apply_channel(c, enabled=checked))
+            en.toggled.connect(lambda checked, c=ch, w=en: self._apply_channel(c, w, enabled=checked))
             form.addRow("", en)
             self.ch_boxes[ch] = en
 
             vdiv = setup_form.edit(
-                form, "V/div", "V", SIGLENT_VDIVS,
+                form, "V/div", "V", self._scope.vdiv_choices,
                 commit=lambda w, c=ch: self._commit_vdiv(c, w),
             )
             self._show(vdiv, 1.0)
@@ -281,14 +283,14 @@ class ScpiScopePanel(QWidget):
 
             coup = setup_form.combo(
                 form, "Coupling", ("DC", "AC", "GND"),
-                pick=lambda w, c=ch: self._apply_channel(c, coupling=w.currentText()),
+                pick=lambda w, c=ch: self._apply_channel(c, w, coupling=w.currentText()),
             )
             coup.setCurrentText("DC")
             self.coupling_combos[ch] = coup
 
             probe = setup_form.combo(
-                form, "Probe", ("1x", "10x", "100x"),
-                pick=lambda w, c=ch: self._apply_channel(c, probe=float(w.currentText().rstrip("x"))),
+                form, "Probe", tuple(f"{times}x" for times in self._scope.probe_choices),
+                pick=lambda w, c=ch: self._apply_channel(c, w, probe=float(w.currentText().rstrip("x"))),
             )
             probe.setCurrentText("1x")
             self.probe_combos[ch] = probe
@@ -301,14 +303,13 @@ class ScpiScopePanel(QWidget):
         tb_form.setContentsMargins(8, 8, 8, 8)
         tb_form.setSpacing(5)
         self.timebase_edit = setup_form.edit(
-            tb_form, "Scale", "s", SIGLENT_TIMEBASES,
+            tb_form, "Scale", "s", self._scope.timebase_choices,
             commit=self._commit_timebase,
         )
         self._show(self.timebase_edit, 500e-6)
-        depth_choices = RIGOL_DEPTHS if self.config.model.startswith("rigol-") else SIGLENT_DEPTHS
         self.mdepth_combo = setup_form.combo(
-            tb_form, "Memory", depth_choices,
-            pick=lambda w: self._send_simple_cmd(f"Memory {w.currentText()}", lambda d, v=w.currentText(): d.set_memory_depth(v)),
+            tb_form, "Memory", self._scope.memory_depths,
+            pick=lambda w: self._send_simple_cmd(f"Memory {w.currentText()}", lambda d, v=w.currentText(): d.set_memory_depth(v), w),
         )
         self.mdepth_combo.setCurrentText("10k")
         controls_layout.addWidget(tb_box)
@@ -320,12 +321,12 @@ class ScpiScopePanel(QWidget):
         trig_form.setSpacing(5)
         self.trig_source = setup_form.combo(
             trig_form, "Source", list(self._channel_names),
-            pick=lambda w: self._send_simple_cmd(f"Trigger {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(source=v)),
+            pick=lambda w: self._send_simple_cmd(f"Trigger {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(source=v), w),
         )
         self.trig_source.setCurrentText("CH1")
         self.trig_slope = setup_form.combo(
             trig_form, "Slope", ("Rising", "Falling", "Alternate"),
-            pick=lambda w: self._send_simple_cmd(f"Slope {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(slope=v)),
+            pick=lambda w: self._send_simple_cmd(f"Slope {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(slope=v), w),
         )
         self.trig_slope.setCurrentText("Rising")
         self.trig_level = setup_form.edit(
@@ -335,9 +336,14 @@ class ScpiScopePanel(QWidget):
         self._show(self.trig_level, 0.0)
         self.trig_mode = setup_form.combo(
             trig_form, "Mode", ("Auto", "Normal", "Single"),
-            pick=lambda w: self._send_simple_cmd(f"Mode {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(mode=v)),
+            pick=lambda w: self._send_simple_cmd(f"Mode {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(mode=v), w),
         )
         self.trig_mode.setCurrentText("Auto")
+        for box in (self.mdepth_combo, self.trig_source, self.trig_slope, self.trig_mode,
+                    *self.coupling_combos.values(), *self.probe_combos.values()):
+            self._confirmed[box] = box.currentText()
+        for box in self.ch_boxes.values():
+            self._confirmed[box] = box.isChecked()
         controls_layout.addWidget(trig_box)
         controls_layout.addStretch(1)
 
@@ -456,7 +462,7 @@ class ScpiScopePanel(QWidget):
         if self._closed:
             if error and kind in ("capture", "bench", "save"):
                 log.warning("%s: %s", self._display_name, error)
-                self.message.emit(f"{self._display_name}: {error}")
+                self.message.emit(self._named(error))
             if kind in ("bench", "save") and on_done is not None:
                 # Deliver already-saved Capture-all answer even while panel is closing (M4).
                 on_done(result, error)
@@ -474,7 +480,7 @@ class ScpiScopePanel(QWidget):
             self.last_failure = error
             self._status_label.setText("Error")
             self._status_label.setToolTip(error)
-            self.message.emit(f"{self._display_name}: {error}")
+            self.message.emit(self._named(error))
         else:
             self.last_failure = None
             self._status_label.setToolTip("")
@@ -486,6 +492,10 @@ class ScpiScopePanel(QWidget):
         if self._in_flight_count == 0 and not self._op_queue:
             self.saves_finished.emit()
         self._pump_queue()
+
+    def _named(self, error: str) -> str:
+        """An error with the name of the scope before it. Most drivers have put it there already."""
+        return error if error.startswith(self._display_name) else f"{self._display_name}: {error}"
 
     # ---- Capture, Live & Save --------------------------------------------------------------------
     def _selected_depth(self) -> int | None:
@@ -583,6 +593,8 @@ class ScpiScopePanel(QWidget):
         self._last_capture_record = rec
         self._last_capture_name = getattr(rec, "name", None) or self._display_name
         self._update_summary(st)
+        if not live and not self._change_waits():
+            self._show_settings(st, typed_too=False)        # somebody may have turned a knob
         self.view.set_capture_info(None if live else self._last_capture_name, cap, st, live=live)
         self.view.show_capture(cap)
 
@@ -652,21 +664,41 @@ class ScpiScopePanel(QWidget):
     def request_read_settings(self) -> None:
         self._enqueue("user", lambda drv: drv.settings(), self._on_settings_read)
 
+    def _change_waits(self) -> bool:
+        """What was read before it is made would show the old value again."""
+        return any(kind == "user" for kind, _fn, _done in self._op_queue)
+
+    def _on_settings_reread(self, result: Any, error: str) -> None:
+        if error or not isinstance(result, dict) or self._change_waits():
+            return
+        self._update_summary(result)
+        self._show_settings(result, typed_too=False)
+        self.controls_changed.emit()
+
     def _on_settings_read(self, result: Any, error: str) -> None:
         if error or not isinstance(result, dict):
             return
         self._update_summary(result)
-        tb = result.get(":TIMebase:SCALe")
-        self._show_read(self.timebase_edit, tb)
+        self._show_settings(result)
+        self.settings_state.setText("Settings synced")
+        self.controls_changed.emit()
+
+    def _show_settings(self, result: dict[str, str], *, typed_too: bool = True) -> None:
+        """Show the settings of the scope in the controls. `typed_too`: also in a field with something typed that the
+        scope does not have."""
+        def show_read(field: Any, text: str | None) -> None:
+            if typed_too or field.text().strip() == field.shown:
+                self._show_read(field, text)
+
+        show_read(self.timebase_edit, result.get(":TIMebase:SCALe"))
         if md := result.get(":ACQuire:MDEPth"):
             self._show_choice(self.mdepth_combo, self._listed_depth(md.strip()))
         for ch in range(1, self._channel_count + 1):
             disp = result.get(f":CHANnel{ch}:DISPlay")
             if disp is not None:
-                with QSignalBlocker(self.ch_boxes[ch]):
-                    self.ch_boxes[ch].setChecked(disp.upper() == "ON")
-            self._show_read(self.vdiv_edits[ch], result.get(f":CHANnel{ch}:SCALe"))
-            self._show_read(self.offset_edits[ch], result.get(f":CHANnel{ch}:OFFSet"))
+                self._show_tick(self.ch_boxes[ch], disp.upper() == "ON")
+            show_read(self.vdiv_edits[ch], result.get(f":CHANnel{ch}:SCALe"))
+            show_read(self.offset_edits[ch], result.get(f":CHANnel{ch}:OFFSet"))
             if coup := result.get(f":CHANnel{ch}:COUPling"):
                 self._show_choice(self.coupling_combos[ch], coup.strip().upper())
             probe = result.get(f":CHANnel{ch}:PROBe")
@@ -689,14 +721,12 @@ class ScpiScopePanel(QWidget):
             self._show_choice(self.trig_slope, next((name for name, starts in (
                 ("Falling", ("FALL", "NEG")), ("Alternate", ("ALT", "RFAL")), ("Rising", ("RIS", "POS")))
                 if su.startswith(starts)), su))
-        self._show_read(self.trig_level, result.get(":TRIGger:EDGE:LEVel"))
+        show_read(self.trig_level, result.get(":TRIGger:EDGE:LEVel"))
         tmode = result.get(":TRIGger:MODE")
         if tmode:
             mu = tmode.strip().upper()
             self._show_choice(self.trig_mode, "Normal" if mu.startswith("NORM") else
                               "Single" if mu.startswith("SING") else "Auto" if mu.startswith("AUTO") else mu)
-        self.settings_state.setText("Settings synced")
-        self.controls_changed.emit()
 
     @staticmethod
     def _show(field: Any, value: float) -> None:
@@ -711,9 +741,14 @@ class ScpiScopePanel(QWidget):
             return
         self._show(field, value)
 
-    @staticmethod
-    def _show_choice(box: QComboBox, text: str) -> None:
+    def _show_tick(self, box: QCheckBox, on: bool) -> None:
+        self._confirmed[box] = on
+        with QSignalBlocker(box):
+            box.setChecked(on)
+
+    def _show_choice(self, box: QComboBox, text: str) -> None:
         """Show what the scope is set to, also if it is not one of the choices: another one would be untrue."""
+        self._confirmed[box] = text
         with QSignalBlocker(box):
             if box.findText(text) < 0:
                 box.addItem(text)
@@ -731,17 +766,34 @@ class ScpiScopePanel(QWidget):
         return next((t for i in range(self.mdepth_combo.count())
                      if (t := self.mdepth_combo.itemText(i)) == text or want is not None and points(t) == want), text)
 
-    def _send_simple_cmd(self, label: str, fn: Callable[[ScpiScopeBase], Any], field: Any = None) -> None:
+    def _send_simple_cmd(self, label: str, fn: Callable[[ScpiScopeBase], Any], field: Any = None, *,
+                         reread: bool = False) -> None:
+        """`field`: the control that asks for it. `reread`: the scope changes other settings along with this one."""
+        choice = (field.isChecked() if isinstance(field, QCheckBox) else field.currentText()
+                  if field in self._confirmed else None) if field is not None else None
+
         def _done(_res: Any, err: str) -> None:
             if not err:
+                if choice is not None:
+                    self._confirmed[field] = choice
                 self.controls_changed.emit()
-            elif field is not None:
-                field.shown = ""                                # the same text can be sent again
+                if reread and not self._change_waits():
+                    self._enqueue("user", lambda drv: drv.settings(), self._on_settings_reread)
+            elif choice is None:
+                if field is not None:
+                    field.shown = ""                            # the same text can be sent again
+            elif isinstance(field, QCheckBox):
+                if field.isChecked() == choice:                 # else something else has been chosen meanwhile
+                    self._show_tick(field, bool(self._confirmed[field]))
+            elif field.currentText() == choice:
+                self._show_choice(field, str(self._confirmed[field]))
 
         self._enqueue("user", fn, _done)
 
     def _apply_channel(self, ch: int, field: Any = None, **kwargs: Any) -> None:
-        self._send_simple_cmd(f"CH{ch}", lambda drv: drv.set_channel(ch, **kwargs), field)
+        # with the probe goes V/div, with V/div the offset, and with a channel perhaps the trigger source
+        self._send_simple_cmd(f"CH{ch}", lambda drv: drv.set_channel(ch, **kwargs), field,
+                              reread=bool(kwargs.keys() & {"enabled", "probe", "vdiv"}))
 
     def _typed(self, field: Any, what: str) -> float | None:
         """The value of a field that was changed; None: unchanged (the focus only moved on), or not a value."""

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QCheckBox, QPushButton, QWidget
 
 from metrideck.auxio.files import LeftOut
 from metrideck.desk.busy_popup import BusyPopup, Holder, WaitingNote
-from metrideck.desk.config import DeskConfig
+from metrideck.config import DeskConfig
 from metrideck.desk.io_check import CheckDialog
 from metrideck.desk.io_page import IoPage
 from metrideck.desk.io_panel import ErrorsWindow

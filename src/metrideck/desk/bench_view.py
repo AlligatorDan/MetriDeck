@@ -23,9 +23,9 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollA
 
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
-from . import colours
+from .. import colours
 from .capture_tab import capture_style
-from .library import capture_fingerprint
+from ..records.library import capture_fingerprint
 from .plot import WaveformView
 from .status import StatusView, instrument_view, view
 from .supplies_page import is_supply

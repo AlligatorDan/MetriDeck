@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 
-from . import colours
+from .. import colours
 
 GAP = 2                                 # px between two swatches
 

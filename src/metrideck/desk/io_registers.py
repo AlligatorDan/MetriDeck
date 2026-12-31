@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from ..auxio.address import BITS, WRITTEN, Table
 from ..auxio.profile import IoProfile
 from ..auxio.registers import check_place, check_words, from_words, in_the_file, manual_number, to_words
-from . import colours
+from .. import colours
 from .setup_form import NoWheelCombo
 
 _KINDS: tuple[tuple[str, Table], ...] = (("Holding register", "register"), ("Input register", "input_register"), ("Coil", "coil"),

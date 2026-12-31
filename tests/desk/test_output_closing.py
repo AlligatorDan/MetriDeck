@@ -12,7 +12,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
 

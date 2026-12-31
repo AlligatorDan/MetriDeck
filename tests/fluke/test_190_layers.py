@@ -511,7 +511,7 @@ def fake_fluke_service(monkeypatch):
     model it is served as. One runs at a time, because they all publish in that one folder. Each is stopped at
     teardown, and a test that looked for a service of its own instead is refused, so none can reach the user's.
     The desk config is redirected as well: `metrideck log` names a folder for its files."""
-    from metrideck.desk import config as desk_config
+    from metrideck import config as desk_config
     from metrideck.fake import FakeTransport
     from metrideck.service import app as service_app
     from metrideck.service import launch
@@ -522,6 +522,7 @@ def fake_fluke_service(monkeypatch):
         raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
+    monkeypatch.setattr(registry, "_SERVICE_ANSWER_S", 60.0)    # (a machine that stands still is not a service without an answer)
     no_meter_pauses(monkeypatch)
     home = Path(os.environ["METRIDECK_INSTRUMENTS"]).parent
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))

@@ -14,7 +14,7 @@ from typing import Callable
 import numpy as np
 
 from ..waveform import Trace
-from .quantities import eng
+from ..quantities import eng
 
 MATH_IDS = ("M1", "M2", "M3", "M4")
 MAX_MATH = 4

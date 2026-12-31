@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E4
 
 from metrideck.desk.fluke_panel import CONTROLS_MAX_W, FlukePanel  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.errors import DsoError, FlukeRejected  # noqa: E402
 from metrideck.instruments.fluke import SetupBlock  # noqa: E402
 from metrideck.instruments.fluke.f123 import SetupNode  # noqa: E402
@@ -874,7 +874,7 @@ def test_identity_shows_short_form_and_keeps_full_text_in_tooltip(qtbot, library
 def test_fluke_panel_fits_1280x800_window_without_horizontal_scrollbar(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
@@ -1062,7 +1062,7 @@ def test_off_input_disables_buttons_with_tooltip_and_refuses_capture(qtbot, libr
 
 def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
@@ -1111,7 +1111,7 @@ def test_fluke_panel_controls_do_not_scroll_when_showing_ab_capture_and_diff(qtb
 
 def test_fluke_panel_status_line_does_not_jump_between_free_and_in_use(qtbot, library, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.window import MainWindow
     from .test_window import StubWorker
 
@@ -1244,7 +1244,7 @@ SUB = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
 
 
 def build_math(qtbot, library, tmp_path, config=FLUKE, math=None):
-    from metrideck.desk.config import DeskConfig, DeviceMath
+    from metrideck.config import DeskConfig, DeviceMath
 
     desk = DeskConfig(path=tmp_path / "cfg.json", math=math or {})
     device_math = DeviceMath(desk)
@@ -1322,7 +1322,7 @@ def test_math_rewrite_failure_message(qtbot, library, tmp_path, monkeypatch):
 
 
 def test_math_setup_is_per_device(qtbot, library, tmp_path):
-    from metrideck.desk.config import DeskConfig, DeviceMath
+    from metrideck.config import DeskConfig, DeviceMath
 
     device_math = DeviceMath(DeskConfig(path=tmp_path / "cfg.json"))
     other = InstrumentConfig("fluke123b", "fluke123", "COM7")
@@ -1375,7 +1375,7 @@ def test_no_during_rollover_keeps_new_capture_math(qtbot, library, tmp_path):
 
 
 def test_yes_during_rollover_removes_only_from_the_original_capture(qtbot, library, tmp_path):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     first, = capture_and_wait(qtbot, panel, library, 1)
@@ -1425,7 +1425,7 @@ def test_math_edit_while_a_second_capture_saves_rewrites_the_shown_one_and_the_n
 
 
 def test_math_rewrite_keeps_an_analysis_added_since_the_page_read_its_record(qtbot, library, tmp_path):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     capture_and_wait(qtbot, panel, library, 1)
@@ -1453,7 +1453,7 @@ def test_page_edit_is_refused_when_analyse_added_math(qtbot, library, tmp_path):
     """Final review C1: with M1 on the page, Analyse adds M2 and stores an analysis on it. The
     page's edit of M1 is refused by the compare-and-swap - it never replaces the whole list with
     the page's setup and drops M2 and its stored analysis."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     record, = capture_and_wait(qtbot, panel, library, 1)
@@ -1474,7 +1474,7 @@ def test_a_delayed_save_callback_is_refused_when_analyse_changed_the_disk(qtbot,
     rewrite it carries is refused - it never replaces the whole list."""
     import time
 
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     release = threading.Event()
@@ -1521,7 +1521,7 @@ def test_after_a_refusal_the_page_stops_rewriting_until_it_shows_another_capture
     at all, not a refused retry (the disk math stays divergent, so a retry would look the same
     from the disk alone). `show()` of another capture clears the mark, and the new capture's math
     is written again."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     record, = capture_and_wait(qtbot, panel, library, 1)
@@ -1554,7 +1554,7 @@ def test_a_save_whose_metadata_write_failed_is_not_a_false_conflict(qtbot, libra
     """Re-review round 2 (R-A7): a Capture-all save whose metadata write warned keeps a record
     whose math was never written. The next page edit compares against what the disk holds ([] - no
     sidecar), not against that unwritten math: the edit lands, and the keeper is not marked."""
-    from metrideck.desk import library as library_mod
+    from metrideck.records import library as library_mod
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})
     cap = make_capture()
@@ -1587,8 +1587,8 @@ def test_the_page_keeps_its_own_baseline_when_the_shared_record_moves(qtbot, lib
     advance in place. A warned save's record, mutated by Analyse's write and the disk changed
     behind the page: the page's edit is still refused by the compare-and-swap, and the sidecar
     keeps the math and the analysis stored on it since."""
-    from metrideck.desk import library as library_mod
-    from metrideck.desk.library import reload
+    from metrideck.records import library as library_mod
+    from metrideck.records.library import reload
 
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: []})
     cap = make_capture()
@@ -1627,8 +1627,8 @@ def test_a_later_write_recovers_the_save_settings_and_the_report_shows_them(qtbo
     """Re-review round 3 (New Breakage, Important): a Capture-all save whose metadata write warned
     keeps its name, settings and client; a later page edit writes them to the sidecar (R-A10), and
     the Report for the capture shows the save's channel labels - not CH1/CH2 - and its setup."""
-    from metrideck.desk import library as library_mod, report
-    from metrideck.desk.library import reload
+    from metrideck.records import library as library_mod, report
+    from metrideck.records.library import reload
 
     openpyxl = pytest.importorskip("openpyxl")
     panel, _, device_math = build_math(qtbot, library, tmp_path, math={FLUKE.id: [MUL]})

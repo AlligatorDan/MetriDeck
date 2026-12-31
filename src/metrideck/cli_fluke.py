@@ -944,7 +944,7 @@ def _log_trend_download(ctx: click.Context, meter: Fluke123, channels: str, out_
                         stop_recording: bool = False) -> None:
     """`trend download --log`: the recording as a log in the Library's log folder, and what the meter's clock
     means for its times."""
-    from .desk.config import DeskConfig        # the log folder, as `capture` takes its captures folder
+    from .config import DeskConfig        # the log folder, as `capture` takes its captures folder
 
     folder = Path(out_dir) if out_dir else DeskConfig.load().logs_dir
     notices: list[str] = []
@@ -1244,7 +1244,7 @@ def _settings_backup_dir(ctx: click.Context) -> Path:
     list's id through the service, the simulated meter's own id, and `<model id>-<port>` for a meter
     opened directly, from the same resolved target the opener used (review I7), never a second look at
     the registry."""
-    from .desk.config import DeskConfig        # the captures folder, as `log` takes its log folder
+    from .config import DeskConfig        # the captures folder, as `log` takes its log folder
     from .instruments.fluke.backups import setup_backup_dir
     ident = ctx.obj.get("fluke_backup_ident") or _MODEL    # `set` always opens through `_open` first
     return setup_backup_dir(DeskConfig.load().captures_dir, ident)

@@ -11,7 +11,7 @@ pytest.importorskip("pytestqt")
 from datetime import datetime  # noqa: E402
 
 from metrideck.analysis import Event  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.waveform import Capture, Trace  # noqa: E402
 
@@ -277,7 +277,7 @@ def test_library_delete_clears_the_opened_row(rig, qtbot, monkeypatch):
     """The Library's own delete (not a hand-called handler) takes the pinned Opened row out of Analyse."""
     from PySide6.QtWidgets import QMessageBox
 
-    from metrideck.desk import library as lib_mod
+    from metrideck.records import library as lib_mod
     rig.tab.refresh()
     rig.win.lister.wait()
     opened = rig.save(name="opened")
@@ -304,7 +304,7 @@ def test_latest_label_names_client_and_time():
     from pathlib import Path
 
     from metrideck.desk.analyse_tab import _latest_label
-    from metrideck.desk.library import CaptureRecord
+    from metrideck.records.library import CaptureRecord
 
     rec = CaptureRecord(npz=Path("a.npz"), name="Fluke 123 1", notes="", created=datetime(2026, 12, 6, 9, 5, 7),
                         points=1, channels=[1], settings={}, client="Fluke 123")
@@ -321,7 +321,7 @@ def test_latest_label_time_for_naive_and_aware_and_legacy_dates():
     from pathlib import Path
 
     from metrideck.desk.analyse_tab import _latest_label
-    from metrideck.desk.library import CaptureRecord
+    from metrideck.records.library import CaptureRecord
 
     base = CaptureRecord(npz=Path("a.npz"), name="n", notes="", created=datetime(2026, 12, 6, 9, 5, 7),
                          points=1, channels=[1], settings={}, client="")
@@ -409,7 +409,7 @@ def test_stats_level_and_bins_fields(rig):
 
 def test_run_finishing_during_close_is_recorded(rig, monkeypatch):
     import time
-    from metrideck.desk import analyses
+    from metrideck.records import analyses
     rec = rig.save()
     rig.select(rec)
     real = analyses.run
@@ -504,7 +504,7 @@ def _icon_px(icon):
 
 
 def test_channel_picker_and_stored_list_have_swatches(rig):
-    from metrideck.desk import colours
+    from metrideck import colours
     rec = rig.save()
     rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "channel": 2, "params": {}})
     rec = rig.win.library.add_analysis(rec, {"tool": "measurements", "params": {}})     # no channel
@@ -817,7 +817,7 @@ def test_spectrum_on_math_channel(rig):
     assert rig.tab.tool_tabs.tabBar().isTabEnabled(3)
     rig.run()
     assert rig.tab.last_result.spectrum is not None and rig.tab.last_result.channel == "M1"
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
     entries = reload(rec).analyses
     assert [(e["tool"], e["channel"]) for e in entries] == [("spectrum", "M1")]
     assert entries[0]["math"] == M1_SUB and entries[0]["math_inputs"] == []
@@ -825,7 +825,7 @@ def test_spectrum_on_math_channel(rig):
 
 
 def test_edit_math_in_analyse_writes_sidecar_only(rig):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
     rec = _save_math(rig, [M1_MUL])
     rig.select(rec)
     rig.tab.select_tool("measurements")
@@ -845,7 +845,7 @@ def test_edit_math_in_analyse_writes_sidecar_only(rig):
 
 
 def test_removing_math_asks_and_no_restores(rig):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
     rec = _save_math(rig, [M1_MUL])
     rig.select(rec)
     _pick_channel(rig, "M1")
@@ -884,7 +884,7 @@ class _Hold:
 
 @pytest.mark.parametrize("new", [[M1_ADD], []], ids=["edit", "removal"])
 def test_late_run_does_not_undo_a_math_edit(rig, new):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
     rec = _save_math(rig, [M1_MUL])
     rig.select(rec)
     rig.tab.select_tool("measurements")
@@ -909,7 +909,7 @@ def test_late_run_does_not_undo_a_math_edit(rig, new):
 
 
 def test_late_input_analysis_does_not_reject_an_open_math_edit(rig, monkeypatch):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec = _save_math(rig, [M1_MUL])
     rig.select(rec)
@@ -962,7 +962,7 @@ def test_stale_worker_failure_shows_no_error(rig, monkeypatch):
 
 
 def test_editor_rollover_to_new_capture_drops_edit(rig):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec_a = _save_math(rig, [M1_MUL], name="A")
     rig.select(rec_a)
@@ -993,7 +993,7 @@ def test_editor_rollover_to_new_capture_drops_edit(rig):
 def test_no_during_rollover_keeps_the_new_capture_math(rig):
     """The removal prompt is answered No while capture B rolls over: B's math stays, A's is not restored
     into the view that now shows B."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec_a = _save_math(rig, [M1_MUL], name="A")
     rig.select(rec_a)
@@ -1023,7 +1023,7 @@ def test_analyse_edit_survives_a_pending_save(rig, qtbot):
     """math F1: a pending save reports the record as it read it, before a rewrite. An Analyse edit
     that rewrote the sidecar while the save was pending must survive: the report must not make
     Analyse prefer the pre-rewrite record, or the next Analyse edit reverts it."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     M2_ADD = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
 
@@ -1055,7 +1055,7 @@ def test_analyse_add_is_refused_when_the_first_row_is_stale_after_a_failed_rerea
     from dataclasses import replace
     from pathlib import Path
 
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     M2_ADD = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
     rec = _save_math(rig, [], name="stale")
@@ -1099,7 +1099,7 @@ def test_analyse_shows_a_disabled_row_when_the_stale_cache_cannot_be_verified(ri
     from dataclasses import replace
     from pathlib import Path
 
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec = _save_math(rig, [], name="unlisted")
     rig.select(rec)
@@ -1150,7 +1150,7 @@ def test_analyse_disables_unverified_library_row_and_recovers(rig, monkeypatch):
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", fail_each_read_once)
-    monkeypatch.setattr("metrideck.desk.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
+    monkeypatch.setattr("metrideck.records.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
     rig.tab._rebuild(rig.win.library.list_captures())
     assert failed == ["Library listing", "cached latest"]
     assert [combo.itemData(i).npz for i in range(combo.count())] == [rec.npz, rec.npz]
@@ -1186,7 +1186,7 @@ def test_analyse_disables_latest_when_listing_read_fails_without_stamp_change(ri
         return real_read(path)
 
     monkeypatch.setattr(Path, "read_bytes", fail_once)
-    monkeypatch.setattr("metrideck.desk.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
+    monkeypatch.setattr("metrideck.records.library.READ_TRIES", 1)     # the listing cannot read it, however often it tries
     rig.win.lister.refresh()
     assert rig.win.lister.wait()
     after = rec.sidecar.stat()
@@ -1245,7 +1245,7 @@ def test_analyse_conflict_reload_failure_keeps_the_view_read_only(rig, monkeypat
     its last verified math, stays read-only, and says the capture could not be re-read."""
     from pathlib import Path
 
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec = _save_math(rig, [M1_ADD], name="conflict")     # M1 on disk from the start
     rig.select(rec)
@@ -1287,7 +1287,7 @@ def test_analyse_rereads_the_first_row_when_the_sidecar_is_newer_than_the_cache(
     fresh: a sidecar rewritten behind the cache is re-read before the row is shown."""
     from dataclasses import replace
 
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec = _save_math(rig, [], name="cache")
     cached = replace(rec, math=list(rec.math), analyses=list(rec.analyses))   # the save's own record
@@ -1328,7 +1328,7 @@ def test_a_sidecar_appearing_before_the_first_edit_is_respected(rig, qtbot):
     """Final review I1 / R-A4: a bare capture is selectable and editable in Analyse; a sidecar
     with different math that appears before the first math edit is respected - the edit is
     refused with Task 4's "changed on disk" message and the sidecar keeps its math."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     m2 = {"id": "M2", "expr": {"op": "add", "args": [{"ch": 1}, {"ch": 2}]}}
     rec = rig.save(name="appeared")
@@ -1359,7 +1359,7 @@ def test_a_deleted_sidecar_leaves_no_stale_metadata_in_analyse(rig, tmp_path):
     sidecar without the deleted math - the deleted record's math is never recreated."""
     import json
 
-    from metrideck.desk.library import Library, reload
+    from metrideck.records.library import Library, reload
 
     outside = Library(tmp_path / "elsewhere")
     rec = outside.save_capture(make_capture(), name="deleted", settings={}, math=[M1_ADD])
@@ -1384,7 +1384,7 @@ def test_a_deleted_sidecar_leaves_no_stale_metadata_in_analyse(rig, tmp_path):
 def test_stale_removal_frees_the_anchor_for_the_next_add(rig):
     """A stale editor removal of an absent id clears the real edit anchor, so the next + Math preset
     add succeeds instead of being rejected as a stale edit."""
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
 
     rec_a = _save_math(rig, [M1_MUL], name="A")
     rig.select(rec_a)

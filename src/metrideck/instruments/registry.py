@@ -498,6 +498,8 @@ def _addable_model_for(identity: str) -> str | None:
             return model_id
     if MODELS["openlcr"].addable and _is_openlcr_identity(identity):
         return "openlcr"
+    if identity.startswith("hantek2xx2-fw,"):           # a handheld scope: it answers the `*IDN?` for an OpenLCR
+        return "hantek-2xx2"
     return None
 
 

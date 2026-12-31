@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout
                                QPushButton, QToolButton, QVBoxLayout, QWidget)
 
 from ..units import parse_eng
-from . import colours
-from . import math_channels as mc
+from .. import colours
+from ..records import math_channels as mc
 
 _RICH_INPUTS = dict[int, tuple[str, str]]       # input channel -> (name, unit)
 

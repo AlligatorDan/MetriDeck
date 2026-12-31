@@ -19,7 +19,7 @@ from click.testing import CliRunner
 from metrideck import cli
 from metrideck.cli import main
 from metrideck.datalog import sources as sources_module
-from metrideck.desk import library as library_mod
+from metrideck.records import library as library_mod
 from metrideck.fake import FakeTransport
 from metrideck.instruments.registry import add_instrument, load_instruments
 from metrideck.scope import Scope

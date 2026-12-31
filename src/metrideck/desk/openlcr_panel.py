@@ -42,12 +42,12 @@ from ..instruments.openlcr.protocol import (
 from ..instruments.openlcr.workflows import BatchResult, BatchRow, SweepPoint, SweepResult, main_quantity, meter_unit
 from ..instruments.registry import InstrumentConfig
 from ..units import format_eng
-from . import colours
+from .. import colours
 from .capture_bar import StatusRow
 from .capture_tab import capture_style, live_style
-from .library import LcrBatchRecord, LcrSweepRecord, Library
+from ..records.library import LcrBatchRecord, LcrSweepRecord, Library
 from .openlcr_worker import OpenLcrWorker, batch_params
-from .report import export_report
+from ..records.report import export_report
 from .status import StatusView, instrument_view
 
 _PLOT_THEMES = {True: ("#1e1e1e", "#c8c8c8"), False: ("#ffffff", "#202020")}

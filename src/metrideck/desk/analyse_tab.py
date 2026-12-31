@@ -17,10 +17,11 @@ from dataclasses import replace
 from ..analysis import WINDOWS
 import copy
 
-from . import analyses, colours, math_channels as mc
-from . import quantities as qty
+from .. import colours
+from ..records import analyses, math_channels as mc
+from .. import quantities as qty
 from .capture_tab import capture_style
-from .library import CaptureRecord, Library, MathChangedError, reload, reload_verified, sidecar_absent, sidecar_current
+from ..records.library import CaptureRecord, Library, MathChangedError, reload, reload_verified, sidecar_absent, sidecar_current
 from .listing import CaptureLister
 from .math_keeper import ask_remove, confirm_removal, stored_count
 from .plot import NO_LIMIT, WaveformView, trace_colours

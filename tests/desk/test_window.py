@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit, QPushButton  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import BENCH, WORKER_TRIES  # noqa: E402
 from metrideck.desk.status import StatusView  # noqa: E402
@@ -227,7 +227,7 @@ def test_a_failed_reread_on_a_new_save_is_retried_on_the_next_listing(made, qtbo
 
 
 def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_path):
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
 
     win, w, _cfg = made
     outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
@@ -249,7 +249,7 @@ def test_an_outside_npz_gets_an_opened_row_under_the_latest(made, qtbot, tmp_pat
 def test_an_outside_npz_without_a_sidecar_opens_and_stays_selected(made, qtbot, tmp_path):
     """Final review I1: an external .npz with no sidecar (Open of a bare capture) is usable in
     Analyse: its Opened row is enabled and stays selected, not disabled and not displaced."""
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
 
     win, w, _cfg = made
     outside = Library(tmp_path / "elsewhere").save_capture(make_capture(), name="outside", settings={})
@@ -273,8 +273,8 @@ def test_the_page_and_analyse_do_not_share_a_warning_save_record(made, qtbot, mo
     not be that same object: Analyse adding M2 and storing an analysis on it must not advance the
     keeper's baseline in place, so the page's next edit is refused by the compare-and-swap and the
     sidecar keeps M2 and its analysis."""
-    from metrideck.desk import library as library_mod
-    from metrideck.desk.library import reload
+    from metrideck.records import library as library_mod
+    from metrideck.records.library import reload
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -330,8 +330,8 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
     the same result as when the read succeeds."""
     from datetime import datetime
 
-    from metrideck.desk import library as library_mod
-    from metrideck.desk.library import reload
+    from metrideck.records import library as library_mod
+    from metrideck.records.library import reload
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -358,7 +358,7 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
 
     # the save's read fails transiently: the record read comes back unreadable, as a OneDrive lock
     # or a busy disk would; once the report lands, reads recover.
-    real_record_for = library_mod._record_for
+    real_record_for = library_mod.capture_record
     during_report = {"on": False}
 
     def flaky_record_for(npz, bare_cache=None):
@@ -367,7 +367,7 @@ def test_the_warned_save_is_not_shared_when_the_window_read_of_it_fails(made, qt
                                              error="OSError: the capture could not be read")
         return real_record_for(npz, bare_cache)
 
-    monkeypatch.setattr(library_mod, "_record_for", flaky_record_for)
+    monkeypatch.setattr(library_mod, "capture_record", flaky_record_for)
     during_report["on"] = True
     win.capture_tab.capture_saved.emit(warned)                # ...and reports it, as capture_tab does: its read fails
     during_report["on"] = False
@@ -398,7 +398,7 @@ def test_the_warned_save_first_analyse_row_keeps_the_save_name(made, qtbot, monk
     """Re-review round 3 (Minor + R-A11): the warned save's first Analyse row shows the save-time
     name and client, not the timestamped file stem: Analyse's row is an independent copy of the
     save's record - the same description, no math, no analyses - with no disk read to fail."""
-    from metrideck.desk import library as library_mod
+    from metrideck.records import library as library_mod
 
     win, w, cfg = made
     win.worker.status_changed.emit(GREEN)
@@ -1426,7 +1426,7 @@ def test_close_reports_a_failed_export(made, monkeypatch):
 # ---- colour ------------------------------------------------------------------------------------
 
 def _tint(state, dark):
-    from metrideck.desk import colours as c
+    from metrideck import colours as c
     return f"DeskStatusBar {{ background-color: {c.blend(c.trace(state, dark), c.WINDOW[dark], c.APP_TINT)}; }}"
 
 
@@ -1437,7 +1437,7 @@ def _ch1_title(win):
 
 def test_status_bar_colours_follow_state(made):
     from PySide6.QtCore import Qt
-    from metrideck.desk import colours
+    from metrideck import colours
     win, w, cfg = made
     sb = win.desk_status
     assert sb.testAttribute(Qt.WA_StyledBackground)
@@ -1449,7 +1449,7 @@ def test_status_bar_colours_follow_state(made):
 
 
 def test_status_after_switch_to_light(made):
-    from metrideck.desk import colours
+    from metrideck import colours
     win, w, cfg = made
     win.set_theme("light")
     w.status_changed.emit(AMBER)
@@ -1541,7 +1541,7 @@ def test_help_user_guide_uses_packaged_resource(made, monkeypatch):
 def test_help_copy_in_the_temp_folder_is_named_for_metrideck(monkeypatch, tmp_path):
     # used when the package has no help.html beside it (a zipped install): the copy is written to the temp folder
     from metrideck.desk import window as win_mod
-    from metrideck.desk.report import app_version
+    from metrideck.records.report import app_version
     folder = tmp_path / "temp"
     folder.mkdir()
     monkeypatch.setattr(win_mod, "__file__", str(tmp_path / "nowhere" / "window.py"))
@@ -1622,7 +1622,7 @@ def test_one_device_math_is_shared_by_every_page_and_the_log_worker(made):
 
 
 def test_page_math_edit_syncs_analyse_report_and_bench_and_survives_analyse_edit(made, qtbot):
-    from metrideck.desk.library import reload
+    from metrideck.records.library import reload
     win, w, cfg = made
     mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     neg = {"id": "M2", "expr": {"op": "neg", "args": [{"ch": 1}]}}

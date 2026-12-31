@@ -22,8 +22,8 @@ from ..errors import DsoError, ServiceGone, UncertainExecution
 from ..instruments import registry
 from ..instruments.registry import InstrumentConfig, load_instruments
 from ..service.bare_port import BarePortClient, PortSettings, checked, profile_for, where
-from . import colours
-from .config import DeskConfig
+from .. import colours
+from ..config import DeskConfig
 from .io_terminal import Terminal
 from .io_worker import LINE, REGISTER, Done
 from .setup_form import NoWheelCombo

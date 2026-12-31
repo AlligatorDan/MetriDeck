@@ -10,12 +10,13 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
                                QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from .capture_tab import capture_style
-from .config import DeskConfig
-from .library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
+from ..config import DeskConfig
+from ..records.find import logs_of, report_name
+from ..records.library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
-from .math_channels import available_math_ids
-from .quantities import points, short_channel_label
-from .report import SECTIONS, export_report, selection
+from ..records.math_channels import available_math_ids
+from ..quantities import points, short_channel_label
+from ..records.report import SECTIONS, export_report, selection
 
 
 class _Done(QObject):
@@ -227,17 +228,6 @@ class ReportTab(QWidget):
         items = (self.lcr_list.item(i) for i in range(self.lcr_list.count()))
         return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
 
-    def _correlated_logs(self, records: list) -> list[Path]:
-        """Collect existing correlated datalog CSVs referenced by ticked capture groups."""
-        logs: list[Path] = []
-        for rec in records:
-            group = getattr(rec, "group", None)
-            if isinstance(group, dict) and group.get("log"):
-                candidate = Path(group["log"])
-                if candidate.is_file() and candidate not in logs:
-                    logs.append(candidate)
-        return logs
-
     def on_capture_saved(self, _rec) -> None:
         self.refresh()
 
@@ -320,10 +310,8 @@ class ReportTab(QWidget):
         self._summarise(checked, checked_lcr)
         if self._name_auto and any_selected:            # the newest ticked item's name
             pool = [*checked, *checked_lcr]
-            newest = max(pool, key=lambda r: r.created_epoch_seconds)
-            name = newest.name if len(pool) == 1 else f"{newest.name} and {len(pool) - 1} more"
             self.name_edit.blockSignals(True)
-            self.name_edit.setText(name)
+            self.name_edit.setText(report_name(pool))
             self.name_edit.blockSignals(False)
             self.export_button.setEnabled(not self._tasks)
 
@@ -352,7 +340,7 @@ class ReportTab(QWidget):
         sweeps = [item for item in lcr_items if isinstance(item, LcrSweepRecord)]
         batches = [item for item in lcr_items if isinstance(item, LcrBatchRecord)]
         charts += len(sweeps)
-        logs = self._correlated_logs(checked)
+        logs = logs_of(checked)
 
         def n(k, one, many):
             return f"{k} {one if k == 1 else many}"
@@ -422,7 +410,7 @@ class ReportTab(QWidget):
             return
         sweeps = [item for item in checked_lcr if isinstance(item, LcrSweepRecord)]
         batches = [item for item in checked_lcr if isinstance(item, LcrBatchRecord)]
-        logs = self._correlated_logs(records)
+        logs = logs_of(records)
         self._set_files(None)
         self._exported_name = name
         task = _Task(records, name, {k: b.isChecked() for k, b in self.section_boxes.items()},

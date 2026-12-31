@@ -579,7 +579,7 @@ def test_desk_add_dialog_tcp_model_and_supplies_page(qtbot, tmp_path, monkeypatc
     from PySide6.QtCore import QThreadPool
 
     from metrideck.desk.add_instrument import AddInstrumentDialog
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.scpi_panel import ScpiInstrumentPanel
     from metrideck.desk.supplies_page import SuppliesPage
     from metrideck.instruments import registry

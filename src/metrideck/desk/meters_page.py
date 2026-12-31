@@ -1,7 +1,7 @@
 """The Meters workspace tab: configurable live watch deck, active meter bar, and meter panels.
 
 Holds every configured meter (`FlukePanel` for Fluke 120 / 190C / 190 ScopeMeters, `OpenLcrPanel` for OpenLCR
-bridges and `ScpiInstrumentPanel` for multimeters) with zero duplication of USB bench oscilloscopes. Supplies and loads
+bridges, `ScpiInstrumentPanel` for multimeters and `HandheldMeterPanel` for the one in a handheld scope) with zero duplication of USB bench oscilloscopes. Supplies and loads
 have a tab of their own (`supplies_page.py`); the watch deck here can show what they measure.
 """
 from __future__ import annotations
@@ -30,12 +30,13 @@ from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_read
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
-from . import colours
+from .. import colours
 from .add_instrument import AddInstrumentDialog
-from .config import DeskConfig
+from ..config import DeskConfig
 from .fluke_panel import FlukePanel
+from .handheld_meter_panel import HandheldMeterPanel
 from .hantek_meter_panel import HantekMeterPanel
-from .library import Library
+from ..records.library import Library
 from .meter_deck import MeterTileConfig, MeterWatchDeck
 from .scpi_panel import ScpiInstrumentPanel
 from .status import StatusView, instrument_view, is_me, view as scope_status_view
@@ -141,6 +142,7 @@ class MetersPage(QWidget):
     settings_changed = Signal()
     panel_leaving = Signal(str)
     panel_closing = Signal(str)
+    scope_stops = Signal(str)               # a handheld scope is about to become a multimeter
     supply_selected = Signal(str)           # a tile of a supply or load was clicked
     supplies_watched = Signal(object)       # the supplies and loads whose tiles are live now, a set of ids
 
@@ -291,7 +293,7 @@ class MetersPage(QWidget):
         if model in PROFILES or model == "openlcr":
             return True
         desc = get_model(model)
-        if desc is None or "waveform_source" in desc.capabilities:
+        if desc is None or "waveform_source" in desc.capabilities and not desc.has_multimeter:
             return False
         return bool(desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"})
 
@@ -552,7 +554,11 @@ class MetersPage(QWidget):
             )
             self._wire_fluke_panel(ident, panel, worker)
         else:
-            panel = ScpiInstrumentPanel(config, fake=self.demo)
+            if get_model(config.model).has_multimeter:
+                panel = HandheldMeterPanel(config, fake=self.demo)
+                panel.scope_stops.connect(lambda i=ident: self.scope_stops.emit(i))
+            else:
+                panel = ScpiInstrumentPanel(config, fake=self.demo)
             panel.readings_updated.connect(lambda vals, i=ident: self.deck.update_scpi_readings(i, vals))
             panel.message.connect(self.message)
 
@@ -629,14 +635,17 @@ class MetersPage(QWidget):
             return
         self._refresh_guard += 1
         try:
-            self.panel_leaving.emit(ident)
+            in_waveforms = isinstance(panel, HandheldMeterPanel)    # that page has a panel of its own for it
+            if not in_waveforms:
+                self.panel_leaving.emit(ident)
             self._stop_panel_polling(panel, ident)
             self._stop_worker(panel)
             QCoreApplication.sendPostedEvents()
             if hasattr(panel, "shutdown"):
                 panel.shutdown()
             QCoreApplication.sendPostedEvents()
-            self.panel_closing.emit(ident)         # Waveforms gives it back here if it had it
+            if not in_waveforms:
+                self.panel_closing.emit(ident)     # Waveforms gives it back here if it had it
             if self._lent is not None and self._lent[0] == ident:
                 self._lent = None
             self.panels.pop(ident)

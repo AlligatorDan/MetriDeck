@@ -14,8 +14,8 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QObject, Qt, Signal  # noqa: E402
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget  # noqa: E402
 
-from metrideck.desk.config import DeskConfig  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.meter_deck import (  # noqa: E402
     PRESETS,
     MeterTileConfig,

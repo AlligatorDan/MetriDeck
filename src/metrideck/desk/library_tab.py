@@ -14,11 +14,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
                                QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from . import colours
-from .config import DeskConfig
-from .library import CaptureRecord, Library, display_group, group_mark, is_log_group
+from .. import colours
+from ..config import DeskConfig
+from ..records.library import CaptureRecord, Library, display_group, group_mark, is_log_group
 from .listing import CaptureLister
-from .quantities import eng, points, short_channel_label
+from ..quantities import eng, points, short_channel_label
 from .swatch import channels_icon
 
 CAPTURE_HEADERS = ("Time", "Name", "Points", "Channels", "Timebase", "Analyses", "Group", "Notes")

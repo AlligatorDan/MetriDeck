@@ -6,7 +6,7 @@ import time
 
 from PySide6.QtCore import QCoreApplication, QObject, QRunnable, QThreadPool, Signal
 
-from .library import Library, capture_fingerprint
+from ..records.library import Library, capture_fingerprint
 
 log = logging.getLogger("metrideck.desk")
 

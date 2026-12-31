@@ -10,8 +10,8 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox, QLineEdit, QPushButton, QScrollArea,
                                QSizePolicy, QSplitter, QWidget)
 
-from . import colours
-from .quantities import eng  # quantities.eng, not units.format_eng: the Hantek's own formatting (µ, no-prefix units)
+from .. import colours
+from ..quantities import eng  # quantities.eng, not units.format_eng: the Hantek's own formatting (µ, no-prefix units)
 
 SETUP_COLUMN_W = 360        # the setup column's width in px: both pages size their fields from it so the
                             # two forms' columns are the same width side by side, and a Fluke column fits

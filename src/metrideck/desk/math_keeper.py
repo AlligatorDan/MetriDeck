@@ -10,11 +10,11 @@ from typing import Callable
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from .analyses import refresh_math_entries
-from .config import DeviceMath
-from .library import MathChangedError, reload as reload_record, sidecar_absent
+from ..records.analyses import refresh_math_entries
+from ..config import DeviceMath
+from ..records.library import MathChangedError, reload as reload_record, sidecar_absent
 from .plot import WaveformView
-from .quantities import short_channel_label
+from ..quantities import short_channel_label
 
 
 def ask_remove(parent: QWidget | None, text: str) -> bool:

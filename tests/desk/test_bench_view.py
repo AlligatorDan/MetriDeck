@@ -27,10 +27,10 @@ from metrideck.desk import capture_tab as capture_tab_module  # noqa: E402
 from metrideck.desk import fluke_panel as fluke_module  # noqa: E402
 from metrideck.desk.bench_view import BENCH_WAIT_S  # noqa: E402
 from metrideck.desk.capture_tab import CaptureTab  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import BENCH, InstrumentsPage  # noqa: E402
-from metrideck.desk.library import Library, capture_fingerprint  # noqa: E402
+from metrideck.records.library import Library, capture_fingerprint  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 
@@ -1019,7 +1019,7 @@ def test_capture_all_skips_with_clear_message_when_both_inputs_off_in_qs(qtbot, 
 def test_capture_all_sidecar_failure_records_saved_with_warning_in_manifest(qtbot, make_desk, monkeypatch):
     """F7: When NPZ is published and sidecar write fails during Capture all, the NPZ stays recoverable
     and the manifest records it as captured with a warning."""
-    from metrideck.desk import library as lib_mod
+    from metrideck.records import library as lib_mod
 
     desk = make_desk(FLUKE)
     real_write = lib_mod._write_sidecar

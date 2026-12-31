@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from metrideck.auxio.profile import load_io_profile  # noqa: E402
 from metrideck.datalog import LogDefinition, ReadingRef, TriggerRule  # noqa: E402
-from metrideck.desk import colours  # noqa: E402
+from metrideck import colours  # noqa: E402
 from metrideck.desk.log_worker import LogWorker  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402
 from metrideck.instruments.registry import InstrumentConfig  # noqa: E402

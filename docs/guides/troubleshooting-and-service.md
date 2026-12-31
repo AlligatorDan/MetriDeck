@@ -50,7 +50,7 @@ Scope.open(share=True)          # hold only per call, or inside `with scope.tran
 
 ## 2. Hantek DSO2D15 WinUSB setup & rollback (Windows)
 
-Zero-driver LAN scopes (Siglent HD, Rigol DHO) and serial meters (Fluke, OpenLCR, OWON) need **no Zadig driver swap**. Only Hantek USB scopes on Windows require WinUSB:
+Zero-driver LAN scopes (Siglent HD, Rigol DHO) and serial instruments (Fluke, OpenLCR, OWON, Hantek 2C/2D handhelds with [hantek2xx2-fw](cli-and-python-api.md#hantek-2c2d-handhelds-with-hantek2xx2-fw)) need **no Zadig driver swap**. Only the Hantek DSO2D15 on Windows requires WinUSB:
 
 ### Install WinUSB
 1. **Cable:** Plug the scope's rear USB port **directly into the PC** (USB 2.0 hubs frequently fail enumeration with Windows Code 43).

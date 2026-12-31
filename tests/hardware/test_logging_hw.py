@@ -82,7 +82,7 @@ from metrideck.datalog import (CsvLogWriter, FlukeSource, HantekSource, LogDefin
                                header_units)
 from metrideck.datalog.runner import MAX_ROW_WAIT_S, pc_now
 from metrideck.datalog.trend import save_trend_log
-from metrideck.desk.config import DeskConfig
+from metrideck.config import DeskConfig
 from metrideck.instruments.fluke import Fluke123
 from metrideck.instruments.fluke.setup_map_123 import active_channels, decode_settings
 from metrideck.instruments.registry import InstrumentConfig, load_instruments, normalize_port

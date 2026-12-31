@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from ..auxio.messages import Message
 from ..auxio.profile import IoProfile
 from ..auxio.typed import check_line
-from . import colours
+from .. import colours
 from .io_registers import RegisterForm
 
 KEEPS = 2000                    # messages, as many as the service has

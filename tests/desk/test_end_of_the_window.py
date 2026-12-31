@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.listing import CaptureLister  # noqa: E402
 
 DELETED_WHILE_LISTING = """
@@ -21,7 +21,7 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 from desk.test_window import StubWorker
-from metrideck.desk.config import DeskConfig
+from metrideck.config import DeskConfig
 from metrideck.desk.window import MainWindow
 
 app = QApplication([])

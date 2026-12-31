@@ -24,11 +24,11 @@ from pyqtgraph.graphicsItems.PlotDataItem import PlotDataset
 
 from ..units import eng_scale
 from ..waveform import Capture, Trace
-from . import colours
-from . import math_channels as mc
+from .. import colours
+from ..records import math_channels as mc
 from .math_bar import MathBar
-from .colours import math_colour, trace_colours
-from .quantities import (NO_PREFIX_UNITS, edge_trigger, eng, is_edge_trigger, is_fluke_settings, points,
+from ..colours import math_colour, trace_colours
+from ..quantities import (NO_PREFIX_UNITS, edge_trigger, eng, is_edge_trigger, is_fluke_settings, points,
                          short_channel_label)
 
 CH_COLOURS = trace_colours(True)                       # on the dark plot background

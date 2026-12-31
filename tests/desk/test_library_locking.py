@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from metrideck.desk import _record_lock, trash
-from metrideck.desk.library import Library
+from metrideck import _record_lock
+from metrideck.records import trash
+from metrideck.records.library import Library
 
 from .conftest import make_capture
 

@@ -285,7 +285,7 @@ def test_start_stop_writes_csv(qtbot, worker, bench, tmp_path):
 def test_waveforms_land_in_the_log_group(qtbot, worker, tmp_path):
     """`waveform_every` rows: each capture is saved through the window's Library as part of the log's own
     group, which is how the Library can say which waveform came from which log."""
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
 
     library = Library(tmp_path / "captures")
     w = worker(library=library)
@@ -1363,7 +1363,7 @@ def test_data_that_arrives_after_a_take_wakes_the_view_again(qtbot, worker, tmp_
 
 
 def test_logged_waveform_carries_device_math(qtbot, worker, tmp_path):
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
 
     mul = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
     library = Library(tmp_path / "captures")

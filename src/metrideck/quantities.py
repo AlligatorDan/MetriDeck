@@ -9,7 +9,7 @@ import math
 import re
 from datetime import datetime
 
-from ..units import eng_scale, format_eng, parse_eng
+from .units import eng_scale, format_eng, parse_eng
 
 _PEAK = re.compile(r"^(?:peak|h)(\d+)_(hz|amp)$")
 

@@ -41,7 +41,7 @@ def tmp_config(tmp_path, monkeypatch):
 def _desk_home(tmp_path_factory, monkeypatch):
     """Never touch the user's real MetriDeck config or Documents library: a default DeskConfig() in a test
     points at a private temp folder."""
-    from metrideck.desk import config
+    from metrideck import config
 
     home = tmp_path_factory.mktemp("desk_home")
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))

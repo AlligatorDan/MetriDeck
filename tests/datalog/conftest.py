@@ -24,7 +24,7 @@ def no_user_registry_or_service(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(empty / "instruments.json"))
     monkeypatch.setenv("METRIDECK_SERVICE_DIR", str(empty))
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(empty / "metrideck.json"))
-    from metrideck.desk import config
+    from metrideck import config
 
     monkeypatch.setattr(config, "documents_dir", lambda: empty / "Documents")
 

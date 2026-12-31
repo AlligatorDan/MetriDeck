@@ -607,9 +607,9 @@ def load_rearm(ctx: click.Context, target, address, fake):
         _rearm(ctx, target, "electronic_load", address=address, fake=fake)
 
 
-# ---- `-i <lan-scope>` command variants (`capture`, `measure`) ------------------------------------
+# ---- `-i <scpi-scope>` command variants (`capture`, `measure`) ------------------------------------
 
-def _open_lan_scope(ctx: click.Context, instrument: registry.InstrumentConfig):
+def _open_scpi_scope(ctx: click.Context, instrument: registry.InstrumentConfig):
     o = ctx.obj
     return REGISTRY.open_driver(
         instrument.model,
@@ -641,8 +641,8 @@ def _scope_capture_variant(
     from .storage import resolve_storage_format, save_capture_data
 
     if _was_given(ctx, "wait"):
-        raise CliError(f"--wait: {instrument.id} is a LAN scope, and MetriDeck does not wait for its trigger: it "
-                         "downloads the record that the scope has. Leave --wait out")
+        raise CliError(f"--wait: MetriDeck does not wait for the trigger of {instrument.id}: without a new record it "
+                         "downloads the one that the scope has. Leave --wait out")
     data_target = out_path or npz_path
     use_fmt = "npz" if (npz_path and not out_path and storage_format == "auto") else storage_format
     # Pre-flight format validation BEFORE opening/capturing from scope (M2)
@@ -652,7 +652,7 @@ def _scope_capture_variant(
         except (ImportError, ValueError) as exc:
             raise CliError(str(exc)) from exc
 
-    drv = _open_lan_scope(ctx, instrument)
+    drv = _open_scpi_scope(ctx, instrument)
     try:
         cap = drv.capture(depth=points)
     finally:
@@ -707,9 +707,9 @@ def _scope_measure_variant(
     **_extra,
 ):
     if _was_given(ctx, "computed"):
-        raise CliError(f"--computed: {instrument.id} is a LAN scope, and its values are always computed from the samples. "
+        raise CliError(f"--computed: the values of {instrument.id} are always computed from the samples. "
                          "Leave --computed out")
-    drv = _open_lan_scope(ctx, instrument)
+    drv = _open_scpi_scope(ctx, instrument)
     try:
         if enable:
             drv.set_channel(channel, enabled=True)
@@ -769,8 +769,8 @@ def import_cmd(
     """Import an external oscilloscope capture (.csv, .wfm, .bin) into the MetriDeck Library."""
     from pathlib import Path
 
-    from .desk.config import DeskConfig
-    from .desk.library import Library
+    from .config import DeskConfig
+    from .records.library import Library
     from .importers import ImportFormatError, import_capture
 
     src = Path(file)

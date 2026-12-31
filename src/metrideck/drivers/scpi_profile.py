@@ -143,6 +143,14 @@ class ScpiProfile:
         return {"1": True, "ON": True, "TRUE": True, "0": False, "OFF": False, "FALSE": False}.get(
             reply.strip().upper())
 
+    def reading_unit(self, name: str) -> str | None:
+        """What a reading is in, if that is known without asking the instrument."""
+        metric = name.rpartition(".")[2]
+        own = self.commands.get(f"read_{name}") or self.commands.get(name) or self.commands.get(f"read_{metric}")
+        if own is not None and own.unit:
+            return own.unit                             # what its file says the numbers are in
+        return {"voltage": "V", "current": "A"}.get(metric) or ("W" if name == "power" else None)
+
     def to_model_description(self) -> ModelDescription:
         if self.archetype == "scalar_meter":
             fields = self.readings or ("primary",)

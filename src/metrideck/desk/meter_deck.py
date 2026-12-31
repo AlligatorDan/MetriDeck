@@ -51,7 +51,7 @@ from ..instruments.fluke.setup_map_199c import (
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
-from . import colours
+from .. import colours
 from .status import instrument_view, view as scope_status_view
 
 PRESETS: tuple[tuple[str, str], ...] = (
@@ -141,7 +141,7 @@ def _is_meter_model(model: str) -> bool:
     if model in PROFILES or model == "openlcr":
         return True
     desc = get_model(model)
-    if desc is None or "waveform_source" in desc.capabilities:
+    if desc is None or "waveform_source" in desc.capabilities and not desc.has_multimeter:
         return False
     return bool(desc.capabilities & {"scalar_meter", "power_stimulus", "electronic_load"})
 
@@ -435,15 +435,22 @@ def plan_slots_199c(
     return min(plans, key=cost)
 
 
+def _short_title(reading: str, config: InstrumentConfig | None) -> str:
+    desc = get_model(config.model) if config is not None else None
+    if desc is not None and desc.has_multimeter:
+        return "DMM"                        # (as the one of a Fluke 190)
+    return _SHORT_TITLES.get(reading, reading)
+
+
 def _selector_label(
     tile_cfg: MeterTileConfig,
     configs: Mapping[str, InstrumentConfig],
     live_measurement: str | None = None,
 ) -> str:
-    base = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
     cfg = configs.get(tile_cfg.instrument)
     if cfg is None and tile_cfg.instrument == HANTEK.id:
         cfg = HANTEK
+    base = _short_title(tile_cfg.reading, cfg)
     if cfg is not None and cfg.model in PROFILES:
         meas = tile_cfg.measurement or live_measurement
         if meas:
@@ -470,6 +477,8 @@ def available_readings_for(config: InstrumentConfig) -> list[tuple[str, str]]:
         if profile is not None and profile.setup_map == "190-2ch":
             choices.append(("DMM", "Multimeter (4 mm DMM)"))
         return choices
+    if desc.has_multimeter:
+        return [("primary", "Multimeter")]
     return [(reading, reading) for reading in desc.readings]
 
 
@@ -487,6 +496,8 @@ def default_tiles_for(configs: list[InstrumentConfig], preset: str) -> list[Mete
             keys = ("A.main", "B.main") if expanded else ("A.main",)
         elif "R1" in desc.readings:
             keys = desc.readings if expanded else ("R1",)
+        elif desc.has_multimeter:
+            keys = ("primary",)
         else:
             keys = desc.readings[:2] if expanded else desc.readings[:1]
         for key in keys:
@@ -507,7 +518,7 @@ def _tile_title(tile_cfg: MeterTileConfig, configs: Mapping[str, InstrumentConfi
         meter_name = tile_cfg.instrument
     if config is not None and any(c.model == config.model and c.id != config.id for c in configs.values()):
         meter_name = f"{meter_name} ({config.id})"          # there are two of them
-    short = _SHORT_TITLES.get(tile_cfg.reading, tile_cfg.reading)
+    short = _short_title(tile_cfg.reading, config)
     return f"{meter_name} · {short}"
 
 

@@ -18,12 +18,12 @@ from ..triggers import MODE_ROWS
 from ..units import format_eng, parse_eng
 from .capture_bar import DEFAULT_NAME, STATUS_HEIGHT, next_name   # re-exported: the Hantek's tab and its tests
 from .changes import TRIGGER_MODES
-from .library import Library
+from ..records.library import Library
 from .math_keeper import MathKeeper
 from .plot import WaveformView
-from . import colours
+from .. import colours
 from . import setup_form
-from .quantities import eng, parse_typed, points as points_text
+from ..quantities import eng, parse_typed, points as points_text
 from .setup_form import (FLASH_MS, _DIFF_STYLE, _OK_STYLE, NoWheelCombo, StepCombo, combo, edit, flash,
                          titled, tone_label)  # noqa: F401 - the shared helpers, re-exported: the Hantek's tests import them
 

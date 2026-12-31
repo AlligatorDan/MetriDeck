@@ -19,7 +19,7 @@ from ..errors import StaleDecision
 from ..instruments.models import get_model
 from ..service.bench import BenchResult
 from ..service.stopped import Stopping, allow_again, stop_program
-from . import colours
+from .. import colours
 from .notice import Notice
 
 FREE_FOR_S = 1.0        # nobody controls it for so long: then the program is done with it, and not between two steps

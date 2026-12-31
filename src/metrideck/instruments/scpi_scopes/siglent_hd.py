@@ -28,24 +28,6 @@ log = logging.getLogger(__name__)
 
 WAVEDESC_LEN = 346
 DEFAULT_CHUNK_POINTS = 200_000
-SIGLENT_TIMEBASES: tuple[float, ...] = (
-    1e-9, 2e-9, 5e-9,
-    10e-9, 20e-9, 50e-9,
-    100e-9, 200e-9, 500e-9,
-    1e-6, 2e-6, 5e-6,
-    10e-6, 20e-6, 50e-6,
-    100e-6, 200e-6, 500e-6,
-    1e-3, 2e-3, 5e-3,
-    10e-3, 20e-3, 50e-3,
-    100e-3, 200e-3, 500e-3,
-    1.0, 2.0, 5.0, 10.0,
-)
-SIGLENT_VDIVS: tuple[float, ...] = (
-    500e-6, 1e-3, 2e-3, 5e-3,
-    10e-3, 20e-3, 50e-3,
-    100e-3, 200e-3, 500e-3,
-    1.0, 2.0, 5.0, 10.0,
-)
 SIGLENT_DEPTHS: tuple[str, ...] = ("10k", "100k", "1M", "10M", "25M", "50M")
 
 
@@ -167,6 +149,7 @@ class SiglentHD(ScpiScopeBase):
     default_port = 5025
     idn_match = r"(?i)Siglent.*SDS(8[0-2][24]X|1[12]0[24]X|2[0-9]{2}[24]X|3[0-9]{2}4X|7[0-9]{3})"
     channel_count = 4
+    memory_depths = SIGLENT_DEPTHS
 
     def __init__(
         self,

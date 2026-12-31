@@ -6,9 +6,10 @@ from pathlib import Path
 import platformdirs
 import pytest
 
-from metrideck.desk import config, library, trash
-from metrideck.desk.config import DeskConfig
-from metrideck.desk.library import Library, safe_name
+from metrideck import config
+from metrideck.records import library, trash
+from metrideck.config import DeskConfig
+from metrideck.records.library import Library, safe_name
 
 from .conftest import make_capture
 
@@ -724,7 +725,7 @@ def test_inferred_group_is_never_written_to_a_sidecar(tmp_path):
 
 def test_atomic_write_text_retries_windows_sharing_violation(tmp_path, monkeypatch):
     """Transient WinError 5/32 during os.replace (e.g. concurrent CaptureLister read) is retried cleanly."""
-    from metrideck.desk import config as desk_config
+    from metrideck import config as desk_config
 
     target = tmp_path / "sidecar.json"
     real_replace = os.replace

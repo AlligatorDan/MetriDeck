@@ -269,7 +269,7 @@ def test_desk_scpi_scope_panel_capture_live_controls_and_theme(qtbot, tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QThreadPool
 
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
     from metrideck.desk.scpi_scope_panel import ScpiScopePanel
 
     lib = Library(tmp_path / "lib")
@@ -332,9 +332,9 @@ def test_desk_waveforms_owns_lan_scope_with_zero_meters_duplication_and_bench_ca
     from PySide6.QtCore import QThreadPool, Signal
     from PySide6.QtWidgets import QWidget
 
-    from metrideck.desk.config import DeskConfig
+    from metrideck.config import DeskConfig
     from metrideck.desk.instruments_page import BENCH, InstrumentsPage
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
     from metrideck.desk.meters_page import MetersPage
     from metrideck.desk.scpi_scope_panel import ScpiScopePanel
 
@@ -419,7 +419,7 @@ def test_desk_scpi_scope_panel_error_recovery_live_stop_and_close_mid_bench_capt
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QThreadPool
 
-    from metrideck.desk.library import Library
+    from metrideck.records.library import Library
     from metrideck.desk.scpi_scope_panel import ScpiScopePanel
     from metrideck.errors import ServiceGone
 

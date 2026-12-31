@@ -24,10 +24,10 @@ from PySide6.QtWidgets import QFileDialog  # noqa: E402
 from shiboken6 import isValid  # noqa: E402
 
 from metrideck.desk.add_instrument import AddInstrumentDialog  # noqa: E402
-from metrideck.desk.config import DeskConfig  # noqa: E402
+from metrideck.config import DeskConfig  # noqa: E402
 from metrideck.desk.fluke_worker import FlukeWorker  # noqa: E402
 from metrideck.desk.instruments_page import ADD_LABEL, InstrumentsPage  # noqa: E402
-from metrideck.desk.library import Library  # noqa: E402
+from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk.meters_page import MetersPage  # noqa: E402
 from metrideck.desk.window import MainWindow  # noqa: E402
 from metrideck.drivers.loader import REGISTRY  # noqa: E402

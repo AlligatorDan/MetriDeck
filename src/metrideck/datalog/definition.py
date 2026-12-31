@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..auxio.profile import CAPABILITY as IO
-from ..desk.config import atomic_write_text
+from ..config import atomic_write_text
 from ..instruments.models import MODELS, all_models
 from ..instruments.registry import load_instruments
 
