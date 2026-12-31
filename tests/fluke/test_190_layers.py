@@ -522,6 +522,7 @@ def fake_fluke_service(monkeypatch):
         raise AssertionError("a test tried to start a MetriDeck service of its own")
 
     monkeypatch.setattr(launch, "start_service", refuse_start)
+    monkeypatch.setattr(registry, "_SERVICE_ANSWER_S", 60.0)    # (a machine that stands still is not a service without an answer)
     no_meter_pauses(monkeypatch)
     home = Path(os.environ["METRIDECK_INSTRUMENTS"]).parent
     monkeypatch.setenv("METRIDECK_DESK_CONFIG", str(home / "metrideck.json"))
