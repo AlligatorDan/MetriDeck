@@ -9,11 +9,12 @@
 - **OpenLCR & declarative SCPI instruments:** Automate **FNIRSI LC1020E (OpenLCR)** 100 Hz–100 kHz impedance sweeps and PASS/FAIL component batching, plus declarative YAML SCPI profiles and Python entry-point plugins (`metrideck.drivers`) for bench DMMs, DC power supplies, and electronic loads.
 - **Careful with live outputs:** Supplies and loads go through one output engine in the background service. An output counts as OFF only once the instrument has confirmed it, what a crashed script switched on is switched off, and **Safe State** locks everything off until you re-enable it. Tested on simulators only so far.
 - **Your own I/O boards & bench-wide Safe State:** Relays, fans, probes and switches on an Arduino, an STM32, a Raspberry Pi or a Modbus RTU/TCP module, described in a short YAML file. The same safety rules hold, one red **Safe State** button (or `metrideck safe`) shuts down every supply, load and board in order, and the desktop has dedicated **Supplies & Loads** and **I/O** tabs with a live terminal and Modbus register inspector. [USB bench checks](docs/guides/bench-io.md#checked-on-the-bench) cover CLI readback on a Mega 2560 and Nucleo-F446RE.
+- **Test plans (new, on simulators so far):** A board test as a YAML file: supplies, loads, I/O boards, scope captures, readings with limits, sweeps. `metrideck run plan.yaml --fake` carries it out, switches everything off however it ends, and gives JSON and JUnit XML for CI; `--check` finds mistakes without opening an instrument.
 - **Headless-first & scalable:** Zero-`PySide6` core (`metrideck` CLI, Python API, `pytest` plugin, Excel reports), pluggable **NPZ / Parquet / HDF5** capture storage with slice-on-read, cross-instrument correlation logging, and Windows + Linux CI.
 
 ![MetriDeck demo walkthrough: Waveforms -> Meters & OpenLCR -> Supplies & Loads -> I/O Boards -> Safe State -> Analyse & Excel Report](docs/images/metrideck-demo-walkthrough.gif)
 
-- **Latest release:** `v0.5.2` · **Platforms:** Python 3.12 to 3.15 on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
+- **Latest release:** `v0.6.0` · **Platforms:** Python 3.12 to 3.15 on Windows 11 (x64) & Linux · **License:** MIT ([Icon notice](NOTICE))
 - **Links:** [Release notes](docs/release-notes.md) · [Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md) · [I/O Boards](docs/guides/bench-io.md) · [Strategic Roadmap](docs/metrideck-strategic-roadmap.md) · [Known issues](docs/known-issues.md) · [Plugin & Driver Guide](docs/guides/writing-drivers-and-plugins.md)
 
 ---
@@ -196,9 +197,9 @@ To switch a relay or read a probe on **your own Arduino, STM32 or Raspberry Pi**
 | **[Fluke ScopeMeters & OpenLCR](docs/guides/fluke-and-openlcr.md)** | Fluke 123 / 199C / 190-202 setup, register 15 AUTO exit, capture depth & replay, simulated 4-ch 190, OpenLCR sweeps & batches |
 | **[Logging, Storage & Importers](docs/guides/logging-storage-and-importers.md)** | `metrideck log`, correlation triggers, TrendPlot `--log`, NPZ/Parquet/HDF5 storage, third-party importers |
 | **[Service, Setup & Troubleshooting](docs/guides/troubleshooting-and-service.md)** | Background service locks, Hantek WinUSB install & rollback, failure recovery, uninstall, firmware quirks |
-| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
+| **[Release Notes](docs/release-notes.md)** | Changelog for `v0.6.0`, `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0` |
 | **[Output Safety](docs/design/output-safety.md)** | What MetriDeck promises about switching supplies and loads, and the faults it is tested against |
 | **[Known Issues](docs/known-issues.md)** | Open gaps and what has not been checked on real instruments |
 | **[Hardware Notes](docs/hardware-notes.md)** | Bench-observed firmware behavior for Hantek DSO2D15, Fluke 123 / 199C / 190-202 and the LC1020E with OpenLCR `v1.1.2` |
-| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (`v0.6.0`: Phase 4 Workflows) |
+| **[Strategic Roadmap](docs/metrideck-strategic-roadmap.md)** | Multi-instrument architecture, invariants, and upcoming milestones (`v0.6.x`: the rest of Phase 4, Workflows) |
 | **[Contributing](CONTRIBUTING.md)** | Editable dev installs, test suites, and building release wheels |

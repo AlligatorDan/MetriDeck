@@ -69,7 +69,7 @@ body:
     id: environment
     attributes:
       label: MetriDeck version, OS and Python version
-      placeholder: "MetriDeck 0.5.2, Windows 11 24H2, Python 3.14 (or: standalone Windows zip)"
+      placeholder: "MetriDeck 0.6.0, Windows 11 24H2, Python 3.14 (or: standalone Windows zip)"
     validations:
       required: true
 
