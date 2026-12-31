@@ -118,7 +118,7 @@ def test_cli_capture_format_parquet_and_preflight_validation_m2(tmp_path, monkey
     # M2: missing optional backend fails BEFORE opening/acquiring from scope!
     monkeypatch.setattr("metrideck.storage.capture_store.has_hdf5", lambda: False)
     opened = []
-    monkeypatch.setattr("metrideck.cli_scpi._open_lan_scope", lambda *_a, **_kw: opened.append(True))
+    monkeypatch.setattr("metrideck.cli_scpi._open_scpi_scope", lambda *_a, **_kw: opened.append(True))
     r_fail = runner.invoke(
         main,
         ["--fake", "-i", "siglent-sds800x-hd", "capture", "--out", str(tmp_path / "x.h5"), "--format", "hdf5"],
