@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 
 from ..errors import ProtocolError
-from ..instruments.scpi_scopes.siglent_hd import WAVEDESC_LEN, decode_siglent_samples, parse_wavedesc, wavedesc_endian
+from ..instruments.scpi_scopes.siglent_hd import (WAVEDESC_LEN, decode_siglent_samples, parse_wavedesc, siglent_rails,
+                                                wavedesc_endian)
 from ..units import parse_unit
 from ..waveform import Capture, Trace
 from .lecroy_trc import is_lecroy
@@ -91,6 +92,7 @@ def _parse_wavedesc_file(raw: bytes, path: Path, ts: datetime) -> ImportedCaptur
         trigger_offset=trig_idx,
         sample_resolution=eff_vdiv / desc.code_per_div,
         unit=unit,
+        rails=siglent_rails(desc),
     )
     cap = Capture(traces={ch_num: tr}, triggered=True, timestamp=ts, fresh=None)
     settings = {

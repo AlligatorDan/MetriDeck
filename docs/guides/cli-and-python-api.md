@@ -380,7 +380,7 @@ The same functions work on any NumPy array (`metrideck.analysis.pulses`, `cycles
 | `ImportFormatError` | Unsupported, truncated, or corrupt external capture file (`ValueError`) |
 
 **Data integrity checks:**
-- **Clipped signals:** Signals beyond ADC range fail voltage items (`vmax`, `vpp`, …) with `"signal clipped"` while time items (`freq`, `duty`) still work.
+- **Clipped signals:** Signals beyond ADC range fail voltage items (`vmax`, `vpp`, …) with `"signal clipped"` while time items (`freq`, `duty`) still work. On Siglent, Rigol and Hantek 2C/2D scopes a signal counts as clipped when a sample is at an end of the range of the sample format (not yet checked on a real instrument); their `measure()` then gives no value for a voltage.
 - **Stale frames:** Capture metadata is checked against current scope settings; stale frames are retried once and rejected.
 - **Stopped scope:** Checks on a stopped scope error; `capture()` returns the frozen frame with `capture.fresh == False`. Saved captures preserve `fresh` (`None` on legacy NPZ files).
 - **Read-back & retry:** Settings that a scope clamps or drops are read back, retried, and logged (`Scope.open(strict=True)` raises `SettingMismatch`).

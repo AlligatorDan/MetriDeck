@@ -27,7 +27,7 @@ from ...transport import FakeScpiTransport, Transport
 from ...units import NOT_A_NUMBER, format_eng
 from ...waveform import Capture, Trace
 from .base import ScpiScopeBase, parse_scpi_bool, parse_scpi_float, steps_1_2_5
-from .rigol_dho import RigolPreamble, decode_rigol_samples, parse_rigol_preamble
+from .rigol_dho import RigolPreamble, decode_rigol_samples, parse_rigol_preamble, rigol_rails
 from .siglent_hd import _ieee_block, _synth_waveform
 
 log = logging.getLogger(__name__)
@@ -332,7 +332,8 @@ class Hantek2xx2(ScpiScopeBase):
         step = 1 if depth is None else max(1, math.ceil(len(volts) / depth))
         return Trace(channel=ch, volts=volts[::step], srate=float(f"{1.0 / pre.xinc / step:.9g}"),
                      vdiv=float(f"{pre.yinc * CODES_PER_DIV:.6g}"), offset=float(f"{pre.yorig * pre.yinc:.6g}"),
-                     trigger_offset=int(round(-pre.xorig / pre.xinc / step)), sample_resolution=pre.yinc)
+                     trigger_offset=int(round(-pre.xorig / pre.xinc / step)), sample_resolution=pre.yinc,
+                     rails=rigol_rails(pre))             # its samples are the same bytes (`fmt` 0)
 
     def _trigger_state(self) -> str:
         return self.transport.query("TRIG:STAT?").strip().upper()
