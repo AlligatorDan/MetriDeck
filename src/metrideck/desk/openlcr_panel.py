@@ -713,6 +713,7 @@ class OpenLcrPanel(QWidget):
             self._clear_error()
             self._auto_batch_active = True
             self.auto_batch_button.setText("Stop Auto-Stab")
+            self._paint_controls()
             self._busy_text = "Auto-batch waiting for parts…"
             gen = self.worker.start_auto_batch(params)
             self._auto_batch_gen = gen if isinstance(gen, int) else None
@@ -720,6 +721,7 @@ class OpenLcrPanel(QWidget):
             self._auto_batch_active = False
             self.auto_batch_button.setText("Auto-Stab")
             self.worker.stop_auto_batch()
+            self._paint_controls()
 
     @Slot(int)
     def _on_auto_batch_ended(self, gen: int) -> None:
@@ -742,6 +744,7 @@ class OpenLcrPanel(QWidget):
             with QSignalBlocker(self.auto_batch_button):
                 self.auto_batch_button.setChecked(False)
             self.auto_batch_button.setText("Auto-Stab")
+            self._paint_controls()
         self.worker.reset_batch()
         self._start_over()
 
@@ -1061,6 +1064,9 @@ class OpenLcrPanel(QWidget):
                 w.setToolTip(self._reason)
         self.refresh_button.setEnabled(not self._busy)
         self.auto_batch_button.setEnabled(free or self._auto_batch_active)
+        # Auto-Stab took a copy of the limits: a change would show a limit that no part is judged against
+        for w in (self.nominal_spin, self.unit_combo, self.param_combo, self.tol_spin, self.sec_max_edit):
+            w.setEnabled(not self._auto_batch_active)
 
     def bench_summary(self) -> str:
         """Compact summary for the bench lane in Waveforms -> All instruments."""
