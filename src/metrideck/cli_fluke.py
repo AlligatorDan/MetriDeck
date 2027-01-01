@@ -1270,6 +1270,23 @@ def _check_set(ctx: click.Context, kwargs) -> None:
                          f"meter are: {', '.join(names)}")
 
 
+@contextlib.contextmanager
+def _saying_how_far_the_write_got() -> Iterator[None]:
+    """Finding 7: a setup write's phase and its backup, for every exception that leaves the transaction - Ctrl+C
+    and an override included - said before the exit-code mapping speaks for it. The phase tells the caller
+    whether nothing was sent or a setup awaits verification on the meter."""
+    try:
+        yield
+    except BaseException as e:
+        phase = getattr(e, "phase", None)
+        if phase is not None:
+            click.echo(f"write phase: {phase}", err=True)
+        backup = getattr(e, "backup", None)
+        if backup is not None and str(backup) not in str(e):
+            click.echo(f"backup: {backup}", err=True)     # the setup was saved before the write went out
+        raise
+
+
 @fluke.command(name="set")
 @click.argument("pairs", nargs=-1, metavar="NAME VALUE")
 @_meter_command(check=_check_set)
@@ -1279,19 +1296,8 @@ def set_(ctx, meter: FlukeScopeMeter, pairs):
     2V, 10, 0.5); a set is refused while AUTO is on, or while a TrendPlot is recording."""
     changes = dict(zip(pairs[0::2], pairs[1::2]))
     backup_dir = _settings_backup_dir(ctx)
-    try:
+    with _saying_how_far_the_write_got():
         result = meter.set_settings(changes, backup_dir)
-    except BaseException as e:
-        # Finding 7: the write's phase and its backup, for every exception that leaves the transaction -
-        # Ctrl+C and an override included - said before the exit-code mapping speaks for it. The phase
-        # tells the caller whether nothing was sent or a setup awaits verification on the meter.
-        phase = getattr(e, "phase", None)
-        if phase is not None:
-            click.echo(f"write phase: {phase}", err=True)
-        backup = getattr(e, "backup", None)
-        if backup is not None and str(backup) not in str(e):
-            click.echo(f"backup: {backup}", err=True)     # the setup was saved before the write went out
-        raise
     lines = [f"{name} = {value}" for name, value in result.settings.items()]
     lines.append(f"backup: {result.backup}")
     _emit(ctx, {"command": "set", "settings": result.settings, "backup": str(result.backup)},
@@ -1415,7 +1421,8 @@ def dmm_functions(ctx):
 def dmm_set(ctx, meter: FlukeScopeMeter, function, relative, probe):
     """Switch to the dedicated DMM input with FUNCTION (e.g. 'V DC', 'Ohms', 'Continuity', 'Diode', 'Temp C')."""
     backup_dir = _settings_backup_dir(ctx)
-    result = meter.set_dmm(function, backup_dir, relative=relative, probe=probe)
+    with _saying_how_far_the_write_got():
+        result = meter.set_dmm(function, backup_dir, relative=relative, probe=probe)
     lines = [f"{name} = {value}" for name, value in result.settings.items() if name.startswith("DMM") or name == "View"]
     if result.backup is not None:
         lines.append(f"backup: {result.backup}")
@@ -1435,7 +1442,8 @@ def dmm_set(ctx, meter: FlukeScopeMeter, function, relative, probe):
 def dmm_read(ctx, meter: FlukeScopeMeter, function, relative, probe):
     """Read the dedicated DMM input (`QM 11` absolute, `QM 19` relative when enabled)."""
     if function is not None:
-        meter.set_dmm(function, _settings_backup_dir(ctx), relative=relative, probe=probe)
+        with _saying_how_far_the_write_got():
+            meter.set_dmm(function, _settings_backup_dir(ctx), relative=relative, probe=probe)
         time.sleep(0.35)
     found = meter.dmm_reading()
     payload = {
@@ -1454,7 +1462,8 @@ def dmm_read(ctx, meter: FlukeScopeMeter, function, relative, probe):
 def dmm_exit(ctx, meter: FlukeScopeMeter):
     """Exit dedicated DMM mode back to Scope view."""
     backup_dir = _settings_backup_dir(ctx)
-    result = meter.exit_dmm(backup_dir)
+    with _saying_how_far_the_write_got():
+        result = meter.exit_dmm(backup_dir)
     lines = [f"View = {result.settings.get('View', 'Scope')}"]
     if result.backup is not None:
         lines.append(f"backup: {result.backup}")
