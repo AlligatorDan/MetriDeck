@@ -638,12 +638,64 @@ def test_a_failed_hantek_poll_is_a_deck_notice_until_the_next_good_frame(qtbot, 
                                    {":TIMebase:SCALe": "500e-6"})
         assert page.deck.notice_label.text() == ""     # the scope answers again
 
+        tile = page.deck.tile_widgets()[0]
+        assert "LAST VALUE" not in tile.badge_label.text()
         page.on_hantek_poll_failed(NO_TRIGGER)
         assert said in page.deck.notice_label.text()
+        assert tile.badge_label.text() == "LAST VALUE"
         page.stop_live_all()                             # leaving the tab, or Pause
         assert page.deck.notice_label.text() == ""
     finally:
         page.shutdown()
+
+
+def test_hantek_tiles_say_why_a_deep_memory_gives_no_new_reading(qtbot, tmp_path, monkeypatch):
+    """The worker reads nothing for the tiles at more than 40 k memory depth: they are marked as old with the
+    depth, the deck's notice says what to do (once in the status bar), and the next frame ends both."""
+    from PySide6.QtCore import Slot
+    from metrideck.desk.meter_deck import MeterTileConfig
+    from metrideck.desk.window import MainWindow
+    from .test_fluke_panel import StubFlukeWorker
+    from .test_window import StubOpenLcrWorker, StubWorker
+
+    class PollingWorker(StubWorker):
+        meter_skipped = Signal(int)
+
+        @Slot(bool)
+        def set_meter_live(self, on):
+            self.calls.append(("set_meter_live", on))
+
+    reg_path = tmp_path / "instruments.json"
+    monkeypatch.setenv("METRIDECK_INSTRUMENTS", str(reg_path))
+    reg_path.write_text(json.dumps({"format": 1, "instruments": []}), encoding="utf-8")
+    cfg = DeskConfig(path=tmp_path / "cfg.json", captures_dir=tmp_path / "caps",
+                     reports_dir=tmp_path / "reports", logs_dir=tmp_path / "logs")
+    worker = PollingWorker()
+    win = MainWindow(cfg, worker, make_fluke_worker=StubFlukeWorker, make_openlcr_worker=StubOpenLcrWorker)
+    qtbot.addWidget(win)
+    try:
+        mp = win.meters_page
+        mp.deck.set_preset("custom")
+        mp.deck.add_tile(MeterTileConfig(HANTEK.id, "ch1.vrms"))
+        win.tabs.setCurrentWidget(mp)
+        tile = mp.deck.tile_widgets()[0]
+        messages: list[str] = []
+        mp.message.connect(messages.append)
+
+        worker.meter_skipped.emit(400_000)               # nothing read yet: the reason alone
+        assert tile.badge_label.text() == "400 k MEMORY"
+
+        capture = Capture({1: Trace(1, np.ones(4000), 1e6, 2.0, 0.0)}, triggered=True)
+        mp.update_hantek_capture(capture, {})
+        assert mp.deck.notice_label.text() == "" and "MEMORY" not in tile.badge_label.text()
+
+        worker.meter_skipped.emit(400_000)
+        worker.meter_skipped.emit(400_000)
+        assert tile.badge_label.text() == "LAST VALUE · 400 k MEMORY"
+        assert "memory depth is 400 k points" in mp.deck.notice_label.text()
+        assert len(messages) == 2                        # once before the frame, once after it
+    finally:
+        win.close()
 
 
 def test_a_failed_hantek_poll_is_said_in_meters_not_taken_as_the_waveforms_read(qtbot, tmp_path, monkeypatch):

@@ -288,3 +288,24 @@ def test_single_sweep_frame_that_predates_the_settings_is_refused(scope):
     with pytest.raises(DsoError, match="stopped") as e:
         scope.check(1, "freq", 990, 1010)
     assert "predates" in str(e.value)
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: setattr(s.ch1, "offset", 2.0), lambda s: setattr(s.ch1, "scale", 5.0),
+    lambda s: setattr(s.ch1, "probe", 10), lambda s: setattr(s.ch2, "enabled", not s.ch2.enabled),
+], ids=["offset", "scale", "probe", "channels"])
+@pytest.mark.parametrize("read_again", [False, True], ids=["", "read again since"])
+def test_single_sweep_frame_that_predates_the_vertical_settings_is_refused(scope, change, read_again):
+    """Issue #70: the frozen frame is converted with the offset of now, so it may not be checked after a change."""
+    scope.trigger.sweep = "single"
+    scope.running = False
+    scope.capture()
+    assert scope.check(1, "vavg", -100, 100, computed=True).passed
+    assert scope.check(1, "vavg", -100, 100, computed=True).passed          # nothing changed: the same frame again
+    change(scope)
+    if read_again:
+        scope.capture()             # a capture of the same frozen frame does not make it one of these settings
+    with pytest.raises(DsoError, match="predates"):
+        scope.check(1, "vavg", -100, 100, computed=True)
+    scope.running = True
+    assert scope.check(1, "freq", 990, 1010).passed

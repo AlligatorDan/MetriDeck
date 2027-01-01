@@ -21,7 +21,7 @@ from ..instruments.openlcr.driver import OpenLCR
 from ..instruments.scpi_scopes import ScpiScopeBase
 from ..outputs.driver import LoadDriver, OutputDriver, SupplyDriver
 from ..records.run_record import OutputRecord, RoleRecord
-from ..scope import PANEL_KEYS, Scope, sample_item
+from ..scope import PANEL_KEYS, Scope, _hold_for, sample_item
 from ..waveform import Capture
 from .bind import BoundRole
 
@@ -328,7 +328,10 @@ class Hantek(AScope):
     def read(self, bound: BoundRole, name: str, pause: Pause) -> Got:
         channel, _, item = name.partition(".")
         try:
-            value = self.driver.measure(int(channel[2:]), item, invalid="none")[item]
+            with _hold_for(self.driver):
+                if not self.driver._is_live():              # a stopped scope shows an old frame: as `Scope.check`
+                    raise DsoError(f"{self.bound.role.name}: {self.driver._not_live_reason()}")
+                value = self.driver.measure(int(channel[2:]), item, invalid="none")[item]
         except NoTrigger as exc:
             return Got(None, None, f"no trigger: {exc}")
         unit = hw.MEASURE_UNITS.get(item, "V")
@@ -606,7 +609,7 @@ class OpenBench:
             try:
                 each.safe_state()
             except Exception as exc:  # noqa: BLE001 - the others go on
-                failed.append(str(exc))
+                failed.append(f"{each.bound.role.name}: {str(exc) or type(exc).__name__}")
 
         for kind in (SupplyOrLoad, Board):                  # (a relay does not open under load)
             threads = [threading.Thread(target=ask, args=(each,), daemon=True) for each in self.units if isinstance(each, kind)]

@@ -12,7 +12,7 @@ from metrideck.auxio.sim import SimBoard
 from metrideck.errors import (ControlDenied, ControlEnded, DsoError, Interrupted, SafeStateLatched, StaleDecision,
                               VerificationFailed)
 
-from .rig import KEEPALIVE, profile
+from .rig import KEEPALIVE, described, profile
 
 
 
@@ -538,3 +538,15 @@ def test_once_the_board_is_made_safe_for_good_no_other_program_changes_anything(
     rig.io.make_safe_and_close("the MetriDeck service is stopping")
     assert rig.board.outputs == {"dut_power": "off", "fan": 100.0} and "MOVE 5" not in rig.board.received
     assert len(refused) == 1 and "the MetriDeck service is stopping" in refused[0]
+
+
+def test_a_safe_state_says_what_was_read(make_rig):
+    """Within its `tolerance` that is safe, but it need not be the safe value itself."""
+    outputs = described()["outputs"]
+    outputs["fan"]["tolerance"] = 20
+    rig = make_rig(outputs=outputs)
+    s = rig.session()
+    rig.io.set(s, "fan", 40)
+    rig.board.stuck["fan"] = 85.0
+    said = {r.channel: (r.outcome, r.detail) for r in rig.io.safe_state("somebody").results}
+    assert said == {"dut_power": ("confirmed", "reads off"), "fan": ("confirmed", "reads 85, safe is 100")}

@@ -37,7 +37,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck watch ch1 freq vpp --every 0.5` | Live readout (Ctrl-C to stop) |
 | `metrideck raw ":TIMebase:SCALe?"` | Send any raw SCPI command (see [Troubleshooting & firmware quirks](troubleshooting-and-service.md#5-known-limitations--hantek-firmware-quirks)) |
 
-`--enable` turns a channel on for that one command and restores it afterwards. `set` and `gen` leave their changes in place; `measure`, `capture`, and `check` do not alter scope settings.
+`--enable` turns a channel on for that one command and restores it afterwards. `set` and `gen` leave their changes in place; `measure`, `capture`, and `check` do not alter scope settings. `capture` of a LAN scope (`-i <scope>`) warns if there is no new record, and `--json` has `fresh` and `triggered`.
 
 ### Multi-vendor SCPI drivers, bench DMMs, power supplies & importers
 
@@ -47,10 +47,10 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), a Hantek 2C/2D handheld (`COM7`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
 | `metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. `--model` says which one, if several have had that port. It switches nothing |
-| `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
+| `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, waits for `confirm-off`, or has an OFF that is not confirmed (starts no service). While no service runs, it names the outputs of I/O boards that the last one could not make safe |
 | `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
-| `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say) |
+| `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say). While an OFF or Safe State of an output is not confirmed, its line says so, and `needs_off` is `true` in `--json` (`load status` does the same) |
 | `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification). `--off` is sent first, `--on` last |
 | `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CHANNEL]` | Switch one output on (default `CH1`), or off (default: every output, one ordinary OFF each) |
 | `metrideck psu safe <target>` | Safe State: every output off now, ahead of anything queued, and a result for each (exit `2` if one may still be on). Nothing is switched on or changed again until `psu rearm` |
@@ -169,7 +169,7 @@ All three are subclasses of `metrideck.NotInControl`.
 - **The front panel is not covered.** An output switched on at the instrument is seen as ON at the next look, but nobody answers for it. Within 3 s of a confirmed OFF it is taken for an OFF that did not hold, and switched off again.
 - **An output that cannot report itself** (CH3 of an SPD3303X) is only ever as off as the last command sent to it. A person has to look.
 - **The engine binds an instrument to the first unit it sees at that address.** If another unit of the same model is put there, it is refused until the service is restarted.
-- **The record of what may still be on** (`outputs-obligations.json` in the service directory) survives a restart of the service: the instrument is switched off once it is recognised, and stays blocked until then. A record that cannot be read is set aside as `outputs-obligations.corrupt` and logged as an error: what it said is then not known, so check the instruments yourself.
+- **The record of what may still be on** (`outputs-obligations.json` in the service directory) survives a restart of the service: the instrument is switched off once it is recognised, and stays blocked until then. If that record is damaged, nobody knows what was on, so every supply and load in the instrument list is locked as after a Safe State, until somebody enables it again with `rearm`. Nothing is switched off for it: check the instruments yourself first. The damaged file is kept as `outputs-obligations.corrupt`.
 - **Python driver plugins for supplies and loads are not under the engine.** Only YAML profiles are. A plugin does its own switching, and the service does not switch off what a crashed plugin left on.
 
 > [!WARNING]
@@ -352,7 +352,7 @@ The same functions work on any NumPy array (`metrideck.analysis.pulses`, `cycles
 | `ImportFormatError` | Unsupported, truncated, or corrupt external capture file (`ValueError`) |
 
 **Data integrity checks:**
-- **Clipped signals:** Signals beyond ADC range fail voltage items (`vmax`, `vpp`, …) with `"signal clipped"` while time items (`freq`, `duty`) still work.
+- **Clipped signals:** Signals beyond ADC range fail voltage items (`vmax`, `vpp`, …) with `"signal clipped"` while time items (`freq`, `duty`) still work. On Siglent, Rigol and Hantek 2C/2D scopes a signal counts as clipped when a sample is at an end of the range of the sample format (not yet checked on a real instrument); their `measure()` then gives no value for a voltage.
 - **Stale frames:** Capture metadata is checked against current scope settings; stale frames are retried once and rejected.
 - **Stopped scope:** Checks on a stopped scope error; `capture()` returns the frozen frame with `capture.fresh == False`. Saved captures preserve `fresh` (`None` on legacy NPZ files).
 - **Read-back & retry:** Settings that a scope clamps or drops are read back, retried, and logged (`Scope.open(strict=True)` raises `SettingMismatch`).

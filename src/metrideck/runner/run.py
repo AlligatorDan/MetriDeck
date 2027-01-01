@@ -16,6 +16,7 @@ from ..records.library import Library
 from ..records.run_record import (BENCH, EXIT_CODES, JOURNAL, PLAN, SIM, Journal, OutputRecord, RunRecord, TripRecord, Value,
                                   new_run_folder)
 from ..waveform import Capture
+from .actions import WaitUntil
 from .check import CheckedPlan, CheckedStep
 from .faults import Scene, Simulation
 from .guards import Guards
@@ -76,6 +77,7 @@ class Runner:
         self._deciding, self._telling = threading.Lock(), threading.RLock()
         self._ending = False                                # the teardown: a stop does not cut it short
         self.asking = False                                 # a person is being asked
+        self._not_met: list[_Ends] = []                     # `wait_until` of the teardown
         self.bench: OpenBench
         self.guards: Guards
 
@@ -113,8 +115,14 @@ class Runner:
         thread.start()
 
     def _make_safe(self) -> None:
-        if left := self.bench.safe_state():
+        try:
+            left = self.bench.safe_state()
+        except Exception as exc:  # noqa: BLE001 - this thread must not end without a word
+            log.exception("the Safe State")
+            left = f"{type(exc).__name__}: {exc}"
+        if left:
             log.error("after the Safe State: %s", left)
+            self._tell("not_safe", text=left)
 
     # ---- the run ----------------------------------------------------------------------------------------------
     def run(self) -> RunRecord:
@@ -133,11 +141,16 @@ class Runner:
             self._ending = True
             if not end.safe:
                 self._shielded(self._teardown)
+                end = self._with_the_teardown(end)
             self._shielded(self._end_guards)
             self._shielded(self._switch_off)
             if not end.safe and (made_safe := self._made_safe()) is not None:       # (only now, while it switched off)
                 before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
                 end = _Ends(made_safe.verdict, f"{made_safe.why}. Before that: {before}", code=made_safe.code, safe=True)
+            if self.record.not_safe:
+                why = f"{end.why}. " if end.why else ""
+                end = _Ends(end.verdict, f"{why}The Safe State was not confirmed: {self.record.not_safe}", code=end.code,
+                            safe=end.safe)
             if left := self.record.not_off:
                 end = _Ends("ERROR", "may still be on: " + "; ".join(f"{o.name} ({o.detail})" for o in left)
                             + (f". Before that: {end.verdict}{f', {end.why}' if end.why else ''}"), safe=end.safe)
@@ -230,10 +243,25 @@ class Runner:
         for step in self.checked.teardown:
             if self._safe:
                 return
+            check = isinstance(step.action, WaitUntil)
             try:
-                self._carry_out(step)
+                if (failed := self._carry_out(step).failed) and check:
+                    self._not_met.append(_Ends("FAIL", f"{step.name}: {failed}"))
+                    self._tell("note", text=f"{step.name} failed: {failed}")
             except _Ends as end:
                 self._tell("note", text=f"{step.name} did not work: {end.why}")
+                if check and end.verdict == "ERROR":
+                    self._not_met.append(end)
+
+    def _with_the_teardown(self, end: _Ends) -> _Ends:
+        """A switch-off of the teardown that does not work is made up for afterwards, but a `wait_until` that is not met
+        there counts as one in the steps. It never makes a verdict better."""
+        rank = {"DONE": 0, "PASS": 0, "FAIL": 1, "ERROR": 2}
+        worst = max(self._not_met, key=lambda each: rank[each.verdict], default=None)
+        if worst is None or end.verdict not in rank or rank[worst.verdict] <= rank[end.verdict]:
+            return end
+        before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
+        return _Ends(worst.verdict, f"{worst.why}. Before that: {before}")
 
     def _carry_out(self, step: CheckedStep) -> Outcome:
         """One step with its retries. Raises `_Ends` if the run ends with it."""
@@ -324,6 +352,8 @@ class Runner:
     def _switch_off(self) -> None:
         for thread in self._safe:
             thread.join(_SAFE_WAIT_S)
+        if any(thread.is_alive() for thread in self._safe):
+            self._tell("not_safe", text=f"it did not answer within {_SAFE_WAIT_S:g} s")
         results = {out.name: out for out in self.bench.switch_off()}
         for name, out in self.record.outputs.items():
             if out.state == "may_be_on" and name not in results:

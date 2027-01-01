@@ -157,7 +157,9 @@ class OutputState:
                 self.trouble = f"is not confirmed at {self.safe}: {why}"
             return SafeStateResult(self.name, "failed", self.trouble or f"is not confirmed at {self.safe}")
         if self.spec.readback:
-            return SafeStateResult(self.name, "confirmed", f"reads {self.safe}")
+            reads = self.safe if self.silent else shown(self.reading.value)
+            return SafeStateResult(self.name, "confirmed",
+                                   f"reads {reads}" + (f", safe is {self.safe}" if reads != self.safe else ""))
         return SafeStateResult(self.name, "unconfirmed", f"set to {self.safe}; it cannot report itself, please check")
 
     def view(self, reading: Reading) -> OutputView:

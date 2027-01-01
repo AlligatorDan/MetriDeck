@@ -178,18 +178,18 @@ def test_service_gone_raises_dso_error(fake_service):
     rt.close()                                           # idempotent, never raises
 
 
-def test_usb_unplug_and_replug_through_scope(make_service):
-    class Unplugged(FakeTransport):
-        def query(self, cmd):
-            raise DsoError("USB I/O error: unplugged")
-
-    transports = [Unplugged(), FakeTransport()]
-    service, ep = make_service(lambda r, ms: transports.pop(0))
+def test_usb_unplug_and_replug_through_scope(make_service, visa_scope):
+    service, ep = make_service(visa_scope.open)
     rt = RemoteTransport.connect(ep, name="t")
     try:
         s = Scope(rt)
-        with pytest.raises(DsoError):
+        assert s.measure(1, "vpp")["vpp"] is not None
+        visa_scope.unplug()
+        with pytest.raises(DsoError, match="VI_ERROR_CONN_LOST"):
             s.measure(1, "vpp")
+        with pytest.raises(DsoError, match="no Hantek"):
+            s.measure(1, "vpp")
+        visa_scope.plug_in()
         assert s.measure(1, "vpp")["vpp"] is not None
     finally:
         rt.close()

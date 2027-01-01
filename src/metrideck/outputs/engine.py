@@ -411,6 +411,13 @@ def off_outcome(output: "OutputView | None") -> str:
     return "OFF was sent, but it is not confirmed off: it may still be ON"
 
 
+def check_switch(on: bool | None) -> None:
+    """`on` as it is asked for: nothing but True, False or None (leave it as it is). 0 would switch nothing off, and
+    "off" counts as true."""
+    if on is not None and not isinstance(on, bool):
+        raise ValueError(f"on must be True, False or None, not {on!r}: nothing was done")
+
+
 def _finite(name: str, value: float, maximum: float, unit: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number, not {value!r}")
@@ -939,6 +946,7 @@ class OutputEngine:
         (`_known`)."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
+        check_switch(on)
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name} (valid: {', '.join(self._outputs)})")
@@ -980,6 +988,7 @@ class OutputEngine:
         `expected_mode` with `expect_level`: what an ON was decided on (see `submit_apply`, also for `decided_at`)."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
+        check_switch(on)
         refused: Exception | None = None
         canon = expected = None
         try:
@@ -2283,14 +2292,22 @@ class OutputEngine:
 
     def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
         """Write one setting and check its readback: below by up to one step, above by at most half of one. One
-        that already has the value is not written: its readback could not show that the write took effect, and a late
-        one could undo a later change. So what is there before is asked until two replies agree, also where the first
-        one says that there is something to change. For the same reason a write whose readback did not move from what
-        was there before stays in doubt. The write is on record as possibly taking effect before it goes out."""
+        that already has the value, as it would be sent (`sent_value`), is not written: its readback could not show that
+        the write took effect, and a late one could undo a later change. So what is there before is asked until two
+        replies agree, also where the first one says that there is something to change. For the same reason a write whose
+        readback did not move from what was there before stays in doubt. The write is on record as possibly taking
+        effect before it goes out."""
         p = self.profile
         self._checkpoint(job)
         key = ch or LOAD_INPUT
         q = p.setpoint_query(name, ch)
+
+        def check(got: float) -> None:
+            step = p.tolerance(name)
+            low = step if below_ok else step / 2
+            if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
+                raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
+                                         f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
         with self._lock:
             doubt = self._outputs[key].settings_uncertain_since is not None
         current: float | None = None
@@ -2299,7 +2316,8 @@ class OutputEngine:
                 current = self._setpoint(name, ch)
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
-            if abs(current - value) <= _SAME:
+            if abs(current - p.sent_value(name, value)) <= _SAME:
+                check(current)
                 self._found_setting(key, name, current)
                 return current
         self._settings_on_their_way(key)
@@ -2314,11 +2332,7 @@ class OutputEngine:
                 got = self._setpoint(name, ch)
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
-            step = p.tolerance(name)
-            low = step if below_ok else step / 2
-            if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
-                raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
-                                         f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
+            check(got)
             if current is not None and abs(got - current) <= _SAME:
                 self._doubt_settings(key)   # it reads as before: nothing shows that this write took effect
             else:
@@ -2472,10 +2486,11 @@ class OutputEngine:
                 except ProtocolError as exc:
                     raise DsoError(f"{self.instrument_id} {ch} may be on and its present settings cannot be read, "
                                    "so there is no safe order to change them in: switch it off first") from exc
-                if v >= now_of["set_voltage"]:  # the current limit first; if it rises too, the order does not matter
-                    steps.reverse()
+                sent = {name: self.profile.sent_value(name, value) for name, value in steps}
+                if sent["set_voltage"] >= now_of["set_voltage"]:
+                    steps.reverse()         # the current limit first; if it rises too, the order does not matter
                 first, value = steps[0]
-                if value < now_of[first]:   # the one that must go down: seen to go down before the other rises
+                if sent[first] < now_of[first]:     # it must go down: seen to go down before the other rises
                     got = self._set(job, first, ch, value)
                     if got >= now_of[first] - 1e-9:
                         self._doubt_settings(ch)

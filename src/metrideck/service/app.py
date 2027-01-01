@@ -7,12 +7,15 @@ import gc
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from queue import SimpleQueue
 
 from ..errors import DsoError, ServiceGone
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments
@@ -47,6 +50,7 @@ def _status() -> int:
 _PROGRAM_GOES_ON_S = 5.0           # a service that is over, in a process that is not: do not wait for that
 _STOP_REPORT_AFTER_S = 5.0         # then say which meters the stopping service is still waiting for
 _STARTUP_LOCK_WAIT_S = 60.0        # a starting service waits this long for a scan to finish
+_SIGNAL_STOP_LIMIT_S = 90.0        # told to end by a signal, it does so after this long at the latest
 
 
 def _process_waiter(pid: int) -> Callable[[float], bool] | None:
@@ -205,7 +209,11 @@ def _run_tray(service, log) -> bool:
 
 
 def _run_with(tray, app, gc_timer, service) -> bool:
+    from PySide6.QtCore import QTimer
+
     tray.stopped.connect(app.quit)
+    if service.wait(0):                             # it ended while the icon was made: nobody was told of that, and
+        QTimer.singleShot(0, app.quit)              # before the event loop runs there is nothing to quit
     try:
         app.exec()
     finally:
@@ -267,6 +275,56 @@ def _instruments(fake: bool) -> dict:
     return {"instruments": load_instruments(), "load_registry": partial(load_instruments, strict=True)}
 
 
+def _stop_on_signals(service, started: threading.Event, log) -> Callable[[], None]:
+    """SIGTERM (`kill`, a service manager, a shutdown) and SIGHUP (its terminal was closed) stop the service in order, as
+    Ctrl+C does, instead of ending it at once with everything left on. One that comes before `started` waits for that.
+    Returns what ends that.
+
+    The handler only passes the signal on to a thread: an exception raised in it would be lost in a slot of Qt's, or end
+    a clean-up that is under way when a second signal comes. (While Qt's event loop runs, it is carried out within a second:
+    see `collect_garbage_on_gui_thread`.) A signal that is ignored stays so: that is what `nohup` is for."""
+    asked: SimpleQueue[int] = SimpleQueue()     # (its `put` is safe in a signal handler, unlike an Event's `set`)
+    before: dict = {}
+
+    def over() -> None:
+        for number, was in before.items():
+            signal.signal(number, was)
+        asked.put(0)
+
+    if threading.current_thread() is not threading.main_thread():       # (no other may set handlers)
+        return over
+    threading.Thread(target=_stop_when_asked, args=(asked, service, started, log), name="service-signals",
+                     daemon=True).start()
+    for name in ("SIGTERM", "SIGHUP"):                                  # (Windows has no SIGHUP)
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) == signal.SIG_DFL:
+            before[number] = signal.signal(number, lambda signum, _frame: asked.put(signum))
+    return over
+
+
+def _stop_when_asked(asked: SimpleQueue, service, started: threading.Event, log) -> None:
+    """Whoever sends the signal expects the process to end, so it does, also if the clean-up hangs. The log, whose disk may
+    be what hangs, holds up neither."""
+    def say(write: Callable[..., None], *what) -> threading.Thread:
+        thread = threading.Thread(target=write, args=what, name="service-signal-log", daemon=True)
+        thread.start()
+        return thread
+
+    def stop() -> None:
+        started.wait()
+        service.stop()
+
+    signum = asked.get()
+    if not signum:
+        return
+    threading.Thread(target=stop, name="service-signal-stop", daemon=True).start()
+    say(log.info, "%s: stopping", signal.Signals(signum).name)
+    if not service.wait(_SIGNAL_STOP_LIMIT_S):
+        say(log.error, "the service could not stop within %g s and ends now: what was not switched off may still be on",
+            _SIGNAL_STOP_LIMIT_S).join(1.0)
+        os._exit(128 + signum)
+
+
 def _run(args: argparse.Namespace) -> int:
     from .server import ScopeService
 
@@ -280,6 +338,7 @@ def _run(args: argparse.Namespace) -> int:
     log = logging.getLogger("metrideck.service")
     lock = open(directory / "service.lock", "a+b")
     acquired = False
+    signals_over: Callable[[], None] = lambda: None  # noqa: E731
     try:
         # the old instance may still be shutting down: retry for a while unless it is demonstrably serving
         deadline = time.monotonic() + 5.0
@@ -298,7 +357,7 @@ def _run(args: argparse.Namespace) -> int:
         else:
             from ..transport import VisaTransport
             factory = VisaTransport.open
-        service = None
+        service, started = None, threading.Event()
         try:
             # From the reading of the instrument list until the endpoint is published, a scan cannot tell
             # which ports this service will own: it is kept out. A simulated service owns none.
@@ -306,7 +365,9 @@ def _run(args: argparse.Namespace) -> int:
                   else instance_lock(directory, wait_s=_STARTUP_LOCK_WAIT_S)):
                 service = ScopeService(factory, idle_s=args.idle_minutes * 60, endpoint_dir=directory,
                                        **_instruments(args.fake))
+                signals_over = _stop_on_signals(service, started, log)
                 service.start()
+                started.set()
         except KeyboardInterrupt:
             if service is not None:
                 service.stop()
@@ -323,6 +384,7 @@ def _run(args: argparse.Namespace) -> int:
             service.stop()
         return 0
     finally:
+        signals_over()
         if acquired:
             with contextlib.suppress(OSError):
                 unlock_file(lock)

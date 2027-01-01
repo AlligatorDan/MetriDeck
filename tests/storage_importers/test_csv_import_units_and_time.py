@@ -134,3 +134,34 @@ def test_a_column_without_a_number_in_it_is_no_channel(tmp_path):
 def test_amplitude_units(tmp_path, header, unit, value):
     trace = _import(tmp_path, f"{header}\n" + _rows(lambda i: f"{i * 1e-3:g},100")).ch1
     assert (trace.unit, trace.volts[0]) == (unit, pytest.approx(value))
+
+
+@pytest.mark.parametrize("heading,unit", [
+    ("value_J", "J"), ("value_C", "C"), ("value_V·s", "V·s"), ("value_V²", "V²"), ("value_A/s", "A/s"),
+    ("speed (m/s)", "m/s"), ("CH1 (V/s)", "V/s"), ("CH1_V/s", "V/s"), ("ch1_J", "J"),
+])
+def test_a_unit_that_is_not_known_is_kept_with_a_note(tmp_path, heading, unit):
+    """Issue #80: these all became volts without a word."""
+    path = tmp_path / "scope.csv"
+    path.write_text(f"time_s,{heading}\n" + _rows(lambda i: f"{i * 1e-3:g},100"), encoding="utf-8")
+    imported = import_capture(path)
+    trace = next(iter(imported.capture.traces.values()))
+    assert (trace.unit, trace.volts[0]) == (unit, 100)
+    assert repr(unit) in imported.settings["Import notes"]
+
+
+@pytest.mark.parametrize("name", ["Vout", "Vo", "R1"])
+def test_a_name_after_the_channel_is_not_taken_for_a_unit_but_is_said(tmp_path, name):
+    path = tmp_path / "scope.csv"
+    path.write_text(f"time_s,CH1_{name}\n" + _rows(lambda i: f"{i * 1e-3:g},100"), encoding="utf-8")
+    imported = import_capture(path)
+    assert imported.capture.ch1.unit == "V" and repr(name) in imported.settings["Import notes"]
+
+
+@pytest.mark.parametrize("unit", ["J", "V/s"])
+def test_a_unit_survives_the_way_out_and_back(tmp_path, unit):
+    trace = Trace(1, np.arange(10.0), 1000.0, 1.0, 0.0, unit=unit)
+    write_trace_csv(tmp_path / "report.csv", trace)
+    Capture({1: trace}, True).to_csv(tmp_path / "capture.csv")
+    for name in ("report.csv", "capture.csv"):
+        assert next(iter(import_capture(tmp_path / name).capture.traces.values())).unit == unit

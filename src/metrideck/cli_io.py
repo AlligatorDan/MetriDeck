@@ -22,6 +22,7 @@ from .auxio.link import open_link
 from .auxio.profile import IoProfile, load_io_profile
 from .auxio.sim import SimBoard, VirtualClock
 from .auxio.stream import open_stream
+from .auxio.talk import DOUBTS_AT_MOST
 from .auxio.types import BoardLink, IoView, OutputView, Reading, with_unit
 from .cli_fluke import _exit_codes
 from .drivers.loader import REGISTRY
@@ -378,7 +379,11 @@ def _ask_for_everything(link: BoardLink, profile: IoProfile,
         while index < len(link.polls):
             before, module = len(link.polls), link.module_of(index)
             try:
-                found.update(link.poll(index))
+                for _ in range(DOUBTS_AT_MOST):
+                    heard = link.poll(index)
+                    if not link.doubtful:       # (else that may have been the late answer to another question)
+                        found.update(heard)
+                        break
             except ExchangeFailed as exc:
                 failures.append(f"{f'device id {module.device}: ' * module.one_of_several}{exc.sent}: {exc.why}")
                 if exc.kind == "lost":

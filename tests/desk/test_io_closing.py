@@ -214,6 +214,34 @@ def test_no_closes_and_leaves_the_relay_on(desk, io):  # noqa: F811
     assert io.io.view().controller is None
 
 
+def test_after_no_it_asks_again_if_something_else_has_come_on(desk, ended_script):
+    """While the question was open. What has been answered No is not asked about a second time."""
+    ended_script()
+    desk.while_asked = lambda: ended_script("late_test.py", fan=60)
+    desk.close(NO, YES)
+    desk.until(lambda: len(desk.asked) == 2)
+    assert "fan" not in desk.asked[0] and f"fan is 60 % (late_test.py, PID {PID})" in desk.asked[1]
+    desk.until(lambda: not desk.open)
+    assert desk.outputs == {"dut_power": "off", "fan": 100.0} and len(desk.asked) == 2
+
+
+def test_a_value_that_moves_is_nothing_new(desk, ended_script):
+    ended_script(fan=60)
+    desk.while_asked = lambda: ended_script(fan=61)
+    desk.closes(NO)
+    assert len(desk.asked) == 1 and desk.outputs["fan"] == 61.0
+
+
+def test_after_cancel_everything_is_asked_about_afresh(desk, ended_script):
+    ended_script()
+    desk.while_asked = lambda: ended_script("late_test.py", fan=60)
+    desk.close(NO, CANCEL)
+    desk.until(lambda: len(desk.asked) == 2)
+    desk.until(lambda: desk.panel.why_not() == "")
+    desk.close(NO)
+    assert desk.asked[2] == desk.asked[1]
+
+
 def test_yes_makes_it_safe_and_then_closes(desk):
     desk.sets()
     desk.sets("fan", 60.0)
@@ -279,6 +307,29 @@ def test_not_even_if_it_takes_it_at_the_last_moment(desk, ended_script, as_proce
     desk.closes(YES)
     assert desk.outputs == {"dut_power": "on", "fan": 60.0} and not io.io.view().latched
     scripts[0].set("fan", 70)
+
+
+# ---- taking it out of the instrument list ------------------------------------------------------------------------------
+@pytest.mark.parametrize("answer, removed", [(YES, True), (NO, False)])
+def test_a_board_out_of_reach_that_may_be_on_is_asked_about_before_it_is_removed(desk, io, qtbot, answer, removed):  # noqa: F811
+    desk.sets()
+    io.board.silent = True
+    desk.until(lambda: io.io.view().contact == "lost")
+    desk.answers, gone = [answer], []
+    desk.w.before_removal("fixture", lambda: gone.append(1))
+    desk.until(lambda: len(desk.asked) == 1)
+    assert "fixture may not be at its safe value: dut_power. MetriDeck has no contact with it." in desk.asked[0]
+    qtbot.wait(200)
+    assert bool(gone) is removed
+
+
+def test_one_that_can_be_reached_is_not_asked_about(desk):
+    """Its removal makes it safe."""
+    desk.sets()
+    gone = []
+    desk.w.before_removal("fixture", lambda: gone.append(1))
+    desk.until(lambda: bool(gone))
+    assert desk.asked == []
 
 
 # ---- one that cannot report itself ---------------------------------------------------------------------------------------

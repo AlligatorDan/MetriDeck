@@ -135,9 +135,40 @@ def test_safe_state_says_which_channel_may_still_be_on(spd, panel):
     panel.click("safe_state")
     assert not spd.on("CH2")
     panel.read()                # (the engine tries again by itself, on a new link: the service tells the desktop, then)
-    assert (panel.state("CH1"), panel.state("CH2")) == ("ON", "OFF"), "as the supply says"
+    assert (panel.state("CH1"), panel.state("CH2")) == ("ON (OFF not confirmed)", "OFF"), "as the supply says"
     assert any("SAFE STATE FAILED" in m and "CH1" in m and "CH2:" not in m for m in panel.heard)
     assert "CH1 is ON" in panel.left_on
+
+
+def test_an_off_that_is_not_confirmed_is_said_until_it_is(spd, panel):
+    """However often the output is read meanwhile, and also if it reads OFF without its OFF having got there."""
+    panel.turn_on()
+    spd.fail(OFF1, count=1000)
+    panel.click("safe_state")
+    for _ in range(2):
+        panel.read()
+        assert panel.state() == "ON (OFF not confirmed)" and panel.button("readout").text().startswith("5")
+        assert "it may still be on" in panel.w._outputs["CH1"].tip
+    spd.sim.press("CH1", False)
+    panel.read()
+    assert spd.output().needs_off and panel.state() == "OFF, not confirmed: may be ON"
+    spd.sim._faults.clear()
+    panel.click("off")
+    assert not spd.output().needs_off and panel.state() == "OFF"
+    assert "not confirmed" not in panel.w._outputs["CH1"].tip
+
+
+def test_an_off_of_a_load_that_is_not_confirmed_is_said_until_it_is(sdl, load):
+    load.read()
+    load.click("toggle")
+    off = sdl.engine.profile.switch_command(LOAD_INPUT, False)
+    sdl.sim.ignore(off, 1000)
+    load.click("safe_state")
+    load.read()
+    assert load.state() == "ON (OFF not confirmed)" and "it may still be on" in load.w._outputs[LOAD_INPUT].tip
+    sdl.sim._faults.clear()
+    load.click("off")
+    assert load.state() == "OFF" and "not confirmed" not in load.w._outputs[LOAD_INPUT].tip
 
 
 def test_after_a_safe_state_nothing_goes_on_until_it_is_enabled_again(spd, panel):

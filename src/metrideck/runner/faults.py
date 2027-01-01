@@ -183,6 +183,9 @@ def _source(value: Any, name: Word, bound: BoundRole, reading: BoundReading, che
         number, unit = _value(a_word(value, name), name, bound, reading)
         return Source(number, unit)
     only(value, ("is", "follows", "while"), name)
+    if _is_board_output(bound, reading) and ("follows" in value or "while" in value):
+        raise Wrong(value, f"{name}: {reading.name} is an output of the board, which can only be stuck at a value: "
+                           "it takes no follows and no while")
     if ("is" in value) == ("follows" in value):
         raise Wrong(value, f"{name} needs a value: either is or follows")
     if reading.words is not None:
@@ -196,6 +199,10 @@ def _source(value: Any, name: Word, bound: BoundRole, reading: BoundReading, che
         return Source(follows=follows, only_while=while_)
     number, unit = _value(a_word(value["is"], name), name, bound, reading)
     return Source(number, unit, only_while=while_)
+
+
+def _is_board_output(bound: BoundRole, reading: BoundReading) -> bool:
+    return bound.board is not None and reading.name in bound.board.outputs
 
 
 def _value(word: Word, name: Word, bound: BoundRole, reading: BoundReading) -> tuple[float | str | None, str | None]:
@@ -255,6 +262,9 @@ def _fault(entry: Any, checked: CheckedPlan, steps: Iterable[str]) -> Fault:
         key, bound, reading = _reading(target, checked)
         if isinstance(given, Table) and "ramp_to" in given:
             only(given, ("ramp_to", "over_s"), target)
+            if _is_board_output(bound, reading):
+                raise Wrong(given, f"{target}: {reading.name} is an output of the board, which can only be stuck at a value: "
+                                   "it cannot be ramped")
             number, _unit = _value(a_word(given["ramp_to"], target), target, bound, reading)
             if not isinstance(number, float) or not math.isfinite(number):
                 raise Wrong(given, f"{target}: ramp_to needs a number")

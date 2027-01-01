@@ -4,6 +4,10 @@ Text has no message numbers, so an answer that comes late could be taken for the
 reply the link therefore asks `identify` first and ignores everything before that answer. A board works through its
 commands in order, so whatever was still to come has come by then.
 
+A board without `identify` cannot be asked that. For it, the link remembers which questions have not been answered
+(`_awaited`). An answer that may just as well be the late one to another of them says nothing (`doubtful`), and whoever has
+asked asks again.
+
 Used from one thread; only `give_up()` may come from another."""
 from __future__ import annotations
 
@@ -28,6 +32,8 @@ _READS_THEM_WITHIN_S = 0.05     # ...how long that may take: so nobody who never
 _LOOKS_EVERY_S = 0.05           # whether somebody is in a hurry, while the answer to a typed line is awaited
 _STILL_TO_SAY_AT_MOST = 5       # so many late answers to "who are you" are believed in: while it starts, it is asked often
 _OTHERS_KEPT = 5                # of the lines that came instead of an answer, the last ones: to say what they were
+_AWAITED_AT_MOST = 10           # so many unanswered questions are remembered, the last ones (fewer than `DOUBTS_AT_MOST`)
+_SLOWEST = 10                   # a board that says nothing for so many reply times, all in all, owes no answer any more
 
 
 def excerpt(text: str, limit: int = 200) -> str:
@@ -35,7 +41,7 @@ def excerpt(text: str, limit: int = 200) -> str:
 
 
 class TextLink:
-    doubtful = is_behind = False
+    is_behind = False
 
     def __init__(self, profile: IoProfile, connect: Callable[[], Stream], *,
                  clock: Callable[[], float] = steady, sleep: Callable[[float], None] = time.sleep) -> None:
@@ -52,6 +58,7 @@ class TextLink:
             () if profile.error is None else (profile.error,))
         self.modules = (Module(),)
         self.sent_at = float("-inf")
+        self.doubtful = False
         self.trace: Callable[[str, str], None] | None = None
         self.about = ""
         self.hurry: Callable[[], bool] = lambda: False
@@ -69,6 +76,11 @@ class TextLink:
         self._certain_after = 0             # a typed line has gone out: so often it has to say who it is until its answer to
                                             # ...that line is over, whatever that looks like (`_get_in_step_after_a_line`)
         self._late: Reply | None = None     # the answer to the last question, which may still come
+        # Without `identify`: what was sent and has not been answered yet, the oldest first. (None: a typed line, to which
+        # anything may be the answer.)
+        self._awaited: deque[tuple[str, Reply | None]] = deque(maxlen=_AWAITED_AT_MOST)
+        self._heard_at = float("-inf")      # when the last line came that it does not print by itself
+        self._silent_s = 0.0                # so long it has said nothing since the last answer that was missing
         self._unanswered = False            # the last command gets no reply: it may still be on its way
         self._next_at = 0.0                 # `pacing_ms` after the last command
         self._heard: dict[str, Reading] = {}
@@ -78,6 +90,8 @@ class TextLink:
     def goes_on(self, before: Any, *, after_a_rest: bool) -> None:
         self.modules[0].goes_on(before.modules[0], after_a_rest=after_a_rest)
         self._next_at = before._next_at
+        self._awaited, self._silent_s = before._awaited, before._silent_s     # (a serial port may still bring the answers)
+        self._heard_at = max(before._heard_at, before.sent_at)
 
     def open(self, patience: Callable[[], float] = lambda: float("inf")) -> None:
         """Connect, and wait until the board has said who it is, or, if its file has no `identify`, answered anything."""
@@ -238,13 +252,14 @@ class TextLink:
             while self._whatever_comes(self._clock()) is not None:
                 pass                                            # (what has come before)
             self._write(line, last_moment)
+            self._owes(line, None)
             self._in_step, self._late, self._certain_after, until = False, None, 1, self._clock() + waits
             self._who_was_last = False                          # (if that was the line: a person has asked, not `get_in_step`)
             while (now := self._clock()) < until and not self.hurry():
                 heard = self._whatever_comes(min(until, now + _LOOKS_EVERY_S))
                 if heard is not None and len(said) < _LINES_AT_ONCE:
                     said.append(heard)
-            self._unanswered = not said
+            self._unanswered, self._silent_s = not said, 0.0
             # What it was asked before may still be answered, and so may this line, even with who it is. One more is new.
             self._certain_after = min(self._still_to_say, _STILL_TO_SAY_AT_MOST) + 2
         return said
@@ -258,6 +273,7 @@ class TextLink:
                 raise
             line = exc.received
         if line is not None and not self._is_printed(line) and not (self._asked_who and self._says_who_it_is(line)):
+            self._has_come(line)
             self._note("<" if any(self._fits(reply, line) is not None for reply in self._replies) else "?", line)
         return line
 
@@ -283,7 +299,7 @@ class TextLink:
     def _exchange(self, exchange: Exchange, values: Mapping[str, Any], channel: str, wanted: str,
                   last_moment: Callable[[], None] | None = None) -> dict[str, str]:
         line = exchange.render(values)
-        self.about = ""                         # (what comes before the question is no answer to it)
+        self.about, self.doubtful = "", False   # (what comes before the question is no answer to it)
         with self._failing(channel=channel, wanted=wanted, sent=line):
             self._get_in_step(asks_who=exchange is self.profile.identify)
             self.about = wanted
@@ -292,6 +308,7 @@ class TextLink:
             if exchange.reply is None:
                 self._unanswered = True
                 return {}
+            self._owes(line, exchange.reply)
             answer = self._reply(exchange, self.profile.settings.reply_timeout_ms / 1000)
             self._in_step, self._late = True, None
             return answer
@@ -307,6 +324,8 @@ class TextLink:
                 continue
             found = self._fits(expected, line)
             if found is not None:
+                self.doubtful = self._may_be_about_something_else(line)
+                self._has_come(line)
                 self._note("<", line)
                 self._asked_who = 0
                 if exchange is not self.profile.identify:
@@ -315,16 +334,45 @@ class TextLink:
                 self.is_there()
                 return found
             if self.profile.error is not None and (said := self.profile.error.match(line)) is not None:
+                self._has_come(line)
                 self._note("<", line)
                 self.modules[0].answered(sent_at)
                 self.is_there()
                 raise ExchangeFailed(f"the board said: {said.get('message', line)}", kind="refused", received=line)
             if self._unexpected(line):
                 others.append(line)
+        self._silent_s = 0.0
         if others:
             raise ExchangeFailed(f"no reply that fits within {timeout:g} s, only {excerpt(others[-1])!r}", kind="garbled",
                                  received=excerpt(" | ".join(others)))
         raise ExchangeFailed(f"no reply within {timeout:g} s", kind="no reply")
+
+    # ---- which answer belongs to which question, without `identify` ----------------------------------------------
+    def _owes(self, line: str, reply: Reply | None) -> None:
+        if self.profile.identify is None:
+            self._awaited.append((line, reply))
+
+    def _can_answer(self, line: str, reply: Reply | None) -> bool:
+        error = self.profile.error
+        return reply is None or self._fits(reply, line) is not None or error is not None and error.match(line) is not None
+
+    def _may_be_about_something_else(self, line: str) -> bool:
+        """It fits the last question. But another one, to which it may be the answer as well, has not been answered yet."""
+        return any(each != self._awaited[-1] and self._can_answer(line, each[1]) for each in self._awaited)
+
+    def _has_come(self, line: str) -> None:
+        """An answer: that to the oldest question it fits. What was asked before that one was lost."""
+        self._heard_at = self._clock()
+        its = next((n for n, (_sent, reply) in enumerate(self._awaited) if self._can_answer(line, reply)), None)
+        for _ in range(0 if its is None else its + 1):
+            self._awaited.popleft()
+
+    def _forget_what_was_lost(self) -> None:
+        """Before something is sent: a board that still had to answer would have said so in all that silence."""
+        if self._awaited:
+            self._silent_s += self._clock() - max(self.sent_at, self._heard_at)
+            if self._silent_s >= _SLOWEST * self.profile.settings.reply_timeout_ms / 1000:
+                self._awaited.clear()
 
     def _get_in_step(self, *, asks_who: bool = False) -> None:
         """An answer is missing: whatever comes until the board has said who it is belongs to an earlier question. It may need
@@ -389,6 +437,7 @@ class TextLink:
             self._sleep(pause)
         if last_moment is not None:
             last_moment()
+        self._forget_what_was_lost()
         self._note(">", line)
         self._unanswered = False
         self._who_was_last = isinstance(self.profile.identify, Exchange) and line == self.profile.identify.render()
@@ -461,6 +510,7 @@ class TextLink:
         """A line nobody asked for. True if it fits nothing in the file."""
         if self._is_printed(line):
             return False
+        self._has_come(line)
         self._note("?", line)
         if self._late is not None and self._fits(self._late, line) is not None:
             self._late = None

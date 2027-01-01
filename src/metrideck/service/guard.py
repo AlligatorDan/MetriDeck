@@ -47,6 +47,21 @@ class TransferGuard:
         self._wave_query = False       # the unread reply is a waveform packet
         self._before = False           # pending_transfer before that query
 
+    def take_over(self, dead: TransferGuard) -> None:
+        """This connection replaces one that was lost: what its holder left undone there is still to be done here. Not
+        on another scope."""
+        name, here = getattr(dead.inner, "resource_name", None), getattr(self.inner, "resource_name", None)
+        if name != here:
+            _log.warning("%s is used instead of %s: what was left undone there stays undone", here, name)
+            return
+        for state in ("unread_reply", "pending_transfer", "baseline_depth", "baseline_panel", "used_generator"):
+            setattr(self, state, getattr(dead, state))
+
+    @property
+    def lost(self) -> bool:
+        """The connection is dead: nothing gets through it any more (see `VisaTransport`)."""
+        return bool(getattr(self.inner, "lost", False))
+
     @property
     def timeout_ms(self) -> int:
         return self.inner.timeout_ms
@@ -115,6 +130,10 @@ class TransferGuard:
             self.read_raw()                 # via the guard: a final waveform packet clears pending_transfer
         except ScopeTimeout:
             pass                            # it is not coming
+        except DsoError:
+            if self.lost:                   # or every new connection would begin with this, and be lost by it
+                self.unread_reply = False
+            raise
         self.unread_reply = False
         self._wave_query = False
 

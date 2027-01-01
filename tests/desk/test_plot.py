@@ -2050,3 +2050,71 @@ def test_non_editable_view_hides_math_separator(qtbot):
     v.set_math_editable(False)
     v.show_capture(_vi_capture())
     assert v._math_sep.isHidden()
+
+
+def test_zooming_into_a_deep_record_draws_its_samples_again(qtbot):
+    """Two 10 ns glitches 190 ns apart in 1 M samples: zoomed in on the second, the samples of the visible
+    range are drawn, not the (min, max) pairs of the whole record. Zoomed out the pairs come back."""
+    n, srate = 1_000_000, 1e9
+    volts = np.zeros(n)
+    second = n // 2 + 200
+    volts[second - 200:second - 190] = 3.3
+    volts[second:second + 10] = 3.3
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(800, 400)
+    v.show_capture(Capture({1: Trace(1, volts, srate, 1.0, 0.0)}, True))
+    whole = len(v.curves[1].getOriginalDataset()[0])
+    t = (second - n // 2) / srate
+    v.zoom_to(t - 20e-9, t + 30e-9)
+
+    x, y = v.curves[1].getOriginalDataset()
+    seen = (x >= t - 20e-9) & (x <= t + 30e-9)
+    i = np.round(x[seen] * srate).astype(int) + n // 2
+    assert seen.sum() >= 50 and np.array_equal(y[seen], volts[i])          # every sample in view, as it is
+    assert x[0] == pytest.approx(-(n // 2) / srate, abs=1e-7)              # still the whole record's data
+    assert x[-1] == pytest.approx((n // 2 - 1) / srate, abs=1e-7) and np.all(np.diff(x) >= 0)
+
+    v.fit()
+    assert len(v.curves[1].getOriginalDataset()[0]) == whole
+
+
+def test_a_deep_math_result_and_band_are_drawn_again_when_zoomed(qtbot):
+    n, srate = 100_000, 1e6
+    volts = np.sin(np.arange(n) / 7.0)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.resize(800, 400)
+    v.show_capture(Capture({1: Trace(1, volts, srate, 1.0, 0.0),
+                            2: Trace(2, volts, srate, 1.0, 0.0, envelope=(volts - 1, volts + 1))}, True))
+    v.set_math([_math("add", 1, 1)])
+    v.zoom_to(0.0, 100e-6)
+
+    def in_view(x):
+        return np.count_nonzero((x >= 0.0) & (x <= 100e-6))
+
+    assert in_view(v._math_curves["M1"].getOriginalDataset()[0]) >= 100
+    assert in_view(v.bands[2].getData()[0]) >= 200                        # both edges of the band
+
+
+def test_footer_of_a_min_max_record_takes_peak_to_peak_from_the_pairs(qtbot):
+    n = 300
+    lo, hi = np.full(n, -5.0), np.full(n, 5.0)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, (lo + hi) / 2, 1e3, 2.0, 0.0, envelope=(lo, hi))}, True))
+    text = v._stats_label.text()
+    assert "10.0 Vpp" in text and "rms" not in text
+
+
+def test_fit_fills_the_plot_with_a_small_signal(qtbot):
+    volts = 100e-6 * np.sin(np.linspace(0, 20, 1000))                      # 200 µA peak to peak
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, volts, 1e3, 1.0, 0.0, unit="A")}, True))
+    v.fit()
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert np.ptp(volts) / (hi - lo) > 0.8
+    v.show_capture(Capture({1: Trace(1, np.full(1000, 2.0), 1e3, 1.0, 0.0)}, True))
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert (lo, hi) == pytest.approx((1.999, 2.001))                       # a flat one keeps a fixed margin

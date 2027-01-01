@@ -16,6 +16,7 @@ from metrideck.outputs import engine as engine_module
 from metrideck.outputs import wire
 from metrideck.outputs.client import OutputClient
 from metrideck.outputs.driver import SupplyDriver
+from metrideck.outputs.records import OBLIGATIONS_FILE
 from metrideck.outputs.wire import apply_from
 from metrideck.service.client import RemoteScpiTransport
 
@@ -737,6 +738,32 @@ def test_a_restarted_service_keeps_the_safe_state_latch(load):
     assert not entry["records"]
     d.apply_load(on=True)
     assert load.sim.is_on(LOAD_INPUT)
+
+
+def test_after_a_damaged_record_it_is_locked_until_somebody_enables_it(supply):
+    """Nobody knows what was on, or locked."""
+    c = supply.client()
+    c.apply("CH1", on=True)
+    c.close()                                           # (left on on purpose)
+    supply.service.stop()
+    (supply.tmp_path / OBLIGATIONS_FILE).write_bytes(b"\x00" * 30)
+    for _ in range(2):                                  # also if the service is restarted before anybody does
+        supply.start()
+        d = supply.client()
+        with pytest.raises(SafeStateLatched):
+            d.apply("CH2", volts=1.0)
+        status = d.status()
+        assert "damaged" in status.last_stop.by and supply.sim.is_on("CH1"), "it is locked, not switched"
+        d.close()
+        supply.service.stop()
+    supply.start()
+    d = supply.client()
+    d.rearm(d.status().stop_revision)
+    d.apply("CH2", volts=1.0)
+    d.close()
+    supply.service.stop()
+    supply.start()
+    supply.client().apply("CH2", volts=2.0)
 
 
 # ---- an OFF that could not be delivered ----------------------------------------------------------------

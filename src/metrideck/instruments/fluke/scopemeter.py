@@ -17,7 +17,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -53,11 +53,11 @@ log = logging.getLogger(__name__)
 _NOT_AVAILABLE = 2             # the acknowledge for a reading the meter does not have in its present state
 _PARAMETER_COUNT = 32           # error word bit 32: "invalid number of parameters" (codec ERROR_BITS)
 
-# The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings` after its
-# backup was written (final review finding 7, with the phase fix): the write ended before any PS was sent,
-# a PS is going out or has gone with its outcome unknown (an interrupt or a lost acknowledge mid-send), or
-# a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write from
-# a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
+# The phase of a settings write, attached as `.phase` to every exception that leaves `set_settings`, `set_dmm` or
+# `exit_dmm` after its backup was written (final review finding 7, with the phase fix): the write ended before any
+# PS was sent, a PS is going out or has gone with its outcome unknown (an interrupt or a lost acknowledge
+# mid-send), or a PS was acknowledged and its read-back has not verified it yet. A caller can tell an unsent write
+# from a sent setup that awaits verification - and from one whose fate is unknown - by this alone.
 PHASE_BEFORE_PS = "before PS"
 PHASE_RECALLED = "setup register recalled to leave AUTO, PS not sent"   # the meter changed; the backup has its setup
 PHASE_PS_UNCERTAIN = "PS sent or sending, outcome uncertain"
@@ -798,6 +798,26 @@ class FlukeScopeMeter:
                 out[key] = Reading(key, val, "External", info.unit, val is not None)
             return out
 
+    @contextlib.contextmanager
+    def _sent_and_read_back(self, raw: bytes, backup_path: Path) -> Iterator[SetupBlock]:
+        """`PS` of `raw` after its backup was written, and the setup the meter has then, for the caller to verify.
+        Whatever leaves this, from the send to the verification, carries the phase and the backup's path."""
+        phase = PHASE_BEFORE_PS
+
+        def _mark_sent() -> None:
+            nonlocal phase
+            phase = PHASE_PS_UNCERTAIN
+
+        try:
+            self._program_setup_guarded(raw, mark_sent=_mark_sent)
+            phase = PHASE_PS_SENT
+            yield self.setup()
+        except BaseException as err:
+            with contextlib.suppress(AttributeError):
+                err.backup = backup_path  # type: ignore[attr-defined]
+                err.phase = phase  # type: ignore[attr-defined]
+            raise
+
     def set_dmm(
         self,
         function: str,
@@ -831,19 +851,18 @@ class FlukeScopeMeter:
                 return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
             edited_raw = edit_setup(pre_block.raw, edits)
             backup_path = self._write_backup(pre_block, backup_dir)
-            self._program_setup_guarded(edited_raw)
-            post_block = self.setup()
-            post_nodes = {node.id: node.data for node in post_block.nodes}
-            if post_nodes.get(40) != b"\x02" or post_nodes.get(67, b"")[:3] != edits[67][:3]:
-                raise SetReadbackError(
-                    f"DMM ({canonical})", 67, backup_path,
-                    wanted=canonical, readback=setup_map.settings(post_block.raw).get("DMM function"),
-                )
-            for node, what in ((60, "DMM relative and auto range"), (63, "DMM probe")):
-                if post_nodes.get(node) != edits[node]:
-                    raise SetReadbackError(what, node, backup_path, wanted=edits[node].hex(),
-                                           readback=(post_nodes.get(node) or b"").hex() or None)
-            return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+            with self._sent_and_read_back(edited_raw, backup_path) as post_block:
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+                if post_nodes.get(40) != b"\x02" or post_nodes.get(67, b"")[:3] != edits[67][:3]:
+                    raise SetReadbackError(
+                        f"DMM ({canonical})", 67, backup_path,
+                        wanted=canonical, readback=setup_map.settings(post_block.raw).get("DMM function"),
+                    )
+                for node, what in ((60, "DMM relative and auto range"), (63, "DMM probe")):
+                    if post_nodes.get(node) != edits[node]:
+                        raise SetReadbackError(what, node, backup_path, wanted=edits[node].hex(),
+                                               readback=(post_nodes.get(node) or b"").hex() or None)
+                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
 
     def exit_dmm(self, backup_dir: Path) -> SetResult:
         """Switch a Fluke 190-2ch out of dedicated DMM mode back to Scope mode (backed up and verified)."""
@@ -862,16 +881,15 @@ class FlukeScopeMeter:
             if edited_raw == pre_block.raw:
                 return SetResult(settings=setup_map.settings(pre_block.raw), backup=None)
             backup_path = self._write_backup(pre_block, backup_dir)
-            self._program_setup_guarded(edited_raw)
-            post_block = self.setup()
-            post_nodes = {node.id: node.data for node in post_block.nodes}
-            if post_nodes.get(40) != b"\x01":
-                raise SetReadbackError("View", 40, backup_path, wanted="Scope",
-                                       readback=setup_map.settings(post_block.raw).get("View"))
-            if 43 in edits and post_nodes.get(43) != edits[43]:
-                raise SetReadbackError("View (meter screen)", 43, backup_path, wanted=edits[43].hex(),
-                                       readback=(post_nodes.get(43) or b"").hex() or None)
-            return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
+            with self._sent_and_read_back(edited_raw, backup_path) as post_block:
+                post_nodes = {node.id: node.data for node in post_block.nodes}
+                if post_nodes.get(40) != b"\x01":
+                    raise SetReadbackError("View", 40, backup_path, wanted="Scope",
+                                           readback=setup_map.settings(post_block.raw).get("View"))
+                if 43 in edits and post_nodes.get(43) != edits[43]:
+                    raise SetReadbackError("View (meter screen)", 43, backup_path, wanted=edits[43].hex(),
+                                           readback=(post_nodes.get(43) or b"").hex() or None)
+                return SetResult(settings=setup_map.settings(post_block.raw), backup=backup_path)
 
     def _reading_value(self, name: str) -> float | None:
         """A reading's value, None when the meter has none - which includes refusing it as not available, the

@@ -155,6 +155,7 @@ def _capture_metadata_dict(cap: Capture) -> dict[str, Any]:
             "trigger_index": int(tr.trigger_index),
             "sample_resolution": None if tr.sample_resolution is None else float(tr.sample_resolution),
             "unit": str(tr.unit),
+            "rails": None if tr.rails is None else [float(v) for v in tr.rails],
             "has_envelope": tr.envelope is not None,
             "length": int(len(tr.volts)),
         }
@@ -192,6 +193,7 @@ def _build_trace_from_meta(
         sample_resolution=None if res_raw is None else float(res_raw),
         unit="V" if meta.get("unit") is None else str(meta["unit"]),       # "" is a dimensionless trace
         envelope=envelope,
+        rails=None if meta.get("rails") is None else (float(meta["rails"][0]), float(meta["rails"][1])),
     )
 
 
@@ -345,6 +347,8 @@ def _save_hdf5(cap: Capture, path: Path) -> None:
             if cm["sample_resolution"] is not None:
                 grp.attrs["sample_resolution"] = cm["sample_resolution"]
             grp.attrs["unit"] = cm["unit"]
+            if cm["rails"] is not None:
+                grp.attrs["rails"] = np.array(cm["rails"], dtype=float)
 
 
 def _load_hdf5(
@@ -380,6 +384,7 @@ def _load_hdf5(
                 "trigger_index": int(grp.attrs["trigger_index"]) if "trigger_index" in grp.attrs else total // 2,
                 "sample_resolution": float(grp.attrs["sample_resolution"]) if "sample_resolution" in grp.attrs else None,
                 "unit": str(grp.attrs.get("unit", "V")),
+                "rails": grp.attrs["rails"] if "rails" in grp.attrs else None,
             }
             traces[ch] = _build_trace_from_meta(ch, volts, cm, slice_start=s, envelope=env)
 
@@ -531,6 +536,7 @@ def load_capture_data(
                 sample_resolution=tr.sample_resolution,
                 unit=tr.unit,
                 envelope=env,
+                rails=tr.rails,
             )
         return Capture(traces=sliced, triggered=cap.triggered, timestamp=cap.timestamp, fresh=cap.fresh)
     if actual == "parquet":

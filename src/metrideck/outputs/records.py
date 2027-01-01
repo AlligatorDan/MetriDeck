@@ -3,20 +3,26 @@
 One JSON file in the service folder, keyed by model and endpoint. It is written (atomically) before an ON goes
 out; if it cannot be written, the ON does not go out. A new engine for the same model and endpoint inherits the
 records, with the identity they were made on: it switches those outputs off once that unit is proven to answer,
-and refuses changes until they are off. The Safe State latch is kept the same way: a restart does not lift it."""
+and refuses changes until they are off. The Safe State latch is kept the same way: a restart does not lift it.
+
+If the file is damaged, nobody knows any more what it said. It may have been that something is on, or locked, so every
+listed instrument counts as locked until a person enables it again."""
 from __future__ import annotations
 
 import json
 import logging
 import os
+import secrets
 import threading
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
 OBLIGATIONS_FILE = "outputs-obligations.json"
 _REPLACE_TRIES = 40
+_DAMAGED = "MetriDeck (its record of what may still be on was damaged)"      # who has locked them then
 
 
 def record_key(model: str, endpoint: str) -> str:
@@ -24,32 +30,56 @@ def record_key(model: str, endpoint: str) -> str:
 
 
 class ObligationStore:
-    def __init__(self, directory: Path, filename: str = OBLIGATIONS_FILE) -> None:
-        self.path = Path(directory) / filename
+    def __init__(self, directory: Path, filename: str = OBLIGATIONS_FILE,
+                 listed: Callable[[], Iterable[tuple[str, str]]] = lambda: ()) -> None:
+        """`listed`: model and endpoint of each instrument to lock if the file turns out to be damaged."""
+        self.path, self._listed = Path(directory) / filename, listed
         self._lock = threading.Lock()
 
-    def _read(self) -> dict:
+    def _bytes(self) -> bytes:
         for attempt in range(_REPLACE_TRIES):
             try:
-                text = self.path.read_text("utf-8")
-                break
+                return self.path.read_bytes()
             except FileNotFoundError:
-                return {}
+                return b"{}"
             except PermissionError:             # Windows: being replaced this very moment
                 if attempt == _REPLACE_TRIES - 1:
                     raise
                 time.sleep(0.05)
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _parsed(raw: bytes) -> dict:
+        """`ValueError`: it is damaged."""
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("it is not a list of instruments")
+        return data
+
+    def _read(self) -> dict:
+        raw = self._bytes()
         try:
-            data = json.loads(text)
+            return self._parsed(raw)
         except ValueError as exc:
-            # kept for whoever looks into it; what it said can no longer be acted on
-            log.error("%s cannot be read (%s): outputs left on before a restart are not known", self.path, exc)
-            try:
-                os.replace(self.path, self.path.with_suffix(".corrupt"))
-            except OSError:
-                pass
-            return {}
-        return data if isinstance(data, dict) else {}
+            return self._locked_instead(raw, exc)
+
+    def _locked_instead(self, raw: bytes, exc: ValueError) -> dict:
+        """The damaged file is kept for whoever looks into it. In its place comes one that has every listed instrument
+        locked; until that can be written, the damaged one stays, so that a restart does not lift the locks either."""
+        now = time.time()
+        data = {record_key(model, endpoint): {
+                    "model": model, "endpoint": endpoint, "identity": None, "records": [],
+                    # (a number that fits no Safe State that anybody has seen)
+                    "latch": {"revision": 1 + secrets.randbelow(2 ** 48), "pending": False, "by": _DAMAGED, "at": now}}
+                for model, endpoint in self._listed()}
+        log.error("%s is damaged (%s): what was left on before is not known. Locked until somebody enables it again: %s",
+                  self.path, exc, ", ".join(f"{e['model']} on {e['endpoint']}" for e in data.values()) or "nothing")
+        try:
+            self.path.with_suffix(".corrupt").write_bytes(raw)
+            self._write(data)
+        except OSError as failed:
+            log.error("%s cannot be replaced: %s", self.path, failed)
+        return data
 
     def load(self, key: str) -> dict | None:
         """`{"model", "endpoint", "identity", "records", "latch"}` for `key`, or None."""
@@ -64,6 +94,13 @@ class ObligationStore:
         """Everything on record, by key."""
         with self._lock:
             return {key: entry for key, entry in self._read().items() if isinstance(entry, dict)}
+
+    def look(self) -> dict[str, dict]:
+        """As `entries`, for whoever is not the service: nothing is changed. `OSError`: it cannot be read, or is damaged."""
+        try:
+            return {key: entry for key, entry in self._parsed(self._bytes()).items() if isinstance(entry, dict)}
+        except ValueError as exc:
+            raise OSError(f"{self.path} is damaged: {exc}") from exc
 
     def save_state(self, key: str, *, model: str, endpoint: str, identity: str | None, records: list[dict],
                    latch: dict | None) -> None:
@@ -82,17 +119,20 @@ class ObligationStore:
                 del data[key]
             else:
                 return
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=1)
-                f.flush()
-                os.fsync(f.fileno())
-            for attempt in range(_REPLACE_TRIES):
-                try:
-                    os.replace(tmp, self.path)
-                    return
-                except PermissionError:         # Windows: somebody is reading it this very moment
-                    if attempt == _REPLACE_TRIES - 1:
-                        raise
-                    time.sleep(0.05)
+            self._write(data)
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                os.replace(tmp, self.path)
+                return
+            except PermissionError:             # Windows: somebody is reading it this very moment
+                if attempt == _REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.05)

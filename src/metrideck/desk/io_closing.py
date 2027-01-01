@@ -9,7 +9,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 
 from ..auxio.controller import BOARDS_FILE
-from ..auxio.types import IoView, OutputView
+from ..auxio.types import IoView, OutputView, may_be_away
 from ..errors import DsoError
 from ..instruments.registry import InstrumentConfig
 from ..outputs.records import ObligationStore, record_key
@@ -17,7 +17,7 @@ from ..service import launch
 from ..service.bench import BenchResult
 from ..service.endpoint import service_dir
 from .busy_popup import result_text
-from .io_rows import is_at_its_safe_value, with_unit
+from .io_rows import with_unit
 from .io_worker import BoardWorker
 from .status import board_of
 
@@ -53,6 +53,9 @@ class LeftOn:
     def left_on(self) -> list[str]:
         """After `look`: "fixture: dut_power is on, fan is 60 %", for each board."""
         return [f"{ident}: {', '.join(outputs.values())}" for ident, outputs in self._left.items()]
+
+    def which(self) -> set[tuple[object, str]]:
+        return {(ident, name) for ident, outputs in self._left.items() for name in outputs}
 
     def not_safe(self) -> list[str]:
         """After `make_safe`: a line for each output that may still be on."""
@@ -102,13 +105,7 @@ def left_on(view: IoView, me_pid: int) -> dict[str, str]:
     board: it answers for them."""
     if view.controller is not None and view.controller_pid != me_pid:
         return {}
-    return {out.channel: _in_words(out, me_pid) for out in view.outputs if _may_be_away(out)}
-
-
-def _may_be_away(out: OutputView) -> bool:
-    if out.state == "unknown":                      # (if nobody has moved it, it has only not been read yet)
-        return out.on_record or out.asked is not None and out.asked != out.safe
-    return not is_at_its_safe_value(out)
+    return {out.channel: _in_words(out, me_pid) for out in view.outputs if may_be_away(out)}
 
 
 def _in_words(out: OutputView, me_pid: int) -> str:
@@ -125,7 +122,7 @@ def _in_words(out: OutputView, me_pid: int) -> str:
 
 def by_the_record(boards: Mapping[str, InstrumentConfig]) -> dict[str, dict[str, str]]:
     """The service cannot be reached: what it has noted down before it switched something on."""
-    noted = ObligationStore(service_dir(), BOARDS_FILE).entries()
+    noted = ObligationStore(service_dir(), BOARDS_FILE).look()
     left = {}
     for ident, config in boards.items():
         records = noted.get(record_key(config.model, config.endpoint), {}).get("records") or ()

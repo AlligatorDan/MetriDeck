@@ -11,6 +11,7 @@ trace (a Fluke envelope) draws its band as well as the midpoint line, and Fit sc
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import time
 
@@ -366,6 +367,32 @@ def _band_data(tr: Trace) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if len(ts) == 1:
         return ts[0], los[0], his[0]
     return np.concatenate(ts), np.concatenate(los), np.concatenate(his)
+
+
+def _sample_window(tr: Trace, t0: float, t1: float, limit: int) -> tuple[int, int]:
+    """The samples `[i0, i1)` to reduce for a view from `t0` to `t1`, one beyond each edge so the line
+    runs off the plot. The whole record `(0, n)` when it is short enough to be drawn as it is (`limit`),
+    or while a quarter or more of it is in view: its own pairs are then finer than the screen's pixels."""
+    n = len(tr.volts)
+    if n <= limit:
+        return 0, n
+    i0 = min(max(math.floor(t0 * tr.srate) + tr.trigger_index - 1, 0), n - 1)
+    i1 = max(min(math.ceil(t1 * tr.srate) + tr.trigger_index + 2, n), i0 + 1)
+    return (0, n) if 4 * (i1 - i0) >= n else (i0, i1)
+
+
+def _cut(tr: Trace, i0: int, i1: int) -> Trace:
+    """Samples `[i0, i1)` of `tr` at their own times. Views of the record, no copy."""
+    envelope = None if tr.envelope is None else tuple(np.asarray(a)[i0:i1] for a in tr.envelope)
+    return dataclasses.replace(tr, volts=tr.volts[i0:i1], trigger_offset=tr.trigger_index - i0, envelope=envelope)
+
+
+def _splice(whole: tuple[np.ndarray, ...], part: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...]:
+    """`whole` (time first) with the stretch that `part` covers replaced by it. The plot's data keeps
+    spanning the whole record, so auto-range and panning still see all of it."""
+    a = np.searchsorted(whole[0], part[0][0], side="left")
+    b = np.searchsorted(whole[0], part[0][-1], side="right")
+    return tuple(np.concatenate((w[:a], p, w[b:])) for w, p in zip(whole, part))
 
 
 def _finite_extreme(arr: np.ndarray, want_min: bool) -> float | None:
@@ -777,6 +804,7 @@ class WaveformView(QWidget):
         item.getAxis("right").linkToView(self.vb2)
         self.vb2.setXLink(item)
         item.vb.sigResized.connect(self._sync_views)
+        item.vb.sigXRangeChanged.connect(self._reduce_for_view)
         self._views = {1: item.vb, 2: self.vb2}
         self.curves: dict[int, pg.PlotDataItem] = {}
         self.bands: dict[int, pg.PlotCurveItem] = {}      # min/max traces: the filled band behind the line
@@ -1092,6 +1120,7 @@ class WaveformView(QWidget):
             curve = self._math_curves.get(mid)
             if not isinstance(res, Trace):
                 if curve is not None:
+                    curve.record = None
                     curve.setData([], [])
                     curve.setVisible(False)
                 continue
@@ -1101,8 +1130,8 @@ class WaveformView(QWidget):
                 curve.setClipToView(True)
                 self._views[1].addItem(curve)
                 self._math_curves[mid] = curve
-            t, v = _display_data(res)
-            curve.setData(t, v)
+            self._set_record(curve, res)
+        self._reduce_for_view()
         self._style_math_curves()
         self._math_cost = max(0.0, self._clock() - t0)
         self._sync_math_bar()
@@ -1406,6 +1435,51 @@ class WaveformView(QWidget):
                     and self._math_cost > gap / 2
                     and set(cap.traces) == set(self._traces) and self._math_results)
 
+    # ---- what is drawn of a deep record -------------------------------------------------------
+    # Each curve and band keeps its record, the pairs of the whole record and the samples `window` that
+    # are drawn in detail. A record longer than the screen's budget is reduced again for the visible range.
+    def _set_record(self, curve: pg.PlotDataItem, tr: Trace) -> np.ndarray:
+        """Give `curve` a new record, drawn whole. Returns the values drawn."""
+        curve.record, curve.window = tr, (0, len(tr.volts))
+        curve.whole = t, v = _display_data(tr)
+        curve.setData(t, v, skipFiniteCheck=bool(np.isfinite(v).all()))
+        return v
+
+    def _set_band(self, band: pg.PlotCurveItem, tr: Trace) -> None:
+        band.record, band.window = tr, (0, len(tr.volts))
+        band.whole = _band_data(tr)
+        self._draw_band(band, band.whole)
+
+    def _draw_band(self, band: pg.PlotCurveItem, data: tuple[np.ndarray, ...]) -> None:
+        x, y, finite = _band_polygon(*data)
+        band.setData(x, y, skipFiniteCheck=finite)
+
+    def _reduce_for_view(self, *_a) -> None:
+        """The time range or a record changed: draw the visible samples of every deep record from the record
+        itself. The pairs of the whole record would show a zoomed-in glitch in the wrong shape."""
+        t0, t1 = self.plot.getPlotItem().vb.viewRange()[0]
+        for curve in (*self.curves.values(), *self._math_curves.values()):
+            tr = getattr(curve, "record", None)
+            if tr is None:
+                continue
+            window = _sample_window(tr, t0, t1, 2 * MAX_PAIRS)
+            if window == curve.window:
+                continue
+            curve.window = window
+            data = (curve.whole if window == (0, len(tr.volts))
+                    else _splice(curve.whole, _display_data(_cut(tr, *window))))
+            curve.setData(*data, skipFiniteCheck=bool(np.isfinite(data[1]).all()))
+        for band in self.bands.values():
+            tr = getattr(band, "record", None)
+            if tr is None:
+                continue
+            window = _sample_window(tr, t0, t1, MAX_PAIRS)
+            if window == band.window:
+                continue
+            band.window = window
+            self._draw_band(band, band.whole if window == (0, len(tr.volts))
+                            else _splice(band.whole, _band_data(_cut(tr, *window))))
+
     def show_capture(self, cap: Capture) -> None:
         started = self._clock()
         skip_math = self._skip_math_now(cap, started)
@@ -1431,8 +1505,7 @@ class WaveformView(QWidget):
                 curve.setClipToView(True)
                 view.addItem(curve)
                 self.curves[ch] = curve
-            t, v = _display_data(tr)          # decimated: the raw record is never copied here
-            curve.setData(t, v, skipFiniteCheck=bool(np.isfinite(v).all()))
+            v = self._set_record(curve, tr)   # decimated: the raw record is never copied here
             if tr.envelope is None:
                 finite = v[np.isfinite(v)]
                 if len(finite):
@@ -1443,15 +1516,13 @@ class WaveformView(QWidget):
                 # a min/max record: `volts` is the midpoint, so the line is the midpoint and the band around
                 # it is what the instrument really saw; Fit and the axes follow the band, not the midpoint
                 self._envelope[ch] = _envelope_bounds(tr)     # each side's finite samples, independently
-                bt, blo, bhi = _band_data(tr)
                 band = self.bands.get(ch)
                 if band is None:
                     band = pg.PlotCurveItem(pen=pg.mkPen(width=0), fillLevel="enclosed", connect="finite")
                     band.setZValue(-1)                  # the band behind the line, never over it
                     view.addItem(band)
                     self.bands[ch] = band
-                bx, by, band_finite = _band_polygon(bt, blo, bhi)
-                band.setData(bx, by, skipFiniteCheck=band_finite)
+                self._set_band(band, tr)
         self._sync_channel_buttons()
         if not skip_math:
             self._recompute_math()
@@ -1496,14 +1567,17 @@ class WaveformView(QWidget):
             label = self._channel_name(ch, tr.unit)
             accent = colours.text(ch, self._dark)
             bits: list[str] = []
+            # a min/max record: `volts` is the middle of each pair, so peak-to-peak comes from the pairs
+            # and there is no rms to give
+            env = None if tr.envelope is None else self._envelope.get(ch)
             try:
-                vpp = tr.vpp()
+                vpp = tr.vpp() if tr.envelope is None else None if env is None else env[1] - env[0]
                 if vpp is not None and np.isfinite(vpp):
                     bits.append(f"{_fmt_cursor(float(vpp), tr.unit, 3)}pp")
             except Exception:  # noqa: BLE001
                 pass
             try:
-                rms = tr.rms()
+                rms = tr.rms() if tr.envelope is None else None
                 if rms is not None and np.isfinite(rms):
                     bits.append(f"{_fmt_cursor(float(rms), tr.unit, 3)} rms")
             except Exception:  # noqa: BLE001
@@ -1570,7 +1644,9 @@ class WaveformView(QWidget):
                 if envs:
                     lo = min(a for a, _ in envs)
                     hi = max(b for _, b in envs)
-                    pad = max((hi - lo) * 0.08, 1e-3)
+                    # the margin follows the signal's size; a flat one (to rounding) needs a fixed one
+                    flat = hi - lo <= 1e-9 * max(abs(lo), abs(hi))
+                    pad = 1e-3 if flat else (hi - lo) * 0.08
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
             lo, hi = rng

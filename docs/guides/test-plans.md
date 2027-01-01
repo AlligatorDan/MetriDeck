@@ -105,7 +105,7 @@ With `--fake`, a role without an instrument gets a simulator that suits it, and 
 | `compute` | `{ratio: [p_out, p_in], min: 0.85}`, `difference` or `product` of two earlier results |
 | `operator` | `{do: "Connect the probe"}` waits until it is done. `{ask: "Is the LED green?"}` is passed or failed |
 
-The **teardown** has the same kind of steps, but only those that make something safe: switching off, `set_io`, `run_io`, `wait` and `wait_until`.
+The **teardown** has the same kind of steps, but only those that make something safe: switching off, `set_io`, `run_io`, `wait` and `wait_until`. A `wait_until` that is not met there is no pass either.
 
 ## Readings, values and limits
 
@@ -180,7 +180,7 @@ If one trips, MetriDeck uses the **Safe State of the whole bench** at once, what
 | `TRIPPED` | 2 | A guard tripped |
 | `ABORTED` | 130 | Ctrl-C. A second Ctrl-C is an Emergency Abort: the Safe State of the whole bench. `2` if another program used the Safe State |
 
-However it ends, everything that the run has switched on is switched off: first by the teardown, in your order, then by MetriDeck, whatever is left. The last lines and the record say what became of each output. One that could not be confirmed off makes any verdict an `ERROR`, with its name: go and look at it. After a Safe State the teardown is left out, as everything has been made safe already.
+However it ends, everything that the run has switched on is switched off: first by the teardown, in your order, then by MetriDeck, whatever is left. The last lines and the record say what became of each output. One that could not be confirmed off makes any verdict an `ERROR`, with its name: go and look at it. After a Safe State the teardown is left out, as everything has been made safe already. If that Safe State could not be confirmed, the result says so and for what: look at the bench.
 
 ## A simulated board
 
@@ -205,7 +205,7 @@ faults:
 | a supply or load | `ovp_trip`, `ocp_trip`, `no_answer`, `cable`, `ignores` (it answers, but does nothing that it is told) |
 | an I/O board | `cable`, `restart`, `hang`; for its next message only: `lost_command`, `lost_reply`, `late_reply`, `garbled_reply`, `wrong_reply`, `ignored` |
 | another instrument | `no_answer`, `cable` |
-| a reading | Another value, `no_value`, or `{ramp_to: 95, over_s: 20}`. An input of a board can also have a fault of its description file (`open`). An output of a board then stays like that whatever it is told, like a welded relay |
+| a reading | Another value, `no_value`, or `{ramp_to: 95, over_s: 20}`. An input of a board can also have a fault of its description file (`open`). An output of a board then stays like that whatever it is told, like a welded relay. It cannot be ramped, and takes no `follows` or `while` |
 | `run` | `abort`, `emergency_abort`, or `safe_state` (from another program) |
 
 `for_s` ends a changed reading, `no_answer` or `cable` again.

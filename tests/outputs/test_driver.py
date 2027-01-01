@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
 import pytest
 
 from metrideck.drivers.loader import REGISTRY
@@ -10,7 +11,7 @@ from metrideck.drivers.protocols import ElectronicLoad, PowerStimulus
 from metrideck.errors import ControlEnded, DsoError, SafeStateLatched
 from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver, open_output_driver
 
-from .rig import LOAD, ON1, SUPPLY, Bench
+from .rig import LOAD, ON1, SUPPLY, Bench, caught
 
 
 def _open(model: str = SUPPLY, **kw):
@@ -40,6 +41,35 @@ def test_a_simulated_load_is_an_electronic_load():
 def test_limits_are_value_errors():
     with _open() as psu, pytest.raises(ValueError, match="exceeds the profile limit"):
         psu.set_voltage("CH1", 99.0)
+
+
+@pytest.mark.parametrize("model", [SUPPLY, LOAD])
+@pytest.mark.parametrize("was_on", [True, False])
+@pytest.mark.parametrize("on", [0, 1, np.False_, "off", "on", ""])
+def test_a_change_takes_only_true_false_or_none_for_on(model, was_on, on):
+    """0 left the output on without a word, and "off" switched it on."""
+    with _open(model) as drv:
+        ch, change = ("CH1", lambda **kw: drv.apply_output("CH1", **kw)) if model == SUPPLY else ("input", drv.apply_input)
+        change(on=was_on)
+        before = len(drv.sim.trace)
+        for ask in (lambda: change(on=on), lambda: drv._backend.engine.apply(drv.session, drv.auth, ch, on=on)
+                    if model == SUPPLY else drv._backend.engine.apply_load(drv.session, drv.auth, on=on)):
+            with pytest.raises(ValueError, match="on must be True, False or None"):
+                ask()
+        assert len(drv.sim.trace) == before and drv.sim.is_on(ch) is was_on
+
+
+@pytest.mark.parametrize("model", [SUPPLY, LOAD])
+@pytest.mark.parametrize("on, then", [(0, False), (np.False_, False), (None, False), (1, True), (np.True_, True), ("off", None),
+                                      ("0", None), (2, None)])
+def test_set_output_and_set_input_never_switch_on_for_what_is_not_true(model, on, then):
+    with _open(model) as drv:
+        ch, switch = ("CH1", lambda x: drv.set_output("CH1", x)) if model == SUPPLY else ("input", drv.set_input)
+        for was_on in (False, True):
+            switch(was_on)
+            out = caught(lambda: switch(on))
+            assert isinstance(out, ValueError) is (then is None), out
+            assert drv.sim.is_on(ch) is (was_on if then is None else then)
 
 
 def test_safe_state_latches_until_rearmed():

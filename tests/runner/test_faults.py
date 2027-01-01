@@ -243,3 +243,12 @@ def test_only_for_simulated_instruments(tmp_path):
     checked = check(BUCK)
     with pytest.raises(ValueError, match="for simulated instruments"):
         Runner(replace(checked, simulated=False), runs_dir=tmp_path, simulation=parse_simulation("metrideck_sim: 1\n", checked))
+
+
+@pytest.mark.parametrize("text", [
+    "faults: [{at: power, fixture.fan: {ramp_to: 50, over_s: 2}}]",
+    "faults: [{at: power, fixture.fan: {follows: rail.volts}}]",
+    "readings: {fixture.fan: {is: 50, while: rail}}"])
+def test_what_an_output_of_a_board_cannot_do(text):
+    (found,) = wrong(text)
+    assert found[0] == 2 and "fan is an output of the board" in found[1]

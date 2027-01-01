@@ -43,6 +43,7 @@ class _TestFlukeWorker(StubFlukeWorker):
 
     reading_info = Signal(dict)
     held = Signal(bool)
+    readings_paused = Signal(str)
 
 
 class StubOpenLcrWorker(QObject):
@@ -635,3 +636,98 @@ def test_live_all_toggle_starts_and_stops_polling_and_persists_layout(make_meter
     assert "shutdown" in w123.calls
     assert "shutdown" in w199.calls
     assert "shutdown" in lcr_panel.calls
+
+
+@pytest.mark.parametrize("signal, args", [
+    ("readings_failed", ()), ("readings_stale", ("the display changed",)), ("failed", ("no answer",)),
+    ("settings_write_failed", ("the service is gone", 1, None)), ("readings_paused", ("recording",)),
+])
+def test_fluke_tiles_are_marked_old_when_no_new_numbers_come(make_meters_page, signal, args):
+    page, workers, _lw, _lp = make_meters_page(FLUKE_123)
+    worker = workers[0]
+    worker.readings.emit({"A.main": 3.3})
+    tile = next(t for t in page.deck.tile_widgets() if t.config.reading == "A.main")
+    getattr(worker, signal).emit(*args)
+    assert tile.badge_label.text() == "LAST VALUE" and tile.value_label.text() == "3.3"
+    worker.readings.emit({"A.main": 3.4})
+    assert tile.badge_label.text() == "Scope"
+
+
+@pytest.mark.parametrize("extra", [
+    {"state": "error", "error": "unplugged"}, {"retiring": True},
+    {"holder": {"pid": ME + 1, "kind": "cli", "name": "script"}},
+])
+def test_tiles_are_marked_old_when_the_service_says_the_meter_is_not_readable(make_meters_page, extra):
+    page, workers, _lw, lcr_panels = make_meters_page(FLUKE_123, OPENLCR)
+    workers[0].readings.emit({"A.main": 3.3})
+    lcr_panels[0].reading_updated.emit(_make_lcr_reading(state="open", value=None, sec_value=None))
+    tiles = {(t.config.instrument, t.config.reading): t for t in page.deck.tile_widgets()}
+    page._service = {"instruments": {
+        "fluke123": _service_slot("fluke123", "fluke123", "COM6", **extra),
+        "openlcr": _service_slot("openlcr", "openlcr", "COM9", **extra),
+    }}
+    page._me_pid = ME
+    page._apply_current_status()
+    assert tiles[("fluke123", "A.main")].badge_label.text() == "LAST VALUE"
+    assert tiles[("openlcr", "primary")].badge_label.text() == "LAST VALUE"      # "OPEN" is not claimed either
+
+
+class _SignallingOpenLcrWorker(StubOpenLcrWorker):
+    """The signals the real OpenLcrPanel listens to; its requests do nothing."""
+
+    reading_ready = Signal(object)
+    config_ready = Signal(object)
+    identity_ready = Signal(object)
+    sweep_point = Signal(object)
+    sweep_finished = Signal(object)
+    batch_finished = Signal(object, int)
+    screen_ready = Signal(bytes)
+    contact_lost = Signal()
+    busy = Signal(bool)
+    failed = Signal(str)
+    message = Signal(str)
+
+    def poll_readings(self, interval_s: float) -> None: pass
+    def stop_polling(self) -> None: pass
+    def start_auto_batch(self, params: dict) -> None: pass
+    def stop_auto_batch(self) -> None: pass
+    def start_sweep(self, params: dict) -> None: pass
+
+
+def test_openlcr_tiles_are_marked_old_when_its_panel_says_no_reading_comes(qtbot, tmp_path, registry):
+    """With the real panel and the signals of its worker: lost contact, a failed read, a sweep, Auto-Stab."""
+    from metrideck.desk.openlcr_panel import OpenLcrPanel
+
+    registry(OPENLCR)
+    workers = []
+
+    def make_worker(cfg):
+        workers.append(_SignallingOpenLcrWorker(cfg))
+        return workers[-1]
+
+    page = MetersPage(Library(tmp_path / "library"), DeskConfig(path=tmp_path / "d.json"), _TestFlukeWorker,
+                      make_worker, make_openlcr_panel=OpenLcrPanel, logs_dir=tmp_path / "logs")
+    qtbot.addWidget(page)
+    panel, worker = page.panels["openlcr"], workers[0]
+    tile = next(t for t in page.deck.tile_widgets() if t.config.reading == "primary")
+
+    def auto_batch():
+        panel.auto_batch_button.click()
+        worker.busy.emit(True)
+        worker.busy.emit(False)
+        panel.auto_batch_button.click()
+
+    def sweep():
+        panel.run_sweep_button.click()
+        worker.busy.emit(True)
+        worker.busy.emit(False)
+
+    for lose in (worker.contact_lost.emit, lambda: worker.failed.emit("garbled"), auto_batch, sweep):
+        worker.reading_ready.emit(_make_lcr_reading())
+        assert "STABLE" in tile.badge_label.text()
+        lose()
+        assert tile.badge_label.text() == "LAST VALUE"
+    worker.reading_ready.emit(_make_lcr_reading())
+    worker.busy.emit(True)                          # an ordinary short job is no reason
+    assert "STABLE" in tile.badge_label.text()
+    assert page.shutdown()

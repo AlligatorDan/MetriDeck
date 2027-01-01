@@ -608,6 +608,8 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
                     ws.write_number(row, j, kn[k] * scale, book.num(_small(kn[k] * scale, fmt), ch))
                 else:
                     ws.write_string(row, j, "–", book.tint(ch) if _light(ch) else None)
+            if traces[ch].clipped:
+                ws.write_string(row, len(_KEY_COLS) + 1, "Clipped: the voltages are not those of the signal", book.bold)
             row += 1
         row += 1
     if sections["setup"]:

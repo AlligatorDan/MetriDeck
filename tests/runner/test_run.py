@@ -556,3 +556,31 @@ def test_a_record_that_cannot_be_written_is_no_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(RunRecord, "save", full)
     record = Runner(check(SMALL), runs_dir=tmp_path).run()
     assert (record.verdict, record.exit_code) == ("ERROR", 2) and "Before that: PASS" in record.why
+
+
+# ---- a check in the teardown -----------------------------------------------------------------------------------
+def _with_a_check(more: str = "") -> str:
+    return (SMALL + "  - set_output: {role: rail, on: false}\n"
+            f"  - id: cooled\n    wait_until: {{read: rail.CH1.voltage, min: 4, timeout_s: 1{more}}}\n")
+
+
+@pytest.mark.parametrize("more, verdict, code", [(", on_timeout: fail", "FAIL", 1), ("", "ERROR", 2)])
+def test_a_wait_until_in_the_teardown_that_runs_out_of_time(bench, more, verdict, code):
+    record = bench.go(_with_a_check(more))
+    assert (record.verdict, record.exit_code) == (verdict, code), record.why
+    assert record.why.startswith("teardown.cooled: not within 1 s") and record.why.endswith("Before that: PASS")
+    assert states(record) == ALL_OFF and any("teardown.cooled" in note for note in record.notes)
+
+
+def test_a_failed_teardown_check_does_not_hide_a_run_that_was_stopped(bench):
+    record = bench.go(_with_a_check(", on_timeout: fail"), {"settle": Runner.stop})
+    assert (record.verdict, record.exit_code) == ("ABORTED", 130)
+
+
+@pytest.mark.parametrize("step", ["{id: v, measure: {read: scope.ch1.vpp, min: 1}}",
+                                  "{id: v, wait_until: {read: scope.ch1.vpp, min: 1, timeout_s: 1}}"])
+def test_no_reading_from_a_stopped_scope(bench, step):
+    def stop(runner):
+        runner.bench.opened["scope"].driver.running = False
+    record = bench.go(plan(f"- {step}", "scope: {is: scope}"), {"v": stop})
+    assert record.verdict == "ERROR" and "stopped" in record.why and not record.step("v").values

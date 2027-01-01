@@ -30,6 +30,7 @@ from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_read
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
+from ..quantities import points
 from .. import colours
 from .add_instrument import AddInstrumentDialog
 from ..config import DeskConfig
@@ -101,6 +102,11 @@ class _FlukeRelay(QObject):
     @Slot(dict)
     def readings(self, values: dict) -> None:
         self._page._on_fluke_readings(self._ident, values)
+
+    @Slot()
+    def lost(self) -> None:
+        """A read failed, paused or went stale: any of the worker's signals that say no new numbers came."""
+        self._page.deck.mark_old(self._ident)
 
     @Slot(object)
     def settings(self, settings: object) -> None:
@@ -360,12 +366,27 @@ class MetersPage(QWidget):
     def on_hantek_poll_failed(self, message: str) -> None:
         """A frame for the Hantek tiles failed (the scope worker says each problem once): the deck's notice says
         so, named as the Hantek's, until the next good frame or until this tab stops polling the scope. The tiles
-        keep the last good frame's values."""
+        keep the last good frame's values, marked as old."""
         if not self._polling_scope:
             return                          # a poll that was running when polling stopped: nobody asked for it
         text = f"{MODELS[HANTEK.model].display_name}: {message}"
         self.deck.set_runtime_notice(HANTEK.id, text)
+        self.deck.mark_old(HANTEK.id)
         self.message.emit(text)
+
+    @Slot(int)
+    def on_hantek_poll_skipped(self, depth: int) -> None:
+        """The scope's memory is too deep to read for the tiles (the worker says so on every poll): the tiles
+        are marked as old and the deck's notice says why, until the next frame or until polling stops."""
+        if not self._polling_scope:
+            return
+        why = f"{points(depth)} MEMORY"
+        text = (f"{MODELS[HANTEK.model].display_name}: no new readings for the tiles while the memory depth is "
+                f"{points(depth)} points. Set it to {points(4_000)} in Waveforms to read them again.")
+        if self.deck.runtime_notice(HANTEK.id) != text:
+            self.message.emit(text)
+        self.deck.set_runtime_notice(HANTEK.id, text)
+        self.deck.mark_old(HANTEK.id, why)                  # on every poll: a tile added since needs it too
 
     def _stop_scope_polling(self) -> None:
         self._polling_scope = False
@@ -608,6 +629,11 @@ class MetersPage(QWidget):
             signal = getattr(worker, name, None)
             if signal is not None:
                 signal.connect(getattr(relay, name))
+        # `settings_write_failed` too: it reports a lost connection that `failed` then does not repeat
+        for name in ("readings_failed", "readings_stale", "readings_paused", "failed", "settings_write_failed"):
+            signal = getattr(worker, name, None)
+            if signal is not None:
+                signal.connect(relay.lost)
 
         panel.capture_saved.connect(self.capture_saved)
         panel.record_changed.connect(self.record_changed)
@@ -620,6 +646,8 @@ class MetersPage(QWidget):
         if hasattr(panel, "reading_updated"):
             panel.reading_updated.connect(lambda reading, i=ident: self._on_openlcr_reading(i, reading))
             panel.reading_updated.connect(lambda _reading: self.settings_changed.emit())
+        if hasattr(panel, "reading_lost"):          # the panel's signal: a lambda on a worker's runs on its thread
+            panel.reading_lost.connect(lambda i=ident: self.deck.mark_old(i))
         if hasattr(panel, "sweep_saved"):
             panel.sweep_saved.connect(self.sweep_saved)
         if hasattr(panel, "batch_saved"):
@@ -1360,6 +1388,10 @@ class MetersPage(QWidget):
             for ident in self._ordered
         }
         self.deck.set_status(status, me_pid)
+        for ident in self._ordered:     # not polled while another program has it, not readable while it is gone
+            slot = instruments.get(ident) or {}
+            if self._held_by_other(ident) or slot.get("state") == "error" or slot.get("retiring"):
+                self.deck.mark_old(ident)
         self._paint_meter_bar()
         for ident, panel in self.panels.items():
             if hasattr(panel, "set_status"):

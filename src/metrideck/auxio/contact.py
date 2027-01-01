@@ -176,6 +176,10 @@ class Contact:
         self._tries += 1
         self.next_try = self._clock() + _RETRY_S[min(self._tries, len(_RETRY_S) - 1)]
 
+    def failed_since(self, at: float) -> bool:
+        """There is none, and the last try to get one has failed after that time."""
+        return self.last_good is None and self._tried_at > at
+
     def try_at(self, away: bool) -> float:
         """When it is tried again. `away`: an output may be away from its safe value; that may not have been so at the last
         try."""

@@ -35,6 +35,8 @@ def steps_1_2_5(smallest: float, largest: float) -> tuple[float, ...]:
 STEPS_500UV_TO_10V = steps_1_2_5(500e-6, 10.0)
 STEPS_1NS_TO_10S = steps_1_2_5(1e-9, 10.0)
 
+_LEVELS = frozenset({"rms", "vpp", "mean", "vmax", "vmin"})     # the metrics that a clipped signal does not have
+
 _TRACE_METRICS: dict[str, str] = {
     "vrms": "rms",
     "rms": "rms",
@@ -417,7 +419,8 @@ class ScpiScopeBase:
         *,
         capture_obj: Capture | None = None,
     ) -> float | None | dict[str, float | None]:
-        """Compute one scalar metric (`item='vpp'`) or all standard metrics (`item=None`) on `channel`."""
+        """Compute one scalar metric (`item='vpp'`) or all standard metrics (`item=None`) on `channel`. A level of a
+        clipped signal is None."""
         ch = self._check_channel(channel)
         if item is not None:
             key = str(item or "").strip().lower()
@@ -426,6 +429,8 @@ class ScpiScopeBase:
                 raise ValueError(f"unknown measurement {item!r} (choose from: {', '.join(sorted(_TRACE_METRICS))})")
             cap = capture_obj if capture_obj is not None else self.capture(channels=[ch])
             if ch not in cap.traces:
+                return None
+            if fn_name in _LEVELS and cap.traces[ch].clipped:
                 return None
             val = getattr(cap.traces[ch], fn_name)()
             if val is None:
@@ -439,7 +444,7 @@ class ScpiScopeBase:
         trace = cap.traces[ch]
         out: dict[str, float | None] = {}
         for metric_key, fn_name in _TRACE_METRICS.items():
-            val = getattr(trace, fn_name)()
+            val = None if fn_name in _LEVELS and trace.clipped else getattr(trace, fn_name)()
             if val is None:
                 out[metric_key] = None
             else:

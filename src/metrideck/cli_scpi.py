@@ -18,7 +18,7 @@ from click.core import ParameterSource
 from .cli_fluke import CliError, _exit_codes, saying_what_was_saved
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
-from .drivers.scpi_profile import ScpiProfileDriver, checked_safe_state_results
+from .drivers.scpi_profile import LOAD_INPUT, ScpiProfileDriver, checked_safe_state_results
 from .errors import DsoError, SafeStateError
 from .instruments import registry
 from .instruments.models import all_models
@@ -332,6 +332,17 @@ def psu():
     """Control programmable SCPI DC power supplies (PowerStimulus profiles/plugins)."""
 
 
+def _owed_off(drv: Any, ch: str) -> tuple[dict[str, bool], str]:
+    """Whether an OFF of this output was asked for and is not confirmed, as of the last look: for its JSON, and in
+    words. Nothing for a plugin that knows nothing of that."""
+    view = getattr(drv, "last_view", None)
+    if view is None:
+        return {}, ""
+    o = view.output(ch)
+    said = "its OFF is not confirmed" + ("" if o.state == "on" else ", it may still be ON")
+    return {"needs_off": o.needs_off}, f"  ({said})" if o.needs_off else ""
+
+
 def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, str | None]:
     """One channel's JSON, its line of text, and the error if it could not be read: whether it is on is told
     all the same."""
@@ -340,7 +351,10 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
     except DsoError as e:
         state = getattr(drv, "output_state", None)
         on = None if state is None else state(ch).on
-        return {"output_on": on, "error": str(e)}, f"{ch}: {_state_text(on)}  could not be read: {e}", str(e)
+        owed, said = _owed_off(drv, ch)
+        return ({"output_on": on, **owed, "error": str(e)}, f"{ch}: {_state_text(on)}{said}  could not be read: {e}",
+                str(e))
+    owed, said = _owed_off(drv, ch)
     data = {
         "voltage_v": r.voltage_v,
         "current_a": r.current_a,
@@ -348,10 +362,11 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
         "output_on": r.output_on,
         "voltage_set_v": r.voltage_set_v,
         "current_set_a": r.current_set_a,
+        **owed,
     }
     v_txt = "-" if r.voltage_v is None else format_eng(r.voltage_v, "V")
     i_txt = "-" if r.current_a is None else format_eng(r.current_a, "A")
-    return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}", None
+    return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}{said}", None
 
 
 def _read_switch(drv: Any, ch: str) -> tuple[dict[str, Any], str, str | None]:
@@ -362,8 +377,9 @@ def _read_switch(drv: Any, ch: str) -> tuple[dict[str, Any], str, str | None]:
         known = state(ch)
         on, may_be_on = known.on, known.may_be_on
     said = "may be ON" if on is None and may_be_on else _state_text(on)
-    return ({"output_on": on, "may_be_on": bool(may_be_on), "reportable": False},
-            f"{ch}: {said}  (it cannot report itself: look at it)", None)
+    owed, unconfirmed = _owed_off(drv, ch)
+    return ({"output_on": on, "may_be_on": bool(may_be_on), "reportable": False, **owed},
+            f"{ch}: {said}  (it cannot report itself: look at it){unconfirmed}", None)
 
 
 @psu.command(name="status")
@@ -511,14 +527,16 @@ def _emit_load(ctx: click.Context, target: str, drv: ScpiProfileDriver) -> None:
     except DsoError as e:
         state = getattr(drv, "output_state", None)
         on = None if state is None else state().on
-        _emit(ctx, {"instrument": target, "input_on": on, "error": str(e)},
-              f"{target}: {_state_text(on)}  could not be read: {e}")
+        owed, said = _owed_off(drv, LOAD_INPUT)
+        _emit(ctx, {"instrument": target, "input_on": on, **owed, "error": str(e)},
+              f"{target}: {_state_text(on)}{said}  could not be read: {e}")
         raise
+    owed, said = _owed_off(drv, LOAD_INPUT)
     values = [(r.voltage_v, "V"), (r.current_a, "A"), (r.power_w, "W")]
     _emit(ctx, {"instrument": target, "input_on": r.input_on, "mode": r.mode, "level_set": r.level_set,
-                "voltage_v": r.voltage_v, "current_a": r.current_a, "power_w": r.power_w},
+                "voltage_v": r.voltage_v, "current_a": r.current_a, "power_w": r.power_w, **owed},
           f"{target}: {_state_text(r.input_on)}  {r.mode}  "
-          + "  ".join("-" if value is None else format_eng(value, unit) for value, unit in values))
+          + "  ".join("-" if value is None else format_eng(value, unit) for value, unit in values) + said)
 
 
 def _change_load(ctx: click.Context, target: str, *, mode: str | None = None, level: float | None = None,
@@ -680,6 +698,8 @@ def _scope_capture_variant(
         "channels": sorted(cap.traces),
         "points": cap.points,
         "srate": next(iter(cap.traces.values())).srate if cap.traces else 0.0,
+        "triggered": cap.triggered,
+        "fresh": cap.fresh,
     }
     summary.update(files)
     if saved_path:
@@ -688,12 +708,34 @@ def _scope_capture_variant(
         summary["notice"] = notice
     ch_txt = ", ".join(f"CH{c}" for c in summary["channels"])
     text = f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}"
+    if not cap.triggered:
+        text += "  (NOT triggered)"
+    if cap.fresh is False:
+        text += ("\n  warning: not a new record: the scope is stopped, or waits for a trigger, and this is the one "
+                 "that it had")
+    elif cap.fresh is None:
+        text += f"\n  {cap.freshness_label}"
     if saved_path:
         text += f"\n  saved {saved_path} ({actual_fmt})"
     text += "".join(f"\n  saved {path}" for kind, path in files.items() if kind != "saved")
     if notice:
         text += f"\n  note: {notice}"
     _emit(ctx, summary, text)
+
+
+def _switch_off_again(drv, instrument_id: str, channel: int) -> bool:
+    """Undo `--enable`. A failure is said and answered with False, so that it does not hide an earlier error."""
+    try:
+        drv.set_channel(channel, enabled=False)
+        if drv.channel_enabled(channel):
+            raise DsoError("the scope still reports it on")
+    except BaseException as exc:
+        click.echo(f"error: CH{channel} of {instrument_id} was off before and may still be on: "
+                   f"{str(exc) or type(exc).__name__}", err=True)
+        if not isinstance(exc, Exception):
+            raise
+        return False
+    return True
 
 
 def _scope_measure_variant(
@@ -710,18 +752,31 @@ def _scope_measure_variant(
         raise CliError(f"--computed: the values of {instrument.id} are always computed from the samples. "
                          "Leave --computed out")
     drv = _open_scpi_scope(ctx, instrument)
+    restored = True
     try:
-        if enable:
-            drv.set_channel(channel, enabled=True)
-        cap = drv.capture(channels=[channel])
+        was_off = enable and not drv.channel_enabled(channel)
         try:
-            results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
-        except ValueError as exc:
-            raise CliError(str(exc)) from exc
+            if was_off:
+                drv.set_channel(channel, enabled=True)
+            cap = drv.capture(channels=[channel])
+            try:
+                results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
+            except ValueError as exc:
+                raise CliError(str(exc)) from exc
+        finally:
+            if was_off:
+                restored = _switch_off_again(drv, instrument.id, channel)
     finally:
         drv.close()
     lines = [f"CH{channel} {k} = {'--' if v is None else f'{v:g}'}" for k, v in results.items()]
     _emit(ctx, results, "\n".join(lines))
+    if channel in cap.traces and cap.traces[channel].clipped:
+        click.echo(f"warning: CH{channel} is clipped, so it has no voltage values: change V/div or the offset", err=True)
+    if cap.fresh is False:
+        click.echo("warning: not a new record: the scope is stopped, or waits for a trigger, and this is the one that "
+                   "it had", err=True)
+    if not restored:
+        ctx.exit(2)
 
 
 SCPI_SCOPE_VARIANTS = {

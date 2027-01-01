@@ -132,6 +132,7 @@ class ScpiScopePanel(QWidget):
         self._last_capture_record: object = None
         self._last_capture_math: list[dict] = []
         self._last_summary = "settings not read"
+        self._settings_seen = False
         self._bench_saving: object = None
         self._abandoned_tags: set[object] = set()
 
@@ -151,7 +152,7 @@ class ScpiScopePanel(QWidget):
         self.offset_edits: dict[int, QLineEdit] = {}
         self.coupling_combos: dict[int, QComboBox] = {}
         self.probe_combos: dict[int, QComboBox] = {}
-        self._confirmed: dict[QWidget, str | bool] = {}     # what a list or tick box goes back to if the scope refuses
+        self._confirmed: dict[QWidget, str | bool | None] = {}     # what a list or tick box goes back to if the scope refuses
 
         self._build_ui()
         self.primary_capture_button = self.capture_button
@@ -262,8 +263,9 @@ class ScpiScopePanel(QWidget):
             form.setSpacing(5)
 
             en = QCheckBox("Enabled")
-            en.setChecked(ch <= 2)
-            en.toggled.connect(lambda checked, c=ch, w=en: self._apply_channel(c, w, enabled=checked))
+            self._show_tick(en, None)
+            en.toggled.connect(lambda checked, c=ch, w=en: self._tick_channel(c, w, checked))
+            en.clicked.connect(lambda checked, c=ch, w=en: w.isTristate() and self._tick_channel(c, w, checked))
             form.addRow("", en)
             self.ch_boxes[ch] = en
 
@@ -271,28 +273,28 @@ class ScpiScopePanel(QWidget):
                 form, "V/div", "V", self._scope.vdiv_choices,
                 commit=lambda w, c=ch: self._commit_vdiv(c, w),
             )
-            self._show(vdiv, 1.0)
+            vdiv.shown = ""
             self.vdiv_edits[ch] = vdiv
 
             offs = setup_form.edit(
                 form, "Offset", "V",
                 commit=lambda w, c=ch: self._commit_offset(c, w),
             )
-            self._show(offs, 0.0)
+            offs.shown = ""
             self.offset_edits[ch] = offs
 
             coup = setup_form.combo(
                 form, "Coupling", ("DC", "AC", "GND"),
                 pick=lambda w, c=ch: self._apply_channel(c, w, coupling=w.currentText()),
             )
-            coup.setCurrentText("DC")
+            coup.setCurrentIndex(-1)
             self.coupling_combos[ch] = coup
 
             probe = setup_form.combo(
                 form, "Probe", tuple(f"{times}x" for times in self._scope.probe_choices),
                 pick=lambda w, c=ch: self._apply_channel(c, w, probe=float(w.currentText().rstrip("x"))),
             )
-            probe.setCurrentText("1x")
+            probe.setCurrentIndex(-1)
             self.probe_combos[ch] = probe
 
             controls_layout.addWidget(box)
@@ -306,12 +308,12 @@ class ScpiScopePanel(QWidget):
             tb_form, "Scale", "s", self._scope.timebase_choices,
             commit=self._commit_timebase,
         )
-        self._show(self.timebase_edit, 500e-6)
+        self.timebase_edit.shown = ""
         self.mdepth_combo = setup_form.combo(
             tb_form, "Memory", self._scope.memory_depths,
             pick=lambda w: self._send_simple_cmd(f"Memory {w.currentText()}", lambda d, v=w.currentText(): d.set_memory_depth(v), w),
         )
-        self.mdepth_combo.setCurrentText("10k")
+        self.mdepth_combo.setCurrentIndex(-1)
         controls_layout.addWidget(tb_box)
 
         # Edge Trigger card
@@ -323,27 +325,25 @@ class ScpiScopePanel(QWidget):
             trig_form, "Source", list(self._channel_names),
             pick=lambda w: self._send_simple_cmd(f"Trigger {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(source=v), w),
         )
-        self.trig_source.setCurrentText("CH1")
+        self.trig_source.setCurrentIndex(-1)
         self.trig_slope = setup_form.combo(
             trig_form, "Slope", ("Rising", "Falling", "Alternate"),
             pick=lambda w: self._send_simple_cmd(f"Slope {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(slope=v), w),
         )
-        self.trig_slope.setCurrentText("Rising")
+        self.trig_slope.setCurrentIndex(-1)
         self.trig_level = setup_form.edit(
             trig_form, "Level", "V",
             commit=self._commit_trig_level,
         )
-        self._show(self.trig_level, 0.0)
+        self.trig_level.shown = ""
         self.trig_mode = setup_form.combo(
             trig_form, "Mode", ("Auto", "Normal", "Single"),
             pick=lambda w: self._send_simple_cmd(f"Mode {w.currentText()}", lambda d, v=w.currentText(): d.set_trigger(mode=v), w),
         )
-        self.trig_mode.setCurrentText("Auto")
+        self.trig_mode.setCurrentIndex(-1)
         for box in (self.mdepth_combo, self.trig_source, self.trig_slope, self.trig_mode,
                     *self.coupling_combos.values(), *self.probe_combos.values()):
             self._confirmed[box] = box.currentText()
-        for box in self.ch_boxes.values():
-            self._confirmed[box] = box.isChecked()
         controls_layout.addWidget(trig_box)
         controls_layout.addStretch(1)
 
@@ -664,6 +664,12 @@ class ScpiScopePanel(QWidget):
     def request_read_settings(self) -> None:
         self._enqueue("user", lambda drv: drv.settings(), self._on_settings_read)
 
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override
+        """The controls are empty until the scope is read, so opening the page reads it (again, if that failed)."""
+        super().showEvent(event)
+        if not self._settings_seen and not self._change_waits():
+            self._enqueue("user", lambda drv: drv.settings(), self._on_settings_reread)
+
     def _change_waits(self) -> bool:
         """What was read before it is made would show the old value again."""
         return any(kind == "user" for kind, _fn, _done in self._op_queue)
@@ -686,6 +692,7 @@ class ScpiScopePanel(QWidget):
     def _show_settings(self, result: dict[str, str], *, typed_too: bool = True) -> None:
         """Show the settings of the scope in the controls. `typed_too`: also in a field with something typed that the
         scope does not have."""
+        self._settings_seen = self._settings_seen or bool(result)
         def show_read(field: Any, text: str | None) -> None:
             if typed_too or field.text().strip() == field.shown:
                 self._show_read(field, text)
@@ -741,18 +748,27 @@ class ScpiScopePanel(QWidget):
             return
         self._show(field, value)
 
-    def _show_tick(self, box: QCheckBox, on: bool) -> None:
+    def _show_tick(self, box: QCheckBox, on: bool | None) -> None:
+        """None: not read from the scope yet, shown as neither on nor off."""
         self._confirmed[box] = on
         with QSignalBlocker(box):
-            box.setChecked(on)
+            if on is None:
+                box.setCheckState(Qt.PartiallyChecked)
+            else:
+                box.setTristate(False)
+                box.setChecked(on)
+
+    def _tick_channel(self, ch: int, box: QCheckBox, on: bool) -> None:
+        box.setTristate(False)
+        self._apply_channel(ch, box, enabled=on)
 
     def _show_choice(self, box: QComboBox, text: str) -> None:
         """Show what the scope is set to, also if it is not one of the choices: another one would be untrue."""
         self._confirmed[box] = text
         with QSignalBlocker(box):
-            if box.findText(text) < 0:
+            if text and box.findText(text) < 0:
                 box.addItem(text)
-            box.setCurrentText(text)
+            box.setCurrentIndex(box.findText(text))
 
     def _listed_depth(self, text: str) -> str:
         """The scope's words for the memory depth ("1.0E+4", "10K") as the choice that means the same."""
@@ -784,7 +800,7 @@ class ScpiScopePanel(QWidget):
                     field.shown = ""                            # the same text can be sent again
             elif isinstance(field, QCheckBox):
                 if field.isChecked() == choice:                 # else something else has been chosen meanwhile
-                    self._show_tick(field, bool(self._confirmed[field]))
+                    self._show_tick(field, self._confirmed.get(field))
             elif field.currentText() == choice:
                 self._show_choice(field, str(self._confirmed[field]))
 

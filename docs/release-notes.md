@@ -1,5 +1,59 @@
 # MetriDeck release notes
 
+## Unreleased — Bug fixes
+
+Fixes from a search through the whole code. Everything here was tested with simulators and sample files only, not on a real instrument.
+
+### Before you update
+
+- **Description files of I/O boards:** the `tolerance` of an output may be a quarter of its range at most. A file with more is refused, and names the limit ([#91](https://github.com/AlligatorDan/MetriDeck/issues/91)).
+- **Profiles of supplies with several channels:** the commands that set and read voltage and current must contain `{ch}`, as those that switch the output already had to. A profile without it is refused when it is loaded ([#89](https://github.com/AlligatorDan/MetriDeck/issues/89)).
+- **`metrideck lcr batch`:** `--sec-max` and `--sec-min` need `--sec-param` ([#87](https://github.com/AlligatorDan/MetriDeck/issues/87)).
+- **`metrideck instruments remove` in scripts:** it refuses an I/O board that it has no contact with and that may still have something on. Add `--yes` to remove it all the same ([#31](https://github.com/AlligatorDan/MetriDeck/issues/31)).
+- **Python:** `apply_output(on=...)` and `apply_input(on=...)` take only `True`, `False` or `None`. Text such as `"off"`, which used to switch the output **on**, is a `ValueError` there. `set_output` and `set_input` switch on only for what equals `True` ([#90](https://github.com/AlligatorDan/MetriDeck/issues/90)).
+- **Scripts that measure or capture with a LAN scope:** `measure --enable` switches a channel that was off back off when it ends ([#72](https://github.com/AlligatorDan/MetriDeck/issues/72)), and a clipped signal has no voltage values any more ([#71](https://github.com/AlligatorDan/MetriDeck/issues/71)).
+
+### Fixed: supplies, loads and I/O boards
+
+- An OFF or Safe State that could not be confirmed is said for as long as it is not, in `metrideck status`, `psu status`, `load status` and the desktop panel. Before, the next reading took the warning away ([#48](https://github.com/AlligatorDan/MetriDeck/issues/48)).
+- Setting a value with more decimals than the instrument takes a second time, such as 5/3 A, no longer makes the next ON fail ([#76](https://github.com/AlligatorDan/MetriDeck/issues/76)).
+- On Linux, `kill`, a shutdown and a closed terminal stop the service in order, so whatever programs had on is switched off ([#92](https://github.com/AlligatorDan/MetriDeck/issues/92)).
+- `metrideck status` names outputs of I/O boards that may still be on also when no service runs ([#26](https://github.com/AlligatorDan/MetriDeck/issues/26)).
+- If the record of what may still be on is damaged, every supply, load and I/O board in the instrument list is locked until somebody enables it again. Before, the lock of a Safe State was lost with the record ([#22](https://github.com/AlligatorDan/MetriDeck/issues/22)).
+- MetriDeck asks before an I/O board is removed that it has no contact with and that may still have something on ([#31](https://github.com/AlligatorDan/MetriDeck/issues/31)).
+- After **No** to the question about live outputs, closing MetriDeck looks once more, and asks again if a script has switched something else on meanwhile ([#12](https://github.com/AlligatorDan/MetriDeck/issues/12)).
+- A late answer of a board without `identify` is no longer taken for the value of another input ([#77](https://github.com/AlligatorDan/MetriDeck/issues/77)).
+- The result of a Safe State says what an output really reads, not only the safe value ([#91](https://github.com/AlligatorDan/MetriDeck/issues/91)).
+- A Safe State no longer misses a board whose changed description file is being taken over at that moment ([#35](https://github.com/AlligatorDan/MetriDeck/issues/35)).
+- A mistake in the description file of a board no longer keeps `metrideck io status`, `read`, `errors`, `safe` and `rearm` from working, unless the service was started after the mistake ([#34](https://github.com/AlligatorDan/MetriDeck/issues/34)).
+- `metrideck io status` of a board that does not answer takes about 10 s, not 20 s ([#32](https://github.com/AlligatorDan/MetriDeck/issues/32)).
+
+### Fixed: oscilloscopes, analysis and import
+
+- The Hantek can be used again after its USB connection was lost. The service used to go on with the dead connection ([#64](https://github.com/AlligatorDan/MetriDeck/issues/64)).
+- Captures of Siglent, Rigol and Hantek 2C/2D scopes know when a signal is clipped. The limits come from the sample formats and have not been checked on a real scope ([#71](https://github.com/AlligatorDan/MetriDeck/issues/71)). A math channel of a clipped signal counts as clipped too ([#78](https://github.com/AlligatorDan/MetriDeck/issues/78)), and a report marks clipped channels next to their key numbers ([#79](https://github.com/AlligatorDan/MetriDeck/issues/79)).
+- `capture` and `measure` with a LAN scope say when the scope is stopped and its record is old ([#86](https://github.com/AlligatorDan/MetriDeck/issues/86)).
+- A check refuses a single shot that was taken before V/div or the offset was changed ([#70](https://github.com/AlligatorDan/MetriDeck/issues/70)).
+- CSV import keeps units that it does not know, such as `value_J` or `speed (m/s)`, and no longer reads them as volts ([#80](https://github.com/AlligatorDan/MetriDeck/issues/80)).
+- The histogram of a 32-bit record no longer asks for many GB of memory ([#93](https://github.com/AlligatorDan/MetriDeck/issues/93)).
+
+### Fixed: desktop
+
+- Tiles of Fluke and OpenLCR meters and of the Hantek are marked as old when their readings stop ([#65](https://github.com/AlligatorDan/MetriDeck/issues/65), [#96](https://github.com/AlligatorDan/MetriDeck/issues/96)).
+- Zooming into a deep capture shows its real samples ([#81](https://github.com/AlligatorDan/MetriDeck/issues/81)), the footer gives the right Vpp for a record of minimum and maximum pairs ([#83](https://github.com/AlligatorDan/MetriDeck/issues/83)), and **Fit signals** works for signals of a few millivolts ([#94](https://github.com/AlligatorDan/MetriDeck/issues/94)).
+- **Ctrl+E** in the Report tab waits for the list of captures, so none is left out ([#82](https://github.com/AlligatorDan/MetriDeck/issues/82)).
+- The page of a LAN scope reads the settings of the scope when it opens, instead of showing made-up ones ([#95](https://github.com/AlligatorDan/MetriDeck/issues/95)).
+- Live readings of a Fluke no longer overwrite a setting while it is being typed ([#84](https://github.com/AlligatorDan/MetriDeck/issues/84)), and its function box goes back when a change fails ([#97](https://github.com/AlligatorDan/MetriDeck/issues/97)).
+- The limits of an LCR batch cannot be edited while Auto-Stab runs, as a change had no effect ([#74](https://github.com/AlligatorDan/MetriDeck/issues/74)).
+
+### Fixed: command line and test plans
+
+- `metrideck lcr batch` keeps the parts it has measured when it is stopped or the meter is lost ([#73](https://github.com/AlligatorDan/MetriDeck/issues/73)).
+- `metrideck fluke` without `-i` checks its arguments against the meter it will reach ([#75](https://github.com/AlligatorDan/MetriDeck/issues/75)), and a failed change of the multimeter mode names the backup and how far it got ([#88](https://github.com/AlligatorDan/MetriDeck/issues/88)).
+- `metrideck run` on Windows no longer loses its result, and the JUnit file, over an ohm sign in a pipe ([#66](https://github.com/AlligatorDan/MetriDeck/issues/66)).
+- In a test plan, a `wait_until` that is not met in the teardown is no PASS any more ([#67](https://github.com/AlligatorDan/MetriDeck/issues/67)), no reading is taken from a stopped Hantek ([#69](https://github.com/AlligatorDan/MetriDeck/issues/69)), and the run record says what a Safe State could not switch off ([#68](https://github.com/AlligatorDan/MetriDeck/issues/68)).
+- A simulation file that tries to ramp an output of a board is refused by the check, instead of ending the run ([#85](https://github.com/AlligatorDan/MetriDeck/issues/85)).
+
 ## v0.6.0 — Test plans on simulators, reports without the desktop, and the Hantek 2C/2D handhelds
 
 Built on `v0.5.2`. The first part of [Phase 4](https://github.com/AlligatorDan/MetriDeck/blob/v0.6.0/docs/metrideck-strategic-roadmap.md); the rest follows as `v0.6.x`.

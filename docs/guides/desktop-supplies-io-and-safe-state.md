@@ -72,6 +72,7 @@ Power supplies and electronic loads have their own tab instead of sharing space 
 
 - **OFF** always works immediately, even when a Python script or CLI command controls the instrument.
 - **All outputs OFF (Safe State)** on a supply, or **Input OFF (Safe State)** on a load, switches every output of that instrument off ahead of queued commands and **locks** it until you click **Enable outputs again** (or run `metrideck psu rearm` / `metrideck load rearm`).
+- **An OFF or Safe State that could not be confirmed** stays visible on the output's row, for example as **ON (OFF not confirmed)**, for as long as that is so, also when the output is read again. The output may still be on: click **OFF** again or switch it off on the instrument. `metrideck status` and `metrideck psu status` / `load status` say it too.
 - **Outputs that cannot report themselves** (for example, `CH3` on a Siglent SPD3303X-E) show what was last sent rather than a confirmed OFF. Once OFF has been sent, check the physical instrument and click **Confirm OFF** (or `metrideck psu confirm-off --ch CH3`). The same applies if a connection failed during switch-off or a readback contradicted a recent switch-on. After a Safe State, nothing on that instrument can be switched on again until every unconfirmed output is confirmed off.
 
 ---
@@ -199,12 +200,12 @@ When you close MetriDeck, it checks for active outputs before exiting:
 
 - It lists **supplies and loads that may be on** (including ones controlled by a running script) and **I/O board outputs away from their safe values** (skipping boards controlled by another running program or window).
 - **Yes:** switches listed supplies and loads off first, then makes the listed boards safe, and closes once confirmed. If an output cannot be confirmed off, the window stays open and names it.
-- **No:** closes the window without switching outputs off.
+- **No:** closes the window without switching outputs off. It looks once more first, and asks again if something else has been switched on while the question was open.
 - **Cancel:** keeps MetriDeck open.
 
 It also asks while the signal generator of the Hantek is on.
 
-Note that closing does not block other scripts from turning something on while the dialog is open ([K19](../known-issues.md#supplies-and-loads)).
+Closing does not block other scripts, so one can still turn something on after that last look ([K19](../known-issues.md#supplies-and-loads)).
 
 ### Stopping the background service (`metrideck service --stop`)
 

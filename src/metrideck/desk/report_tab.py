@@ -64,6 +64,7 @@ class ReportTab(QWidget):
         self._pool = QThreadPool(self)                  # one thread: exports finish in order
         self._pool.setMaxThreadCount(1)
         self._tasks: set = set()                        # kept alive until they report
+        self._export_waits = False                      # Ctrl+E while the list is read: export when it is there
         self._prechecked: Path | None = None            # the current capture last ticked on a show
         self._folder: Path | None = None
         self._xlsx: Path | None = None
@@ -196,6 +197,10 @@ class ReportTab(QWidget):
         self._fill_lcr()
         self.empty_label.setVisible(not recs and self.lcr_list.count() == 0)
         self._update_buttons()
+        if self._export_waits:                          # Ctrl+E was pressed while this list was read
+            self._export_waits = False
+            self.status_label.setText("")
+            self.export()
 
     def _fill_lcr(self) -> None:
         """Populate the OpenLCR sweeps & component batches checklist, keeping checked selections."""
@@ -383,8 +388,12 @@ class ReportTab(QWidget):
         self.refresh(record)
 
     def export(self) -> None:
-        """Export now, if possible (Ctrl+E)."""
-        if self.export_button.isEnabled():
+        """Export, if possible (Ctrl+E). While the list is being read this waits for it, so the report holds
+        what the list then shows as ticked: coming from another tab, a new capture is about to be ticked."""
+        if self.lister.busy():
+            self._export_waits = True
+            self.status_label.setText("Reading the captures before the export…")
+        elif self.export_button.isEnabled():
             self._on_export()
 
     def _set_files(self, folder: Path | None, name: str = "") -> None:

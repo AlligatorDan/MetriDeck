@@ -145,7 +145,7 @@ metrideck --fake lcr screen screen.bmp                  # 320x240 RGB565 BMP
 ```
 
 - `lcr set` reads every setting back and warns if the meter rounded or rejected a value (e.g. unsupported frequency).
-- `lcr batch` takes `--nominal`, `--tol-low` and `--tol-high` in `--unit` (`uF`, `nF`, `kOhm`, `mH`, …). A part passes only on a reading that the meter calls stable. The exit code is 1 if any part did not pass, also one that was open.
+- `lcr batch` takes `--nominal`, `--tol-low` and `--tol-high` in `--unit` (`uF`, `nF`, `kOhm`, `mH`, …). A part passes only on a reading that the meter calls stable. The exit code is 1 if any part did not pass, also one that was open. A batch that does not finish (timeout, lost connection, Ctrl+C) still shows and saves the parts that were measured, and ends with the exit code of what stopped it. `--sec-max` and `--sec-min` need `--sec-param`, which names the quantity that the limit is for.
 - `lcr sweep` holds the meter for the full sweep and restores all settings (bias last) when finished or on error.
 - The component batch in the desktop has the same units in a list beside **Nominal**: `pF`, `nF`, `µF`, `F`, `µH`, `mH`, `H`, `Ohm`, `kOhm` and `MOhm`. A nominal value of 0 is refused.
-- In the Desk **Meters** tab, OpenLCR provides live readouts, automated 100 Hz–100 kHz log-frequency sweeps, **Record Part** / **Auto-Stab** PASS/FAIL component batching, **Save to Library**, and Excel **Report** export.
+- In the Desk **Meters** tab, OpenLCR provides live readouts, automated 100 Hz–100 kHz log-frequency sweeps, **Record Part** / **Auto-Stab** PASS/FAIL component batching, **Save to Library**, and Excel **Report** export. While **Auto-Stab** runs, the nominal value, unit, tolerance and **Sec Max** are locked: stop it to change them.

@@ -53,12 +53,13 @@ class IoClient:
     @classmethod
     def connect(cls, endpoint: Endpoint, instrument_id: str, *, name: str = "MetriDeck", kind: str = "client",
                 keep_outputs_on: bool = False, expect: dict[str, str | None] | None = None,
-                cancel: threading.Event | None = None,
+                only_looks: bool = False, cancel: threading.Event | None = None,
                 on_socket: Callable[[socket.socket], None] | None = None) -> IoClient:
-        """`keep_outputs_on`: the outputs stay as they are even if this program ends badly. `expect`: the `model` and
+        """`keep_outputs_on`: the outputs stay as they are even if this program ends badly. `only_looks`: it changes nothing,
+        but may make the board safe; then a mistake in the description file is no error. `expect`: the `model` and
         `endpoint` this program takes the instrument for. `cancel`, `on_socket`: to give it up, see `RemoteTransport.connect`."""
         hello = {"ep": endpoint, "name": name, "kind": kind, "instrument": instrument_id, "expect": expect}
-        remote = _open(hello, keep_outputs_on=keep_outputs_on, cancel=cancel, on_socket=on_socket)
+        remote = _open(hello, keep_outputs_on=keep_outputs_on, only_looks=only_looks, cancel=cancel, on_socket=on_socket)
         try:
             return cls(remote, instrument_id, hello)
         except DsoError:
@@ -203,10 +204,12 @@ class IoClient:
                 log.warning("%s: %s %s", self.instrument_id, r.channel, r.detail)
 
 
-def _open(hello: dict[str, Any], *, urgent: bool = False, keep_outputs_on: bool = False, **give_up: Any) -> RemoteTransport:
+def _open(hello: dict[str, Any], *, urgent: bool = False, keep_outputs_on: bool = False, only_looks: bool = False,
+          **give_up: Any) -> RemoteTransport:
     remote = RemoteTransport.connect(hello["ep"], name=hello["name"], kind=hello["kind"], share=True, protocol=2,
                                      instrument=hello["instrument"], expect=hello["expect"],
-                                     keep_outputs_on=keep_outputs_on, extra={"aux_io": IO_VERSION, "io_urgent": urgent},
+                                     keep_outputs_on=keep_outputs_on, extra={"aux_io": IO_VERSION, "io_urgent": urgent,
+                                                                             "io_looks": only_looks},
                                      hello_deadline_s=_WAIT_S, **give_up)
     if CAPABILITY not in remote.features:
         remote.close(total_s=1.0)

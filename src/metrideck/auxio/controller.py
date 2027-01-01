@@ -225,12 +225,18 @@ class IoController(Watch):
         return self._call(s, work)
 
     def refresh(self, session: str) -> IoView:
-        """Asks for everything. It does not fail: what is wrong is in the view."""
-        s = self._session(session)
+        """Asks for everything. It does not fail: what is wrong is in the view. A board that restarts when it is connected
+        may be waited for once: if that was going on when this was asked for, and has failed, that is the answer, and the next
+        try is made after it."""
+        s, since = self._session(session), self._clock()
 
         def work() -> IoView:
             asked = self._clock()
             with contextlib.suppress(DsoError):
+                with self._lock:
+                    if self._contact.failed_since(since):
+                        self._contact.try_now()
+                        raise ExchangeFailed("it has just been tried", kind="lost", wanted="connect")
                 self._get_ready()
                 fine = self._look_at_everything()
                 if any(o.safe_streak == 1 and not o.held for o in self._outs.values()) or \
@@ -315,6 +321,11 @@ class IoController(Watch):
         with self._lock:
             return not self.loan.to and (
                 not self._needed_locked() or not self._access.sessions and self._contact.state == "lost")
+
+    @property
+    def closed(self) -> bool:
+        """It does nothing any more: the board may have another controller by now."""
+        return self._worker.closing
 
     def on_record(self) -> set[str]:
         """The outputs that may be away from their safe values, by the note on disk."""

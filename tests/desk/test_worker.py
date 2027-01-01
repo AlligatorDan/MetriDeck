@@ -47,6 +47,7 @@ class Recorder(QObject):
         self.live_flags = []
         self.failed, self.busy, self.released = [], [], []
         self.meter_failed = []
+        self.meter_skipped = []
         self.release_asked = []
         self.finished, self.live_states = [], []
         self.service_statuses = []
@@ -63,6 +64,8 @@ class Recorder(QObject):
         w.failed.connect(self.on_failed)
         if hasattr(w, "meter_failed"):
             w.meter_failed.connect(self.on_meter_failed)
+        if hasattr(w, "meter_skipped"):
+            w.meter_skipped.connect(self.on_meter_skipped)
         w.busy.connect(self.on_busy)
         w.released.connect(self.on_released)
 
@@ -102,6 +105,10 @@ class Recorder(QObject):
     @Slot(str)
     def on_meter_failed(self, msg):
         self.meter_failed.append(msg)
+
+    @Slot(int)
+    def on_meter_skipped(self, depth):
+        self.meter_skipped.append(depth)
 
     @Slot(bool)
     def on_busy(self, on):
@@ -338,6 +345,18 @@ def test_live_pauses_at_another_depth(qtbot, desk):
     fake.depth = 4000
     until(qtbot, lambda: rec.captured, timeout=5000)
     drv.set_live.emit(False)
+
+
+def test_a_meters_poll_of_a_deep_memory_says_that_it_reads_nothing(qtbot, desk):
+    w, drv, rec, fake, ep, service = desk
+    fake.depth = 400_000
+    w.set_meter_live(True)
+    until(qtbot, lambda: rec.meter_skipped, timeout=10000)
+    assert rec.meter_skipped[0] == 400_000
+    assert rec.captured == [] and rec.failed == [] and rec.meter_failed == []
+    fake.depth = 4000
+    until(qtbot, lambda: rec.captured, timeout=5000)
+    w.set_meter_live(False)
 
 
 def test_settings_reread_when_desk_gets_scope_after_another(qtbot, desk):

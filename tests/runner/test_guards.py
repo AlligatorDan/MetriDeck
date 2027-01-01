@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from metrideck.cli_run import _result
 from metrideck.errors import DsoError
 from metrideck.records.run_record import JOURNAL, read_journal
 from metrideck.runner.opened import Got
@@ -274,3 +275,44 @@ def test_a_reading_that_hangs_trips_nothing_after_the_run(go, bench, monkeypatch
     for thread in bench.runner.guards._threads:
         thread.join(30)
     assert record.trip is None and not bench.runner._safe
+
+
+# ---- a Safe State that fails -----------------------------------------------------------------------------------
+def _cannot_be_made_safe(runner, error):
+    def fail():
+        raise error
+    runner.bench.opened["rail"].safe_state = fail
+
+
+@pytest.mark.parametrize("error", [DsoError("CH1 may still be on"), RuntimeError("CH1 may still be on")])
+@pytest.mark.parametrize("who", ["a guard", "emergency"])
+def test_a_safe_state_that_fails_is_in_the_record(go, error, who):
+    def both(runner):
+        _cannot_be_made_safe(runner, error)
+        if who == "emergency":
+            runner.emergency_abort()
+        else:
+            runner.bench.opened["fixture"].driver.sim.set_input("lid", "open")
+    record = go(at={"soak": both})
+    assert record.verdict == ("ABORTED" if who == "emergency" else "TRIPPED")
+    said = "The Safe State was not confirmed: rail: CH1 may still be on"
+    assert said in record.why and record.not_safe == "rail: CH1 may still be on"
+    assert any("rail: CH1 may still be on" in note for note in record.notes)
+    lines = "\n".join(_result(record))
+    assert said in lines and "stay locked" not in lines and "do not rely on it" in lines
+
+
+def test_a_safe_state_that_does_not_answer_is_not_confirmed(go, monkeypatch):
+    from metrideck.runner import run
+
+    release = threading.Event()
+    monkeypatch.setattr(run, "_SAFE_WAIT_S", 0.2)
+
+    def hang(runner):
+        runner.bench.opened["rail"].safe_state = lambda: release.wait(30)
+        runner.emergency_abort()
+    try:
+        record = go(at={"soak": hang})
+    finally:
+        release.set()
+    assert "did not answer within 0.2 s" in record.not_safe and "not confirmed" in record.why

@@ -13,6 +13,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from PySide6.QtGui import QPalette  # noqa: E402
+from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from metrideck.drivers.loader import REGISTRY  # noqa: E402
@@ -238,11 +239,32 @@ def test_tray_app_path_collects_garbage_on_the_gui_thread(qtbot, monkeypatch):
 
     monkeypatch.setattr(QApplication, "exec", fake_exec)
     stopped = []
-    service = SimpleNamespace(stop=lambda: stopped.append(True))
+    service = SimpleNamespace(stop=lambda: stopped.append(True), wait=lambda timeout: False)
     assert service_app._run_tray(service, logging.getLogger("test")) is True
     assert seen["gc_enabled"] is False
     assert seen["collected_on"] == "MainThread"
     assert stopped == [True]
+
+
+def test_a_service_that_ends_while_its_icon_is_made_ends_the_program(qtbot, fake_service, monkeypatch):
+    """Its `stopped` comes before anybody listens, and the event loop then ran for ever."""
+    from metrideck.service import app as service_app
+    from metrideck.service import tray as tray_mod
+
+    service, _fake, _ep = fake_service
+    made = tray_mod.ServiceTray
+
+    def made_too_late(*args):
+        tray = made(*args)
+        service.stop()
+        tray._watcher.join(5)                       # it has said so
+        return tray
+
+    monkeypatch.setattr(tray_mod, "ServiceTray", made_too_late)
+    hung = []
+    QTimer.singleShot(5000, lambda: (hung.append(True), QApplication.instance().quit()))
+    assert service_app._run_tray(service, logging.getLogger("test")) is True
+    assert hung == []
 
 
 # ---- one line per instrument --------------------------------------------------------------------------

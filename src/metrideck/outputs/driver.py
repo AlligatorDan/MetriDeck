@@ -21,7 +21,7 @@ from ..drivers.scpi_profile import LOAD_INPUT, ScpiProfile
 from ..errors import DsoError, SafeStateError, SafeStateLatched, StaleDecision
 from ..names import program_name
 from .client import NOW, OneEnd, OutputClient, SeenViews, left_open
-from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, StopResult
+from .engine import ApplyResult, Auth, EngineStatus, OutputEngine, OutputView, StopResult, check_switch
 from .profile import compiled
 from .sim import SimInstrument
 
@@ -33,6 +33,16 @@ SUPPLY, LOAD = "power_stimulus", "electronic_load"
 def is_protected(profile: ScpiProfile) -> bool:
     """A supply or load: switched only through an output engine."""
     return profile.archetype in (SUPPLY, LOAD)
+
+
+def _as_switch(on: Any) -> bool:
+    """What `set_output` and `set_input` were asked for. Whatever counts as false switches off; only what equals True
+    switches on: "off" counts as true, too."""
+    if not on:
+        return False
+    if on == 1:
+        return True
+    raise ValueError(f"on must be True or False, not {on!r}: nothing was done")
 
 
 # ---- backends ---------------------------------------------------------------------------------------------
@@ -342,6 +352,7 @@ class OutputDriver:
     # ---- deciding -------------------------------------------------------------------------------------
     def _decision(self, on: bool | None, auth: Auth | None = None, renew: bool | None = None) -> dict[str, Any]:
         """`auth`: decided on what was known then (a person's click on what was shown); else now."""
+        check_switch(on)
         if on and self._refused:
             raise SafeStateLatched(f"{self.profile.display_name}: switching on is refused here for now")
         regain, self._renew = self._renew, False
@@ -477,7 +488,7 @@ class SupplyDriver(OutputDriver):
         self.apply_output(channel, amps=amps)
 
     def set_output(self, channel: str, on: bool) -> None:
-        self.apply_output(channel, on=bool(on))
+        self.apply_output(channel, on=_as_switch(on))
 
     def read_output(self, channel: str) -> PowerReading:
         ch = self._channel(channel)
@@ -513,7 +524,7 @@ class LoadDriver(OutputDriver):
         self.apply_input(mode=mode, level=value)
 
     def set_input(self, on: bool) -> None:
-        self.apply_input(on=bool(on))
+        self.apply_input(on=_as_switch(on))
 
     def read_input(self) -> LoadReading:
         o = self._read(LOAD_INPUT)

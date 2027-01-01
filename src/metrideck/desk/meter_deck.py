@@ -1064,11 +1064,15 @@ class MeterReadoutTile(QFrame):
         self.secondary_label.setText(self._secondary)
         self.secondary_label.setVisible(bool(self._secondary))
 
-    def mark_old(self) -> None:
-        """The value is the last one that was read, and nobody reads it any more: say so until the next one."""
-        if self._last_value is not None:
-            self._badge = "LAST VALUE"
-            self.badge_label.setText(self._badge)
+    def mark_old(self, why: str = "") -> None:
+        """The value is the last one that was read, and nobody reads it any more: say so until the next one.
+        `why` is a short reason; a tile that never had a value shows it alone."""
+        # "OPEN" and the like are claims about now, too; a reason shown before is not
+        old = self._last_value is not None or (self._badge and not why)
+        badge = " · ".join(filter(None, ("LAST VALUE" if old else "", why)))
+        if badge:
+            self._badge = badge
+            self.badge_label.setText(badge)
             self.badge_label.setVisible(True)
 
     def _refresh_stats_text(self, unit: str | None) -> None:
@@ -1442,6 +1446,9 @@ class MeterWatchDeck(QWidget):
         else:
             self._runtime_notices.pop(key, None)
         self._paint_notice_banner()
+
+    def runtime_notice(self, key: str) -> str | None:
+        return self._runtime_notices.get(str(key))
 
     def clear_runtime_notices(self) -> None:
         if self._runtime_notices:
@@ -2193,6 +2200,12 @@ class MeterWatchDeck(QWidget):
                 widget.update_reading(z_ohm, unit="Ohm", badge=badge, secondary="|Z|")
             elif key == "theta":
                 widget.update_reading(theta_deg, unit="°", badge=badge, secondary="Phase θ")
+
+    def mark_old(self, instrument_id: str, why: str = "") -> None:
+        """Nothing new comes from this instrument now: its tiles say that their values are old, and why."""
+        for tile_cfg, widget in zip(self._tiles, self._tile_widgets):
+            if tile_cfg.instrument == instrument_id:
+                widget.mark_old(why)
 
     def update_scpi_readings(
         self,

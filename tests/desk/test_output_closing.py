@@ -244,6 +244,19 @@ def test_a_safe_state_still_running_is_waited_for_in_sight(qtbot, spd, window):
     assert "CH3 OFF sent, not confirmed" in window.asked[0]
 
 
+def test_after_no_it_asks_again_if_something_else_has_come_on(spd, window):
+    def left_on(ch: str) -> None:
+        with spd.script() as script:
+            script.apply_output(ch, volts=3.0, on=True)
+    left_on("CH1")
+    window.p.read()
+    window.while_asked = lambda: left_on("CH2")
+    window.close(NO, NO)
+    window.until(lambda: not window.open)
+    assert len(window.asked) == 2 and "CH2" not in window.asked[0] and "CH2 is ON" in window.asked[1]
+    assert spd.on("CH1") and spd.on("CH2")
+
+
 # ---- taking it out of the instrument list ------------------------------------------------------------------------
 @pytest.mark.parametrize("answer, removed, on", [(YES, True, False), (NO, True, True), (CANCEL, False, True)])
 def test_a_supply_that_is_on_is_asked_about_before_it_is_removed(qtbot, spd, window, answer, removed, on):

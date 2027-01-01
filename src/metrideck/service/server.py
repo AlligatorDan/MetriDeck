@@ -72,6 +72,9 @@ def _finite(value: object) -> float | None:
 _REGISTRY_LOCK_WAIT_S = 2.0
 # Whoever asks for the status waits 1 s for it, and takes no answer for no service.
 _FILES_WAIT_S = 0.3
+# A Safe State of the bench that has found a board between two controllers waits this long for the new one, once
+# everything else is switched off.
+_NEW_CONTROLLER_WAIT_S = 3.0
 _SAYS_WHAT_IT_WANTS_S = 0.2
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
@@ -149,6 +152,7 @@ class _Conn:
         self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
         self.io_session: str | None = None
         self.io_urgent = False         # a connection for one Safe State
+        self.io_looks = False          # its program changes nothing: it looks, and may make the board safe
         self.ended = False             # the program has ended its session with the engine or controller, or is gone
         self.next_session: str | None = None    # its program was stopped: what it goes on with from its next request on
         self._why_next = ""            # what that program is told
@@ -264,6 +268,7 @@ class ScopeService:
         self._threads: list[threading.Thread] = []
         self._ids = itertools.count(1)
         self._guard: TransferGuard | None = None
+        self._dead: TransferGuard | None = None     # the holder's connection was lost: what it left undone there
         self._usb = "closed"
         self._resource: str | None = None
         self._listener: socket.socket | None = None
@@ -279,7 +284,7 @@ class ScopeService:
         # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
         self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of,
-                              self._changed)
+                              self._changed, lambda: self._listed(boards=True))
         self._ports = bare_port.BarePorts(self._state, lambda: self._slots, self._changed, open_port,
                                           lambda pid: "service stopping" if self._stopping else self._programs.why(pid))
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
@@ -365,8 +370,21 @@ class ScopeService:
 
     def _supply_records(self) -> ObligationStore:
         if self._records is None:
-            self._records = ObligationStore(self._endpoint_dir or service_dir())
+            self._records = ObligationStore(self._endpoint_dir or service_dir(), listed=lambda: self._listed(boards=False))
         return self._records
+
+    def _listed(self, *, boards: bool) -> list[tuple[str, str]]:
+        """Model and endpoint of every I/O board, or else of every supply and load, that the service has or is to have."""
+        from ..drivers.loader import REGISTRY
+
+        def is_one(model: str) -> bool:
+            found = REGISTRY.get(model)
+            if found is None:
+                return False
+            return found.io is not None if boards else (
+                found.profile is not None and found.profile.archetype in ("power_stimulus", "electronic_load"))
+        configs = [*self._wanted.values(), *(slot.config for slot in list(self._slots.values()))]
+        return [(c.model, c.endpoint) for c in configs if is_one(c.model)]
 
     # ---- lifecycle -------------------------------------------------------------------
     def start(self) -> Endpoint:
@@ -858,10 +876,15 @@ class ScopeService:
                     conn.activity = None
                     conn.implicit = False
         with self._usb_mutex:
-            g = self._guard
+            restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
+            g, dead = self._guard, self._dead
+            if g is None and dead is not None and (
+                    dead.unread_reply or dead.pending_transfer or abnormal and dead.used_generator
+                    or restore and (dead.baseline_depth is not None or dead.baseline_panel is not None)):
+                g = self._reopen_for_what_is_left(generator=abnormal)
+            self._dead = None
             if g is None:
                 return
-            restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
             if g.unread_reply or g.pending_transfer:
                 # never hand over a half-read reply or transfer; a clean end keeps a depth set on purpose
                 actions = g.recover(restore_depth=restore, restore_panel=restore, generator_off=abnormal)
@@ -872,6 +895,8 @@ class ScopeService:
                 actions = []
             for action in actions:
                 log.info("after %s (PID %s): %s", c.name, c.pid, action)
+            if g.lost:
+                self._close_usb("error")
 
     # ---- connection ------------------------------------------------------------------
     def _serve(self, sock: socket.socket) -> None:
@@ -1096,7 +1121,10 @@ class ScopeService:
 
     def _close_usb(self, state: str) -> None:
         with self._usb_mutex:
+            if state == "closed" and self._dead is not None and self._dead.used_generator:
+                self._reopen_for_what_is_left(generator=True)
             guard, self._guard = self._guard, None
+            self._dead = None
             if guard is not None:
                 if state == "closed" and (guard.unread_reply or guard.pending_transfer or guard.used_generator):
                     try:
@@ -1109,9 +1137,21 @@ class ScopeService:
                 except Exception:  # noqa: BLE001
                     log.exception("closing USB failed")
             self._usb = state
-            if state == "closed":
-                self._resource = None
+            self._resource = None
         self._changed()
+
+    def _reopen_for_what_is_left(self, generator: bool) -> TransferGuard | None:
+        """The same scope on a new connection, for what its holder left undone on the one that was lost. None if it cannot
+        be opened, as while it is unplugged; `generator`: its generator was to be switched off. Under the USB mutex."""
+        dead = self._dead
+        try:
+            return self._open_usb(getattr(dead.inner, "resource_name", None), dead.timeout_ms, "what was left undone")
+        except Exception as e:  # noqa: BLE001
+            if generator and dead.used_generator:
+                log.error("could not switch the generator off, it may still be on: %s", e)
+            else:
+                log.warning("what a lost connection left undone stays undone: %s", e)
+            return None
 
     # ---- locking helpers -------------------------------------------------------------
     def _broker_of(self, conn: _Conn) -> Broker:
@@ -1184,7 +1224,7 @@ class ScopeService:
                 if self._broker.holder is not c:
                     conn.implicit = False
                     raise DsoError("lost the scope lock")
-                guard = self._open_usb(c, conn.timeout_ms)
+                guard = self._open_usb(c.resource, conn.timeout_ms, f"{c.name} (PID {c.pid})")
                 owned = self._resource
                 if c.resource is not None and owned is not None and c.resource != owned:
                     raise ScopeNotFound(f"the service owns {owned}, not {c.resource}")
@@ -1200,11 +1240,10 @@ class ScopeService:
                 except ScopeNotFound:
                     self._close_usb("error")
                     raise
-                except DsoError as e:
-                    if str(e).startswith("USB I/O error"):
-                        self._close_usb("error")
-                    raise
                 finally:
+                    if guard.lost and self._guard is guard:
+                        self._close_usb("error")        # the next operation opens it again,
+                        self._dead = guard              # ...and goes on with what was left undone
                     g = self._guard
                     keep = g is not None and (g.unread_reply or g.pending_transfer)
             return result
@@ -1213,19 +1252,22 @@ class ScopeService:
                 conn.implicit = False
                 self._broker.release(c)
 
-    def _open_usb(self, c: ClientInfo, timeout_ms: int) -> TransferGuard:
+    def _open_usb(self, resource: str | None, timeout_ms: int, whom: str) -> TransferGuard:
         """Under the USB mutex."""
         if self._guard is None:
             try:
-                inner = self._open_transport(c.resource, timeout_ms)
+                inner = self._open_transport(resource, timeout_ms)
             except Exception:
                 self._usb = "error"
                 self._changed()
                 raise
             self._guard = TransferGuard(inner)
+            if self._dead is not None:
+                self._guard.take_over(self._dead)
+                self._dead = None
             self._usb = "open"
-            self._resource = c.resource or getattr(inner, "resource_name", None)
-            log.info("USB open (%s) for %s (PID %s)", self._resource or "first scope found", c.name, c.pid)
+            self._resource = resource or getattr(inner, "resource_name", None)
+            log.info("USB open (%s) for %s", self._resource or "first scope found", whom)
             self._changed()
         return self._guard
 
@@ -1259,7 +1301,7 @@ class ScopeService:
         conn.timeout_ms = self._checked_timeout(h.get("timeout_ms") or 3000)
         conn.wait_s = h.get("wait_s")
         if not h.get("io_urgent"):      # (a Safe State waits for no file)
-            self._look_at_the_file_of(instrument)
+            self._look_at_the_file_of(instrument, only_looks=h.get("io_looks") is True)
         self._forget_ended_programs()   # (this may be a new one, with the number of a stopped one)
         with self._state:
             if self._stopping:
@@ -1317,9 +1359,10 @@ class ScopeService:
                 raise _Closed() from e
         return reply, b""
 
-    def _look_at_the_file_of(self, instrument: object) -> None:
+    def _look_at_the_file_of(self, instrument: object, *, only_looks: bool = False) -> None:
         """An I/O board is about to be opened: if its description file has changed, that counts from now on. (Unless the disk
-        hangs: then what the file said before is as good as anything.)"""
+        hangs: then what the file said before is as good as anything.) `only_looks`: see
+        `Boards.after_a_change_of_its_file`."""
         if isinstance(instrument, str) and instrument in self._unusable:
             self._look_at_unusable_boards(_FILES_WAIT_S)
         with self._state:
@@ -1332,7 +1375,7 @@ class ScopeService:
         try:
             if slot.retiring:
                 return
-            new = self._boards.after_a_change_of_its_file(slot, text)
+            new = self._boards.after_a_change_of_its_file(slot, text, only_looks=only_looks)
             if new is not None:
                 with self._state:
                     slot.board, too_late = new, self._stopping
@@ -1931,16 +1974,23 @@ class ScopeService:
         """On any connection: every supply, load and I/O board, also one that is being removed."""
         with self._state:
             slots, unusable = dict(self._slots), dict(self._unusable)
-        stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
-                                {ident: slot.board for ident, slot in slots.items() if slot.board is not None},
+            boards = {ident: slot.board for ident, slot in slots.items() if slot.board is not None}
+        stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None}, boards,
                                 by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
+        failed = {r.instrument for r in stop.results if r.outcome == "failed"}
+        done = {r.instrument for r in stop.results} - failed
+        changing = any(io.closed and ident not in done for ident, io in boards.items())
         if unusable:                    # (only now: a Safe State waits for no file)
             self._look_at_unusable_boards(_FILES_WAIT_S)
+        if changing and self._reload_lock.acquire(timeout=_NEW_CONTROLLER_WAIT_S):
+            self._reload_lock.release()                 # its changed description file has been taken over now
+        if unusable or changing:
             with self._state:
-                before, slots, unusable = set(slots), dict(self._slots), dict(self._unusable)
-            stop = stop.and_also(bench.safe_bench(
-                {}, {ident: slot.board for ident, slot in slots.items() if ident not in before and slot.board is not None},
-                by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S))
+                slots, unusable = dict(self._slots), dict(self._unusable)
+            new = {ident: slot.board for ident, slot in slots.items()
+                   if slot.board not in (None, boards.get(ident)) and ident not in done}
+            stop = stop.without(new).and_also(bench.safe_bench({}, new, by=conn.client.name, pid=conn.client.pid,
+                                                               timeout=bench.WITHIN_S))
         stop = stop.and_failed([*self._nobody_looks_after(slots.values()), *(
             bench.BenchResult(ident, "all outputs", "failed", f"it cannot be used: {why}") for ident, why in unusable.items())])
         return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")

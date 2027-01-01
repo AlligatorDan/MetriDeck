@@ -128,7 +128,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `values` | Its names, and the board's word for each: `{ off: 0, on: 1 }` |
 | `min`, `max`, `unit` | For a number. Nothing outside the limits is ever sent |
 | `safe` | **Required.** The value it is to have when something fails |
-| `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
+| `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range, a quarter of it at most). This also counts for `safe`: a Safe State says what the output really reads |
 | `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
 | `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look. While it is on, even a short interruption of the connection makes everything safe |
 | `when: now` | On a [Safe State of the whole bench](#one-safe-state-for-the-whole-bench): at once. Every other output waits until supplies and loads are off, 2 s at most. For a fan |
@@ -187,6 +187,8 @@ Commands without a state of their own, such as "move 200 steps" or "start a meas
 `identify` is required as soon as there are outputs. COM numbers change places, and with two boards connected the wrong one would be switched. Give each board a name of its own.
 
 Without `identify`, a board that only has inputs is asked the first of its `reads` after it is connected, until it answers. A board that can only be told something (`actions` and nothing else) cannot be asked at all: that it is gone shows at the next command.
+
+`identify` also shows MetriDeck where late answers end. Without it, an answer that came too late could be taken for the answer to the next question if the two look alike, such as `"{t1}"` and `"{t2}"`. MetriDeck then does not use that answer and asks again, so for a while the board may get some questions twice. Answers that begin with a word of their own (`"T1={t1}"`) cannot be mixed up.
 
 ### Keepalive and error
 
@@ -475,9 +477,9 @@ When contact comes back and every output says again that it is as it was set, yo
 
 Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means an error, a refused value, or an output that may not be safe, also because it cannot report itself.
 
-`metrideck status` shows all instruments at once: who controls a board, which of its outputs are not at their safe values, and whether it is locked.
+`metrideck status` shows all instruments at once: who controls a board, which of its outputs are not at their safe values, and whether it is locked. If no service runs, it says so, and which outputs may still be away from their safe values by the notes of the last one, after a crash for example. `metrideck safe` then starts the service, makes them safe if it can, and says what became of each.
 
-`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. If the description file has a mistake and no program uses the board, they only name the mistake: correct it first. `metrideck status` and `metrideck safe` work in any case.
+`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. The same goes for a description file with a mistake: what it said before counts for these commands, and `status` names the mistake. Nothing else can be done with the board until you correct it. If the service was started after the mistake was made, it does not know the board, and these commands fail. `metrideck status` and `metrideck safe` work in any case.
 
 If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
 
@@ -633,10 +635,11 @@ They are those of [supplies and loads](cli-and-python-api.md#outputs-and-safe-st
 - **A crashed program's outputs go to their safe values.** To keep them anyway, for a long test for example, open the board with `options={"keep_outputs_on": True}`.
 - **Safe means that the safe value has been sent, and the board has said so twice in a row since.** An output that was to go on and still reads safe is sent its safe value too. If an output later reads something else, the safe value is sent again.
 - **A Safe State stays locked until a person enables the board again,** also after a restart of the service.
+- **If the notes on what may still be on are damaged** (`io-boards.json` in the service directory), nobody knows what was on or locked. Every board in the instrument list is then locked until somebody enables it again with `metrideck io rearm`. The damaged file is kept as `io-boards.corrupt`.
 - **The first change after a connection starts from safe.** If MetriDeck has not looked after a board so far, it makes everything safe before it carries out the change. Looking at a board never switches anything.
 - **Only the MetriDeck window can send lines and write registers that are not in the file,** and only while it is in control. There is no such command in Python, `pytest` or the command line: put what a script needs into the file, as an output or an action.
 - **A changed description file** is used as soon as no program uses the board (not even one that only reads) and every output is safe. Until then the old one stays in force, also for programs that connect in the meantime and after a crash of the service. The one exception: if the board can no longer be reached with the old one, the new one is used, as long as it still has every output that may be on.
-- **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe.
+- **A board that is taken out of the instrument list while a program uses it** stays with that program until it ends. Others can look at it and make it safe. A board that can be reached is made safe when it is removed. If there is no contact with it and an output may still be on, MetriDeck asks first, because nobody makes it safe any more after that. In a script, `metrideck instruments remove` refuses it then, unless you add `--yes`.
 - **A board whose options do not fit its description file cannot be used.** `metrideck status` and `metrideck safe` say what is wrong. Correct the file, and the next command uses the board again and makes safe what it had left on. The service does not have to be restarted.
 - **A board that is no longer in the instrument list, or whose file could not be read when the service started, cannot be switched.** If one of its outputs may still be on, `metrideck status` and `metrideck safe` say so until the board is added again on the same port, or the file is corrected and the service restarted (`metrideck service --stop`; the next command starts it). If that is not possible, because it has another COM number now, for example, look at the board yourself. Once you know that it is safe, run the command that they show, such as `metrideck instruments forget COM7 --model bench-fixture`. It counts for that model only, whatever is on COM7 now.
 

@@ -29,6 +29,7 @@ K = TypeVar("K")
 FEATURE = "bench_safe"
 WITHIN_S = 30.0                         # for all of them together, except a slow board (`more_s`)
 _THERE_AND_BACK_S = 10.0                # and for a program that asks for it, so much more
+_ANSWERS_WITHIN_S = 5.0                 # the service, to whoever asks only how everything is
 _LOOK_S = 1.0                           # before the service stops: so long it asks the supplies and loads what is on
 _ORDER = ("failed", "unconfirmed", "confirmed")
 _GROUPS = {"power_stimulus": "psu", "electronic_load": "load", "aux_io": "io"}     # what it is: its commands
@@ -56,6 +57,10 @@ class BenchStop:
 
     def and_failed(self, more: Iterable[BenchResult]) -> BenchStop:
         return replace(self, results=in_order([*more, *self.results]))
+
+    def without(self, instruments: Collection[str]) -> BenchStop:
+        """These are asked again, so what they have said no longer counts."""
+        return replace(self, results=tuple(r for r in self.results if r.instrument not in instruments))
 
     def and_also(self, other: BenchStop) -> BenchStop:
         return BenchStop(in_order([*self.results, *other.results]), self.locked | other.locked,
@@ -282,6 +287,37 @@ def forget(at: str, name: str, model: str | None = None) -> list[dict]:
 
     return request(launch.ensure_service(), name, {"op": "forget_left", "endpoint": at, "model": model},
                     "cannot do this:")[0]["forgotten"]
+
+
+def out_of_reach(ident: str) -> list[str]:
+    """Before an I/O board is taken out of the instrument list: its outputs that may be away from their safe values, if it
+    cannot be reached now. Once it is removed, nobody makes them safe when it answers again. Empty: it is safe, or can be
+    reached, and its removal makes it safe; or it is no board. It is not connected for this."""
+    from ..auxio.controller import BOARDS_FILE
+    from ..auxio.types import may_be_away
+    from ..auxio.wire import view_from
+    from ..drivers.loader import REGISTRY
+    from ..outputs.records import ObligationStore, record_key
+    from . import launch
+    from .endpoint import service_dir
+
+    endpoint = launch.find_service()
+    status = None if endpoint is None else launch.fetch_status(endpoint, _ANSWERS_WITHIN_S, protocol=2)
+    if status is None:
+        config = next((c for c in load_instruments() if c.id == ident), None)
+        known = None if config is None else REGISTRY.get(config.model)
+        if config is None or known is not None and known.io is None:
+            return []
+        try:
+            entry = ObligationStore(service_dir(), BOARDS_FILE).look().get(record_key(config.model, config.endpoint), {})
+        except OSError as exc:
+            return [f"something ({exc})"]
+        return sorted({name for record in entry.get("records") or () for name in record.get("outputs", ())})
+    board = (status.get("instruments", {}).get(ident) or {}).get("io")
+    if board is None:                       # (one that cannot be used has no controller, only its notes)
+        return [name for left in status.get("io_left", ()) if left.get("listed") == ident for name in left["outputs"]]
+    view = view_from(board)
+    return [] if view.contact == "open" else [out.channel for out in view.outputs if may_be_away(out)]
 
 
 def _not_reached(known: Collection[str]) -> list[BenchResult]:

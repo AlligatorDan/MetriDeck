@@ -26,7 +26,7 @@ pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
 from metrideck.records import report  # noqa: E402
-from PySide6.QtCore import QPoint  # noqa: E402
+from PySide6.QtCore import QPoint, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from metrideck.desk.fluke_panel import FlukePanel  # noqa: E402
@@ -835,3 +835,18 @@ def test_190_2ch_capture_replay_keeps_its_frame_index(qtbot, tmp_path):
         assert (settings["Fluke replay frame"], settings["Fluke replay screens"]) == ("-2", "10")
     finally:
         assert worker.shutdown(5.0) is True
+
+
+def test_190_2ch_dmm_box_goes_back_when_the_meter_did_not_take_the_function(qtbot, library):
+    class Worker(StubFlukeWorker):
+        reading_config_failed = Signal(str, str)
+
+    worker = Worker(FLUKE190_2CH)
+    panel = FlukePanel(FLUKE190_2CH, library, worker)
+    qtbot.addWidget(panel)
+    worker.settings.emit({"View": "Scope"})
+    panel.dmm_mode_combo.setCurrentIndex(panel.dmm_mode_combo.findData("Ohms"))
+    worker.reading_config_failed.emit("DMM", "no answer")
+    assert panel.dmm_mode_combo.currentData() == ""
+    qtbot.waitUntil(lambda: "refresh" in worker.calls)
+    panel.shutdown()

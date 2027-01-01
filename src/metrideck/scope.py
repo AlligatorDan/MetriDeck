@@ -707,6 +707,8 @@ class Scope:
         self.gen = Generator(self)
         self.acquire = Acquire(self)
         self.last_capture: Capture | None = None
+        # the samples of the last frame read, and the channels on with their V/div and offset when it was new
+        self._frame_seen: tuple[bytes, dict[int, tuple[float, float]]] | None = None
         self._journals: list[dict[str, str]] = []
         self.not_restored: list[tuple[str, str, str]] = []      # (setting, wanted, is) of the last apply_settings()
         # a capture's transfer was abandoned and its own drain didn't finish (a second Ctrl-C). The depth to
@@ -943,7 +945,8 @@ class Scope:
 
         A running scope produces a new acquisition, so it is always live. A stopped one keeps its last
         frame: in Single sweep that frame is the one the unit just took, and it can still be measured
-        while it matches the current settings - the unit does not restart by itself (docs/hardware-notes.md
+        while it matches the current settings (sample rate, channels on, V/div and offset) - the unit does not restart
+        by itself (docs/hardware-notes.md
         section 2). After a settings change the frame predates them, and every number taken from it would
         be wrong by the ratio the settings changed.
         """
@@ -962,7 +965,19 @@ class Scope:
         if tr is None:
             return False
         rates = self._expected_srates(len(tr.volts), len(cap.traces))
-        return any(math.isclose(tr.srate, r, rel_tol=0.02) for r in rates)
+        if not any(math.isclose(tr.srate, r, rel_tol=0.02) for r in rates):
+            return False
+        assert self._frame_seen is not None             # set with `last_capture`
+        then = self._frame_seen[1]
+        if [ch for ch in hw.CHANNELS if self.channel(ch).enabled] != sorted(then):
+            return False
+        for ch, (scale, offset) in then.items():
+            now = self.channel(ch).scale
+            # the frame also says its own V/div, which covers one that was first read after a change
+            if not (math.isclose(now, scale, rel_tol=0.01) and math.isclose(now, cap.traces[ch].vdiv, rel_tol=0.01)
+                    and math.isclose(self.channel(ch).offset, offset, abs_tol=scale / 1000)):
+                return False
+        return True
 
     def _not_live_reason(self) -> str:
         """Why the scope's current frame can't be measured."""
@@ -1137,6 +1152,11 @@ class Scope:
         triggered = self.trigger.status.upper() == "TRIGED"
         cap = build_capture(meta, data, offsets, triggered)
         cap.fresh = fresh and not problem
+        # A frozen frame that is read again keeps the settings it had when it was first seen: those of now may have
+        # been changed since. Only a running scope, or other samples at the same depth, is a new frame.
+        seen = self._frame_seen
+        if cap.fresh or seen is None or (len(data) == len(seen[0]) and data != seen[0]):
+            self._frame_seen = data, {ch: (scales[ch], offsets[ch]) for ch in on}
         if not cap.fresh:
             log.warning("scope is stopped: this capture is its frozen frame and may predate current settings")
         self.last_capture = cap

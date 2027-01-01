@@ -225,6 +225,9 @@ class Trace:
     unit: str = "V"                       # what `volts` (and the envelope) measure
     # min/max records: (minimum, maximum) per sample; `volts` then holds their midpoint
     envelope: tuple[np.ndarray, np.ndarray] | None = None
+    # the values of the lowest and highest sample the instrument can send, where its decoder knows them
+    rails: tuple[float, float] | None = None
+    clipped_input: bool = False           # made from a trace that is clipped (a math channel)
 
     @property
     def count(self) -> float:
@@ -252,9 +255,14 @@ class Trace:
 
     @property
     def clipped(self) -> bool:
-        """Whether the signal reaches a rail of the Hantek ADC. Other instrument decoders validate their own overload
-        markers. A Hantek sample is never beyond a rail: if one is, the scale is not from the scope but estimated by an
-        importer, and says nothing."""
+        """Whether the signal reaches an end of the range of its samples: `rails` where the decoder gave them, else the
+        rails of the Hantek ADC. A Hantek sample is never beyond a rail: if one is, the scale is not from the scope but
+        estimated by an importer, and says nothing. A math channel is clipped if a trace it is made from is."""
+        if self.clipped_input:
+            return True
+        if self.rails is not None and self.unit == "V":
+            v, half = self._finite_volts(), (self.sample_resolution or 0.0) / 2
+            return bool(len(v) and (v.min() <= self.rails[0] + half or v.max() >= self.rails[1] - half))
         if self.sample_resolution is not None or self.unit != "V" or not self.vdiv or self.vdiv <= 0:
             return False
         step = self.vdiv / hw.COUNTS_PER_DIV
@@ -404,7 +412,8 @@ class Trace:
         envelope = None if self.envelope is None else (self.envelope[0][a:b].copy(), self.envelope[1][a:b].copy())
         return Trace(self.channel, self.volts[a:b].copy(), self.srate, self.vdiv, self.offset,
                      trigger_offset=self.trigger_index - a, sample_resolution=self.sample_resolution,
-                     unit=self.unit, envelope=envelope)
+                     unit=self.unit, envelope=envelope, rails=self.rails,
+                     clipped_input=self.clipped_input)
 
 
 class _Find:
@@ -519,6 +528,8 @@ class Capture:
             arrs[f"ch{ch}_meta"] = np.array([tr.srate, tr.vdiv, tr.offset, tr.trigger_index])
             if tr.sample_resolution is not None:
                 arrs[f"ch{ch}_sample_resolution"] = tr.sample_resolution
+            if tr.rails is not None:
+                arrs[f"ch{ch}_rails"] = np.array(tr.rails, dtype=float)
             # only when they say something: a plain voltage capture keeps the arrays it always had
             if tr.unit != "V":
                 arrs[f"ch{ch}_unit"] = np.array(tr.unit)
@@ -556,7 +567,8 @@ class Capture:
                                         trigger_offset=None if trig == len(volts) // 2 else trig,
                                         sample_resolution=float(z[resolution_key]) if resolution_key in z else None,
                                         unit=str(z[unit_key]) if unit_key in z else "V",
-                                        envelope=(z[min_key], z[max_key]) if min_key in z else None)
+                                        envelope=(z[min_key], z[max_key]) if min_key in z else None,
+                                        rails=tuple(z[f"ch{ch}_rails"].tolist()) if f"ch{ch}_rails" in z else None)
             fresh = z["fresh"].item() if "fresh" in z else None
             if fresh is not None and not isinstance(fresh, bool):
                 raise ValueError("capture freshness must be a boolean")

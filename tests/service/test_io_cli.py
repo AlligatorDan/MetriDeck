@@ -10,10 +10,11 @@ import yaml
 from click.testing import CliRunner
 
 from metrideck import cli_io
+from metrideck.auxio.controller import BOARDS_FILE
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
-from metrideck.instruments.registry import _save, add_instrument, find_instrument, instruments_path
+from metrideck.instruments.registry import _save, add_instrument, find_instrument, instruments_path, load_instruments
 
 from auxio.rig import MODBUS, MODULE, TEXT, described
 
@@ -86,6 +87,45 @@ def test_the_status_of_everything_says_who_uses_a_board_and_what_is_on(make_io, 
     assert "Safe State by" in line() and "until the board is enabled again" in line() and "dut_power" not in line()
     assert run("io", "rearm", "fixture").exit_code == 0
     wait_until(lambda: line().split(maxsplit=3)[3] == "free", timeout=5)
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_the_status_of_everything_says_what_is_left_on_when_no_service_runs(make_io, run, tmp_path, removed):
+    io = make_io(keepalive=None)
+    assert "not running" not in run("status").output
+    io.client().set("dut_power", "on")
+    if removed:
+        io.board.unplug()
+        io.close_all()
+        io.remove()
+        wait_until(lambda: "fixture" not in io.service._slots, timeout=10)
+        assert "nobody looks after it" in run("status").output
+        io.service.stop()
+    else:
+        io.dies()
+    notes = (tmp_path / BOARDS_FILE).read_bytes()
+    r = run("status")
+    assert r.exit_code == 0 and "service not running" in r.output, r.output
+    assert "bench-fixture on COM7: dut_power" in r.output and "may not be at the safe value" in r.output
+    assert "metrideck safe" in r.output and (tmp_path / BOARDS_FILE).read_bytes() == notes
+    left = json.loads(run("--json", "status").stdout)["io_left"]
+    assert [(b["model"], b["endpoint"]) for b in left] == [("bench-fixture", "COM7")] and "dut_power" in left[0]["outputs"]
+
+
+def test_when_no_service_runs_and_everything_is_safe_there_is_nothing_to_say(io, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    io.service.stop()
+    assert run("status").output == "MetriDeck service not running\n"
+    assert json.loads(run("--json", "status").stdout) == {"instruments": {}}
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+def test_notes_that_cannot_be_read_are_said_and_left_alone(io, run, tmp_path, text):
+    io.service.stop()
+    (tmp_path / BOARDS_FILE).write_text(text, "utf-8")
+    r = run("--json", "status")
+    assert r.exit_code == 0 and "cannot be read" in r.stderr and json.loads(r.stdout) == {"instruments": {}}
+    assert (tmp_path / BOARDS_FILE).read_text("utf-8") == text
 
 
 def test_status_of_a_board_that_is_not_there(io, run):
@@ -208,6 +248,28 @@ def test_safe_with_a_file_that_is_saved_half_way(io, run):
     assert r.exit_code == 0 and "dut_power  off" in r.output, r.output
 
 
+@pytest.mark.parametrize("old, new, why", [("outputs:", "outputs: [", "io try"), ("safe: 100", "safe: 200", "0 to 100"),
+                                          ("id: bench-fixture", "id: something-else", "no description file")])
+def test_with_a_mistake_in_its_file_a_free_board_can_be_looked_at_and_made_safe(io, run, old, new, why):
+    """No program uses it, so the file would count from now on."""
+    assert run("io", "status", "fixture").exit_code == 0
+    io.edit(old, new)
+    REGISTRY.reload()
+    r = run("io", "status", "fixture")
+    assert r.exit_code == 0 and "dut_power  off" in r.output and "description file cannot be used" in r.output, r.output
+    assert "To change something:" in r.output and why in r.output, r.output
+    for args, said in ((("read", "fixture", "lid"), "lid: closed"), (("errors", "fixture"), "no errors"),
+                       (("safe", "fixture"), "fan: 100 % (confirmed)"), (("rearm", "fixture"), "enabled again")):
+        r = run("io", *args)
+        assert r.exit_code == 0 and said in r.output, r.output
+    history = list(io.board.history)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 2 and io.board.history == history
+    io.edit(new, old)
+    REGISTRY.reload()
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    assert "cannot be used" not in run("io", "status", "fixture").output
+
+
 def test_an_output_that_has_another_name_in_the_new_file(io, run):
     io.client("long test").set("fan", 40)
     io.edit("dut_power", "relay")
@@ -216,6 +278,75 @@ def test_an_output_that_has_another_name_in_the_new_file(io, run):
     r = run("io", "read", "fixture", "relay")
     assert r.exit_code == 2 and "relay" in r.output
     assert io.board.outputs["fan"] == 40.0
+
+
+# ---- damaged notes -----------------------------------------------------------------------------------------------
+def test_after_damaged_notes_a_board_is_locked_until_it_is_enabled(io, run, tmp_path):
+    io.dies()
+    (tmp_path / BOARDS_FILE).write_bytes(b"\x00" * 30)
+    io.start()
+    r = run("io", "set", "fixture", "dut_power", "on")
+    assert r.exit_code == 2 and "damaged" in r.output and "rearm" in r.output, r.output
+    assert "damaged" in run("status").output and io.board.outputs["dut_power"] == "off"
+    assert run("io", "rearm", "fixture").exit_code == 0
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+
+
+# ---- taking it out of the instrument list ------------------------------------------------------------------------
+def configured() -> bool:
+    return any(c.id == "fixture" for c in load_instruments())
+
+
+@pytest.fixture
+def out_of_reach(make_io, run):
+    """The relay was on when the cable was pulled."""
+    io = make_io(keepalive=None)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    io.board.unplug()
+    wait_until(lambda: "No contact since" in run("status").output, timeout=6)
+    return io
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+def test_a_board_out_of_reach_that_may_be_on_is_not_removed_without_a_word(out_of_reach, run, args):
+    r = run(*args, "instruments", "remove", "fixture")
+    assert r.exit_code == 2 and "dut_power" in r.output and "no contact" in r.output and "--yes" in r.output, r.output
+    assert configured()
+    assert run(*args, "instruments", "remove", "fixture", "--yes").exit_code == 0 and not configured()
+
+
+@pytest.mark.parametrize("answer", ["y", "n", ""])
+def test_a_person_is_asked(out_of_reach, monkeypatch, answer):
+    monkeypatch.setattr("metrideck.cli._somebody_can_answer", lambda: True)
+    r = CliRunner().invoke(main, ["instruments", "remove", "fixture"], input=f"{answer}\n")
+    assert "dut_power" in r.output and "Remove it all the same?" in r.output
+    assert configured() is (answer != "y") and (r.exit_code == 0) is (answer == "y")
+
+
+def test_nobody_is_asked_about_a_board_that_can_be_reached(make_io, run):
+    """It is made safe then."""
+    io = make_io(keepalive=None)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    assert run("instruments", "remove", "fixture").exit_code == 0 and not configured()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=6)
+
+
+def test_nor_about_one_that_was_safe(make_io, run):
+    io = make_io(keepalive=None)
+    run("io", "status", "fixture")
+    io.board.unplug()
+    assert run("instruments", "remove", "fixture").exit_code == 0 and not configured()
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_without_a_service_its_notes_count(make_io, run, tmp_path, damaged):
+    io = make_io(keepalive=None)
+    io.client().set("dut_power", "on")
+    io.dies()
+    if damaged:
+        (tmp_path / BOARDS_FILE).write_bytes(b"{")
+    r = run("instruments", "remove", "fixture")
+    assert r.exit_code == 2 and ("damaged" if damaged else "dut_power") in r.output and configured(), r.output
 
 
 @pytest.mark.parametrize("change", ["the file", "the list", "removed"])

@@ -141,6 +141,18 @@ def decode_siglent_samples(raw: bytes, desc: WaveDesc) -> np.ndarray:
     return codes * (eff_vdiv / desc.code_per_div) - eff_voffset
 
 
+def siglent_rails(desc: WaveDesc) -> tuple[float, float]:
+    """The values of the lowest and highest sample of this format, in volts: a signal that reaches one of them is
+    clipped. The top of a `WORD` is the highest step of an `adc_bit` converter whose samples are left-aligned. From
+    the format alone, not yet checked on a real scope."""
+    if desc.comm_type == 1:
+        low, high = -32768, 32768 - (1 << (16 - min(max(desc.adc_bit, 8), 16)))
+    else:
+        low, high = -128, 127
+    step, offset = desc.vdiv * desc.probe / desc.code_per_div, desc.voffset * desc.probe
+    return low * step - offset, high * step - offset
+
+
 class SiglentHD(ScpiScopeBase):
     """Pure-Python LAN/TCP driver for Siglent HD oscilloscopes (SDS800X HD / 1000X HD / 2000X HD / 3000X HD)."""
 
@@ -418,6 +430,7 @@ class SiglentHD(ScpiScopeBase):
                         offset=eff_voffset,
                         trigger_offset=trig_idx,
                         sample_resolution=sample_res,
+                        rails=siglent_rails(desc),
                     )
 
                 return Capture(traces=traces, triggered=triggered, fresh=fresh)

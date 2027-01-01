@@ -6,6 +6,7 @@ Because USB and serial instruments allow one owner at a time, `Scope.open()`, `m
 
 - Starts automatically on first use and exits 10 minutes after the last client disconnects.
 - Shows a tray icon when `[gui]` is installed (green = free, amber = in use, red = last open failed); runs headless without PySide6 or with `--no-tray`. If the icon cannot be shown, `service.log` says so and the service goes on without it.
+- Ctrl+C in its terminal stops it in order, as `metrideck service --stop --force` does: what connected programs have on is switched off first. On Linux, `kill` (SIGTERM) and closing its terminal (SIGHUP; not with `nohup`) do the same. If that takes longer than 90 s after such a signal, the service ends anyway, and `service.log` says that something may still be on. `kill -9` ends it at once and switches nothing off.
 - Each registered instrument has its own independent lock, so one script can hold a scope while another polls a meter or PSU.
 
 ```python

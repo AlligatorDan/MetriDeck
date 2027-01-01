@@ -1376,16 +1376,38 @@ def _outputs_notes(engine: dict) -> list[str]:
         notes.append("after a Safe State: nothing goes on until `rearm`")
     for o in engine.get("outputs") or ():
         name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
+        owed = ": its OFF is not confirmed" if o.get("needs_off") else ""
         if o.get("state") == "on":
-            notes.append(f"{name} ON{by}")
+            notes.append(f"{name} ON{by}{owed}")
         elif (not o.get("reportable", True) or o.get("contradicted")) and o.get("last_command") is False and not o.get("uncertain") and (
                 o.get("responsible") or o.get("needs_off")):
-            notes.append(f"{name} OFF sent, not confirmed: `confirm-off` once you have looked")
-        elif o.get("state") == "unknown" and (o.get("last_command") or o.get("needs_off") or o.get("uncertain")):
-            notes.append(f"{name} may be ON{by}")
+            notes.append(f"{name} OFF sent, not confirmed{', may still be ON' if owed else ''}: `confirm-off` once you "
+                         "have looked")
+        elif owed or o.get("state") == "unknown" and (o.get("last_command") or o.get("uncertain")):
+            notes.append(f"{name} may be ON{by}{owed}")
     if engine.get("blocked"):
         notes.append(str(engine["blocked"]))
     return notes
+
+
+def _status_without_a_service(ctx: click.Context) -> None:
+    """Nobody looks after the I/O boards then, so what the last service could not make safe is said here."""
+    from .service.boards import left_by_the_last_service
+    from .service.endpoint import service_dir
+
+    left: list[dict] = []
+    try:
+        left = left_by_the_last_service(service_dir())
+    except (OSError, ValueError) as e:
+        click.echo(f"warning: what the last service left on at I/O boards is not known, as its notes cannot be read: {e}",
+                   err=True)
+    if ctx.obj["json"]:
+        click.echo(json.dumps({"instruments": {}, **({"io_left": left} if left else {})}))      # stdout stays JSON
+    click.echo(_NOT_RUNNING, err=ctx.obj["json"])
+    for b in left:
+        click.echo(f"{b['model']} on {b['endpoint']}: {', '.join(b['outputs'])} may not be at the safe value, by the notes of "
+                   "the last service, and nobody looks after it now. `metrideck safe` starts the service, and says what "
+                   "became of it", err=ctx.obj["json"])
 
 
 @main.command()
@@ -1397,9 +1419,7 @@ def status(ctx: click.Context):
     with _exit_codes(ctx):
         current = _service_status()
         if current is None:
-            if ctx.obj["json"]:
-                click.echo(json.dumps({"instruments": {}}))      # stdout stays JSON
-            click.echo(_NOT_RUNNING, err=ctx.obj["json"])
+            _status_without_a_service(ctx)
             return
         if "instruments" in current:
             data = {"instruments": current["instruments"]}
@@ -1562,12 +1582,29 @@ def instruments_add(ctx: click.Context, model, port, address, raw_options, ident
         _tell_service()
 
 
+def _somebody_can_answer() -> bool:
+    return sys.stdin.isatty()
+
+
 @instruments.command(name="remove")
 @click.argument("ident", metavar="ID")
+@click.option("--yes", is_flag=True, help="Do not ask, also if an I/O board cannot be reached and something may still be on there.")
 @click.pass_context
-def instruments_remove(ctx: click.Context, ident):
-    """Remove a configured instrument."""
+def instruments_remove(ctx: click.Context, ident, yes):
+    """Remove a configured instrument.
+
+    An I/O board that can be reached is made safe then. If it cannot, and something may still be on there, this asks first:
+    once it is removed, MetriDeck no longer makes it safe when it answers again."""
+    from .service import bench
+
     with _exit_codes(ctx):
+        if not yes and (left := bench.out_of_reach(ident)):
+            why = (f"{ident} may not be at its safe value: {', '.join(left)}. MetriDeck has no contact with it, and once it is "
+                   "removed, it no longer makes it safe when it answers again")
+            if ctx.obj["json"] or not _somebody_can_answer():
+                raise DsoError(f"{why}. To remove it all the same: metrideck instruments remove {ident} --yes")
+            if not click.confirm(f"{why}. Remove it all the same?", err=True):
+                raise DsoError(f"{ident} was not removed")
         remove_instrument(ident)
         _emit(ctx, {"removed": ident}, f"removed {ident}")
         _tell_service()

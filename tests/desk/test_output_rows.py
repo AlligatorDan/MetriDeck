@@ -228,13 +228,15 @@ def test_a_supply_fits_at_1280_x_800(qtbot, window):
     assert win.supplies_page._content.horizontalScrollBar().maximum() == 0
 
 
-def test_the_longest_texts_fit_at_1280_x_800(qtbot, window):
+@pytest.mark.parametrize("state", ["UNKNOWN (OFF sent: look at it)", "may be ON (OFF not confirmed)",
+                                   "OFF, not confirmed: may be ON"])
+def test_the_longest_texts_fit_at_1280_x_800(qtbot, window, state):
     """Every row with its longest state, `Confirm OFF`, a reason, a Safe State and another program in control."""
     win, panels = window
     p = panels[SUPPLY]
     for ch in OUTPUTS:
         label = p.w._psu_controls[ch]["state"]
-        label.setText("UNKNOWN (OFF sent: look at it)")
+        label.setText(state)
         p.w._psu_controls[ch]["confirm"].setVisible(True)
     for ch in ("CH1", "CH2"):
         p.w._psu_controls[ch]["readout"].show_values("-31.99 V", "-999.9 mA", "-102.4 W")

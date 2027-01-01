@@ -3017,3 +3017,25 @@ def test_a_save_setup_failure_does_not_mark_the_readings_stale(qtbot, library):
     fresh = panel.read_at_label.text()
     worker.failed.emit("could not save the setup: disk full")
     assert _stale_colour(panel) is None and panel.read_at_label.text() == fresh
+
+
+def test_a_settings_read_keeps_what_is_being_typed(qtbot, library):
+    panel, worker = build_199c(qtbot, library)
+    field = panel.form_controls["A range"]
+    field.hasFocus = lambda: True                    # offscreen grants no real focus
+    was = field.currentText()
+    field.setEditText("2 V")
+    worker.settings.emit(dict(panel._settings))
+    assert field.currentText() == "2 V" and field.shown == was
+    worker.writable.emit(queued(writable_choices()))
+    assert field.currentText() == "2 V"
+    field.lineEdit().editingFinished.emit()          # Enter: it is sent
+    assert "set_settings [('A range', '2 V/div')]" in worker.calls
+
+
+def test_a_settings_read_updates_a_focused_field_that_was_not_typed_in(qtbot, library):
+    panel, worker = build_199c(qtbot, library)
+    field = panel.form_controls["A range"]
+    field.hasFocus = lambda: True
+    worker.settings.emit({**panel._settings, "A range": "5 V/div"})
+    assert field.currentText() == "5 V"

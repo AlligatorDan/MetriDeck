@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import string
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -108,6 +109,16 @@ class ProtectedProfile:
         spec = self.spec(name)
         assert spec.write is not None
         return spec.write.format(ch=channel, value=value)
+
+    def sent_value(self, name: str, value: float) -> float:
+        """The number that the instrument gets for `value`: what is sent has the decimals of the profile's command."""
+        for _text, placeholder, spec, _conversion in string.Formatter().parse(self.spec(name).write or ""):
+            if placeholder == "value":
+                try:
+                    return float(format(value, spec or ""))
+                except ValueError:
+                    break                       # (not a plain number, such as 50%)
+        return value
 
     def setpoint_query(self, name: str, channel: str | None = None) -> str | None:
         spec = self.profile.commands.get(name)
@@ -254,6 +265,13 @@ def _compile(p: ScpiProfile) -> ProtectedProfile:
                 raise ValueError(f"{source}: {name}.query {text!r} is not a single query on one line (a header "
                                  "ending in ?, and at most one argument)")
             queries[_normal(text)] = text
+    if supply and len(settable) > 1:
+        for name in ("set_voltage", "set_current", "read_voltage", "read_current"):
+            spec = p.commands.get(name) or CommandSpec()
+            for attr, template in (("write", spec.write), ("query", spec.query)):
+                if template and "ch" not in {field_name for _text, field_name, *_ in string.Formatter().parse(template)}:
+                    raise ValueError(f"{source}: command {name!r} {attr} must contain {{ch}} when there are several "
+                                     "channels, or it is about whichever one is selected")
     return ProtectedProfile(profile=p, kind="supply" if supply else "load", outputs=p.switches,
                             settable=tuple(settable), modes=modes,
                             late_command_window_s=p.late_command_window_ms / 1000.0, limits=limits,

@@ -100,6 +100,14 @@ def decode_rigol_samples(raw: bytes, pre: RigolPreamble) -> np.ndarray:
     return (codes - pre.yorig - pre.yref) * pre.yinc
 
 
+def rigol_rails(pre: RigolPreamble) -> tuple[float, float]:
+    """The values of the lowest and highest sample of this format, in volts: a signal that reaches one of them is
+    clipped. The top of a `WORD` is the highest step of a left-aligned 12-bit converter. From the format alone, not
+    yet checked on a real scope."""
+    high = 65520 if pre.fmt == 1 else 255
+    return (0 - pre.yorig - pre.yref) * pre.yinc, (high - pre.yorig - pre.yref) * pre.yinc
+
+
 class RigolDHO(ScpiScopeBase):
     """Pure-Python LAN/TCP driver for Rigol DHO800 / DHO900 12-bit oscilloscopes (default TCP port 5555)."""
 
@@ -374,6 +382,7 @@ class RigolDHO(ScpiScopeBase):
                         offset=voff,
                         trigger_offset=trig_idx,
                         sample_resolution=pre.yinc,
+                        rails=rigol_rails(pre),
                     )
 
                 return Capture(traces=traces, triggered=triggered, fresh=fresh)

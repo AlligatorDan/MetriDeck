@@ -180,6 +180,21 @@ def test_nor_does_it_enable_one_whose_lock_could_not_be_written_to_disk(io, monk
     wait_until(lambda: io.note()["bench-fixture@com7"]["latch"])        # and the next service knows it, too
 
 
+def test_nor_one_that_is_locked_while_the_file_is_taken_over(io, monkeypatch):
+    def disk_is_full(*_args, **_kw):
+        raise OSError("no space left on the disk")
+    close = io.io.close
+
+    def locked_just_before(**kw):
+        io.io.safe_state("somebody else")                       # (everything is safe then, so the board is free again)
+        return close(**kw)
+    monkeypatch.setattr(io.service._boards.notes(), "save_state", disk_is_full)
+    monkeypatch.setattr(io.io, "close", locked_just_before)
+    io.edit("safe: 100", "safe: 80")
+    view = io.client().view()
+    assert view.output("fan").safe == 80.0 and view.latched and view.lock.by == "somebody else"
+
+
 def test_a_file_that_is_read_again_while_the_service_stops(io, monkeypatch):
     """The controller for the new description is not left behind: it would keep the port."""
     made, go_on, make = threading.Event(), threading.Event(), io.service._boards._controller
@@ -207,6 +222,17 @@ def test_a_file_that_was_broken_meanwhile(io):
         io.client()
     io.edit("safe: 200", "safe: 90")
     assert io.client().view().output("fan").safe == 90.0
+
+
+def test_whoever_opened_it_only_to_look_changes_nothing(io):
+    io.edit("safe: 100", "safe: 200")
+    with io.client("looks", only_looks=True) as c:
+        assert c.refresh().output("fan").safe == 100.0 and "0 to 100" in c.view().note
+        for change in (lambda: c.set("dut_power", "on"), lambda: c.run("move", {"steps": 1}), lambda: c.check_timer(1)):
+            with pytest.raises(DsoError, match="only to look"):
+                change()
+        assert io.board.history == []
+        assert [r.outcome for r in c.safe_state().results] == ["confirmed"] * 2
 
 
 def test_a_file_that_describes_another_board_now(io):
@@ -287,6 +313,36 @@ def test_but_not_if_it_leaves_out_what_may_still_be_on(make_io):
     assert [o.channel for o in view.outputs] == ["dut_power", "fan"] and "description file has changed" in view.note
     io.board.plug_in()
     wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
+
+
+# ---- a board that does not answer ------------------------------------------------------------------------------
+def test_who_looks_at_a_board_that_does_not_answer_waits_for_one_try_only(io, monkeypatch):
+    """Each try may take 10 s: an Arduino needs time to start. The next one is made all the same, and at once."""
+    connects, go_on, connect = [], [threading.Event(), threading.Event()], io.io._connect
+
+    def opens(_patience) -> None:
+        connects.append(None)
+        go_on[min(len(connects), 2) - 1].wait(20)
+        raise ExchangeFailed("nobody there", kind="lost")
+
+    def link():
+        made = connect()
+        made.open = opens
+        return made
+    monkeypatch.setattr(io.io, "_connect", link)
+    c, views = io.client(), []
+    wait_until(lambda: len(connects) == 1, timeout=5)           # (the first try begins when the board is opened)
+    looks = threading.Thread(target=lambda: views.append(c.refresh()))
+    looks.start()
+    wait_until(lambda: io.io._worker._others, timeout=5)
+    go_on[0].set()
+    looks.join(10)
+    try:
+        assert views and views[0].contact == "lost" and "nobody there" in views[0].last_error.why
+        assert {r.fault for r in views[0].inputs} == {"stale"}
+        wait_until(lambda: len(connects) == 2, timeout=5)
+    finally:
+        go_on[1].set()
 
 
 # ---- a board that is taken out of the list ----------------------------------------------------------------------

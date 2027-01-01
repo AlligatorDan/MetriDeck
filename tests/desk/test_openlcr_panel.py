@@ -621,3 +621,23 @@ def test_the_last_reading_does_not_look_current_once_the_meter_is_gone(qtbot, nf
     panel.refresh_button.click()
     qtbot.waitUntil(lambda: panel.primary_readout_label.text().startswith("C ="), timeout=4000)
     assert panel.state_badge.text() != "NO CONTACT"
+
+
+@pytest.mark.parametrize("end", ["stop", "clear", "by itself"])
+def test_the_limits_are_locked_while_auto_stab_runs(qtbot, library: Library, tmp_path: Path, end):
+    worker, _link = _make_worker(FakeLCRLink(OpenFixtureDut()))     # no part on the fixture: the batch waits
+    panel = OpenLcrPanel(OPENLCR_CONFIG, library, worker, reports_dir=tmp_path / "reports")
+    qtbot.addWidget(panel)
+    limits = (panel.nominal_spin, panel.unit_combo, panel.param_combo, panel.tol_spin, panel.sec_max_edit)
+    try:
+        panel.auto_batch_button.click()
+        assert not any(w.isEnabled() for w in limits)
+        if end == "stop":
+            panel.auto_batch_button.click()
+        elif end == "clear":
+            panel.clear_batch_button.click()
+        else:
+            worker.auto_batch_ended.emit(panel._auto_batch_gen)
+        assert all(w.isEnabled() for w in limits)
+    finally:
+        assert panel.shutdown() is True
