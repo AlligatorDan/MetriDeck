@@ -14,14 +14,13 @@ from .. import hardware as hw
 from ..instruments.openlcr.protocol import (SUPPORTED_CIRCUITS, SUPPORTED_FREQUENCIES, SUPPORTED_FUNCS, SUPPORTED_SECS,
                                             SUPPORTED_SPEEDS, format_bias_arg, format_freq_arg, format_level_arg)
 from ..instruments.scpi_scopes import Hantek2xx2
-from ..scope import COMPUTED_ITEMS
+from ..scope import SAMPLE_ITEMS
 from ..units import format_eng, parse_unit
 from .bind import BoundReading, BoundRole
 from .expand import PlannedStep
 from .fields import (LIMITS, Items, Limits, Table, Word, Wrong, a_number, a_switch, a_table, a_word, items, limits, nearest,
                      needed, one_of, only, quantity)
 
-CAPTURE_ITEMS = {**COMPUTED_ITEMS, "fall": "fall_time"}         # what a check on a capture can ask: the method of its `Trace`
 _CHANNEL = re.compile(r"(?i)(?:ch)?([1-9])")
 _VOLTS_AMPS = (("volts", "V"), ("amps", "A"))
 _MODE_UNITS = {"CC": "A", "CV": "V", "CP": "W", "CR": "Ω"}
@@ -56,7 +55,7 @@ class Walk:
 
     def number(self, name: Word, step: PlannedStep) -> str:
         """The full name of an earlier result: the one in the same round of the sweep comes first."""
-        places = [*(f"{round_}.{name}" for round_ in reversed(step.within)), str(name)]
+        places = places_of(name, step)
         for place in places:
             if place in self.results:
                 return place
@@ -65,6 +64,11 @@ class Walk:
         if any(place in self.names for place in places):
             raise Wrong(name, f"{name!r} is not a number that has been measured before this step")
         raise Wrong(name, f"there is no result {name!r}{nearest(name, self.results)}")
+
+
+def places_of(name: str, step: PlannedStep) -> list[str]:
+    """What the result `name` can be called, seen from this step: the first that there is, is meant."""
+    return [*(f"{round_}.{name}" for round_ in reversed(step.within)), str(name)]
 
 
 def fits(found: Limits, reading: BoundReading, at: Word) -> None:
@@ -76,6 +80,9 @@ def fits(found: Limits, reading: BoundReading, at: Word) -> None:
             raise Wrong(found.must_be, f"{at} is one of {', '.join(reading.words)}, never {found.must_be!r}")
     elif found and reading.words is not None:
         raise Wrong(found.line, f"{at} is one of {', '.join(reading.words)}: it needs must_be, not min or max")
+    elif found.unit is not None and reading.never_said:
+        raise Wrong(found.line, f"{at}: the instrument does not say which unit that is in, so write its limits without "
+                                f"{found.unit}" + (f", or read one of {', '.join(reading.instead)}" if reading.instead else ""))
     elif found.unit is not None and reading.unit is not None:
         known = parse_unit(reading.unit)
         if known is None or known[0] != found.unit:
@@ -522,7 +529,7 @@ class Capture(Action):
             channel, item = self.item(bound, key)
             if channel not in numbers:
                 raise Wrong(key, f"{self.name}: {key} is checked, but channel {channel} is not captured")
-            unit = hw.MEASURE_UNITS.get(item, "V" if bound.model.id == "dso2d15" else None)
+            unit = hw.MEASURE_UNITS.get(item, None if bound.is_fluke else "V")
             fits(found, BoundReading(str(self.role), item, unit), key)
             walk.results.add(f"{step.name}.ch{channel}.{item}")
 
@@ -538,8 +545,8 @@ class Capture(Action):
         channel, dot, item = key.rpartition(".")
         if not dot:
             raise Wrong(key, f"{self.name}: a check is written CHANNEL.ITEM, like ch1.vpp, not {key!r}")
-        if item not in CAPTURE_ITEMS:
-            raise Wrong(key, f"{self.name}: a capture has no {item!r}{nearest(item, CAPTURE_ITEMS)}")
+        if item not in SAMPLE_ITEMS:
+            raise Wrong(key, f"{self.name}: a capture has no {item!r}{nearest(item, SAMPLE_ITEMS)}")
         return _channel_of(bound, Word(channel, key.line), self.name), item
 
     def __str__(self) -> str:

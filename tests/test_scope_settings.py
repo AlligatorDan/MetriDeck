@@ -160,6 +160,17 @@ def test_preserved_restores_on_exception(scope):
     assert scope.settings() == before
 
 
+def test_preserved_leaves_out_what_it_is_told_to(scope):
+    """A generator that was on before is not switched on again; an outer block that wants it back still gets it."""
+    scope.gen.enabled = True
+    with scope.preserved():
+        with scope.preserved(but_not=":DDS"):
+            scope.ch1.scale = 2
+            scope.gen.enabled = False
+        assert scope.gen.enabled is False and scope.ch1.scale != 2
+    assert scope.gen.enabled is True
+
+
 def test_preserved_restore_tolerates_snap_and_drops(scope):
     scope.ch2.scale = 1
     scope.trigger.source = 2

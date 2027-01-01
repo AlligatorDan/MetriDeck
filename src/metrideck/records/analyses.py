@@ -14,7 +14,7 @@ from typing import Callable
 import numpy as np
 
 from metrideck.analysis import Event, Spectrum, Stats, UnusableSignal
-from metrideck.records.math_channels import MATH_IDS, MathDef, _default_name, evaluate, parse_defs, to_json
+from metrideck.records.math_channels import MATH_IDS, _default_name, evaluate, parse_defs, to_json
 from metrideck.waveform import Capture, Trace
 
 TOOLS = ("events", "stats", "spectrum", "measurements")

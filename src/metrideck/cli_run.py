@@ -1,16 +1,25 @@
 """`metrideck run`: a test plan on the bench, or on simulators."""
 from __future__ import annotations
 
+import contextlib
 import json
+import signal
 import sys
-from typing import TYPE_CHECKING
+import threading
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import click
 
 from .cli_fluke import CliError, _exit_codes
 
 if TYPE_CHECKING:
+    from .records.run_record import RunRecord
     from .runner.check import CheckedPlan, CheckedStep
+    from .runner.run import Runner
+
+_WORDS = {"passed": "PASS ", "failed": "FAIL ", "error": "ERROR", "aborted": "STOP ", "done": "done "}
 
 
 def _bindings(ctx: click.Context, param: click.Parameter, given: tuple[str, ...]) -> dict[str, str]:
@@ -32,12 +41,24 @@ def _bindings(ctx: click.Context, param: click.Parameter, given: tuple[str, ...]
               help="Which instrument plays a role (default: the one with the role's name). Can be given more than once.")
 @click.option("--bench", type=click.Path(exists=True, dir_okay=False), help="A file with such bindings; --bind goes first.")
 @click.option("--fake", is_flag=True, help="Simulated instruments. A role without an instrument gets one that suits it.")
+@click.option("--uut", default="", metavar="NAME", help="What is tested, such as its serial number: for the record.")
+@click.option("--operator", default="", metavar="NAME", help="Who tests it: for the record.")
+@click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=None, metavar="DIR",
+              help="Where the folder of the run goes (default: MetriDeck\\runs in the documents folder).")
+@click.option("--junit", type=click.Path(dir_okay=False, path_type=Path), default=None, metavar="FILE",
+              help="Write the result as JUnit XML, too, for a CI system.")
 @click.pass_context
-def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool) -> None:
-    """Check a test plan: a YAML file with the steps of a board test.
+def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool, uut: str,
+        operator: str, out_dir: Path | None, junit: Path | None) -> None:
+    """Carry out a test plan: a YAML file with the steps of a board test. So far only on simulators (--fake).
 
-    Everything that is wrong with it is listed with its line, and the exit code is 2. (Carrying a plan out is not built yet:
-    for now there is only --check.)
+    The whole plan is checked first. Everything that is wrong with it is listed with its line, and nothing is switched.
+    However the run ends, what it has switched on is switched off again. Ctrl-C stops it; a second Ctrl-C is an Emergency
+    Abort, which uses the Safe State of the whole bench.
+
+    \b
+    Exit codes: 0 passed, or done without a check; 1 a limit was not met; 2 something did not work;
+    130 stopped by a person.
     """
     from .runner.bind import load_bench
     from .runner.check import check_plan, problems_as_json
@@ -45,8 +66,11 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
     from .runner.plan import load_plan
 
     as_json, fake = bool(ctx.obj["json"]), bool(fake or ctx.obj.get("fake"))
-    if not only_check:
-        raise click.UsageError("a plan can only be checked so far: add --check", ctx)
+    if not (only_check or fake):
+        raise click.UsageError("a plan can only be carried out on simulators so far: add --fake, or --check to look for "
+                               "mistakes with your own instruments", ctx)
+    if only_check and (uut or operator or out_dir or junit):
+        raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out or --junit", ctx)
     with _exit_codes(ctx):
         try:
             loaded = load_plan(plan)
@@ -60,7 +84,83 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
             else:
                 click.echo("\n".join(f"error: {line}" for line in str(exc).splitlines()), err=True)
             ctx.exit(2)
-        click.echo(json.dumps({"ok": True, **checked.to_json()}, indent=2) if as_json else "\n".join(_shown(checked)))
+        if only_check:
+            click.echo(json.dumps({"ok": True, **checked.to_json()}, indent=2) if as_json else "\n".join(_shown(checked)))
+            return
+        from .runner.junit import write_junit
+        from .runner.run import Runner
+
+        runner = Runner(checked, uut=uut, operator=operator, runs_dir=out_dir, ask=None if fake else _ask,
+                        on_event=None if as_json else _progress(checked))
+        with _ctrl_c(runner):
+            record = runner.run()
+        click.echo(json.dumps(record.to_json(), indent=2, ensure_ascii=False) if as_json else "\n".join(_result(record)))
+        if junit is not None:
+            write_junit(record, junit)
+        ctx.exit(record.exit_code)
+
+
+@contextlib.contextmanager
+def _ctrl_c(runner: Runner) -> Iterator[None]:
+    """The first one stops the run once the request to the instrument that is under way has its answer: cut off in the middle,
+    the connection would be of no more use, and it is needed to switch off. The second one is an Emergency Abort."""
+    def pressed(_signal: int, _frame: object) -> None:
+        if runner.stopping:
+            runner.emergency_abort()
+            return
+        runner.stop()
+        if runner.asking:
+            raise KeyboardInterrupt
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    before = signal.signal(signal.SIGINT, pressed)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def _ask(text: str, question: bool) -> bool | None:
+    try:
+        if question:
+            return click.confirm(f"{text}  Passed?", default=None)
+        click.prompt(f"{text}  (Enter when it is done)", default="", show_default=False)
+        return True
+    except click.Abort:
+        return None
+
+
+def _progress(checked: CheckedPlan) -> Any:
+    width = min(max((len(s.name) for s in (*checked.steps, *checked.teardown)), default=0), 48)
+    what = {s.name: f"{s.action.name} {s.action}" for s in (*checked.steps, *checked.teardown)}
+
+    def show(event: Mapping[str, Any]) -> None:
+        from .records.run_record import Value
+
+        if event["event"] == "step_ended":
+            said = event["why"] or ", ".join(str(Value(**v)) for v in event["values"]) or what[event["step"]]
+            click.echo(f"{_WORDS.get(event['status'], event['status'])} {event['step']:<{width}}  {said}")
+        elif event["event"] == "retry":
+            click.echo(f"again {event['step']:<{width}}  {event['why']}")
+        elif event["event"] == "note":
+            click.echo(f"note: {event['text']}", err=True)
+    return show
+
+
+def _result(record: RunRecord) -> list[str]:
+    retried = [s.name for s in record.steps if s.passed_on_retry]
+    lines = [f"{record.verdict}: {record.plan}{f', {record.uut}' if record.uut else ''}{f'. {record.why}' if record.why else ''}"]
+    if retried:
+        lines.append(f"Passed only when it was repeated: {', '.join(retried)}")
+    if record.outputs:
+        words = {"may_be_on": "MAY STILL BE ON", "unconfirmed": "switched off, but cannot say so: look at it"}
+        lines.append("Outputs: " + ", ".join(f"{o.name} {words.get(o.state, o.state)}" for o in record.outputs.values()))
+    lines.append(f"Record: {record.folder}")
+    if record.simulated:
+        lines.append("These were simulated instruments: the result says nothing about a board.")
+    return lines
 
 
 def _shown(checked: CheckedPlan) -> list[str]:

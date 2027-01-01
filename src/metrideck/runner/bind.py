@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .. import hardware as hw
@@ -29,6 +29,8 @@ class BoundReading:
     name: str                                       # as the instrument's log has it: CH1.voltage, t_board
     unit: str | None = None                         # None: not known before it is read
     words: tuple[str, ...] | None = None            # a named value: these are its names
+    never_said: bool = False                        # the instrument gives a number and never its unit
+    instead: tuple[str, ...] = ()                   # then: other readings of it whose unit is known
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,12 @@ class BoundRole:
     channel: str | None = None                      # of a supply
     limits: ProtectedProfile | None = None          # of a supply or load
     board: IoProfile | None = None
+    own: bool = False                               # nobody has said which one: it gets a simulator of its own
+
+    @property
+    def unit(self) -> str:
+        """Two roles with the same are the same instrument."""
+        return f"simulated for {self.role.name}" if self.own else self.instrument
 
     @property
     def is_fluke(self) -> bool:
@@ -65,9 +73,27 @@ class BoundRole:
         known = () if self.role.kind == "generator" else tuple(
             r for r in self.model.readings if (self.channel is None or r.startswith(f"{self.channel}."))
             and ("." in r or not self.model.has_multimeter))        # (plans use a handheld as a scope only)
+        known += tuple(name for name in self._functions() if name not in known)
         if name not in known:
             raise Wrong(at, f"{at}: {me} has no reading {name!r}{nearest(name, known)}")
-        return BoundReading(self.role.name, name, self._unit(name))
+        unit = self._unit(name)
+        return BoundReading(self.role.name, name, unit, never_said=unit is None and self._never_says_units(),
+                            instead=self._functions())
+
+    def _functions(self) -> tuple[str, ...]:
+        """Of a multimeter with a YAML profile: `vdc`, `res`, ... select the function that they read, and have a unit."""
+        registration = REGISTRY.get(self.model.id)
+        if self.role.kind != "meter" or registration is None or registration.profile is None:
+            return ()
+        return tuple(key.removeprefix("read_") for key, command in registration.profile.commands.items()
+                     if key.startswith("read_") and command.query and command.unit)
+
+    def _never_says_units(self) -> bool:
+        if self.is_fluke:
+            fluke = FLUKES[self.model.id]                   # one that names its readings by input gives only the number
+            return all(name.partition(".")[0] in fluke.inputs for name in fluke.reading_fields)
+        registration = REGISTRY.get(self.model.id)
+        return self.role.kind == "meter" and registration is not None and registration.profile is not None
 
     def _unit(self, name: str) -> str | None:
         registration = REGISTRY.get(self.model.id)
@@ -76,8 +102,8 @@ class BoundRole:
         if self.role.kind == "lcr":
             return {"z": "Ω", "theta": "°"}.get(name)
         if self.is_fluke:
-            return None                             # whatever its display shows
-        return hw.MEASURE_UNITS.get(name.rpartition(".")[2], "V" if self.model.id == "dso2d15" else None)
+            return FLUKES[self.model.id].reading_units.get(name)    # None: whatever its display shows
+        return hw.MEASURE_UNITS.get(name.rpartition(".")[2], "V" if self.role.kind == "scope" and "." in name else None)
 
 
 # ---- what the user says ----------------------------------------------------------------------------------------
@@ -113,7 +139,7 @@ def bind_roles(roles: Mapping[str, Role], binding: Mapping[str, str] | None = No
     taken: dict[tuple[str, str], str] = {}
     for name, one in bound.items():
         for output in one.switches:
-            other = taken.setdefault((one.instrument, output), name)
+            other = taken.setdefault((one.unit, output), name)
             if other != name:
                 problems.append(Problem(one.role.line, f"{name} and {other} are both {output} of {one.instrument}: an output "
                                                        "can have only one role"))
@@ -131,7 +157,7 @@ def _bound(role: Role, named: str | None, configs: list[InstrumentConfig], fake:
             raise Wrong(role.line, f"{role.name}: which board? Name its description file: --bind {role.name}=ID")
         for number, model in enumerate(models, 1):
             try:
-                return _suited(role, model, model, None)
+                return replace(_suited(role, model, model, None), own=True)
             except Wrong:
                 if number == len(models):
                     raise

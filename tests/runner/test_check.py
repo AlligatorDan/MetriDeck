@@ -48,7 +48,7 @@ def test_nothing_is_opened(monkeypatch):
     # roles, readings, units
     ("set_output: {role: rail, volts", "set_output: {role: rial, volts", "set_output: {role: rial", "did you mean 'rail'"),
     ("set_output: {role: rail, volts", "set_output: {role: sink, volts", "set_output: {role: sink", "the role sink is load; this needs one that is supply"),
-    ("read: dmm.primary, min: 4.9, timeout", "read: dmm.main, min: 4.9, timeout", "wait_until", "no reading 'main' (there is: primary)"),
+    ("read: dmm.primary, min: 4.9, timeout", "read: dmm.main, min: 4.9, timeout", "wait_until", "no reading 'main' (there is: primary, vdc"),
     ("read: dmm.primary, min: 4.9, timeout", "read: dmm, min: 4.9, timeout", "wait_until", "written ROLE.READING"),
     ("read: dmm.primary, min: 4.9, timeout", "read: rail.CH1.voltage, min: 4.9 A, timeout", "wait_until", "is in V, not A"),
     ("read: dmm.primary, min: 4.9, timeout", "read: rail.CH2.voltage, min: 4.9, timeout", "wait_until", "no reading 'CH2.voltage'"),

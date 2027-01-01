@@ -1,10 +1,10 @@
 # MetriDeck Strategic Roadmap & Agent Reference Plan
 
 > **Purpose:** Authoritative product scope, architectural invariants, and phased roadmap for contributors and AI coding agents working on `AlligatorDan/MetriDeck`.
-> **Current Baseline:** `v0.5.2` (MIT, Python 3.12 to 3.15, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
+> **Current Baseline:** `v0.6.0` (MIT, Python 3.12 to 3.15, optional PySide6 `[gui]`, `[plot]`, `[fluke]`, `[io]`, `[parquet]`, and `[hdf5]` extras, background service, unified `metrideck` CLI, Python API, `pytest` plugin, built-in trigger-aligned simulator `--demo` / `--fake`).
 > **Currently Tested Hardware:** Hantek DSO2D15 (`fw 3.0.0(230831.00)`), Fluke 123 (`V02.04`), Fluke 199C (`V08.04`), Fluke 190-202 (`V11.46`), and FNIRSI LC1020E (`OpenLCR v1.0.0` and `v1.1.2`) on Windows 11 (x64). The Arduino Mega 2560 and STM32 Nucleo-F446RE passed a [USB readback check](guides/bench-io.md#checked-on-the-bench) as I/O boards, without external loads.
-> **Next Version:** `v0.6.0` with [Phase 4](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060): test workflows, live monitoring and reports.
-> **Last reviewed:** 2026-12-29, against the [known issues](known-issues.md) and the current versions of all dependencies.
+> **Next Version:** `v0.6.1` with the next part of [Phase 4](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060): guards and scripted faults for test plans.
+> **Last reviewed:** 2026-12-31, against the [known issues](known-issues.md) and the current versions of all dependencies.
 
 ---
 
@@ -81,12 +81,13 @@ Every PR or feature implementation must enforce these nine rules:
 
 ## 3. Where Things Stand
 
-As of 2026-12-29. **Next version: `v0.6.0`, Phase 4.** Python 3.12 is the oldest supported version.
+As of 2026-12-31. **Next version: `v0.6.1`, the next part of Phase 4.** Python 3.12 is the oldest supported version.
 
 | Version | What | Software | On real hardware |
 | --- | --- | --- | --- |
 | `v0.2.0` to `v0.5.2` | [Released phases](#released-phases) | ✅ Released | Partly, see below |
-| **`v0.6.0`** | [Phase 4: test workflows, live monitoring & reports](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060) | **Next** | On the instruments already tested first |
+| `v0.6.0` | [Phase 4](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060), first part: test plans on simulators, `metrideck report`, the Hantek 2C/2D handhelds | ✅ Released | ❌ None: simulators only |
+| **`v0.6.x`** | [Phase 4](#phase-4-automated-test-workflows-live-monitoring-guards--auto-reporting-v060), the rest: guards, faults, plans on real instruments, reports of runs, masks, the Run tab | **Next** | On the instruments already tested first |
 | `v0.7.0` | [Phase 5: bus decoders, handoff exports & MCP](#phase-5-bus-decoders-handoff-exports--agent-mcp-integration-v070) | Planned | - |
 
 ### Released Phases
@@ -152,13 +153,13 @@ The details are in the [release notes](release-notes.md); the former task lists 
 3. **P4.3:** mask testing, as a function first and then as a step.
 4. **P4.4:** the Run tab, last, once the plan format has settled.
 
-If `v0.6.0` gets too large, it can be released after step 2, and the rest follow as `v0.6.x`.
+`v0.6.0` has P4.0 and the runner on simulators. The rest follows as `v0.6.x` (decided on 2026-12-31: the Hantek handhelds and the reports were not to wait for it).
 
 * **[P4.0] What Has to Be Right First**
   * ✅ **Done in `v0.5.2`:** captures that can carry a verdict, and a generator that goes off after an interrupted run (on the simulator; the check on the real Hantek is [open](#open-bench-checks)).
   * **Only outputs under the engine:** a plan that switches a supply or load from a plugin driver (K18) is refused before it starts.
-  * ✅ **Done, for `v0.6.0`:** the Qt-free core of the Library and the report moved from `metrideck.desk` to `metrideck.records`, with `metrideck report` for any saved record (Invariant #1).
-* **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner** ([design](superpowers/specs/2026-12-31-test-plans-and-runner-design.md), approved; the plan format and `metrideck run --check` are built, the runner itself is next)
+  * ✅ **Done in `v0.6.0`:** the Qt-free core of the Library and the report moved from `metrideck.desk` to `metrideck.records`, with `metrideck report` for any saved record (Invariant #1).
+* **[P4.1] Declarative Workflow / Test-Plan Schema & Headless Runner** ([design](superpowers/specs/2026-12-31-test-plans-and-runner-design.md), approved; the plan format, `metrideck run --check` and the runner on simulators are built; guards and scripted faults are next)
   * Define versioned YAML/TOML test-plan schema (`*.metrideck.yaml`) separating:
     * **Bench Binding (Logical Roles):** Maps abstract roles (`rail_psu`, `main_scope`, `dmm_vout`, `lcr`, `fixture_io`) to physical or `--fake` instruments/channels so the same board test runs across different benches without editing steps.
     * **Ordered Steps & Sweeps:** Typed built-in actions (`set_output`, `set_generator`, `wait_settle`, `capture_scope`, `measure_scope`, `measure_meter`, `lcr_sweep`, `log_window`, `set_io`, `run_io`, `read_io`, `assert_io`, `wait_until` with mandatory `timeout_s`, `check_limit`, `check_mask`, `operator_prompt`) plus deterministic parameter-sweep loops (e.g., input voltage / load current / thermal soak grids). The I/O steps take the channel names, values and units of the board's description file, as `metrideck io set`, `run` and `read` do.

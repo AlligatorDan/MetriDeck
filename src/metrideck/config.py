@@ -45,6 +45,7 @@ class DeskConfig:
     captures_dir: Path = field(default_factory=lambda: _docs("captures"))
     reports_dir: Path = field(default_factory=lambda: _docs("reports"))
     logs_dir: Path = field(default_factory=lambda: _docs("logs"))
+    runs_dir: Path = field(default_factory=lambda: _docs("runs"))       # a folder for each run of a test plan
     theme: str = "dark"                                   # "dark" | "light"
     report_sections: dict = field(default_factory=dict)   # empty = defaults
     window: dict = field(default_factory=dict)            # geometry etc.
@@ -75,7 +76,7 @@ class DeskConfig:
 
     def _take(self, raw: dict) -> None:
         cfg = self
-        for key in ("captures_dir", "reports_dir", "logs_dir"):
+        for key in ("captures_dir", "reports_dir", "logs_dir", "runs_dir"):
             if isinstance(raw.get(key), str) and raw[key]:
                 setattr(cfg, key, Path(raw[key]))
         if raw.get("theme") in ("dark", "light"):
@@ -108,7 +109,7 @@ class DeskConfig:
 
     def _data(self) -> dict:
         return {"captures_dir": str(self.captures_dir), "reports_dir": str(self.reports_dir),
-                "logs_dir": str(self.logs_dir),
+                "logs_dir": str(self.logs_dir), "runs_dir": str(self.runs_dir),
                 "theme": self.theme, "report_sections": self.report_sections, "window": self.window,
                 "math": self.math, "meter_deck": self.meter_deck, "open_port": self.open_port}
 

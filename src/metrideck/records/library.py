@@ -110,7 +110,7 @@ def is_log_group(group: dict | None) -> bool:
     own (`datalog.writer.reserve_stem`, which `TrendPlot` uses too): the instant the log started, then its
     name, then "_2", "_3", ... if that name was taken. A bench run's hex id is asked about first and stays
     a bench run's, which is what the manifest lookup beside it depends on."""
-    if group is None:
+    if group is None or "run" in group:                 # (a test run's folder is named the same way)
         return False
     ident = group.get("id")
     if not isinstance(ident, str) or not ident.strip():
@@ -125,6 +125,8 @@ def group_mark(group: dict | None) -> str:
     The full outcome of the run is its manifest, not this."""
     if group is None:
         return ""
+    if "run" in group:
+        return f"Test run {group.get('id')}"
     if is_log_group(group):
         return f"Log {group['id']}"
     started = str(group.get("started") or "")
