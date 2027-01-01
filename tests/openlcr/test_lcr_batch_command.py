@@ -65,3 +65,15 @@ def test_an_error_before_the_first_part_saves_nothing(tmp_path, monkeypatch):
     out = tmp_path / "out.csv"
     said = CliRunner().invoke(cli.main, [*BATCH, "--manual", "--csv", str(out)])
     assert said.exit_code == 2 and not out.exists()
+
+
+@pytest.mark.parametrize("named", [[], ["--sec-param", "auto"]])
+@pytest.mark.parametrize("limit", ["--sec-max", "--sec-min"])
+def test_a_secondary_limit_needs_its_quantity(limit, named):
+    said = CliRunner().invoke(cli.main, [*BATCH, "--manual", limit, "0.5", *named])
+    assert said.exit_code == 2 and "need --sec-param" in said.output and "PASS" not in said.output
+
+
+def test_a_secondary_limit_with_its_quantity_is_judged():
+    said = CliRunner().invoke(cli.main, [*BATCH, "--manual", "--sec-max", "1e9", "--sec-param", "ESR"])
+    assert "need --sec-param" not in said.output and "LCR batch:" in said.output

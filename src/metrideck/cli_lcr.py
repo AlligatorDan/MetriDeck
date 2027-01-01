@@ -497,8 +497,8 @@ def sweep(
 @click.option("--tol-low", default=None, type=float, help="Explicit minimum passing value.")
 @click.option("--tol-high", default=None, type=float, help="Explicit maximum passing value.")
 @click.option("--sec-param", default=None, help="Optional secondary parameter check (ESR, D, Q, THETA, X).")
-@click.option("--sec-max", default=None, type=float, help="Maximum passing secondary value.")
-@click.option("--sec-min", default=None, type=float, help="Minimum passing secondary value.")
+@click.option("--sec-max", default=None, type=float, help="Maximum passing secondary value (needs --sec-param).")
+@click.option("--sec-min", default=None, type=float, help="Minimum passing secondary value (needs --sec-param).")
 @click.option("--count", default=1, show_default=True, type=click.IntRange(min=1), help="Number of parts to log.")
 @click.option("--manual", is_flag=True, help="Capture immediately via record_manual() instead of waiting for part changes.")
 @click.option("--wait-ms", default=5000, show_default=True, type=int, help="Stabilization wait timeout (ms).")
@@ -551,6 +551,9 @@ def batch(
         sec_min=sec_min,
     )
     spec.bounds()  # fail fast before talking to the meter if tolerance is missing/invalid
+    if (sec_max is not None or sec_min is not None) and (sec_param or "").strip().upper() in ("", "AUTO"):
+        raise ValueError("--sec-max and --sec-min need --sec-param (ESR, D, Q, THETA or X): without it the limit "
+                         "is compared with whichever secondary value the meter shows")
     session = meter.batch_session(spec, name=name, notes=notes, wait_stable_ms=wait_ms)
     stopped: BaseException | None = None
     try:
