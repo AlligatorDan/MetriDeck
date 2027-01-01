@@ -2105,3 +2105,16 @@ def test_footer_of_a_min_max_record_takes_peak_to_peak_from_the_pairs(qtbot):
     v.show_capture(Capture({1: Trace(1, (lo + hi) / 2, 1e3, 2.0, 0.0, envelope=(lo, hi))}, True))
     text = v._stats_label.text()
     assert "10.0 Vpp" in text and "rms" not in text
+
+
+def test_fit_fills_the_plot_with_a_small_signal(qtbot):
+    volts = 100e-6 * np.sin(np.linspace(0, 20, 1000))                      # 200 µA peak to peak
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, volts, 1e3, 1.0, 0.0, unit="A")}, True))
+    v.fit()
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert np.ptp(volts) / (hi - lo) > 0.8
+    v.show_capture(Capture({1: Trace(1, np.full(1000, 2.0), 1e3, 1.0, 0.0)}, True))
+    lo, hi = v.plot.getPlotItem().vb.viewRange()[1]
+    assert (lo, hi) == pytest.approx((1.999, 2.001))                       # a flat one keeps a fixed margin

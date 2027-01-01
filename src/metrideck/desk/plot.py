@@ -1644,7 +1644,9 @@ class WaveformView(QWidget):
                 if envs:
                     lo = min(a for a, _ in envs)
                     hi = max(b for _, b in envs)
-                    pad = max((hi - lo) * 0.08, 1e-3)
+                    # the margin follows the signal's size; a flat one (to rounding) needs a fixed one
+                    flat = hi - lo <= 1e-9 * max(abs(lo), abs(hi))
+                    pad = 1e-3 if flat else (hi - lo) * 0.08
                     vb.setYRange(lo - pad, hi + pad, padding=0)
                 continue
             lo, hi = rng
