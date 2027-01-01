@@ -9,7 +9,7 @@ from metrideck.auxio.fields import digits
 from metrideck.auxio.profile import io_profile_from_text, load_io_profile, parse_io_profile
 
 from . import rig
-from .rig import described, profile
+from .rig import TEXT, described, profile
 
 
 def test_the_example_of_the_design():
@@ -82,6 +82,18 @@ def test_a_number_read_back_counts_within_its_tolerance():
     outputs = described()["outputs"]
     del outputs["fan"]["tolerance"]
     assert profile(outputs=outputs).outputs["fan"].tolerance == 0.5       # 0.5 % of the range
+
+
+@pytest.mark.parametrize("text", [TEXT, rig.MODULE])
+def test_a_tolerance_as_wide_as_the_range_is_refused(text):
+    """Every reading would count as the safe value."""
+    outputs = described(text)["outputs"]
+    for wide in (25.1, 100, 1e9):
+        outputs["fan"]["tolerance"] = wide
+        with pytest.raises(ValueError, match="fan: tolerance must be at most 25 here, a quarter of the range from 0 to 100"):
+            profile(text, outputs=outputs)
+    outputs["fan"]["tolerance"] = 25
+    assert profile(text, outputs=outputs).outputs["fan"].tolerance == 25
 
 
 def test_regex_and_json_replies():

@@ -28,6 +28,7 @@ from .types import Reading, Value, shown
 CONNECTIONS = ("serial", "tcp", "modbus-rtu", "modbus-tcp")
 CAPABILITY = "aux_io"                   # what marks the model of an I/O board
 MIN_TIMEOUT_S = 0.5
+_WIDEST_TOLERANCE = 0.25        # of the range: with a wider one, an output that is half on could read as safe
 _RESERVED = ("value", "timeout_ms", "message")
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
@@ -497,11 +498,15 @@ def _output(name: str, data: object, channels: list[str], connection: str) -> Ou
     if data.get("safe") is None:
         raise ValueError(f"{name}: `safe` is missing: the value it is to have when something fails")
     span = 0.0 if common["values"] is not None else common["max"] - common["min"]
+    tolerance = a_number(data, "tolerance", name, 0.005 * span, least=0) or 0.0
+    if span and tolerance > (widest := _WIDEST_TOLERANCE * span):
+        raise ValueError(f"{name}: tolerance must be at most {widest:g} here, a quarter of the range from {common['min']:g} to "
+                         f"{common['max']:g}, not {tolerance:g}: an output that is far from its safe value would count as safe")
     readback = data.get("readback", True)
     if readback not in (True, False, "none"):
         raise ValueError(f"{name}: readback can only be none")
     out = Output(**common, when=a_choice(data, "when", name, "after_power", ("now", "after_power")),
-                 tolerance=a_number(data, "tolerance", name, 0.005 * span, least=0) or 0.0,
+                 tolerance=tolerance,
                  settle_ms=int(a_number(data, "settle_ms", name, 0, least=0, most=60_000) or 0),
                  readback=readback is True, exchange=exchange)
     try:

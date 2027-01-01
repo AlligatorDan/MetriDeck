@@ -128,7 +128,7 @@ A thing with a state that MetriDeck sets. It has either named `values` or a numb
 | `values` | Its names, and the board's word for each: `{ off: 0, on: 1 }` |
 | `min`, `max`, `unit` | For a number. Nothing outside the limits is ever sent |
 | `safe` | **Required.** The value it is to have when something fails |
-| `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range) |
+| `tolerance` | How far a number may be off when it is read back (default: 0.5 % of its range, a quarter of it at most). This also counts for `safe`: a Safe State says what the output really reads |
 | `settle_ms` | How long the output takes until it reads its new value, 60000 (a minute) at most |
 | `readback: none` | The board cannot report this output. It is then shown as "told", never as confirmed: `io safe` ends with exit code 2 and asks you to look. While it is on, even a short interruption of the connection makes everything safe |
 | `when: now` | On a [Safe State of the whole bench](#one-safe-state-for-the-whole-bench): at once. Every other output waits until supplies and loads are off, 2 s at most. For a fan |
