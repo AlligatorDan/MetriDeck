@@ -290,3 +290,17 @@ def test_whole_group_excludes_a_row_whose_group_is_only_a_hint(rig):
     assert recs["gone.npz"].hint_group is None
     rig.tab.add_group(member)
     assert [r.npz for r in rig.tab._checked()] == [member.npz]
+
+
+def test_ctrl_e_from_another_tab_exports_what_the_list_then_shows(rig, monkeypatch):
+    rig.save("board A")
+    rig.check(0)
+    b = rig.win.library.save_capture(make_capture(), name="board B", settings={})
+    rig.win.current_record = b                       # saved while the Report tab is not in front
+    exported = []
+    monkeypatch.setattr(rt, "export_report", lambda records, *, reports_dir, **kw: (
+        exported.append(sorted(r.name for r in records)) or reports_dir))
+    rig.win._export()                                # Ctrl+E: the list is read in the background first
+    rig.win.lister.wait()
+    rig.qtbot.waitUntil(lambda: not rig.tab._tasks)
+    assert exported == [["board A", "board B"]]
