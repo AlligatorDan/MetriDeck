@@ -74,6 +74,13 @@ class OutputView:
     on_record: bool = False             # MetriDeck has it down as away from safe, whoever moved it
 
 
+def may_be_away(out: OutputView) -> bool:
+    """Is it, or may it be, away from its safe value?"""
+    if out.state == "unknown":                      # (if nobody has moved it, it has only not been read yet)
+        return out.on_record or out.asked is not None and out.asked != out.safe
+    return out.state != "safe" and not (out.state == "sent" and out.asked == out.safe)
+
+
 @dataclass(frozen=True)
 class ErrorEntry:
     """Something that went wrong with the board; what repeats is counted. Times of day (`time.time()`)."""

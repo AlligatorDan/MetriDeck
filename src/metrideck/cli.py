@@ -1582,12 +1582,29 @@ def instruments_add(ctx: click.Context, model, port, address, raw_options, ident
         _tell_service()
 
 
+def _somebody_can_answer() -> bool:
+    return sys.stdin.isatty()
+
+
 @instruments.command(name="remove")
 @click.argument("ident", metavar="ID")
+@click.option("--yes", is_flag=True, help="Do not ask, also if an I/O board cannot be reached and something may still be on there.")
 @click.pass_context
-def instruments_remove(ctx: click.Context, ident):
-    """Remove a configured instrument."""
+def instruments_remove(ctx: click.Context, ident, yes):
+    """Remove a configured instrument.
+
+    An I/O board that can be reached is made safe then. If it cannot, and something may still be on there, this asks first:
+    once it is removed, MetriDeck no longer makes it safe when it answers again."""
+    from .service import bench
+
     with _exit_codes(ctx):
+        if not yes and (left := bench.out_of_reach(ident)):
+            why = (f"{ident} may not be at its safe value: {', '.join(left)}. MetriDeck has no contact with it, and once it is "
+                   "removed, it no longer makes it safe when it answers again")
+            if ctx.obj["json"] or not _somebody_can_answer():
+                raise DsoError(f"{why}. To remove it all the same: metrideck instruments remove {ident} --yes")
+            if not click.confirm(f"{why}. Remove it all the same?", err=True):
+                raise DsoError(f"{ident} was not removed")
         remove_instrument(ident)
         _emit(ctx, {"removed": ident}, f"removed {ident}")
         _tell_service()

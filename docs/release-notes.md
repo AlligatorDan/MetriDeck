@@ -9,6 +9,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - **Description files of I/O boards:** the `tolerance` of an output may be a quarter of its range at most. A file with more is refused, and names the limit ([#91](https://github.com/AlligatorDan/MetriDeck/issues/91)).
 - **Profiles of supplies with several channels:** the commands that set and read voltage and current must contain `{ch}`, as those that switch the output already had to. A profile without it is refused when it is loaded ([#89](https://github.com/AlligatorDan/MetriDeck/issues/89)).
 - **`metrideck lcr batch`:** `--sec-max` and `--sec-min` need `--sec-param` ([#87](https://github.com/AlligatorDan/MetriDeck/issues/87)).
+- **`metrideck instruments remove` in scripts:** it refuses an I/O board that it has no contact with and that may still have something on. Add `--yes` to remove it all the same ([#31](https://github.com/AlligatorDan/MetriDeck/issues/31)).
 - **Python:** `apply_output(on=...)` and `apply_input(on=...)` take only `True`, `False` or `None`. Text such as `"off"`, which used to switch the output **on**, is a `ValueError` there. `set_output` and `set_input` switch on only for what equals `True` ([#90](https://github.com/AlligatorDan/MetriDeck/issues/90)).
 - **Scripts that measure or capture with a LAN scope:** `measure --enable` switches a channel that was off back off when it ends ([#72](https://github.com/AlligatorDan/MetriDeck/issues/72)), and a clipped signal has no voltage values any more ([#71](https://github.com/AlligatorDan/MetriDeck/issues/71)).
 
@@ -18,6 +19,9 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - Setting a value with more decimals than the instrument takes a second time, such as 5/3 A, no longer makes the next ON fail ([#76](https://github.com/AlligatorDan/MetriDeck/issues/76)).
 - On Linux, `kill`, a shutdown and a closed terminal stop the service in order, so whatever programs had on is switched off ([#92](https://github.com/AlligatorDan/MetriDeck/issues/92)).
 - `metrideck status` names outputs of I/O boards that may still be on also when no service runs ([#26](https://github.com/AlligatorDan/MetriDeck/issues/26)).
+- If the record of what may still be on is damaged, every supply, load and I/O board in the instrument list is locked until somebody enables it again. Before, the lock of a Safe State was lost with the record ([#22](https://github.com/AlligatorDan/MetriDeck/issues/22)).
+- MetriDeck asks before an I/O board is removed that it has no contact with and that may still have something on ([#31](https://github.com/AlligatorDan/MetriDeck/issues/31)).
+- After **No** to the question about live outputs, closing MetriDeck looks once more, and asks again if a script has switched something else on meanwhile ([#12](https://github.com/AlligatorDan/MetriDeck/issues/12)).
 - A late answer of a board without `identify` is no longer taken for the value of another input ([#77](https://github.com/AlligatorDan/MetriDeck/issues/77)).
 - The result of a Safe State says what an output really reads, not only the safe value ([#91](https://github.com/AlligatorDan/MetriDeck/issues/91)).
 - A Safe State no longer misses a board whose changed description file is being taken over at that moment ([#35](https://github.com/AlligatorDan/MetriDeck/issues/35)).

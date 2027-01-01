@@ -14,7 +14,7 @@ from metrideck.auxio.controller import BOARDS_FILE
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
-from metrideck.instruments.registry import _save, add_instrument, find_instrument, instruments_path
+from metrideck.instruments.registry import _save, add_instrument, find_instrument, instruments_path, load_instruments
 
 from auxio.rig import MODBUS, MODULE, TEXT, described
 
@@ -278,6 +278,75 @@ def test_an_output_that_has_another_name_in_the_new_file(io, run):
     r = run("io", "read", "fixture", "relay")
     assert r.exit_code == 2 and "relay" in r.output
     assert io.board.outputs["fan"] == 40.0
+
+
+# ---- damaged notes -----------------------------------------------------------------------------------------------
+def test_after_damaged_notes_a_board_is_locked_until_it_is_enabled(io, run, tmp_path):
+    io.dies()
+    (tmp_path / BOARDS_FILE).write_bytes(b"\x00" * 30)
+    io.start()
+    r = run("io", "set", "fixture", "dut_power", "on")
+    assert r.exit_code == 2 and "damaged" in r.output and "rearm" in r.output, r.output
+    assert "damaged" in run("status").output and io.board.outputs["dut_power"] == "off"
+    assert run("io", "rearm", "fixture").exit_code == 0
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+
+
+# ---- taking it out of the instrument list ------------------------------------------------------------------------
+def configured() -> bool:
+    return any(c.id == "fixture" for c in load_instruments())
+
+
+@pytest.fixture
+def out_of_reach(make_io, run):
+    """The relay was on when the cable was pulled."""
+    io = make_io(keepalive=None)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    io.board.unplug()
+    wait_until(lambda: "No contact since" in run("status").output, timeout=6)
+    return io
+
+
+@pytest.mark.parametrize("args", [(), ("--json",)])
+def test_a_board_out_of_reach_that_may_be_on_is_not_removed_without_a_word(out_of_reach, run, args):
+    r = run(*args, "instruments", "remove", "fixture")
+    assert r.exit_code == 2 and "dut_power" in r.output and "no contact" in r.output and "--yes" in r.output, r.output
+    assert configured()
+    assert run(*args, "instruments", "remove", "fixture", "--yes").exit_code == 0 and not configured()
+
+
+@pytest.mark.parametrize("answer", ["y", "n", ""])
+def test_a_person_is_asked(out_of_reach, monkeypatch, answer):
+    monkeypatch.setattr("metrideck.cli._somebody_can_answer", lambda: True)
+    r = CliRunner().invoke(main, ["instruments", "remove", "fixture"], input=f"{answer}\n")
+    assert "dut_power" in r.output and "Remove it all the same?" in r.output
+    assert configured() is (answer != "y") and (r.exit_code == 0) is (answer == "y")
+
+
+def test_nobody_is_asked_about_a_board_that_can_be_reached(make_io, run):
+    """It is made safe then."""
+    io = make_io(keepalive=None)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    assert run("instruments", "remove", "fixture").exit_code == 0 and not configured()
+    wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=6)
+
+
+def test_nor_about_one_that_was_safe(make_io, run):
+    io = make_io(keepalive=None)
+    run("io", "status", "fixture")
+    io.board.unplug()
+    assert run("instruments", "remove", "fixture").exit_code == 0 and not configured()
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_without_a_service_its_notes_count(make_io, run, tmp_path, damaged):
+    io = make_io(keepalive=None)
+    io.client().set("dut_power", "on")
+    io.dies()
+    if damaged:
+        (tmp_path / BOARDS_FILE).write_bytes(b"{")
+    r = run("instruments", "remove", "fixture")
+    assert r.exit_code == 2 and ("damaged" if damaged else "dut_power") in r.output and configured(), r.output
 
 
 @pytest.mark.parametrize("change", ["the file", "the list", "removed"])

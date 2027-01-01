@@ -167,6 +167,10 @@ class SuppliesPage(InstrumentTab):
         return [f"{panel.title}: {', '.join(left)}" for panel in self._every_panel()
                 if (left := panel.outputs_left_on(unconfirmed=unconfirmed))]
 
+    def which_are_left_on(self) -> set[tuple[object, str]]:
+        """The same outputs, each by its panel and channel: to tell whether another one has come on since."""
+        return {(panel, ch) for panel in self._every_panel() for ch in panel.channels_left_on()}
+
     def outputs_to_confirm(self) -> list[str]:
         """Each output that cannot report itself and needs a person's word that it is off: "...: CH3"."""
         return [f"{panel.title}: {ch}" for panel in self._every_panel() for ch in panel.outputs_to_confirm()]

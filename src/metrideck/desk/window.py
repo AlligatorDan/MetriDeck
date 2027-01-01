@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 
 from collections import ChainMap
@@ -27,6 +28,7 @@ from ..auxio.files import left_out
 from ..instruments.models import MODELS
 from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to metrideck.qt_gc)
+from ..service.bench import out_of_reach
 from ..service.theme import apply_dark, apply_light, desk_stylesheet
 from .. import colours
 from . import status as st
@@ -71,6 +73,9 @@ GENERATOR_NOT_OFF = ("The generator could not be confirmed off, so MetriDeck sta
                      "same, close again and answer No.")
 REMOVE_WITH_OUTPUTS_ON = ("{name}: {outputs}.\n\nSwitch it off before it is removed?\n\nYes switches it off and removes it "
                           "once that is confirmed. No removes it as it is. Cancel keeps it in the list.")
+REMOVE_OUT_OF_REACH = ("{name} may not be at its safe value: {outputs}. MetriDeck has no contact with it.\n\nWhile it is in the list, "
+                       "MetriDeck makes it safe as soon as it answers. Once it is removed, nobody does.\n\nRemove it all the "
+                       "same?")
 GENERATOR_OFF_S = 15.0                  # how long the scope has for it
 CLOSE_DURING_LOG = ("A log is running. Close anyway? Yes stops the log and closes once its files are "
                     "written; No keeps this window open and the log running.")
@@ -242,6 +247,7 @@ class MainWindow(QMainWindow):
         self._close_generator: float | None = None      # until when it has to be off; inf: settled
         self._close_outputs: str | None = None  # closing over what is on, in sight: "looking", "off", "boards",
                                                 # "confirming", "settled" (see `_outputs_settled`)
+        self._close_left_on: set[tuple[object, str]] = set()     # what may stay on: that has been asked, and answered No
         self._close_said = ""                   # the last waiting message, said once
         self._close_timer = QTimer(self)        # ... and asks it again on this timer
         self._close_timer.setInterval(CLOSE_RETRY_MS)
@@ -1118,10 +1124,29 @@ class MainWindow(QMainWindow):
         """Offer to switch it off first, as closing does. `go_on`: remove it."""
         panel = self.supplies_page.panels.get(ident)
         if panel is None:
-            go_on()
+            self._before_a_board_is_removed(ident, go_on)
             return
         panel.assess()
         self._once(lambda: not panel.assessing(), lambda: self._ask_before_removal(ident, panel, go_on))
+
+    def _before_a_board_is_removed(self, ident: str, go_on: Callable[[], None]) -> None:
+        """One that can be reached is made safe by its removal. One that cannot is tried once, and then never again."""
+        answer: list[list[str]] = []
+
+        def look() -> None:
+            try:
+                answer.append(out_of_reach(ident))
+            except Exception as exc:  # noqa: BLE001 - then nobody knows
+                answer.append([f"something ({exc})"])
+        threading.Thread(target=look, name="before-removal", daemon=True).start()
+
+        def then() -> None:
+            left = answer[0] if answer else ["something (the MetriDeck service does not answer)"]
+            Btn = QMessageBox.StandardButton
+            if not left or QMessageBox.question(self, "Remove instrument", REMOVE_OUT_OF_REACH.format(
+                    name=ident, outputs=", ".join(left)), Btn.Yes | Btn.No, Btn.No) == Btn.Yes:
+                go_on()
+        self._once(lambda: bool(answer), then)
 
     def _ask_before_removal(self, ident: str, panel, go_on: Callable[[], None]) -> None:
         Btn = QMessageBox.StandardButton
@@ -1277,7 +1302,8 @@ class MainWindow(QMainWindow):
             if power.assessing_outputs() or boards.assessing_outputs():
                 return self._wait_for_outputs("Looking at what is on before closing.")
             left, at_boards = power.outputs_left_on(), boards.outputs_left_on()
-            if not left and not at_boards:
+            which = power.which_are_left_on() | boards.which_are_left_on()
+            if which <= self._close_left_on:
                 self._close_outputs = "settled"
             else:
                 question = CLOSE_WITH_BOARDS_ON if at_boards else CLOSE_WITH_OUTPUTS_ON
@@ -1287,7 +1313,12 @@ class MainWindow(QMainWindow):
                 if answer == Btn.Cancel:
                     return self._end_output_close()
                 if answer == Btn.No:
-                    self._close_outputs = "settled"
+                    # a script may have switched something on while the question was open: look once more, and ask again
+                    # only about what nobody has been asked about yet
+                    self._close_left_on |= which
+                    for page in (power, boards):
+                        page.assess_outputs()
+                    return self._wait_for_outputs("Looking once more at what is on before closing.")
                 else:
                     power.switch_outputs_off()
                     self._close_outputs = "off"
@@ -1360,6 +1391,7 @@ class MainWindow(QMainWindow):
     def _end_output_close(self) -> bool:
         """The close is off: supplies, loads and boards may be changed again, and the next close starts afresh."""
         self._close_outputs, self._close_said, self._close_generator = None, "", None
+        self._close_left_on = set()
         self._close_answers = None
         self.supplies_page.unfence_outputs()
         self.io_page.unfence_outputs()

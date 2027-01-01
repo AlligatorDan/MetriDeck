@@ -200,12 +200,12 @@ When you close MetriDeck, it checks for active outputs before exiting:
 
 - It lists **supplies and loads that may be on** (including ones controlled by a running script) and **I/O board outputs away from their safe values** (skipping boards controlled by another running program or window).
 - **Yes:** switches listed supplies and loads off first, then makes the listed boards safe, and closes once confirmed. If an output cannot be confirmed off, the window stays open and names it.
-- **No:** closes the window without switching outputs off.
+- **No:** closes the window without switching outputs off. It looks once more first, and asks again if something else has been switched on while the question was open.
 - **Cancel:** keeps MetriDeck open.
 
 It also asks while the signal generator of the Hantek is on.
 
-Note that closing does not block other scripts from turning something on while the dialog is open ([K19](../known-issues.md#supplies-and-loads)).
+Closing does not block other scripts, so one can still turn something on after that last look ([K19](../known-issues.md#supplies-and-loads)).
 
 ### Stopping the background service (`metrideck service --stop`)
 

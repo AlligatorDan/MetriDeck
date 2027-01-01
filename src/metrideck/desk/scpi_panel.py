@@ -1497,6 +1497,9 @@ class ScpiInstrumentPanel(QWidget):
             items.append(f"{'the input' if ch == LOAD_INPUT else ch} {how}{by}")
         return items
 
+    def channels_left_on(self) -> list[str]:
+        return [ch for ch, _how, _view in self._left()]
+
     def outputs_to_confirm(self) -> list[str]:
         """The outputs that cannot report themselves, were sent OFF, and need a person's word that they are."""
         return [ch for ch, out in self._outputs.items()

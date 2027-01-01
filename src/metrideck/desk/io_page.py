@@ -319,7 +319,7 @@ class IoPage(InstrumentTab):
         super().apply_theme(dark)
         self.left_out.apply_theme(dark)
 
-    # ---- closing: as for the supplies and loads, whose page has the same nine ---------------------------------
+    # ---- closing: as for the supplies and loads, whose page has the same ten ---------------------------------
     def _workers(self) -> dict[str, BoardWorker]:
         return {ident: panel.worker for ident, panel in self.panels.items()}
 
@@ -348,6 +348,10 @@ class IoPage(InstrumentTab):
         """What this window, or a program that has ended, has left away from its safe value. Not `unconfirmed`: what
         `switch_outputs_off` could not make safe."""
         return self._left_on.left_on() if unconfirmed else self._left_on.not_safe()
+
+    def which_are_left_on(self) -> set[tuple[object, str]]:
+        """The same outputs, each by its board and name."""
+        return self._left_on.which()
 
     def switch_outputs_off(self) -> None:
         """Every output of these boards to its safe value."""
