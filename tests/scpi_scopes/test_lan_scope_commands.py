@@ -101,3 +101,25 @@ def test_capture_says_whether_the_record_is_new(tmp_path, monkeypatch, model, cl
     data = json.loads(CliRunner().invoke(main, ["--json", *args]).output)
     assert data["fresh"] is not stopped
     assert data["triggered"] is True
+
+
+@pytest.mark.parametrize("model, cls", SCOPES)
+@pytest.mark.parametrize("state", ["fine", "stopped", "clipped"])
+def test_measure_says_when_its_record_is_old_or_clipped(monkeypatch, model, cls, state):
+    _open_one(monkeypatch, cls, on=True)
+    real = cls.capture
+
+    def captured(self, *args, **kwargs):
+        if state == "stopped":
+            self.stop()
+        cap = real(self, *args, **kwargs)
+        cap.traces[1].clipped_input = state == "clipped"
+        return cap
+
+    monkeypatch.setattr(cls, "capture", captured)
+    said = CliRunner().invoke(main, ["--json", "--fake", "-i", model, "measure", "ch1", "vpp", "freq"])
+    assert said.exit_code == 0, said.output
+    assert ("not a new record" in said.stderr) is (state == "stopped")
+    assert ("CH1 is clipped" in said.stderr) is (state == "clipped")
+    values = json.loads(said.stdout)
+    assert (values["vpp"] is None) is (state == "clipped") and values["freq"] is not None

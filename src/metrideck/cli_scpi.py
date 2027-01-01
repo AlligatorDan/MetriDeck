@@ -770,6 +770,11 @@ def _scope_measure_variant(
         drv.close()
     lines = [f"CH{channel} {k} = {'--' if v is None else f'{v:g}'}" for k, v in results.items()]
     _emit(ctx, results, "\n".join(lines))
+    if channel in cap.traces and cap.traces[channel].clipped:
+        click.echo(f"warning: CH{channel} is clipped, so it has no voltage values: change V/div or the offset", err=True)
+    if cap.fresh is False:
+        click.echo("warning: not a new record: the scope is stopped, or waits for a trigger, and this is the one that "
+                   "it had", err=True)
     if not restored:
         ctx.exit(2)
 
