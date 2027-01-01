@@ -131,7 +131,7 @@ def _unknown_unit(text: str) -> str:
     words = _words(text)
     if not text or _try_float(text) is not None or _channel_number(text) is not None or any(w in _NO_UNIT for w in words):
         return ""
-    if any(w in _TIME_UNITS or w in _TIME_WORDS for w in words):
+    if not re.search("[/·]", text) and any(w in _TIME_UNITS or w in _TIME_WORDS for w in words):     # "m/s" is one
         return ""                                           # under the time column, or a remark about it
     return text if len(text) <= 12 else ""
 
@@ -153,11 +153,20 @@ def _column_unit(label: str, below: str, declared: str, notes: list[str] | None 
     for text, typed in candidates:
         if text and (found := parse_unit(_COUPLING_RE.sub("", text), typed=typed)) is not None:
             return found
-    for text in (*(m.group(1) for m in _BRACKET_RE.finditer(label)), bracket.group(1) if bracket else below, declared):
+    texts = [m.group(1) for m in _BRACKET_RE.finditer(label)]
+    # MetriDeck's own "value_J". After "ch1_" may stand a name ("ch1_Vout"), so there only what looks like a unit is one.
+    own = re.fullmatch(r"(value|ch\d+)_(.+)", label, re.IGNORECASE)
+    suffix = _unknown_unit(own.group(2)) if own else ""
+    if suffix and (own.group(1).lower() == "value" or len(suffix) <= 2 or re.search(r"[/·²³^*]", suffix)):
+        texts.append(suffix)
+        suffix = ""
+    for text in (*texts, bracket.group(1) if bracket else below, declared):
         if unknown := _unknown_unit(text):
             if notes is not None:
                 notes.append(f"the unit {unknown!r} of {label or 'the channel'} is not known: its values are those of the file")
             return unknown, 1.0
+    if suffix and notes is not None:
+        notes.append(f"{suffix!r} in the heading {label!r} is not known as a unit: its values are taken as volts")
     return "V", 1.0
 
 
