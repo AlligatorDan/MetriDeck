@@ -30,6 +30,7 @@ from ..instruments.fluke.setup_map_190 import parse_dmm_function_190, parse_read
 from ..instruments.fluke.setup_map_199c import parse_reading_spec_199c
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig, load_instruments, normalize_port
+from ..quantities import points
 from .. import colours
 from .add_instrument import AddInstrumentDialog
 from ..config import DeskConfig
@@ -366,6 +367,20 @@ class MetersPage(QWidget):
         text = f"{MODELS[HANTEK.model].display_name}: {message}"
         self.deck.set_runtime_notice(HANTEK.id, text)
         self.message.emit(text)
+
+    @Slot(int)
+    def on_hantek_poll_skipped(self, depth: int) -> None:
+        """The scope's memory is too deep to read for the tiles (the worker says so on every poll): the tiles
+        are marked as old and the deck's notice says why, until the next frame or until polling stops."""
+        if not self._polling_scope:
+            return
+        why = f"{points(depth)} MEMORY"
+        text = (f"{MODELS[HANTEK.model].display_name}: no new readings for the tiles while the memory depth is "
+                f"{points(depth)} points. Set it to {points(4_000)} in Waveforms to read them again.")
+        if self.deck.runtime_notice(HANTEK.id) != text:
+            self.message.emit(text)
+        self.deck.set_runtime_notice(HANTEK.id, text)
+        self.deck.mark_hantek_old(why)                  # on every poll: a tile added since needs it too
 
     def _stop_scope_polling(self) -> None:
         self._polling_scope = False

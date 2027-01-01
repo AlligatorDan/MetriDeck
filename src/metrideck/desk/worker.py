@@ -54,6 +54,7 @@ class ScopeWorker(QObject):
     captured = Signal(object, dict, bool)  # Capture, the settings at capture time (same hold), is it a Live frame
     failed = Signal(str)
     meter_failed = Signal(str)             # a frame for the Meters tab's Hantek tiles failed (not sent as `failed`)
+    meter_skipped = Signal(int)            # no frame for those tiles at this memory depth (said on every poll)
     settings_failed = Signal(str)          # a settings change was refused (not a capture or Live failure)
     release_asked = Signal(bool)           # ask_release(): was a handler of the holder notified?
     busy = Signal(bool)
@@ -592,8 +593,11 @@ class ScopeWorker(QObject):
                 depth = scope._depth() if (live or view.settings_locked_by) else None
                 if live and self._live and depth != LIVE_POINTS:
                     self._set_live_state(False, f"memory depth is {depth} points, Live needs {LIVE_POINTS}")
+                    if self._meter_live:
+                        self.meter_skipped.emit(depth)
                     return False            # someone set another depth: Live waits
                 if live and not self._live and depth is not None and depth > 40_000:
+                    self.meter_skipped.emit(depth)
                     return False            # meter watch-deck polling never stalls on deep memory captures
                 if view.settings_locked_by:
                     points = depth          # settings are locked: capture at the current depth
