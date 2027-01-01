@@ -108,7 +108,7 @@ faults:
 `metrideck run plan.yaml --fake --sim good_board.yaml` uses it; with `--check` it is only looked through for mistakes. Time is simulated, so ten minutes of waiting take a moment.
 
 - **Supplies and loads:** `ovp_trip`, `ocp_trip`, `no_answer`, `cable`, `ignores` (it answers, but does nothing that it is told).
-- **I/O boards:** `cable`, `restart`, `hang`, and for the next message only `lost_command`, `lost_reply`, `late_reply`, `garbled_reply`, `wrong_reply`, `ignored`. An input can also have a fault of its description file (`open`). An output that is given a value does that whatever it is told, like a welded relay.
+- **I/O boards:** `cable`, `restart`, `hang`, and for the next message only `lost_command`, `lost_reply`, `late_reply`, `garbled_reply`, `wrong_reply`, `ignored`. An input can also have a fault of its description file (`open`). An output that is given a value does that whatever it is told, like a welded relay. It cannot be ramped, and takes no `follows` or `while`.
 - **Other instruments:** `no_answer`, `cable`, and for any reading `no_value`.
 - **The run itself:** `run: abort`, `emergency_abort`, or `safe_state` (from another program).
 
