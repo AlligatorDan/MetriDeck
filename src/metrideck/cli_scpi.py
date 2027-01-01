@@ -680,6 +680,8 @@ def _scope_capture_variant(
         "channels": sorted(cap.traces),
         "points": cap.points,
         "srate": next(iter(cap.traces.values())).srate if cap.traces else 0.0,
+        "triggered": cap.triggered,
+        "fresh": cap.fresh,
     }
     summary.update(files)
     if saved_path:
@@ -688,6 +690,13 @@ def _scope_capture_variant(
         summary["notice"] = notice
     ch_txt = ", ".join(f"CH{c}" for c in summary["channels"])
     text = f"captured {instrument.id} ({ch_txt}): {cap.points} pts @ {format_eng(summary['srate'], 'Sa/s')}"
+    if not cap.triggered:
+        text += "  (NOT triggered)"
+    if cap.fresh is False:
+        text += ("\n  warning: not a new record: the scope is stopped, or waits for a trigger, and this is the one "
+                 "that it had")
+    elif cap.fresh is None:
+        text += f"\n  {cap.freshness_label}"
     if saved_path:
         text += f"\n  saved {saved_path} ({actual_fmt})"
     text += "".join(f"\n  saved {path}" for kind, path in files.items() if kind != "saved")

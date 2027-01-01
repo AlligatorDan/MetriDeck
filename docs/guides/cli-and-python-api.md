@@ -37,7 +37,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck watch ch1 freq vpp --every 0.5` | Live readout (Ctrl-C to stop) |
 | `metrideck raw ":TIMebase:SCALe?"` | Send any raw SCPI command (see [Troubleshooting & firmware quirks](troubleshooting-and-service.md#5-known-limitations--hantek-firmware-quirks)) |
 
-`--enable` turns a channel on for that one command and restores it afterwards. `set` and `gen` leave their changes in place; `measure`, `capture`, and `check` do not alter scope settings.
+`--enable` turns a channel on for that one command and restores it afterwards. `set` and `gen` leave their changes in place; `measure`, `capture`, and `check` do not alter scope settings. `capture` of a LAN scope (`-i <scope>`) warns if there is no new record, and `--json` has `fresh` and `triggered`.
 
 ### Multi-vendor SCPI drivers, bench DMMs, power supplies & importers
 

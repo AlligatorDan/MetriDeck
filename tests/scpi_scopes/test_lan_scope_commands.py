@@ -1,6 +1,8 @@
 """`metrideck -i <LAN scope> measure` and `capture` on the simulated scopes."""
 from __future__ import annotations
 
+import json
+
 import pytest
 from click.testing import CliRunner
 
@@ -76,3 +78,26 @@ def test_a_channel_that_cannot_be_switched_off_again_is_reported(monkeypatch, fa
     assert "CH2 of rigol-dho800 was off before and may still be on: the link is gone" in said.output
     assert ("the transfer failed" in said.output) is fails_too
     assert ("CH2 vpp = " in said.output) is not fails_too
+
+
+@pytest.mark.parametrize("model, cls", SCOPES)
+@pytest.mark.parametrize("stopped", [False, True])
+def test_capture_says_whether_the_record_is_new(tmp_path, monkeypatch, model, cls, stopped):
+    seen = _open_one(monkeypatch, cls, on=True)
+    real = cls.capture
+
+    def captured(self, *args, **kwargs):
+        if stopped:
+            self.stop()
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, "capture", captured)
+    args = ["--fake", "-i", model, "capture", "--out", str(tmp_path / "rec.npz")]
+    said = CliRunner().invoke(main, args)
+    assert said.exit_code == 0, said.output
+    assert ("warning: not a new record" in said.output) is stopped
+    assert seen
+
+    data = json.loads(CliRunner().invoke(main, ["--json", *args]).output)
+    assert data["fresh"] is not stopped
+    assert data["triggered"] is True
