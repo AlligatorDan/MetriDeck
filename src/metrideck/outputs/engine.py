@@ -411,6 +411,13 @@ def off_outcome(output: "OutputView | None") -> str:
     return "OFF was sent, but it is not confirmed off: it may still be ON"
 
 
+def check_switch(on: bool | None) -> None:
+    """`on` as it is asked for: nothing but True, False or None (leave it as it is). 0 would switch nothing off, and
+    "off" counts as true."""
+    if on is not None and not isinstance(on, bool):
+        raise ValueError(f"on must be True, False or None, not {on!r}: nothing was done")
+
+
 def _finite(name: str, value: float, maximum: float, unit: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number, not {value!r}")
@@ -939,6 +946,7 @@ class OutputEngine:
         (`_known`)."""
         if self.profile.kind != "supply":
             raise DsoError(f"{self.profile.name} is not a power supply")
+        check_switch(on)
         ch = str(channel).strip()
         if ch not in self._outputs:
             raise ValueError(f"unknown channel {ch!r} for {self.profile.name} (valid: {', '.join(self._outputs)})")
@@ -980,6 +988,7 @@ class OutputEngine:
         `expected_mode` with `expect_level`: what an ON was decided on (see `submit_apply`, also for `decided_at`)."""
         if self.profile.kind != "load":
             raise DsoError(f"{self.profile.name} is not an electronic load")
+        check_switch(on)
         refused: Exception | None = None
         canon = expected = None
         try:
