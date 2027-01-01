@@ -264,6 +264,7 @@ class ScopeService:
         self._threads: list[threading.Thread] = []
         self._ids = itertools.count(1)
         self._guard: TransferGuard | None = None
+        self._dead: TransferGuard | None = None     # the holder's connection was lost: what it left undone there
         self._usb = "closed"
         self._resource: str | None = None
         self._listener: socket.socket | None = None
@@ -858,10 +859,15 @@ class ScopeService:
                     conn.activity = None
                     conn.implicit = False
         with self._usb_mutex:
-            g = self._guard
+            restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
+            g, dead = self._guard, self._dead
+            if g is None and dead is not None and (
+                    dead.unread_reply or dead.pending_transfer or abnormal and dead.used_generator
+                    or restore and (dead.baseline_depth is not None or dead.baseline_panel is not None)):
+                g = self._reopen_for_what_is_left(generator=abnormal)
+            self._dead = None
             if g is None:
                 return
-            restore = abnormal or c.restore_depth      # (a bye from a capture it couldn't finish asks for it)
             if g.unread_reply or g.pending_transfer:
                 # never hand over a half-read reply or transfer; a clean end keeps a depth set on purpose
                 actions = g.recover(restore_depth=restore, restore_panel=restore, generator_off=abnormal)
@@ -872,6 +878,8 @@ class ScopeService:
                 actions = []
             for action in actions:
                 log.info("after %s (PID %s): %s", c.name, c.pid, action)
+            if g.lost:
+                self._close_usb("error")
 
     # ---- connection ------------------------------------------------------------------
     def _serve(self, sock: socket.socket) -> None:
@@ -1096,7 +1104,10 @@ class ScopeService:
 
     def _close_usb(self, state: str) -> None:
         with self._usb_mutex:
+            if state == "closed" and self._dead is not None and self._dead.used_generator:
+                self._reopen_for_what_is_left(generator=True)
             guard, self._guard = self._guard, None
+            self._dead = None
             if guard is not None:
                 if state == "closed" and (guard.unread_reply or guard.pending_transfer or guard.used_generator):
                     try:
@@ -1109,9 +1120,21 @@ class ScopeService:
                 except Exception:  # noqa: BLE001
                     log.exception("closing USB failed")
             self._usb = state
-            if state == "closed":
-                self._resource = None
+            self._resource = None
         self._changed()
+
+    def _reopen_for_what_is_left(self, generator: bool) -> TransferGuard | None:
+        """The same scope on a new connection, for what its holder left undone on the one that was lost. None if it cannot
+        be opened, as while it is unplugged; `generator`: its generator was to be switched off. Under the USB mutex."""
+        dead = self._dead
+        try:
+            return self._open_usb(getattr(dead.inner, "resource_name", None), dead.timeout_ms, "what was left undone")
+        except Exception as e:  # noqa: BLE001
+            if generator and dead.used_generator:
+                log.error("could not switch the generator off, it may still be on: %s", e)
+            else:
+                log.warning("what a lost connection left undone stays undone: %s", e)
+            return None
 
     # ---- locking helpers -------------------------------------------------------------
     def _broker_of(self, conn: _Conn) -> Broker:
@@ -1184,7 +1207,7 @@ class ScopeService:
                 if self._broker.holder is not c:
                     conn.implicit = False
                     raise DsoError("lost the scope lock")
-                guard = self._open_usb(c, conn.timeout_ms)
+                guard = self._open_usb(c.resource, conn.timeout_ms, f"{c.name} (PID {c.pid})")
                 owned = self._resource
                 if c.resource is not None and owned is not None and c.resource != owned:
                     raise ScopeNotFound(f"the service owns {owned}, not {c.resource}")
@@ -1200,11 +1223,10 @@ class ScopeService:
                 except ScopeNotFound:
                     self._close_usb("error")
                     raise
-                except DsoError as e:
-                    if str(e).startswith("USB I/O error"):
-                        self._close_usb("error")
-                    raise
                 finally:
+                    if guard.lost and self._guard is guard:
+                        self._close_usb("error")        # the next operation opens it again,
+                        self._dead = guard              # ...and goes on with what was left undone
                     g = self._guard
                     keep = g is not None and (g.unread_reply or g.pending_transfer)
             return result
@@ -1213,19 +1235,22 @@ class ScopeService:
                 conn.implicit = False
                 self._broker.release(c)
 
-    def _open_usb(self, c: ClientInfo, timeout_ms: int) -> TransferGuard:
+    def _open_usb(self, resource: str | None, timeout_ms: int, whom: str) -> TransferGuard:
         """Under the USB mutex."""
         if self._guard is None:
             try:
-                inner = self._open_transport(c.resource, timeout_ms)
+                inner = self._open_transport(resource, timeout_ms)
             except Exception:
                 self._usb = "error"
                 self._changed()
                 raise
             self._guard = TransferGuard(inner)
+            if self._dead is not None:
+                self._guard.take_over(self._dead)
+                self._dead = None
             self._usb = "open"
-            self._resource = c.resource or getattr(inner, "resource_name", None)
-            log.info("USB open (%s) for %s (PID %s)", self._resource or "first scope found", c.name, c.pid)
+            self._resource = resource or getattr(inner, "resource_name", None)
+            log.info("USB open (%s) for %s", self._resource or "first scope found", whom)
             self._changed()
         return self._guard
 

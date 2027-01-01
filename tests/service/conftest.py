@@ -7,10 +7,14 @@ import socket
 import time
 
 import pytest
+from pyvisa.constants import StatusCode
+from pyvisa.errors import VisaIOError
 
+from metrideck.errors import ScopeNotFound, ScopeTimeout
 from metrideck.fake import FakeTransport
 from metrideck.service.endpoint import Endpoint
 from metrideck.service.protocol import recv_msg, send_msg
+from metrideck.transport import VisaTransport
 
 
 def other_pid(offset: int = 0) -> int:
@@ -60,6 +64,66 @@ def fake_service(make_service):
 
     service, endpoint = make_service(factory)
     yield service, fake, endpoint
+
+
+class VisaScope:
+    """A simulated Hantek on a simulated USB cable: `open` is a service's `open_transport`, and hands out a real
+    `VisaTransport` each time. Unplugged, every connection there was is lost for good, as with pyvisa."""
+
+    def __init__(self, name: str = "USB0::1183::20574::CN1::0::INSTR") -> None:
+        self.fake, self.name = FakeTransport(), name
+        self.plugged_in = True
+        self.opened = 0                 # so many connections were opened
+        self.fails: list[str] = []      # the next operation of this kind ("write", "read") is a USB error
+        self._generation = 0            # of connections: those before the last unplugging are dead
+
+    def unplug(self) -> None:
+        self.plugged_in, self._generation = False, self._generation + 1
+
+    def plug_in(self) -> None:
+        self.plugged_in = True
+
+    def open(self, resource: str | None, timeout_ms: int) -> VisaTransport:
+        if not self.plugged_in or resource not in (None, self.name):
+            raise ScopeNotFound("no Hantek DSO2000 scope found on USB")
+        self.opened += 1
+        return VisaTransport(_VisaResource(self), timeout_ms)
+
+
+class _VisaResource:
+    def __init__(self, scope: VisaScope) -> None:
+        self._scope, self._generation = scope, scope._generation
+        self.resource_name, self.timeout = scope.name, 0
+
+    def _reach(self, kind: str) -> FakeTransport:
+        if self._generation != self._scope._generation or kind in self._scope.fails:
+            with contextlib.suppress(ValueError):
+                self._scope.fails.remove(kind)
+            raise VisaIOError(StatusCode.error_connection_lost)
+        return self._scope.fake
+
+    def write(self, cmd: str) -> None:
+        self._reach("write").write(cmd)
+
+    def write_raw(self, data: bytes) -> None:
+        self._reach("write").write_raw(data)
+
+    def read_raw(self) -> bytes:
+        try:
+            return self._reach("read").read_raw()
+        except ScopeTimeout as e:
+            raise VisaIOError(StatusCode.error_timeout) from e
+
+    def clear(self) -> None:
+        self._reach("clear")
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def visa_scope():
+    return VisaScope()
 
 
 @pytest.fixture

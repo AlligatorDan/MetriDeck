@@ -220,21 +220,17 @@ def test_usb_closed_when_last_client_leaves(make_service):
     b.close()
 
 
-def test_usb_io_error_then_reconnect(make_service):
-    class Unplugged(FakeTransport):
-        def query(self, cmd):
-            raise DsoError("USB I/O error: unplugged")
-
-    transports = [Unplugged(), FakeTransport()]
-    service, ep = make_service(lambda r, ms: transports.pop(0))
+def test_usb_io_error_then_reconnect(make_service, visa_scope):
+    service, ep = make_service(visa_scope.open)
     a = raw_client(ep, name="A")
+    visa_scope.fails.append("write")
     reply, _ = call(a, {"op": "query", "cmd": "*IDN?"})
-    assert reply["ok"] is False and reply["message"] == "USB I/O error: unplugged"
+    assert reply["ok"] is False and "VI_ERROR_CONN_LOST" in reply["message"]
     assert service.status()["usb"] == "error"
     g = raw_client(ep, name="G", kind="gui")                # still accepting
     g.close()
     assert "DSO2D15" in _query(a, "*IDN?")
-    assert service.status()["usb"] == "open" and transports == []
+    assert service.status()["usb"] == "open" and visa_scope.opened == 2
     a.close()
 
 
