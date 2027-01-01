@@ -533,7 +533,8 @@ def batch(
 ) -> None:
     """Log a batch of components (Part #1, Part #2, ...) with PASS/FAIL screening.
 
-    Exit code 1 if a part did not pass."""
+    Exit code 1 if a part did not pass. A batch that does not finish (error, Ctrl+C) still shows and saves the
+    parts that were measured, and ends with the exit code of what stopped it."""
     try:
         base, scale = meter_unit(unit)
     except ValueError as exc:
@@ -551,11 +552,17 @@ def batch(
     )
     spec.bounds()  # fail fast before talking to the meter if tolerance is missing/invalid
     session = meter.batch_session(spec, name=name, notes=notes, wait_stable_ms=wait_ms)
-    for _ in range(count):
-        if manual:
-            session.record_manual()
-        else:
-            session.wait_next_part(timeout_s=timeout_s)
+    stopped: BaseException | None = None
+    try:
+        for _ in range(count):
+            if manual:
+                session.record_manual()
+            else:
+                session.wait_next_part(timeout_s=timeout_s)
+    except BaseException as exc:        # Ctrl+C too: what was measured is shown and saved first
+        if not session.rows:
+            raise
+        stopped = exc
     res = session.result()
     out_info: dict[str, Any] = res.to_dict()
     out_info["summary"] = {
@@ -568,11 +575,17 @@ def batch(
     for row in res.rows:
         val = "--" if row.value is None else f"{row.value:.6g} {row.unit}".strip()
         lines.append(f"  {row.label:<10}  [{row.verdict:<4}]  {row.param}={val:<16}  {row.reason}")
-    if csv_path:
+    if stopped is not None:
+        out_info["complete"] = False
+        lines.append(f"  the batch did not finish: {len(res.rows)} of {count} parts measured")
+    failed: list[Exception] = []        # one output that cannot be written does not cost the others
+
+    def to_csv() -> None:
         _write_csv(Path(csv_path), res.to_csv_rows())
         out_info["csv"] = str(csv_path)
         lines.append(f"  saved {csv_path}")
-    if save:
+
+    def to_library() -> None:
         from .config import DeskConfig
         from .records.library import Library
 
@@ -580,13 +593,27 @@ def batch(
         rec = lib.save_lcr_batch(res, instrument=ctx.obj.get("lcr_instrument_id") or _MODEL)
         out_info["library"] = str(rec.path)
         lines.append(f"  library {rec.path}")
-    if xlsx_dir:
+
+    def to_report() -> None:
         from .records.report import export_report
 
         folder = export_report([], name=res.name, sections={}, reports_dir=Path(xlsx_dir), lcr_batches=[res])
         out_info["report"] = str(folder)
         lines.append(f"  report {folder}")
+
+    for wanted, write in ((csv_path, to_csv), (save, to_library), (xlsx_dir, to_report)):
+        if wanted:
+            try:
+                write()
+            except Exception as exc:  # noqa: BLE001 - raised below, once the parts are out
+                failed.append(exc)
     _emit(ctx, out_info, "\n".join(lines))
+    for exc in failed[0 if stopped is not None else 1:]:
+        click.echo(f"error: {exc}", err=True)
+    if stopped is not None:
+        raise stopped
+    if failed:
+        raise failed[0]
     if res.pass_count != len(res.rows):
         ctx.exit(1)
 
