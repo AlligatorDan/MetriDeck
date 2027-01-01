@@ -39,9 +39,9 @@ def test_the_plan_may_start():
 def test_nothing_is_opened(monkeypatch):
     for name in ("open_driver", "open_link"):
         monkeypatch.setattr(type(REGISTRY), name, lambda *_a, **_k: pytest.fail("an instrument was opened"))
-    before = threading.active_count()
+    before = set(threading.enumerate())
     check(BUCK)
-    assert threading.active_count() == before
+    assert set(threading.enumerate()) <= before             # (one of another test may end meanwhile)
 
 
 @pytest.mark.parametrize("old, new, at, words", [

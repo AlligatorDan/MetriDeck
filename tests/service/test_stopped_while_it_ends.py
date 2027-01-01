@@ -365,21 +365,26 @@ def test_a_connection_for_a_safe_state_ends_well_on_a_board_that_is_closed(bench
 
 # ---- what tells the others of changes -------------------------------------------------------------------------------
 def test_many_changes_at_once_take_one_thread():
-    pause, told = Pause(), []
+    pause, told, threads = Pause(), [], []
 
     def tell() -> None:
         told.append(threading.current_thread())
         pause()
     aside = boards_module._Aside(tell)
-    before = threading.active_count()
+    run = aside._run
+
+    def counted() -> None:                                      # (only its own: one of another test may end just now)
+        threads.append(threading.current_thread())
+        run()
+    aside._run = counted
     aside()
     assert pause.inside.wait(5)
     for _ in range(50):
         aside()
-    assert threading.active_count() == before + 1
     pause.go.set()
     wait_until(lambda: len(told) == 2)
     time.sleep(0.05)
+    assert len(threads) == 1 and set(told) == set(threads)
     assert len(told) == 2                                       # (once for all that came meanwhile)
     aside()
     wait_until(lambda: len(told) == 3)
