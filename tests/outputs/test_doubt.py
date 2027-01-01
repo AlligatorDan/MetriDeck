@@ -280,6 +280,43 @@ def test_a_setting_that_already_has_the_value_is_not_written_again(bench):
     assert bench.writes("CH1:VOLTage 30.0000") == 1
 
 
+@pytest.mark.parametrize("model, kw, cmd", [
+    ("kiprim-dc310s", {"volts": 5, "amps": 5 / 3}, "CURRent 1.667"),
+    ("owon-oel3015", {"mode": "CC", "level": 2 / 3}, "CURRent 0.667")])
+@pytest.mark.parametrize("live", [False, True])
+def test_nor_is_one_that_was_asked_for_with_more_decimals_than_are_sent(model, kw, cmd, live):
+    """1.6667 A goes out as 1.667 A: the output that has 1.667 A already has what was asked for."""
+    b = Bench(model)
+    change = b.apply if "volts" in kw else b.set_load
+    try:
+        s = b.session()
+        change(s, on=True, **kw)
+        if not live:
+            change(s, on=False)
+        result = change(s, on=True, **kw)
+        assert result.output.state == "on" and b.writes(cmd) == 1
+        assert not b.engine._outputs[result.channel].settings_doubt()
+    finally:
+        b.engine.close()
+
+
+def test_a_setting_that_the_instrument_gets_too_coarsely_is_refused_each_time():
+    """That it already has what would be sent does not make that what was asked for."""
+    data = _supply()
+    data["commands"]["set_current"]["write"] = "{ch}:CURRent {value:.1f}"
+    b = Bench(profile=_compile(data).profile)
+    try:
+        s = b.session()
+        for _ in range(2):
+            with pytest.raises(VerificationFailed, match="asked 1.26, got 1.3"):
+                b.apply(s, amps=1.26, on=True)
+            b.clock.now += WINDOW
+            b.engine.status(s)
+        assert not b.sim.is_on("CH1") and b.writes("CH1:CURRent 1.3") == 1
+    finally:
+        b.engine.close()
+
+
 def test_a_setting_that_cannot_be_read_back_stays_in_doubt():
     data = _supply()
     del data["commands"]["set_voltage"]["query"]

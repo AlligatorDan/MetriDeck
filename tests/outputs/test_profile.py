@@ -143,6 +143,15 @@ def test_commands_come_out_formatted():
     assert p.setpoint_write("set_current", "CH1", 0.25) == "CH1:CURRent 0.2500"
 
 
+@pytest.mark.parametrize("write, value, sent", [
+    ("{ch}:VOLTage {value:.3f}", 5 / 3, 1.667), ("{ch}:VOLTage {value}", 5 / 3, 5 / 3), ("{ch}:VOLTage {value:.2e}", 5 / 3, 1.67),
+    ("{ch}:VOLTage {value:.1%}", 0.25, 0.25)])      # (not a plain number: as it was asked for)
+def test_the_number_that_is_sent_has_the_decimals_of_the_command(write, value, sent):
+    data = _supply()
+    data["commands"]["set_voltage"]["write"] = write
+    assert _compile(data).sent_value("set_voltage", value) == sent
+
+
 def test_the_window_for_late_commands_has_a_default_and_can_be_set():
     assert _compile(_supply()).late_command_window_s == 3.0
     assert _compile(_supply(late_command_window_ms=500)).late_command_window_s == 0.5

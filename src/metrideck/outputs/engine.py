@@ -2283,14 +2283,22 @@ class OutputEngine:
 
     def _set(self, job: _Job, name: str, ch: str | None, value: float, *, below_ok: bool = True) -> float:
         """Write one setting and check its readback: below by up to one step, above by at most half of one. One
-        that already has the value is not written: its readback could not show that the write took effect, and a late
-        one could undo a later change. So what is there before is asked until two replies agree, also where the first
-        one says that there is something to change. For the same reason a write whose readback did not move from what
-        was there before stays in doubt. The write is on record as possibly taking effect before it goes out."""
+        that already has the value, as it would be sent (`sent_value`), is not written: its readback could not show that
+        the write took effect, and a late one could undo a later change. So what is there before is asked until two
+        replies agree, also where the first one says that there is something to change. For the same reason a write whose
+        readback did not move from what was there before stays in doubt. The write is on record as possibly taking
+        effect before it goes out."""
         p = self.profile
         self._checkpoint(job)
         key = ch or LOAD_INPUT
         q = p.setpoint_query(name, ch)
+
+        def check(got: float) -> None:
+            step = p.tolerance(name)
+            low = step if below_ok else step / 2
+            if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
+                raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
+                                         f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
         with self._lock:
             doubt = self._outputs[key].settings_uncertain_since is not None
         current: float | None = None
@@ -2299,7 +2307,8 @@ class OutputEngine:
                 current = self._setpoint(name, ch)
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
-            if abs(current - value) <= _SAME:
+            if abs(current - p.sent_value(name, value)) <= _SAME:
+                check(current)
                 self._found_setting(key, name, current)
                 return current
         self._settings_on_their_way(key)
@@ -2314,11 +2323,7 @@ class OutputEngine:
                 got = self._setpoint(name, ch)
             except ProtocolError as exc:
                 raise VerificationFailed(f"{self.instrument_id}: {exc}") from exc
-            step = p.tolerance(name)
-            low = step if below_ok else step / 2
-            if value - got > low + 1e-9 or got - value > step / 2 + 1e-9:
-                raise VerificationFailed(f"{self.instrument_id} {ch or ''} {name.removeprefix('set_')} readback "
-                                         f"mismatch: asked {value:g}, got {got:g}".replace("  ", " "))
+            check(got)
             if current is not None and abs(got - current) <= _SAME:
                 self._doubt_settings(key)   # it reads as before: nothing shows that this write took effect
             else:
@@ -2472,10 +2477,11 @@ class OutputEngine:
                 except ProtocolError as exc:
                     raise DsoError(f"{self.instrument_id} {ch} may be on and its present settings cannot be read, "
                                    "so there is no safe order to change them in: switch it off first") from exc
-                if v >= now_of["set_voltage"]:  # the current limit first; if it rises too, the order does not matter
-                    steps.reverse()
+                sent = {name: self.profile.sent_value(name, value) for name, value in steps}
+                if sent["set_voltage"] >= now_of["set_voltage"]:
+                    steps.reverse()         # the current limit first; if it rises too, the order does not matter
                 first, value = steps[0]
-                if value < now_of[first]:   # the one that must go down: seen to go down before the other rises
+                if sent[first] < now_of[first]:     # it must go down: seen to go down before the other rises
                     got = self._set(job, first, ch, value)
                     if got >= now_of[first] - 1e-9:
                         self._doubt_settings(ch)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+import string
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -108,6 +109,16 @@ class ProtectedProfile:
         spec = self.spec(name)
         assert spec.write is not None
         return spec.write.format(ch=channel, value=value)
+
+    def sent_value(self, name: str, value: float) -> float:
+        """The number that the instrument gets for `value`: what is sent has the decimals of the profile's command."""
+        for _text, placeholder, spec, _conversion in string.Formatter().parse(self.spec(name).write or ""):
+            if placeholder == "value":
+                try:
+                    return float(format(value, spec or ""))
+                except ValueError:
+                    break                       # (not a plain number, such as 50%)
+        return value
 
     def setpoint_query(self, name: str, channel: str | None = None) -> str | None:
         spec = self.profile.commands.get(name)
