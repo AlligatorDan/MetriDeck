@@ -1,7 +1,7 @@
 # Test plans and the headless runner: design
 
-Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 to 3 of [building it](#building-it)
-(the plan, `--check`, the runner on simulators, guards and faults) are built. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
+Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 to 4 of [building it](#building-it)
+(everything on simulators) are built; plans on real instruments are next. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
 
 ## In short
 
@@ -142,6 +142,10 @@ of a trigger and the offset of a channel may differ by a tenth of a division, as
 **Only `on_fail: continue` is about failed limits.** An instrument that does not answer, a refused ON, or a Safe State from
 somebody else ends the run whatever `on_fail` says.
 
+**A run that no longer controls what it has switched on** ends as an `ERROR`: a board that hangs or has restarted, or a supply
+that somebody has taken over, has been switched off without the run, and no reading after that means what the plan says. If a
+guard reads that instrument, it looks at once, and lost contact is a trip.
+
 ### What is refused before anything is switched on
 
 `metrideck run --check plan.yaml` does this alone, and every run does it first:
@@ -275,7 +279,8 @@ def test_goes_safe_when_it_overheats():
     assert run.outputs["rail.CH1"].state == "off"
 ```
 
-`run.assert_passed()` raises `CheckFailed` with the steps that failed, which makes a plan a test in `pytest` with one line.
+`run.assert_passed()` raises `PlanFailed`, a `CheckFailed`, with the steps that failed, which makes a plan a test in `pytest` with one line.
+Ctrl-C ends the run first, and then the script: otherwise `pytest` would go on with its next test.
 
 ## Parts
 
@@ -294,6 +299,7 @@ def test_goes_safe_when_it_overheats():
 | `steps.py` | One function for each action: carry it out, judge what was read | `actions`, `opened` |
 | `run.py` | Order, `on_fail`, abort, teardown, verdict | all above |
 | `faults.py` | Simulation files | the simulators |
+| `api.py` | `run_plan`, and what `metrideck run` shares with it | all above |
 | `junit.py` | `RunRecord` to XML | `RunRecord` |
 
 `metrideck/records/run_record.py` holds the record and its journal, `cli_run.py` the command. `RunRecord` and `run_plan` have
@@ -310,7 +316,7 @@ Each step ends with something that works, tests first.
 2. **Runner on simulators** (built on 2026-12-31): actions, `on_fail`, teardown, verdicts, exit codes, `RunRecord` with journal, `--json`, `--junit`.
 3. **Guards and faults** (built on 2026-12-31): shared clock, simulation files, trips, Emergency Abort. Tests for every row of "How a run ends", and for
    each fault at each step of one plan: whatever happens, every output is off, or the record says that it may not be.
-4. **Python API, guide, examples:** `run_plan`, a guide, two plans that also run in CI.
+4. **Python API, guide, examples** (built on 2026-12-31): `run_plan`, [a guide](../../guides/test-plans.md), two plans in `examples/` that also run in CI.
 5. **On the bench**, with the owner: the Hantek and its generator, the OpenLCR or a Fluke, and the Nucleo, without a supply
    or load. A run that passes, one that is aborted, one whose board is unplugged. Supplies and loads follow once the Kiprim DC310S
    and the OWON OEL3015 have passed their own bench test (from about 2027-01-05).

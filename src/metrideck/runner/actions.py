@@ -118,7 +118,7 @@ def _numbers(args: Table, units: Mapping[str, str], what: str, **bounds: Any) ->
 
 
 def _shown(settings: Mapping[str, Any], units: Mapping[str, str]) -> str:
-    return ", ".join(("on" if value else "off") if key == "on" else format_eng(value, units.get(key, "")) if
+    return ", ".join(("on" if value else "off") if isinstance(value, bool) else format_eng(value, units.get(key, "")) if
                      isinstance(value, float) else str(value) for key, value in settings.items() if value is not None)
 
 

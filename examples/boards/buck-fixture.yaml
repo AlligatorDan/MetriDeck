@@ -1,0 +1,28 @@
+# The I/O board of the example plan buck_board.yaml: a relay, a temperature probe and a lid switch on an Arduino or the like.
+# What each line means: docs/guides/bench-io.md. MetriDeck looks for such files in its profile folder.
+format: 1
+id: buck-fixture
+display_name: Fixture of the buck board example
+archetype: io
+connection: serial
+baudrate: 115200
+
+identify: { send: "ID?", reply: "buck-fixture" }
+timeout_s: 2
+keepalive: { send: "ALIVE {timeout_ms}", reply: "OK" }
+error: "ERR {message}"
+
+outputs:
+  dut_power:
+    send: "K1 {value}"
+    reply: "OK"
+    values: { off: 0, on: 1 }
+    safe: off
+
+inputs:
+  t_board: { unit: degC, min: -40, max: 150, faults: { open: OPEN } }
+  lid: { values: { closed: 0, open: 1 } }
+
+reads:
+  - send: "STATUS?"
+    reply: "K1={dut_power} T={t_board} LID={lid}"

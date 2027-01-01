@@ -1,23 +1,19 @@
 """`metrideck run`: a test plan on the bench, or on simulators."""
 from __future__ import annotations
 
-import contextlib
 import json
-import signal
 import sys
-import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
 
-from .cli_fluke import CliError, _exit_codes
+from .cli_fluke import _exit_codes
 
 if TYPE_CHECKING:
     from .records.run_record import RunRecord
     from .runner.check import CheckedPlan, CheckedStep
-    from .runner.run import Runner
 
 _WORDS = {"passed": "PASS ", "failed": "FAIL ", "error": "ERROR", "aborted": "STOP ", "done": "done "}
 
@@ -62,11 +58,10 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
     Exit codes: 0 passed, or done without a check; 1 a limit was not met; 2 something did not work, or a
     guard tripped; 130 stopped by a person.
     """
-    from .runner.bind import load_bench
-    from .runner.check import check_plan, problems_as_json
+    from .runner.api import prepare, stopped_by_ctrl_c
+    from .runner.check import problems_as_json
     from .runner.faults import load_simulation
     from .runner.fields import PlanError
-    from .runner.plan import load_plan
 
     as_json, fake = bool(ctx.obj["json"]), bool(fake or ctx.obj.get("fake"))
     if not (only_check or fake):
@@ -78,11 +73,7 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
         raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out or --junit", ctx)
     with _exit_codes(ctx):
         try:
-            loaded = load_plan(plan)
-            if unknown := [role for role in bindings if role not in loaded.roles]:
-                raise CliError(f"--bind: the plan has no role {unknown[0]!r} (it has: {', '.join(loaded.roles) or 'none'})")
-            checked = check_plan(loaded, {**(load_bench(bench) if bench else {}), **bindings}, fake=fake,
-                                 can_answer=sys.stdin.isatty() and not as_json)
+            checked = prepare(plan, bind=bindings, bench=bench, fake=fake, can_answer=sys.stdin.isatty() and not as_json)
             simulation = load_simulation(sim, checked) if sim else None
         except PlanError as exc:
             if as_json:
@@ -98,34 +89,12 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
 
         runner = Runner(checked, uut=uut, operator=operator, runs_dir=out_dir, ask=None if fake else _ask,
                         on_event=None if as_json else _progress(checked), simulation=simulation)
-        with _ctrl_c(runner):
+        with stopped_by_ctrl_c(runner):
             record = runner.run()
         click.echo(json.dumps(record.to_json(), indent=2, ensure_ascii=False) if as_json else "\n".join(_result(record)))
         if junit is not None:
             write_junit(record, junit)
         ctx.exit(record.exit_code)
-
-
-@contextlib.contextmanager
-def _ctrl_c(runner: Runner) -> Iterator[None]:
-    """The first one stops the run once the request to the instrument that is under way has its answer: cut off in the middle,
-    the connection would be of no more use, and it is needed to switch off. The second one is an Emergency Abort."""
-    def pressed(_signal: int, _frame: object) -> None:
-        if runner.stopping:
-            runner.emergency_abort()
-            return
-        runner.stop()
-        if runner.asking:
-            raise KeyboardInterrupt
-
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    before = signal.signal(signal.SIGINT, pressed)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, before)
 
 
 def _ask(text: str, question: bool) -> bool | None:

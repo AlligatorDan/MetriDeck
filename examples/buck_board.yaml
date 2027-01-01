@@ -1,0 +1,63 @@
+# A 12 V to 5 V buck converter: does it start, does it hold its voltage under load, how efficient is it, does it stay cool?
+#
+# So far MetriDeck carries out test plans on simulators only. From this folder, in PowerShell:
+#   $env:METRIDECK_PROFILES_DIR = "boards"        (or copy boards/buck-fixture.yaml to your own profile folder)
+#   metrideck run buck_board.yaml --fake --bind fixture=buck-fixture --sim buck_board.sim.yaml --uut DEMO
+#
+# The guide: docs/guides/test-plans.md
+metrideck_plan: 1
+name: 5 V buck board
+
+roles:
+  rail:    {is: supply, max_volts: 13, max_amps: 1.5}           # the most that the board may get
+  sink:    {is: load, max_amps: 1.2}
+  dmm:     {is: meter}
+  fixture: {is: io, uses: [dut_power, t_board, lid]}
+
+guards:                                   # watched all the time. If one trips, the whole bench is made safe
+  - {read: fixture.t_board, max: 80, trip: THERMAL_TRIP}
+  - {read: fixture.lid, must_be: closed, trip: INTERLOCK_OPEN}
+
+steps:
+  - id: power
+    set_output: {role: rail, volts: 12, amps: 1.0, on: true}
+  - id: relay
+    set_io: {role: fixture, dut_power: on}
+  - id: starts
+    wait_until: {read: dmm.vdc, min: 4.9 V, timeout_s: 2, on_timeout: fail}
+  - id: no_load_current
+    measure: {read: rail.CH1.current, max: 20 mA}
+
+  - id: load_regulation                   # every step below, for each of the currents
+    sweep: {i_out: [0.1, 0.5, 1.0]}
+    steps:
+      - set_load: {role: sink, mode: CC, level: $i_out, on: true}
+      - wait: {seconds: 500 ms}
+      - id: vout
+        measure: {read: dmm.vdc, min: 4.90 V, max: 5.10 V}
+    on_fail: continue                     # the other currents are worth knowing, too
+
+  - id: soak                              # ten minutes at full load
+    wait: {seconds: 600}
+  - id: vout_warm
+    measure: {read: dmm.vdc, min: 4.90 V, max: 5.10 V}
+  - id: drift
+    compute: {difference: ["load_regulation[i_out=1.0].vout", vout_warm], min: -0.02, max: 0.02}
+
+  - id: v_in
+    measure: {read: rail.CH1.voltage}
+  - id: i_in
+    measure: {read: rail.CH1.current}
+  - id: i_out
+    measure: {read: sink.current}
+  - id: p_in
+    compute: {product: [v_in, i_in]}
+  - id: p_out
+    compute: {product: [vout_warm, i_out]}
+  - id: efficiency
+    compute: {ratio: [p_out, p_in], min: 0.85, max: 1}
+
+teardown:                                 # in this order. What is still on after it is switched off as well
+  - set_load: {role: sink, on: false}
+  - set_output: {role: rail, on: false}
+  - set_io: {role: fixture, dut_power: off}

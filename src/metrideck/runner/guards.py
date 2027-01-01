@@ -14,7 +14,7 @@ from dataclasses import asdict
 from ..errors import DsoError
 from ..records.run_record import GuardRecord, TripRecord, Value
 from .check import CheckedGuard
-from .opened import Got, OpenBench
+from .opened import Got, OpenBench, Opened
 from .steps import judged
 
 log = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ class _Watch:
                                   None if guard.limits.must_be is None else str(guard.limits.must_be), guard.limits.unit,
                                   guard.every_s, guard.readings)
         self.due = 0.0
+        self.looking = threading.Lock()                     # (`Guards.look_at` is used beside the guard's own thread)
         self._in_a_row = 0                                  # so many readings that were not good
         self._read_at: float | None = None
 
@@ -125,10 +126,18 @@ class Guards:
     def _look(self, watches: list[_Watch]) -> None:
         for watch in watches:
             if watch.due <= self._clock() + _SAME_TIME_S:
-                trip = watch.look()
-                watch.due = self._clock() + watch.guard.every_s
+                with watch.looking:
+                    trip = watch.look()
+                    watch.due = self._clock() + watch.guard.every_s
                 if trip is not None and not self._ended:
                     self._on_trip(trip)
+
+    def look_at(self, unit: Opened) -> None:
+        """Something is wrong with this instrument: its guards do not wait until they are due."""
+        mine = [watch for watch in self._watches if watch.unit is unit]
+        for watch in mine:
+            watch.due = self._clock()
+        self._look(mine)
 
     # ---- in simulated time ------------------------------------------------------------------------------------
     def look_if_due(self) -> None:

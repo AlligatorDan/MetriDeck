@@ -1,0 +1,9 @@
+# What a good filter makes the simulated scope of rc_filter.yaml read. Nobody has built a filter into the simulator, so the
+# output is given for each frequency.
+metrideck_sim: 1
+readings:
+  scope.ch1.vpp: 4.0
+  scope.ch2.vpp: 3.98
+faults:                                             # not really faults: another reading from then on
+  - {at: "response[freq=1.59k]", scope.ch2.vpp: 2.83}
+  - {at: "response[freq=15.9k]", scope.ch2.vpp: 0.40}
