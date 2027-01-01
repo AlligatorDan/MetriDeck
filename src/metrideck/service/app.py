@@ -209,7 +209,11 @@ def _run_tray(service, log) -> bool:
 
 
 def _run_with(tray, app, gc_timer, service) -> bool:
+    from PySide6.QtCore import QTimer
+
     tray.stopped.connect(app.quit)
+    if service.wait(0):                             # it ended while the icon was made: nobody was told of that, and
+        QTimer.singleShot(0, app.quit)              # before the event loop runs there is nothing to quit
     try:
         app.exec()
     finally:
