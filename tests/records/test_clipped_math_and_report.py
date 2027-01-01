@@ -1,12 +1,19 @@
 """A math channel made from a clipped trace is clipped, and the report says which channels are."""
 from __future__ import annotations
 
+import json
+
 import numpy as np
+import pytest
+from click.testing import CliRunner
 
 from metrideck import hardware as hw
+from metrideck.cli import main
 from metrideck.records import analyses
 from metrideck.records.math_channels import evaluate, parse_defs
 from metrideck.waveform import Capture, Trace
+
+openpyxl = pytest.importorskip("openpyxl")
 
 SR = 1e6
 STEP = 2.0 / hw.COUNTS_PER_DIV          # at 2 V/div
@@ -34,3 +41,14 @@ def test_an_analysis_of_it_is_refused_or_has_the_warning():
     assert "M1" in refused.error and "clipped" in refused.error
     measured = analyses.rerun({"channel": "M1", "tool": "measurements", "params": {}}, cap, DIFFERENCE)
     assert measured.warning.startswith("M1: ") and "clipped" in measured.warning
+
+
+def test_the_report_marks_the_clipped_channels(library):
+    library.save_capture(_capture(14.0), name="Rail", settings={})
+    result = CliRunner().invoke(main, ["--json", "report", "Rail"])
+    assert result.exit_code == 0, result.output
+    sheet = openpyxl.load_workbook(json.loads(result.stdout)["workbook"])["Summary"]
+    rows = [[c for c in row if c is not None] for row in sheet.iter_rows(values_only=True)]
+    start = rows.index(["Key numbers per channel"])
+    marked = {row[0]: "Clipped" in str(row[-1]) for row in rows[start + 2:start + 4]}
+    assert marked == {"CH1": True, "CH2": False}
