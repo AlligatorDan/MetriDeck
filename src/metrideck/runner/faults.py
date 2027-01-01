@@ -6,10 +6,12 @@ that every run is alike."""
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from ..auxio.sim import FAULTS as BOARD_FAULTS
 from ..auxio.sim import SimBoard
@@ -118,6 +120,31 @@ def parse_simulation(text: str, checked: CheckedPlan, *, source: str = "sim") ->
     if problems:
         raise PlanError(source, problems)
     return Simulation(source, text, readings, tuple(faults))
+
+
+def with_faults(simulation: Simulation | None, faults: Sequence[Mapping[str, Any]], checked: CheckedPlan) -> Simulation:
+    """The same with more faults, written as in the file but in Python. Raises `PlanError`, which says which one is wrong."""
+    def written(entries: Any) -> str:
+        return yaml.safe_dump({"metrideck_sim": SIM_VERSION, **entries}, sort_keys=False, allow_unicode=True)
+
+    problems: list[Problem] = []
+    more: list[Fault] = []
+    for number, fault in enumerate(faults):
+        try:
+            more += parse_simulation(written({"faults": [fault]}), checked).faults
+        except PlanError as exc:
+            problems += [Problem(None, f"faults[{number}]: {p.text}") for p in exc.problems]
+        except yaml.YAMLError as exc:                       # (something that YAML has no form for)
+            problems.append(Problem(None, f"faults[{number}]: {exc}"))
+    if problems:
+        raise PlanError("run_plan", problems)
+    # The record gets one file with all of it, in which every value is still the text that it was.
+    before = {} if simulation is None else yaml.load(simulation.text, Loader=yaml.BaseLoader)
+    before.pop("metrideck_sim", None)
+    text = written({**before, "faults": [*before.get("faults", ()), *faults]})
+    source = f"{len(faults)} fault{'s' if len(faults) > 1 else ''} from Python"
+    return Simulation(source if simulation is None else f"{simulation.source} + {source}", text,
+                      {} if simulation is None else simulation.readings, (*(simulation.faults if simulation else ()), *more))
 
 
 def _role(name: Word, checked: CheckedPlan) -> BoundRole:

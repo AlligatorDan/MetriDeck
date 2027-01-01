@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ..config import atomic_write_text
+from ..errors import PlanFailed
 from .library import safe_name
 
 FORMAT = 1
 JOURNAL, RECORD, PLAN, BENCH, SIM = "journal.jsonl", "run.json", "plan.yaml", "bench.yaml", "sim.yaml"
 UNFINISHED = "UNFINISHED"
 EXIT_CODES = {"PASS": 0, "DONE": 0, "FAIL": 1, "ERROR": 2, "TRIPPED": 2, "ABORTED": 130, UNFINISHED: 2}
+_SHOWN = 20                                 # steps in a message
 _WRITE_WAIT_S = 90.0                        # a disk can stall for longer than a minute
 T = TypeVar("T")
 
@@ -208,6 +210,17 @@ class RunRecord:
     @property
     def not_off(self) -> list[OutputRecord]:
         return [o for o in self.outputs.values() if o.state == "may_be_on"]
+
+    def assert_passed(self) -> RunRecord:
+        """Raises `PlanFailed`, a `CheckFailed`, with what went wrong, unless the verdict is `PASS`. A run in which nothing was
+        checked has not passed."""
+        if self.verdict == "PASS":
+            return self
+        bad = [f"  {s.name}: {s.why or s.status}" for s in self.steps if s.status in ("failed", "error", "aborted", "running")]
+        if len(bad) > _SHOWN:
+            bad[_SHOWN:] = [f"  ... and {len(bad) - _SHOWN} more"]
+        raise PlanFailed("\n".join([f"{self.verdict or UNFINISHED}: {self.plan}{f'. {self.why}' if self.why else ''}", *bad,
+                                    f"Record: {self.folder}"]), self)
 
     def to_json(self) -> dict[str, Any]:
         out = {"format": FORMAT, **asdict(self)}

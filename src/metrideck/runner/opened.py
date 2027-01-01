@@ -81,6 +81,11 @@ class Opened:
         """Not empty: a Safe State has locked it."""
         return ""
 
+    def lost(self) -> str:
+        """Not empty: the run has switched something here, and does not control it any more: what it has switched on is not
+        on any more, or not for long."""
+        return ""
+
     def switch_off(self) -> list[OutputRecord]:
         """Everything that the run has switched on and that is not confirmed off yet. It does not raise."""
         return []
@@ -149,6 +154,12 @@ class SupplyOrLoad(Opened):
     def locked(self) -> str:
         view = self.driver.view()
         return f"{self.bound.instrument} is locked after a Safe State" if view.latched or view.pending_stops else ""
+
+    def lost(self) -> str:
+        view = self.driver.view()
+        if not self.has_switched or view.controller == self.driver.session:
+            return ""
+        return f"{_not_ours(self)}{f': {view.controller_name} has it' if view.controller_name else ''}"
 
     def switch_off(self) -> list[OutputRecord]:
         return [self._off(channel, name) for channel, name in self._switched.items()]
@@ -220,6 +231,12 @@ class Board(Opened):
     def locked(self) -> str:
         return f"{self.bound.instrument} is locked after a Safe State" if self.driver.view().latched else ""
 
+    def lost(self) -> str:
+        view = self.driver.view()
+        if not self.has_switched or view.controller == self.driver.session:
+            return ""
+        return f"{_not_ours(self)}{f': {view.note}' if view.note else ''}".rstrip(".")
+
     def switch_off(self) -> list[OutputRecord]:
         if not self.has_switched:
             return []
@@ -255,6 +272,10 @@ class Board(Opened):
 
     def close(self, *, clean: bool) -> None:
         self.driver.close(clean=clean)
+
+
+def _not_ours(opened: Opened) -> str:
+    return f"{opened.bound.role.name} ({opened.bound.instrument}) is no longer controlled by this run"
 
 
 def _board_state(outcome: str) -> str:
@@ -477,18 +498,21 @@ class _EngineTime:
 
     def __init__(self, clock: Any, boards: Callable[[], list[Board]]) -> None:
         self._clock, self._boards = clock, boards
+        self._heard_at = clock()
 
     def __call__(self) -> float:
         return self._clock()
 
     def sleep(self, seconds: float) -> None:
-        while seconds > _KEEP_UP_S:
-            self._clock.sleep(_KEEP_UP_S)
+        while seconds > 0:
+            self._clock.sleep(min(seconds, _KEEP_UP_S))
             seconds -= _KEEP_UP_S
+            if self._clock() - self._heard_at < _KEEP_UP_S:     # (many short waits are a long one, too)
+                continue
             for board in self._boards():
                 with contextlib.suppress(DsoError):
                     board.driver.view()
-        self._clock.sleep(seconds)
+            self._heard_at = self._clock()
 
 
 class OpenBench:
@@ -550,6 +574,10 @@ class OpenBench:
     def locked(self) -> str:
         """Not empty: a Safe State has locked something that this run has switched, or would switch."""
         return next((why for each in self.units if (why := each.locked())), "")
+
+    def lost(self) -> tuple[Opened, str] | None:
+        """An instrument that this run has switched and does not control any more, and why."""
+        return next(((each, why) for each in self.units if (why := each.lost())), None)
 
     def restore(self) -> Iterator[str]:
         """The settings of the scopes. What did not work."""

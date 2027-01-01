@@ -1,0 +1,11 @@
+# What a good board makes the simulated instruments of buck_board.yaml read, at full load.
+metrideck_sim: 1
+readings:
+  dmm.vdc: {is: 5.02, while: rail}              # 0 while the supply is off
+  sink.current: {follows: sink.level, while: sink}
+  rail.CH1.voltage: {follows: rail.volts, while: rail}
+  rail.CH1.current: {is: 8 mA, while: rail}     # without a load; see the fault below
+  fixture.t_board: 41
+  fixture.lid: closed
+faults:                                         # not really a fault: another reading from then on
+  - {at: soak, rail.CH1.current: {is: 0.465, while: rail}}

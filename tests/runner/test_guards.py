@@ -89,8 +89,8 @@ def test_everything_stays_locked(go):
 
 
 def test_one_wrong_reading_is_none(go):
-    """The next one is good again, half a second later."""
-    record = go(on_the_meter(), sim="readings: {dmm.vdc: 3.3}\nfaults: [{at: soak, dmm.vdc: 9, for_s: 0.5}]\n")
+    """The next one is good again, half a second later. (The guard has looked just before the step.)"""
+    record = go(on_the_meter(), sim="readings: {dmm.vdc: 3.3}\nfaults: [{at: soak, dmm.vdc: 9, for_s: 0.6}]\n")
     assert record.verdict == "PASS" and record.guards[0].highest == 9
 
 

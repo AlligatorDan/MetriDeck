@@ -1,6 +1,11 @@
 """Exception hierarchy. Every library error derives from DsoError."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .records.run_record import RunRecord
+
 
 class DsoError(Exception):
     """Base class for all metrideck errors."""
@@ -78,6 +83,18 @@ class CheckFailed(DsoError):
         shown = "no signal" if value is None else f"{value:g}"
         msg = f"CH{channel} {item} = {shown}, limits {low:g}..{high:g}"
         super().__init__(f"{msg} ({reason})" if reason else msg)
+
+
+class PlanFailed(CheckFailed):
+    """A test plan did not pass (`RunRecord.assert_passed`): what failed, and the record of the run in `run`.
+
+    It is not about one channel, so those of `CheckFailed` are None."""
+
+    def __init__(self, message: str, run: RunRecord):
+        self.run = run
+        self.channel = self.item = self.value = self.low = self.high = None     # type: ignore[assignment]
+        self.reason = message
+        DsoError.__init__(self, message)
 
 
 class ScopeBusy(DsoError):

@@ -1,7 +1,7 @@
 include README.md
 include CONTRIBUTING.md
 include pyproject.toml
-include examples/test_example_board.py
+recursive-include examples *.py *.yaml
 include src/metrideck/desk/metrideck.ico
 include src/metrideck/desk/help.html
 recursive-include src/metrideck/instruments/fluke/sim_data *
