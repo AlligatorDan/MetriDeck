@@ -1,7 +1,7 @@
 # Test plans and the headless runner: design
 
 Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 to 4 of [building it](#building-it)
-(everything on simulators) are built; plans on real instruments are next. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
+(everything on simulators) are built; plans on real instruments have [a design of their own](2027-01-01-test-plans-on-real-instruments-design.md). Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
 
 ## In short
 
@@ -317,7 +317,7 @@ Each step ends with something that works, tests first.
 3. **Guards and faults** (built on 2026-12-31): shared clock, simulation files, trips, Emergency Abort. Tests for every row of "How a run ends", and for
    each fault at each step of one plan: whatever happens, every output is off, or the record says that it may not be.
 4. **Python API, guide, examples** (built on 2026-12-31): `run_plan`, [a guide](../../guides/test-plans.md), two plans in `examples/` that also run in CI.
-5. **On the bench**, with the owner: the Hantek and its generator, the OpenLCR or a Fluke, and the Nucleo, without a supply
+5. **On the bench** ([its own design](2027-01-01-test-plans-on-real-instruments-design.md), which allows supplies and loads from the start), with the owner: the Hantek and its generator, the OpenLCR or a Fluke, and the Nucleo, without a supply
    or load. A run that passes, one that is aborted, one whose board is unplugged. Supplies and loads follow once the Kiprim DC310S
    and the OWON OEL3015 have passed their own bench test (from about 2027-01-05).
 

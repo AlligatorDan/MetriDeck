@@ -66,6 +66,11 @@ class IoClient:
             check_cancel(cancel)                                # (closed while it was asked for the board's description)
             raise
 
+    @property
+    def service_lost(self) -> str | None:
+        """Why the connection to the service stopped working, or None while it is there."""
+        return self._remote.lost
+
     def _ask(self, op: str, *, more_s: float = 0.0, **fields: Any) -> dict:
         return _request(self._remote, op, self._wait_s + more_s, fields)[0]
 

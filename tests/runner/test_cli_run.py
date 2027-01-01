@@ -49,7 +49,7 @@ def test_a_plan_that_can_never_pass_says_so(cli):
 
 
 @pytest.mark.parametrize("args, words", [
-    ((), "add --fake, or --check"), (("--check", "--bind", "rail"), "expected ROLE=INSTRUMENT"),
+    (("--check", "--yes"), "takes no --uut"), (("--check", "--bind", "rail"), "expected ROLE=INSTRUMENT"),
     (("--check", "--bind", "a=b", "--bind", "a=c"), "given twice"), (("--check", "--fake", "--bind", "rial=x"), "no role 'rial'")])
 def test_wrong_options(cli, args, words):
     r = cli(BUCK, *args)

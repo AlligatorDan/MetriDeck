@@ -1,0 +1,16 @@
+# B4, B7, B8, B9: the generator is on, and something happens. First a wait of a minute, then a capture that never triggers
+# (1 V peak to peak does not reach 1.5 V).
+metrideck_plan: 1
+name: B4 stop me
+
+roles:
+  gen:   {is: generator}
+  scope: {is: scope}
+
+steps:
+  - set_scope: {role: scope, ch1: {enabled: true, scale: 0.5, offset: 0, coupling: DC}, timebase: {scale: 200u}, trigger: {source: ch1, level: 1.5, sweep: normal}}
+  - set_generator: {role: gen, shape: sine, freq: 1k, amplitude: 1, on: true}
+  - id: a_minute
+    wait: {seconds: 60}
+  - id: no_trigger
+    capture: {role: scope, channels: [1], timeout_s: 60}

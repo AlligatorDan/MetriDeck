@@ -716,8 +716,8 @@ class Operator(Action):
 
     def check(self, walk: Walk, step: PlannedStep) -> None:
         if not walk.can_answer:
-            raise Wrong(step.line, f"{self.name}: nobody can answer here: it needs a terminal, and no --json (with --fake it is "
-                                   "answered by itself)")
+            raise Wrong(step.line, f"{self.name}: nobody can answer here: it needs a terminal, and no --json, or `ask` from "
+                                   "Python (with --fake it is answered by itself)")
 
     def __str__(self) -> str:
         return self.text

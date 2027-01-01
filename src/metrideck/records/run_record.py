@@ -83,6 +83,7 @@ class RoleRecord:
     identity: str = ""
     serial: str = ""
     firmware: str = ""
+    tested: bool | None = None              # has this model been tried with MetriDeck? None: a board of somebody's own, or simulated
 
 
 @dataclass
@@ -114,6 +115,7 @@ class GuardRecord:
     lowest: float | None = None
     highest: float | None = None
     shown_in: str | None = None
+    longest_gap_s: float = 0.0              # between two readings
 
     def __str__(self) -> str:
         unit = f" {self.shown_in}" if self.shown_in else ""

@@ -5,8 +5,11 @@ for any other program. This only remembers what the run has switched, so that it
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
+import socket
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -15,7 +18,10 @@ from .. import bench_safe_state, open_instrument
 from .. import hardware as hw
 from ..auxio.driver import IoDriver
 from ..datalog.sources import FlukeSource
-from ..errors import DsoError, NoTrigger, SafeStateError
+from ..drivers.loader import REGISTRY
+from ..errors import DsoError, NoTrigger, Preempted, SafeStateError, ScopeBusy
+from ..instruments.fluke import Fluke123
+from ..instruments.fluke.profiles import PROFILES as FLUKES
 from ..instruments.fluke.scopemeter import FlukeScopeMeter
 from ..instruments.openlcr.driver import OpenLCR
 from ..instruments.scpi_scopes import ScpiScopeBase
@@ -25,8 +31,11 @@ from ..scope import PANEL_KEYS, Scope, _hold_for, sample_item
 from ..waveform import Capture
 from .bind import BoundRole
 
+log = logging.getLogger(__name__)
+
 NAME = "metrideck run"                      # what other programs see
-_ASK_AGAIN_S = 0.1                          # whether a scope has triggered
+WAIT_S = 10.0                               # for another program to finish with an instrument
+_ASK_AGAIN_S = 0.1                          # whether a scope has triggered, or whether the run is to stop meanwhile
 _STEP_OF_A_DIV = 0.1                        # so exactly the Hantek takes a level or an offset
 _GENERATOR_STEP_V = 0.01
 _KEEP_UP_S = 0.25                           # simulated: at least so often a board hears from us
@@ -45,6 +54,16 @@ class Got:
     lost: bool = False                      # there is no contact with the instrument
 
 
+@dataclass(frozen=True)
+class Opening:
+    """How real instruments are opened. `cancel`, `on_socket`: to give it up, as in `RemoteTransport.connect`. `on_wait`:
+    another program has one, in words."""
+
+    cancel: threading.Event | None = None
+    on_socket: Callable[[socket.socket], None] | None = None
+    on_wait: Callable[[str], None] = lambda _text: None
+
+
 class Scene(Protocol):
     """What simulated instruments read (`faults.Scene`)."""
 
@@ -60,6 +79,7 @@ class Opened:
         self.bound, self.driver = bound, driver
         self.roles = [bound]
         self.lock = threading.RLock()                       # (a guard reads it from a thread of its own)
+        self.closed = False
 
     def who(self) -> dict[str, str]:
         """`identity`, `serial`, `firmware`, as far as it says."""
@@ -86,6 +106,24 @@ class Opened:
         on any more, or not for long."""
         return ""
 
+    def taken(self) -> str:
+        """Not empty: another program controls it, so the run could change nothing here."""
+        return ""
+
+    def gone_off(self) -> str:
+        """Not empty: what the run has on is off, and the run has not switched it off. The instrument is asked. Raises
+        `DsoError` if it does not say."""
+        return ""
+
+    @property
+    def service_lost(self) -> bool:
+        """The connection is gone because the service is: a new service can switch off what was left on."""
+        return bool(getattr(self.driver, "service_lost", None))
+
+    def connected_again(self, driver: Any) -> None:
+        """To a service that was started again."""
+        self.driver = driver
+
     def switch_off(self) -> list[OutputRecord]:
         """Everything that the run has switched on and that is not confirmed off yet. It does not raise."""
         return []
@@ -102,6 +140,7 @@ class SupplyOrLoad(Opened):
         super().__init__(bound, driver)
         self._switched: dict[str, str] = {}                 # output -> its name in the record
         self._said: dict[str, dict[str, Any]] = {}          # output -> what it said that it was set to, right after that
+        self._on: set[str] = set()                          # outputs that are on, as far as the run knows
 
     @property
     def has_switched(self) -> bool:                         # type: ignore[override]
@@ -117,6 +156,7 @@ class SupplyOrLoad(Opened):
         if on:                                              # (before anything is sent: from now on it is looked after)
             self._switched[channel] = f"{bound.role.name}.{bound.channel}" if bound.channel else bound.role.name
         if on is False:
+            self._on.discard(channel)
             self._apply(channel, on=False, **wanted)
             return
         if wanted:
@@ -132,6 +172,7 @@ class SupplyOrLoad(Opened):
                     {"expected_mode": out.mode, "expect_level": out.level}
                 self._still_the_plans(channel, out)
             self._apply(channel, on=True, **expect)
+            self._on.add(channel)
 
     def _apply(self, channel: str, **change: Any) -> None:
         if isinstance(self.driver, SupplyDriver):
@@ -160,6 +201,18 @@ class SupplyOrLoad(Opened):
         if not self.has_switched or view.controller == self.driver.session:
             return ""
         return f"{_not_ours(self)}{f': {view.controller_name} has it' if view.controller_name else ''}"
+
+    def taken(self) -> str:
+        return _controlled_by_another(self)
+
+    def gone_off(self) -> str:
+        if not self._on:
+            return ""
+        now = self.driver.status(measure=False)
+        if now.error:
+            raise DsoError(now.error)
+        # (one that cannot report itself is never `off`, and nobody can know)
+        return next((_is_off(self._switched[ch]) for ch in sorted(self._on) if now.output(ch).state == "off"), "")
 
     def switch_off(self) -> list[OutputRecord]:
         return [self._off(channel, name) for channel, name in self._switched.items()]
@@ -195,9 +248,18 @@ class SupplyOrLoad(Opened):
 class Board(Opened):
     driver: IoDriver
 
+    def __init__(self, bound: BoundRole, driver: IoDriver) -> None:
+        super().__init__(bound, driver)
+        self._changed_before = False                        # on a connection that is gone
+        self._away: set[str] = set()                        # outputs that the run has set to something else than their safe value
+
     @property
     def has_switched(self) -> bool:                         # type: ignore[override]
-        return self.driver.has_changed
+        return self._changed_before or self.driver.has_changed
+
+    def connected_again(self, driver: IoDriver) -> None:
+        self._changed_before = self.has_switched
+        super().connected_again(driver)
 
     def who(self) -> dict[str, str]:
         profile = self.driver.profile
@@ -226,7 +288,13 @@ class Board(Opened):
 
     def set(self, outputs: Mapping[str, float | str]) -> dict[str, float | str]:
         """What the board then reads back, or was told."""
-        return {name: self.driver.set(name, value) for name, value in outputs.items()}
+        found = {}
+        for name, value in outputs.items():
+            self._away.discard(name)
+            found[name] = self.driver.set(name, value)
+            if value != self.driver.profile.outputs[name].safe:
+                self._away.add(name)
+        return found
 
     def locked(self) -> str:
         return f"{self.bound.instrument} is locked after a Safe State" if self.driver.view().latched else ""
@@ -237,11 +305,26 @@ class Board(Opened):
             return ""
         return f"{_not_ours(self)}{f': {view.note}' if view.note else ''}".rstrip(".")
 
+    def taken(self) -> str:
+        return _controlled_by_another(self)
+
+    def gone_off(self) -> str:
+        """The service reads the board all the time, so it knows already."""
+        if not self._away:
+            return ""
+        view = self.driver.view()
+        return next((f"{self._names[ch]} is at its safe value, and this run has not set it to that" for ch in sorted(self._away)
+                     if view.output(ch).state == "safe"), "")
+
+    @property
+    def _names(self) -> dict[str, str]:
+        """Of the outputs, in the record."""
+        return {name: f"{b.role.name}.{name}" for b in reversed(self.roles) for name in b.switches}
+
     def switch_off(self) -> list[OutputRecord]:
         if not self.has_switched:
             return []
-        names = {name: f"{b.role.name}.{name}" for b in reversed(self.roles) for name in b.switches}
-        trouble = ""
+        names, trouble = self._names, ""
         try:
             view = self.driver.status()
             if view.contact != "open" or any(out.state != "safe" for out in view.outputs):
@@ -276,6 +359,17 @@ class Board(Opened):
 
 def _not_ours(opened: Opened) -> str:
     return f"{opened.bound.role.name} ({opened.bound.instrument}) is no longer controlled by this run"
+
+
+def _controlled_by_another(opened: Opened) -> str:
+    view = opened.driver.view()
+    if view.controller in (None, opened.driver.session):
+        return ""
+    return f"{opened.bound.instrument} is controlled by {view.controller_name or 'another program'} (PID {view.controller_pid})"
+
+
+def _is_off(name: str) -> str:
+    return f"{name} is off, and this run has not switched it off"
 
 
 def _board_state(outcome: str) -> str:
@@ -315,6 +409,9 @@ class Hantek(AScope):
         self._undo = contextlib.ExitStack()
         self._changed = False
         self._generator = ""                                # its name in the record, once it has been switched on
+        self._is_on = False                                 # as far as the run knows
+        self._may_be_on = False                             # at the end
+        self._capturing = False
 
     @property
     def has_switched(self) -> bool:                         # type: ignore[override]
@@ -366,7 +463,18 @@ class Hantek(AScope):
                 raise DsoError(f"{self.bound.role.name}: {what} {key} was to be {value}, and the instrument has {got}")
 
     def capture(self, numbers, timeout_s, pause):
-        capture = self.driver.capture(timeout_s)
+        looked_at = time.monotonic()
+
+        def still() -> None:
+            nonlocal looked_at
+            if time.monotonic() - looked_at >= _ASK_AGAIN_S:
+                pause(0.0)
+                looked_at = time.monotonic()
+        self._capturing = True                              # (nothing else is asked in the middle of a transfer)
+        try:
+            capture = self.driver.capture(timeout_s, check_cancel=still)
+        finally:
+            self._capturing = False
         if off := [f"CH{n}" for n in numbers if n not in capture.traces]:
             raise DsoError(f"{self.bound.role.name}: {' and '.join(off)} {'is' if len(off) == 1 else 'are'} off")
         if capture.fresh is False:
@@ -381,6 +489,7 @@ class Hantek(AScope):
         """`settings`: all that the plan has set so far."""
         generator = self.driver.gen
         if on is False:
+            self._is_on = False
             generator.enabled = False
             return
         if on:
@@ -392,18 +501,42 @@ class Hantek(AScope):
             generator.enabled = True
             if not generator.enabled:
                 raise DsoError(f"{bound.role.name}: the generator did not go on")
+            self._is_on = True
+
+    def gone_off(self) -> str:
+        if not self._is_on or self._capturing:
+            return ""
+        try:
+            return "" if self.driver.gen.enabled else _is_off(self._generator)
+        except Preempted as exc:
+            return f"{_not_ours(self)}: {exc}"
+
+    @property
+    def service_lost(self) -> bool:
+        return bool(getattr(self.driver.transport, "lost", None))
 
     def switch_off(self) -> list[OutputRecord]:
         if not self._generator:
             return []
+        self._is_on, self._may_be_on = False, True
         try:
             if self.driver.gen.enabled:
                 self.driver.gen.enabled = False
             on = self.driver.gen.enabled
+        except Preempted as exc:                            # (the service sees to it before it hands the scope over)
+            self._may_be_on = False
+            return [OutputRecord(self._generator, "unconfirmed", f"{exc}: the MetriDeck service then switches the generator off, "
+                                                                 "but this run cannot ask any more: look at it")]
         except Exception as exc:  # noqa: BLE001 - as above
-            return [OutputRecord(self._generator, "may_be_on", str(exc) or type(exc).__name__)]
-        return [OutputRecord(self._generator, "may_be_on", "it says that it is on") if on else
+            return [OutputRecord(self._generator, "may_be_on", f"{str(exc) or type(exc).__name__}: switch it off at the scope")]
+        self._may_be_on = on
+        return [OutputRecord(self._generator, "may_be_on", "it says that it is on: switch it off at the scope") if on else
                 OutputRecord(self._generator, "off")]
+
+    def close(self, *, clean: bool) -> None:
+        """A generator that may still be on: as if the run had crashed, so that the service tries to switch it off, too."""
+        drop = getattr(self.driver.transport, "abort", None) if self._may_be_on else None
+        drop() if drop is not None else self.driver.close()
 
 
 class NetworkScope(AScope):
@@ -518,12 +651,13 @@ class _EngineTime:
 class OpenBench:
     """Every instrument of the plan's roles. `opened`: by role. `scene`: of a simulated bench, what its instruments read."""
 
-    def __init__(self, roles: Mapping[str, BoundRole], *, simulated: bool, clock: Any = None) -> None:
-        """`clock`: the one that all simulated instruments share. Raises `DsoError` if one cannot be opened or is locked: then
-        all are closed again, and nothing was switched."""
+    def __init__(self, roles: Mapping[str, BoundRole], *, simulated: bool, clock: Any = None, way: Opening | None = None) -> None:
+        """`clock`: the one that all simulated instruments share. `way`: how real ones are opened. Raises `DsoError` if one
+        cannot be opened, is locked, or is used by another program: then all are closed again, and nothing was switched."""
         self.simulated = simulated
         self.opened: dict[str, Opened] = {}
         self.scene: Scene | None = None
+        self._no_service = False                            # it could not be started again
         by_unit: dict[str, Opened] = {}
         try:
             for name, bound in roles.items():
@@ -533,14 +667,19 @@ class OpenBench:
                     try:
                         there = by_unit[bound.unit] = _open(
                             bound, simulated, clock if clock is None or bound.limits is None else
-                            _EngineTime(clock, lambda: [each for each in by_unit.values() if isinstance(each, Board)]))
+                            _EngineTime(clock, lambda: [each for each in by_unit.values() if isinstance(each, Board)]), way)
+                    except ScopeBusy as exc:
+                        raise DsoError(f"{name} ({bound.instrument}) is in use by {_who_has_it(exc.holder)}. The run waited for "
+                                       f"{WAIT_S:g} s") from exc
                     except (DsoError, ValueError, OSError) as exc:
                         raise DsoError(f"{name} ({bound.instrument}) cannot be opened: {exc}") from exc
                     if locked := there.locked():
                         raise DsoError(f"{name}: {locked}. Enable it again first")
+                    if taken := there.taken():
+                        raise DsoError(f"{name}: {taken}, so the run could change nothing there")
                 self.opened[name] = there
-            self.records = [RoleRecord(name, b.role.kind, b.instrument, b.model.id, b.channel, **self.opened[name].who())
-                            for name, b in roles.items()]
+            self.records = [RoleRecord(name, b.role.kind, b.instrument, b.model.id, b.channel, **self.opened[name].who(),
+                                       tested=None if simulated else b.tested) for name, b in roles.items()]
         except BaseException:
             for each in by_unit.values():
                 with contextlib.suppress(Exception):
@@ -579,6 +718,20 @@ class OpenBench:
         """An instrument that this run has switched and does not control any more, and why."""
         return next(((each, why) for each in self.units if (why := each.lost())), None)
 
+    def gone_off(self) -> tuple[Opened, str] | None:
+        """Something that this run has on is off, and the run has not switched it off; or it does not say, asked twice."""
+        for each in self.units:
+            try:
+                try:
+                    why = each.gone_off()
+                except DsoError:                            # (one lost reply is no reason to end an hour of testing)
+                    why = each.gone_off()
+            except DsoError as exc:
+                why = f"{each.bound.role.name} does not say whether it is still on: {exc}"
+            if why:
+                return each, why
+        return None
+
     def restore(self) -> Iterator[str]:
         """The settings of the scopes. What did not work."""
         for each in self.units:
@@ -593,7 +746,25 @@ class OpenBench:
         def turn(each: Opened) -> int:
             return 0 if isinstance(each.driver, LoadDriver) else 1 if isinstance(each, SupplyOrLoad) else \
                 3 if isinstance(each, Board) else 2
-        return [result for each in sorted(self.units, key=turn) for result in each.switch_off()]
+        return [result for each in sorted(self.units, key=turn) for result in self._off(each)]
+
+    def _off(self, each: Opened) -> list[OutputRecord]:
+        results = each.switch_off()
+        if self.simulated or self._no_service or not each.service_lost or all(r.state != "may_be_on" for r in results):
+            return results
+        try:                                                # the service is gone. A new one knows what the last one left on
+            each.connected_again(_open_real(each.bound, Opening()))
+        except Exception as exc:  # noqa: BLE001 - what may still be on is in the results
+            log.error("%s could not be connected again: %s", each.bound.instrument, exc)
+            self._no_service = not isinstance(exc, ScopeBusy)
+            return results
+        return each.switch_off()
+
+    def generators_off(self) -> None:
+        """At once, without the answer to a Safe State, which does not cover them. What becomes of it, `switch_off` says."""
+        for each in self.units:
+            if isinstance(each, Hantek):
+                each.switch_off()
 
     def safe_state(self) -> str:
         """The Safe State of the whole bench, which stays locked. From any thread. What may still be on, or empty."""
@@ -609,7 +780,8 @@ class OpenBench:
             try:
                 each.safe_state()
             except Exception as exc:  # noqa: BLE001 - the others go on
-                failed.append(f"{each.bound.role.name}: {str(exc) or type(exc).__name__}")
+                if not each.closed:                         # (a simulated one is gone with its run)
+                    failed.append(f"{each.bound.role.name}: {str(exc) or type(exc).__name__}")
 
         for kind in (SupplyOrLoad, Board):                  # (a relay does not open under load)
             threads = [threading.Thread(target=ask, args=(each,), daemon=True) for each in self.units if isinstance(each, kind)]
@@ -623,20 +795,49 @@ class OpenBench:
         """`clean` False: something may still be on. The service then goes on switching it off."""
         for each in self.units:
             try:
+                each.closed = True
                 each.close(clean=clean)
             except Exception as exc:  # noqa: BLE001 - the others are closed, too
                 yield f"{each.bound.role.name} was not closed properly: {exc}"
 
 
-def _open(bound: BoundRole, simulated: bool, clock: Any = None) -> Opened:
-    # `keep_outputs_on`: whatever the instrument list says, if this program dies, what it has switched on goes off
-    options = {"keep_outputs_on": False} if bound.limits is not None or bound.board is not None else None
-    driver = open_instrument(bound.config if bound.config is not None else bound.instrument, fake=simulated, options=options,
-                             clock=clock)
+def _open(bound: BoundRole, simulated: bool, clock: Any = None, way: Opening | None = None) -> Opened:
+    driver = open_instrument(bound.config if bound.config is not None else bound.instrument, fake=True, options=_options(bound),
+                             clock=clock) if simulated else _open_real(bound, way or Opening())
     kinds: tuple[tuple[type, type[Opened]], ...] = (
         (OutputDriver, SupplyOrLoad), (IoDriver, Board), (Scope, Hantek), (ScpiScopeBase, NetworkScope), (FlukeScopeMeter, Fluke),
         (OpenLCR, Lcr))
     return next((wrapper for kind, wrapper in kinds if isinstance(driver, kind)), Opened)(bound, driver)
 
 
-__all__ = ["NAME", "AScope", "Board", "Got", "Hantek", "Lcr", "OpenBench", "Opened", "SupplyOrLoad", "sampled"]
+def _options(bound: BoundRole) -> dict[str, Any]:
+    """Whatever the instrument list says, if this program dies, what it has switched on goes off."""
+    return {"keep_outputs_on": False} if bound.limits is not None or bound.board is not None else {}
+
+
+def _open_real(bound: BoundRole, way: Opening) -> Any:
+    """Only through the service, which switches off what a run that has died left on. Nobody else gets the instrument until the
+    run lets go of it: another program could select another range between two steps. (A supply, load or board can be read by
+    others, and is changed only by who controls it.)"""
+    config = bound.config
+    assert config is not None                               # (the check finds only those of the instrument list)
+    where = config.address or config.port
+
+    def waiting(holder: dict | None) -> None:
+        way.on_wait(f"{bound.role.name} ({config.id}) is in use by {_who_has_it(holder)}: waiting for {WAIT_S:g} s at most")
+    how: dict[str, Any] = {"name": NAME, "wait_s": WAIT_S, "on_wait": waiting, "cancel": way.cancel, "on_socket": way.on_socket}
+    if config.model == "dso2d15":
+        return Scope.open(service_only=True, **how)
+    if config.model == "openlcr":
+        return OpenLCR.connect(config.id, expect_port=where, **how)
+    if config.model in FLUKES:
+        return Fluke123.connect(config.id, expect_port=where, **how)
+    return REGISTRY.open_for_log(config.model, where, instrument_id=config.id, fake=False, share=False,
+                                 options={**config.options_dict, **_options(bound)}, **how)
+
+
+def _who_has_it(holder: dict | None) -> str:
+    return f"{holder.get('name', 'another program')} (PID {holder.get('pid', '?')})" if holder else "another program"
+
+
+__all__ = ["NAME", "AScope", "Board", "Got", "Hantek", "Lcr", "OpenBench", "Opened", "Opening", "SupplyOrLoad", "sampled"]

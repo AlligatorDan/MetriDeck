@@ -1,0 +1,15 @@
+# B1: nothing is switched, so the run starts without a question.
+metrideck_plan: 1
+name: B1 only measuring
+
+roles:
+  scope: {is: scope}
+  dmm:   {is: meter}
+
+steps:
+  - id: setup
+    set_scope: {role: scope, ch1: {enabled: true, scale: 0.5, offset: 0, coupling: DC}, timebase: {scale: 1m}, trigger: {sweep: auto}}
+  - id: shot
+    capture: {role: scope, channels: [1], check: {ch1.vpp: {}}}
+  - id: meter
+    measure: {read: dmm.primary}

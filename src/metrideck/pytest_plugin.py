@@ -7,7 +7,7 @@
   that only asks for meters never opens the scope. A meter's settings are not restored. An I/O board is connected once
   as well, and every output is back at its safe value after each test; if one is not, that test fails (one that cannot
   report itself is a warning).
-- Options: --metrideck-fake (simulated scope), --metrideck-resource, --metrideck-artifacts DIR (default metrideck-artifacts),
+- Options: --metrideck-fake (simulated scope, and every `run_plan` on simulators), --metrideck-resource, --metrideck-artifacts DIR (default metrideck-artifacts),
   --metrideck-direct (open the scope's USB itself, bypassing the scope service; meters still go through it),
   --metrideck-wait-scope S (give up waiting for another program's turn on the scope or a meter after S seconds;
   default: wait indefinitely).
@@ -38,7 +38,7 @@ from .scope import Scope
 
 def pytest_addoption(parser):
     g = parser.getgroup("metrideck", "MetriDeck bench instruments (oscilloscope and meters)")
-    g.addoption("--metrideck-fake", action="store_true", help="use the simulated scope instead of hardware")
+    g.addoption("--metrideck-fake", action="store_true", help="use simulated instruments instead of hardware, also in every run_plan")
     g.addoption("--metrideck-resource", default=None, help="VISA resource string of the scope")
     g.addoption("--metrideck-direct", action="store_true",
                 help="open the scope over USB directly, not through the scope service")
@@ -70,6 +70,15 @@ def _run(config) -> _RunState:
     if state is None:
         state = config.stash[_RUN] = _RunState()
     return state
+
+
+def pytest_configure(config):
+    """Under --metrideck-fake no plan gets to a real instrument, whatever a test says."""
+    if config.getoption("--metrideck-fake"):
+        from .runner import api
+
+        before, api.only_simulated = api.only_simulated, True
+        config.add_cleanup(lambda: setattr(api, "only_simulated", before))
 
 
 def pytest_sessionstart(session):

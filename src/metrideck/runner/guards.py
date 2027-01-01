@@ -3,7 +3,10 @@
 On a real bench each instrument has a thread of its own for this, so that no step and no slow instrument holds it up. In
 simulated time, which passes only when the run waits, the run itself lets them look (`look_if_due`): so every run is alike.
 
-What makes the bench safe is the Safe State that there is anyway. This only says when."""
+What makes the bench safe is the Safe State that there is anyway. This only says when.
+
+On a real bench one more thread looks at the time: a guard that has not been read for too long guards nothing, whether its
+instrument is slow, its thread hangs, or the PC was asleep."""
 from __future__ import annotations
 
 import logging
@@ -20,6 +23,9 @@ from .steps import judged
 log = logging.getLogger(__name__)
 
 SENSOR_FAULT = "SENSOR_FAULT"               # a guard that reads nothing guards nothing
+UNREAD_S = 10.0                             # so long a guard may go without a reading, or so many times its `every_s`
+_TIMES_EVERY_S = 5
+_LOOK_AT_THE_TIME_S = 0.5
 _END_WAIT_S = 20.0                          # for a meter that is being asked just now
 _SAME_TIME_S = 1e-9
 
@@ -38,6 +44,7 @@ class _Watch:
         self.looking = threading.Lock()                     # (`Guards.look_at` is used beside the guard's own thread)
         self._in_a_row = 0                                  # so many readings that were not good
         self._read_at: float | None = None
+        self._read_last = 0.0                               # on the run's clock
 
     def look(self, *, ask: bool = False) -> TripRecord | None:
         """`ask`: the instrument itself, not only what is known of it."""
@@ -62,6 +69,20 @@ class _Watch:
             return None
         return TripRecord(self.guard.trip if value.value is not None else SENSOR_FAULT, str(name), str(value), value.value,
                           value.unit)
+
+    def begins(self, now: float) -> None:
+        self._read_last, self.due = now, now + self.guard.every_s
+
+    def was_read(self, now: float) -> None:
+        self.record.longest_gap_s = round(max(self.record.longest_gap_s, now - self._read_last), 3)
+        self._read_last = now
+
+    def unread(self, now: float) -> TripRecord | None:
+        """It has not been read for too long."""
+        gap = now - self._read_last
+        if gap <= max(UNREAD_S, _TIMES_EVERY_S * self.guard.every_s):
+            return None
+        return TripRecord(SENSOR_FAULT, str(self.guard.read), f"{self.guard.read} was not read for {gap:.0f} s")
 
     @property
     def in_doubt(self) -> bool:
@@ -111,24 +132,38 @@ class Guards:
     def start(self) -> None:
         now = self._clock()
         for watch in self._watches:
-            watch.due = now + watch.guard.every_s
-        if self._with_threads:
+            watch.begins(now)
+        if self._with_threads and self._watches:
             for unit in dict.fromkeys(watch.unit for watch in self._watches):
                 mine = [watch for watch in self._watches if watch.unit is unit]
                 thread = threading.Thread(target=self._watch, args=(mine,), name=f"run-guard-{unit.bound.role.name}", daemon=True)
                 self._threads.append(thread)
                 thread.start()
+            threading.Thread(target=self._look_at_the_time, name="run-guard-time", daemon=True).start()
 
     def _watch(self, mine: list[_Watch]) -> None:
         while not self._over.wait(max(0.0, min(watch.due for watch in mine) - self._clock())):
             self._look(mine)
+
+    def _look_at_the_time(self) -> None:
+        """Also of those whose own thread does not come back."""
+        while not self._over.wait(_LOOK_AT_THE_TIME_S):
+            now = self._clock()
+            for watch in self._watches:
+                if (trip := watch.unread(now)) is not None:
+                    self._on_trip(trip)
+                    return
 
     def _look(self, watches: list[_Watch]) -> None:
         for watch in watches:
             if watch.due <= self._clock() + _SAME_TIME_S:
                 with watch.looking:
                     trip = watch.look()
-                    watch.due = self._clock() + watch.guard.every_s
+                    now = self._clock()
+                    if self._with_threads:          # (the PC was asleep, and this thread is the first to look again)
+                        trip = trip or watch.unread(now)
+                    watch.was_read(now)
+                    watch.due = now + watch.guard.every_s
                 if trip is not None and not self._ended:
                     self._on_trip(trip)
 

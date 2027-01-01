@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from metrideck.auxio.sim import VirtualClock
+from metrideck.errors import DsoError
 from metrideck.runner.opened import OpenBench, _EngineTime
 
 from .bench import Bench, states
@@ -68,6 +69,44 @@ def test_somebody_takes_the_supply_over(go):
     record = go(at={"soak": take})
     assert record.verdict == "ERROR" and "rail" in record.why and record.step("vout").status == "not_run"
     assert set(states(record).values()) <= {"off", "safe"}
+
+
+def test_a_supply_that_goes_off_by_itself(go):
+    """Nobody reads the supply, and the multimeter goes on showing what it did."""
+    record = go(faults="{after_s: 50, rail: ocp_trip}")
+    soak = record.step("soak")
+    assert record.verdict == "ERROR" and "rail.CH1 is off" in record.why and record.step("vout").status == "not_run"
+    assert 50 < soak.started + soak.seconds < 52 and states(record)["rail.CH1"] == "off"
+
+
+def test_a_generator_that_goes_off_by_itself(go):
+    text = plan("""
+- {id: gen, set_generator: {role: gen, shape: sine, freq: 1000, amplitude: 1, on: true}}
+- {id: soak, wait: {seconds: 600}}
+- {id: vout, measure: {read: dmm.vdc, min: 3 V}}""", "gen: {is: generator}\ndmm: {is: meter}\nfixture: {is: io, uses: [t_board]}")
+    off = {"soak": lambda runner: runner.bench.opened["gen"].driver.transport.state.update({"DDS:SWIT": False})}
+    record = go(text, at=off)
+    assert record.verdict == "ERROR" and "gen.generator is off" in record.why and record.step("vout").status == "not_run"
+    assert go(text).verdict == "PASS"
+
+
+def test_a_supply_that_does_not_answer_once(go):
+    """One lost reply does not end an hour of testing. Nobody knows what a supply does that stays silent."""
+    def silent(times: int):
+        def change(runner) -> None:
+            driver, left = runner.bench.opened["rail"].driver, [None] * times
+            real = driver.status
+
+            def status(**kw):
+                if left:
+                    left.pop()
+                    raise DsoError("no answer")
+                return real(**kw)
+            driver.status = status
+        return change
+    assert go(at={"soak": silent(1)}).verdict == "PASS"
+    record = go(at={"soak": silent(2)})
+    assert record.verdict == "ERROR" and "rail does not say whether it is still on: no answer" in record.why
 
 
 def test_a_safe_state_that_comes_between_the_two_looks(go, monkeypatch):

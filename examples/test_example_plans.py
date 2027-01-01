@@ -66,7 +66,7 @@ def test_a_board_that_does_not_start_fails_at_once(buck):
 def test_a_board_that_gets_too_hot_is_switched_off(buck):
     run = buck({"after_s": 300, "fixture.t_board": {"ramp_to": 95, "over_s": 20}})
     assert run.verdict == "TRIPPED" and run.trip.reason == "THERMAL_TRIP"
-    assert 300 < run.trip.t < 320 and run.trip.value < 85
+    assert 300 < run.trip.t < 320 and run.trip.value < 86          # (two readings of the board, a second apart)
     assert run.outputs["rail.CH1"].state == "off" and run.outputs["sink"].state == "off"
 
 

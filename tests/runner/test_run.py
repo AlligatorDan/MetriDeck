@@ -310,10 +310,10 @@ def test_an_instrument_that_cannot_be_opened(bench, monkeypatch):
 
     closed, works = [], opened._open
 
-    def one_is_missing(bound, simulated, clock):
+    def one_is_missing(bound, *how):
         if bound.role.name == "dmm":
             raise OSError("COM7 is not there")
-        there = works(bound, simulated, clock)
+        there = works(bound, *how)
         close = there.close
         there.close = lambda *, clean: (closed.append(bound.role.name), close(clean=clean))
         return there
@@ -445,7 +445,7 @@ def test_no_trigger(bench):
     from metrideck.errors import NoTrigger
 
     def silent(runner):
-        def nothing(*_args):
+        def nothing(*_args, **_kw):
             raise NoTrigger("no trigger within 5 s")
         runner.bench.opened["scope"].driver.capture = nothing
     record = bench.go(SCOPE, {"shot": silent}, scope="dso2d15")

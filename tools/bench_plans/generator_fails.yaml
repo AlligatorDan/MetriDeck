@@ -1,0 +1,15 @@
+# B2, second part: a limit that a 2 V signal cannot meet. The generator has to be off afterwards, too.
+metrideck_plan: 1
+name: B2 a limit that is not met
+
+roles:
+  gen:   {is: generator}
+  scope: {is: scope}
+
+steps:
+  - operator: {do: "Generator to CH1 with a BNC cable, and nothing else connected"}
+  - set_scope: {role: scope, ch1: {enabled: true, scale: 0.5, offset: 0, coupling: DC}, timebase: {scale: 200u}, trigger: {source: ch1, level: 0, sweep: auto}}
+  - set_generator: {role: gen, shape: sine, freq: 1k, amplitude: 2, on: true}
+  - wait: {seconds: 0.5}
+  - id: too_much
+    capture: {role: scope, channels: [1], check: {ch1.vpp: {min: 3 V}}}

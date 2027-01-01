@@ -1,0 +1,24 @@
+# B10: guards for 30 minutes, with MetriDeck's window open beside it. What counts is the longest time between two readings
+# of each guard, in run.json (`longest_gap_s`).
+metrideck_plan: 1
+name: B10 half an hour
+
+roles:
+  box:   {is: io, uses: [lid, t_board]}
+  scope: {is: scope}
+  dmm:   {is: meter}
+
+guards:
+  - {read: box.t_board, max: 80, trip: THERMAL_TRIP}
+  - {read: box.lid, must_be: closed, trip: INTERLOCK_OPEN}
+  - {read: dmm.primary, max: 1000, trip: METER}
+
+steps:
+  - id: five_minutes
+    sweep: {round: [1, 2, 3, 4, 5, 6]}
+    steps:
+      - wait: {seconds: 300}
+      - id: shot
+        capture: {role: scope, channels: [1], check: {ch1.vpp: {}}}
+      - id: board
+        measure: {read: box.t_board, max: 80}

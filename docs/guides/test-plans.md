@@ -3,7 +3,7 @@
 A **test plan** is a YAML file that says which instruments a board test needs, what to do in which order, and which readings are good. MetriDeck checks the whole plan first, carries it out, switches off what it has switched on, and leaves a record of everything that was read.
 
 > [!IMPORTANT]
-> Test plans run on **simulators only** so far (`--fake`). On real instruments MetriDeck only checks a plan (`--check`) and refuses to carry it out. Until that has changed, the format of the plans may still change, too.
+> Running test plans on **real instruments** is new, and **no real instrument has been run that way yet**: it was tested through a real MetriDeck service with simulated instruments behind it. Stay at the bench for the first runs, and read [On your instruments](#on-your-instruments) before. Until it has been checked on a bench, the format of the plans may still change, too.
 
 - [Try it](#try-it)
 - [A plan](#a-plan)
@@ -12,6 +12,7 @@ A **test plan** is a YAML file that says which instruments a board test needs, w
 - [Readings, values and limits](#readings-values-and-limits)
 - [Sweeps, and what happens when a limit is not met](#sweeps-and-what-happens-when-a-limit-is-not-met)
 - [Guards](#guards)
+- [On your instruments](#on-your-instruments)
 - [How a run ends](#how-a-run-ends)
 - [A simulated board](#a-simulated-board)
 - [From Python and `pytest`](#from-python-and-pytest)
@@ -33,6 +34,8 @@ metrideck run buck_board.yaml --fake --bind fixture=buck-fixture --sim buck_boar
 ```
 
 [`rc_filter.yaml`](../../examples/rc_filter.yaml) measures a low-pass filter with a generator and a scope. [`buck_board.yaml`](../../examples/buck_board.yaml) tests a voltage converter with a supply, a load, a multimeter and a relay board, and watches its temperature. [`test_example_plans.py`](../../examples/test_example_plans.py) carries out both in `pytest`, on good boards and on bad ones.
+
+To run a plan on your own instruments, leave out `--fake` and `--sim`. Before that, `--check` without `--fake` says which instrument gets which role, and which models nobody has tested with MetriDeck yet.
 
 ## A plan
 
@@ -162,12 +165,42 @@ If one trips, MetriDeck uses the **Safe State of the whole bench** at once, what
 
 - A limit counts after two readings in a row (`readings: 2`), so that one wrong reply does not end an hour of testing. A `must_be`, a lost contact or an instrument that does not answer counts at once.
 - A reading without a value trips as `SENSOR_FAULT`: a probe that has come off guards nothing.
-- They are read every half second (`every_s: 0.5`).
+- They are read every half second (`every_s: 0.5`). An I/O board is asked only as often as its description file says (`poll_s`, normally once a second), so two readings of it in a row take up to two seconds. If one is not read for 10 s, or for five times `every_s` if that is longer, it trips as `SENSOR_FAULT`. The record has the longest time between two readings of each.
 - A run whose guard is not good at the start does not start.
 - A guard can read an I/O board, a multimeter, a supply or a load, but not a scope.
 
 > [!WARNING]
 > **Guards are no safety device.** They are read by the program that carries out the plan. If that program ends, the MetriDeck service switches off what it had switched on. If it hangs without ending, or the PC freezes, nobody reads the guards. Where something can be damaged or someone hurt, use what works without the PC: the over-voltage and over-current protection of the supply, a thermal cut-off in the circuit, a board whose firmware [goes safe by itself](bench-io.md).
+
+## On your instruments
+
+```powershell
+metrideck run buck.yaml --check                  # look for mistakes. Nothing is opened or switched
+metrideck run buck.yaml --uut SN-001             # carry it out
+```
+
+If the plan switches anything, `metrideck run` says what, with the highest values of the whole plan, and asks once:
+
+```text
+5 V buck board, SN-001. This run will switch:
+  rail     bench_psu, Kiprim DC310S      CH1, up to 5 V, up to 500 mA (untested model)
+  fixture  fixture, Test board (Nucleo)  dut_power
+Start? [y/N]
+```
+
+- `--yes` leaves the question out. A script without a terminal needs it, and so does `--json`. A plan that only measures starts at once.
+- **"Untested model"** means that nobody has reported a check of this model with MetriDeck. Its commands are then known only from its manual or from programs of other people. Test such a supply or load by itself before a board hangs on it: switch it on and off with `metrideck psu` or `load`, with low limits and nothing connected that can break. `tools/bench_outputs.py` in the source code guides you through a thorough test.
+- **The instruments belong to the run while it lasts.** Other programs, MetriDeck's window too, can read supplies, loads and I/O boards, but not change them. They do not get a scope, multimeter or LCR meter at all, so a [log](logging-storage-and-importers.md) of one of those cannot run beside it. Logs of other instruments can.
+- If another program has an instrument at the start, the run waits for 10 s, then says who has it and ends. Nothing was switched then.
+- Everything goes through the MetriDeck service, which switches off what the run had on if the run is killed or crashes. Without the service a run does not start.
+
+**About once a second, and after every step, the run looks whether what it has switched on is still on.** If a supply, a load or the generator has gone off by itself (an over-current trip, or somebody at its front panel), the run ends as `ERROR`, even if every reading was good: nobody knows what the board did without power. So a plan cannot test yet that a supply trips.
+
+If the service itself stops during a run, the run starts it again and has it switch off what was on. The verdict is `ERROR`.
+
+**Sleep:** on Windows the PC does not go to sleep by itself during a run. Closing the lid or choosing Sleep still stops everything, and no guard is read until it wakes up; then the run trips. On Linux, start a long run with `systemd-inhibit metrideck run …`.
+
+**The generator of the Hantek is not part of the Safe State.** A run switches its own off at once after a trip. If the USB cable of the scope is pulled while the generator is on, nobody can: the result then says that it may still be on, and you have to switch it off at the scope.
 
 ## How a run ends
 
@@ -176,11 +209,13 @@ If one trips, MetriDeck uses the **Safe State of the whole bench** at once, what
 | `PASS` | 0 | Every limit was met |
 | `DONE` | 0 | Nothing went wrong, but no step has a limit, so nothing was checked |
 | `FAIL` | 1 | A limit was not met |
-| `ERROR` | 2 | Something did not work: an instrument did not answer, a `wait_until` took too long, or the run lost control of something it had switched on |
+| `ERROR` | 2 | Something did not work: an instrument did not answer, a `wait_until` took too long, or something that the run had switched on went off or got out of its control |
 | `TRIPPED` | 2 | A guard tripped |
 | `ABORTED` | 130 | Ctrl-C. A second Ctrl-C is an Emergency Abort: the Safe State of the whole bench. `2` if another program used the Safe State |
 
 However it ends, everything that the run has switched on is switched off: first by the teardown, in your order, then by MetriDeck, whatever is left. The last lines and the record say what became of each output. One that could not be confirmed off makes any verdict an `ERROR`, with its name: go and look at it. After a Safe State the teardown is left out, as everything has been made safe already. If that Safe State could not be confirmed, the result says so and for what: look at the bench.
+
+Ctrl-C also ends a capture that waits for its trigger; a capture of a Fluke and one point of an LCR sweep are finished first.
 
 ## A simulated board
 
@@ -231,7 +266,8 @@ def test_goes_safe_when_it_overheats(tmp_path):
 - `bind={"rail": "kiprim"}` and `bench="my_bench.yaml"` are `--bind` and `--bench`. `faults` come on top of those in the file.
 - `run.step("vout").values[0].value` is a reading, `run.failed` are the steps that failed, `run.folder` is where the record is.
 - `run_plan` returns however the run ends. It raises `PlanError` for mistakes in a file, and `DsoError` if the run cannot start. Ctrl-C first ends the run with everything switched off, and then your script, or `pytest`.
-- `ask` answers `operator` steps (a simulated run answers them itself), and `on_event` gets each line of the journal as it happens.
+- **Without `fake=True` it is a real run, and it does not ask before it switches.** Under `pytest --metrideck-fake` every `run_plan` is simulated, whatever the test says.
+- `ask(text, question)` answers `operator` steps with `True`, `False`, or `None` to stop. On real instruments a plan with such steps needs it; a simulated run can answer them itself. `on_event` gets each line of the journal as it happens.
 
 In a CI system that knows nothing of Python, `--junit result.xml` writes the result as JUnit XML, and the exit code says whether it passed.
 
@@ -244,6 +280,6 @@ Each run has a folder in `Documents\MetriDeck\runs` (`--out` or `runs_dir` puts 
 | `run.json` | The record: verdict, instruments, every step with its values and limits, what the guards have read, what became of the outputs |
 | `journal.jsonl` | The same line by line, written as it happens. If there is no `run.json`, the run did not end properly |
 | `plan.yaml`, `bench.yaml`, `sim.yaml` | The plan as it was, which instrument had which role, and the simulated board |
-| `captures` | Captures and sweeps of a simulated run. Those of a real one will go into the Library |
+| `captures` | Captures and sweeps of a simulated run. Those of a real one go into the Library, as a group |
 
 `RunRecord.load(folder)` from `metrideck.records.run_record` reads it again.

@@ -53,6 +53,7 @@ def _say(text: str, *, err: bool = False) -> None:
 @click.option("--fake", is_flag=True, help="Simulated instruments. A role without an instrument gets one that suits it.")
 @click.option("--sim", type=click.Path(exists=True, dir_okay=False), metavar="FILE",
               help="With --fake: what the simulated instruments read, and which faults happen when.")
+@click.option("--yes", is_flag=True, help="Do not ask before real instruments are switched. Without a terminal it is needed.")
 @click.option("--uut", default="", metavar="NAME", help="What is tested, such as its serial number: for the record.")
 @click.option("--operator", default="", metavar="NAME", help="Who tests it: for the record.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=None, metavar="DIR",
@@ -61,10 +62,11 @@ def _say(text: str, *, err: bool = False) -> None:
               help="Write the result as JUnit XML, too, for a CI system.")
 @click.pass_context
 def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool, sim: str | None,
-        uut: str, operator: str, out_dir: Path | None, junit: Path | None) -> None:
-    """Carry out a test plan: a YAML file with the steps of a board test. So far only on simulators (--fake).
+        yes: bool, uut: str, operator: str, out_dir: Path | None, junit: Path | None) -> None:
+    """Carry out a test plan: a YAML file with the steps of a board test. With --fake, on simulators.
 
     The whole plan is checked first. Everything that is wrong with it is listed with its line, and nothing is switched.
+    Before real instruments are switched, it says what would be switched and asks once (not with --yes).
     However the run ends, what it has switched on is switched off again. Ctrl-C stops it; a second Ctrl-C is an Emergency
     Abort, which uses the Safe State of the whole bench. So does a guard of the plan whose reading is not good.
 
@@ -78,16 +80,14 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
     from .runner.fields import PlanError
 
     as_json, fake = bool(ctx.obj["json"]), bool(fake or ctx.obj.get("fake"))
-    if not (only_check or fake):
-        raise click.UsageError("a plan can only be carried out on simulators so far: add --fake, or --check to look for "
-                               "mistakes with your own instruments", ctx)
     if sim and not fake:
         raise click.UsageError("--sim says what simulated instruments read: it needs --fake", ctx)
-    if only_check and (uut or operator or out_dir or junit):
-        raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out or --junit", ctx)
+    if only_check and (uut or operator or out_dir or junit or yes):
+        raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out, --junit or --yes", ctx)
+    somebody_there = _has_terminal() and not as_json
     with _exit_codes(ctx):
         try:
-            checked = prepare(plan, bind=bindings, bench=bench, fake=fake, can_answer=sys.stdin.isatty() and not as_json)
+            checked = prepare(plan, bind=bindings, bench=bench, fake=fake, can_answer=somebody_there)
             simulation = load_simulation(sim, checked) if sim else None
         except PlanError as exc:
             if as_json:
@@ -99,18 +99,38 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
             _say(json.dumps({"ok": True, **checked.to_json()}, indent=2) if as_json else "\n".join(_shown(checked)))
             return
         from .runner.junit import write_junit
-        from .runner.run import Runner
+        from .runner.run import NotStarted, Runner
 
+        if not (fake or yes or somebody_there) and (switches := checked.switches()):
+            raise click.UsageError(f"this plan switches {', '.join(switches)} on real instruments, and nobody can be asked here "
+                                   "(that needs a terminal, and no --json): add --yes, or --fake for simulators", ctx)
         runner = Runner(checked, uut=uut, operator=operator, runs_dir=out_dir, ask=None if fake else _ask,
-                        on_event=None if as_json else _progress(checked), simulation=simulation)
-        with stopped_by_ctrl_c(runner):
-            record = runner.run()
+                        on_event=None if as_json else _progress(checked), simulation=simulation,
+                        confirm=None if fake or yes else lambda what: _may_start(checked, uut, what))
+        try:
+            with stopped_by_ctrl_c(runner):
+                record = runner.run()
+        except NotStarted:
+            _say("Not started: nothing was switched.", err=True)
+            ctx.exit(130)
         try:                                        # the file first, whatever becomes of the printing; and the result is
             if junit is not None:                   # printed, whatever becomes of the file
                 write_junit(record, junit)
         finally:                                    # (JSON in ASCII, which every output takes)
             _say(json.dumps(record.to_json(), indent=2) if as_json else "\n".join(_result(record)))
         ctx.exit(record.exit_code)
+
+
+def _has_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+def _may_start(checked: CheckedPlan, uut: str, what: list[str]) -> bool:
+    _say("\n".join([f"{checked.plan.name}{f', {uut}' if uut else ''}. This run will switch:", *(f"  {line}" for line in what)]))
+    try:
+        return click.confirm("Start?", default=False)
+    except click.Abort:
+        return False
 
 
 def _ask(text: str, question: bool) -> bool | None:
@@ -137,6 +157,8 @@ def _progress(checked: CheckedPlan) -> Any:
             _say(f"again {event['step']:<{width}}  {event['why']}")
         elif event["event"] == "trip":
             _say(f"TRIP  {event['reason']}: {event['why']}. The Safe State of the whole bench was asked for")
+        elif event["event"] == "waiting":
+            _say(event["text"], err=True)
         elif event["event"] == "note":
             _say(f"note: {event['text']}", err=True)
     return show
@@ -173,7 +195,9 @@ def _shown(checked: CheckedPlan) -> list[str]:
     if checked.roles:
         width = max(map(len, checked.roles))
         lines += ["Roles:", *(f"  {name:<{width}}  {role.instrument}: {role.model.display_name}"
-                              + (f", {role.channel}" if role.channel else "") for name, role in checked.roles.items())]
+                              + (f", {role.channel}" if role.channel else "")
+                              + (" (untested model)" if role.tested is False and not checked.simulated else "")
+                              for name, role in checked.roles.items())]
     if checked.guards:
         lines += ["Guards:", *(f"  {g.guard.read} {g.guard.limits}, or {g.guard.trip}" for g in checked.guards)]
     lines += [f"Steps ({len(checked.steps)}):", *listed(checked.steps)]
