@@ -183,14 +183,15 @@ class IoDriver:
 
 def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: bool = False, timeout_ms: int = 3000,
                    options: dict[str, Any] | None = None, instrument_id: str | None = None,
-                   name: str | None = None) -> IoDriver:
+                   name: str | None = None, clock: Any = None) -> IoDriver:
     """A real board only through the service, by its registered name. `options`: `keep_outputs_on`, and for a simulated
-    board also the settings of its file. (`timeout_ms` is for other instruments: a board's file says how long to wait.)"""
+    board also the settings of its file. (`timeout_ms` is for other instruments: a board's file says how long to wait.)
+    `clock`: of a simulated one, if it shares its time with others."""
     options = dict(options or {})
     keep = str(options.get("keep_outputs_on", False)).strip().casefold() in ("1", "true", "yes", "on")
     name = name or program_name()
     if fake:
-        profile, clock = profile.with_options(options), VirtualClock()
+        profile, clock = profile.with_options(options), VirtualClock() if clock is None else clock
         sim = SimBoard(profile, clock=clock)
         io = IoController(profile, lambda: open_link(profile, sim.connect, clock=clock, sleep=clock.sleep),
                           instrument_id=instrument_id or profile.id, clock=clock, sleep=clock.sleep, start=False)

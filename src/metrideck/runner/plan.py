@@ -40,7 +40,7 @@ class Guard:
     trip: str                                       # the reason that the record gives
     line: int
     every_s: float = 0.5
-    readings: int = 2                               # so many in a row beyond the limit count as one
+    readings: int = 2                               # so many in a row beyond the limit count as one; 1 for a named value
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,8 @@ def _guard(entry: Any) -> Guard:
     trip = a_name(needed(table, "trip", what), f"{what}: trip")
     return Guard(read, found, str(trip), table.line,
                  a_number(table["every_s"], f"{what}: every_s", "s", least=0.1, most=3600) if "every_s" in table else 0.5,
-                 a_count(table["readings"], f"{what}: readings", 1, 100) if "readings" in table else 2)
+                 a_count(table["readings"], f"{what}: readings", 1, 100) if "readings" in table else
+                 1 if found.must_be is not None else 2)     # (an interlock that is open is open)
 
 
 # ---- steps ---------------------------------------------------------------------------------------------------

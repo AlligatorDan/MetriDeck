@@ -22,7 +22,7 @@ from ..config import atomic_write_text
 from .library import safe_name
 
 FORMAT = 1
-JOURNAL, RECORD, PLAN, BENCH = "journal.jsonl", "run.json", "plan.yaml", "bench.yaml"
+JOURNAL, RECORD, PLAN, BENCH, SIM = "journal.jsonl", "run.json", "plan.yaml", "bench.yaml", "sim.yaml"
 UNFINISHED = "UNFINISHED"
 EXIT_CODES = {"PASS": 0, "DONE": 0, "FAIL": 1, "ERROR": 2, "TRIPPED": 2, "ABORTED": 130, UNFINISHED: 2}
 _WRITE_WAIT_S = 90.0                        # a disk can stall for longer than a minute
@@ -94,6 +94,45 @@ class OutputRecord:
 
 
 @dataclass
+class GuardRecord:
+    """A guard, and what it has read. `readings`: so many in a row that are not good count as one. `lowest` and `highest` only
+    of numbers; `shown_in`: their unit."""
+
+    read: str
+    trip: str
+    min: float | None = None
+    max: float | None = None
+    must_be: str | None = None
+    unit: str | None = None                 # of the limits
+    every_s: float = 0.5
+    readings: int = 2
+    count: int = 0
+    first: float | str | None = None
+    last: float | str | None = None
+    lowest: float | None = None
+    highest: float | None = None
+    shown_in: str | None = None
+
+    def __str__(self) -> str:
+        unit = f" {self.shown_in}" if self.shown_in else ""
+        if self.lowest is not None:
+            return f"{self.read} {self.lowest:.6g} to {self.highest:.6g}{unit}"
+        return f"{self.read} {'no value' if self.last is None else self.last}"
+
+
+@dataclass
+class TripRecord:
+    """Why a guard has made the bench safe. `reason`: the plan's own word for it, or `SENSOR_FAULT` if there was no value."""
+
+    reason: str
+    read: str
+    why: str
+    value: float | str | None = None
+    unit: str | None = None
+    t: float | None = None                  # s after the start of the run
+
+
+@dataclass
 class RunRecord:
     id: str = ""
     plan: str = ""
@@ -106,12 +145,15 @@ class RunRecord:
     seconds: float | None = None
     version: str = ""
     simulated: bool = False
+    sim: str = ""                           # the simulation file. Without one, simulated instruments know nothing of a board
     verdict: str = UNFINISHED
     why: str = ""
     exit_code: int = EXIT_CODES[UNFINISHED]
     roles: dict[str, RoleRecord] = field(default_factory=dict)
     steps: list[StepRecord] = field(default_factory=list)       # all of the plan, its teardown last
     outputs: dict[str, OutputRecord] = field(default_factory=dict)
+    guards: list[GuardRecord] = field(default_factory=list)
+    trip: TripRecord | None = None
     notes: list[str] = field(default_factory=list)
     folder: Path | None = field(default=None, compare=False)
 
@@ -122,6 +164,7 @@ class RunRecord:
         if kind == "run_started":
             for key in ("id", "plan", "source", "sha256", "uut", "operator", "version", "simulated"):
                 setattr(self, key, event[key])
+            self.sim = event.get("sim", "")
             self.started = event["at"]
             self.roles = {r["name"]: _made(RoleRecord, r) for r in event["roles"]}
             self.steps = [_made(StepRecord, s) for s in event["steps"]]
@@ -137,6 +180,10 @@ class RunRecord:
             step.seconds = round(event["t"] - (step.started or 0.0), 6)
         elif kind == "output":
             self.outputs[event["name"]] = OutputRecord(event["name"], event["state"], event["detail"])
+        elif kind == "guards":
+            self.guards = [_made(GuardRecord, g) for g in event["guards"]]
+        elif kind == "trip":
+            self.trip = _made(TripRecord, event)
         elif kind == "note":
             self.notes.append(event["text"])
         elif kind == "run_ended":
@@ -167,10 +214,12 @@ class RunRecord:
     def from_json(cls, data: Mapping[str, Any]) -> RunRecord:
         if data.get("format") != FORMAT:
             raise ValueError(f"this MetriDeck reads run records of format {FORMAT}, not {data.get('format')!r}")
-        record = _made(cls, {k: v for k, v in data.items() if k not in ("folder", "roles", "steps", "outputs")})
+        record = _made(cls, {k: v for k, v in data.items() if k not in ("folder", "roles", "steps", "outputs", "guards", "trip")})
         record.roles = {name: _made(RoleRecord, r) for name, r in data["roles"].items()}
         record.outputs = {name: _made(OutputRecord, o) for name, o in data["outputs"].items()}
         record.steps = [_made(StepRecord, {**s, "values": [_made(Value, v) for v in s["values"]]}) for s in data["steps"]]
+        record.guards = [_made(GuardRecord, g) for g in data.get("guards", ())]         # (v0.6.0 had none)
+        record.trip = _made(TripRecord, data["trip"]) if data.get("trip") else None
         return record
 
     @classmethod

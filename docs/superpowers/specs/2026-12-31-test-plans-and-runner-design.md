@@ -1,7 +1,7 @@
 # Test plans and the headless runner: design
 
-Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 and 2 of [building it](#building-it)
-(the plan, `--check`, and the runner on simulators) are built. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
+Date: 2026-12-31, first version. Status: **approved by the owner on 2026-12-31**. Steps 1 to 3 of [building it](#building-it)
+(the plan, `--check`, the runner on simulators, guards and faults) are built. Roadmap: Phase 4, P4.1 and P4.2 (`v0.6.0`). P4.5 (reports), P4.3 (masks) and P4.4 (Run tab) get designs of their own and build on this one.
 
 ## In short
 
@@ -185,8 +185,11 @@ A guard is a reading of an I/O board, meter, supply or load, with a limit. They 
 the end of the teardown, in a thread of their own, each board and instrument at its own pace (`every_s`, 0.5 s by default).
 
 - A board is not asked twice: the service reads it all the time anyway, and the guard looks at that view and its age.
-- A limit counts after two readings in a row beyond it (`readings: 2`), so that one wrong reply does not end an hour of testing. A
-  lost contact and an open interlock count at once.
+- A limit counts after two readings in a row beyond it (`readings: 2`), so that one wrong reply does not end an hour of testing. The
+  same reading of a board, seen twice, is one. A lost contact and an open interlock count at once: `readings` is 1 for a `must_be`, and
+  an instrument that does not answer is no reading at all.
+- In simulated time, which passes only when the run waits, they have no threads: the run lets them look whenever one is due. So
+  every simulated run is alike.
 - At a trip the guard asks for the Safe State itself, on a connection of its own. It waits for no step. Then the running step
   is told to stop.
 - A guard on an instrument that a step is using for long (a Fluke, a deep capture) cannot be read meanwhile. The plan check refuses
@@ -223,9 +226,8 @@ alone, so a report can be made again later from the folder.
 ## Simulators and faults (P4.2)
 
 `--fake` gives every role a simulator of the model it is bound to, or of a default for its kind. All of them share one virtual
-clock: a soak of ten minutes takes no time, and "at 312 s" is exact. (Today each simulated supply and board has a clock of its
-own, so `open_instrument` gets a way to pass one in. This changes `src/metrideck/outputs`, so
-`tests/outputs/test_fault_model.py` has to pass with `METRIDECK_FAULTS=all`.)
+clock: a soak of ten minutes takes no time, and "at 312 s" is exact. (`open_instrument(..., fake=True, clock=...)`
+passes one in.)
 
 A simulated instrument knows nothing of the board under test: a simulated DMM does not show what the simulated supply gives.
 So what it reads comes from a **simulation file**, `--sim good_board.yaml`, never from the plan:
@@ -233,18 +235,33 @@ So what it reads comes from a **simulation file**, `--sim good_board.yaml`, neve
 ```yaml
 metrideck_sim: 1
 readings:
-  dmm.primary: 5.02
-  sink.current: {follows: sink.set}
+  dmm.primary: {is: 5.02, while: rail}        # 0 while the supply is off
+  sink.current: {follows: sink.level}
+  fixture.t_board: 31
 faults:
-  - {at: load_regulation[i_out=1.0], rail: ocp_trip}
+  - {at: "load_regulation[i_out=1.0]", rail: ocp_trip}
   - {after_s: 300, fixture.t_board: {ramp_to: 95, over_s: 20}}
-  - {at: relay, fixture: cable}
+  - {at: relay, fixture: cable, for_s: 1}
+  - {at: warm_up, run: abort}
 ```
 
-Faults of the first version: `ovp_trip`, `ocp_trip`, `no_answer`, `reading` (a wrong value), `cable`, `restart`, `hang`,
-`open` (thermocouple), `ramp_to`, an input that changes (`lid: open`), and `abort` (a person stops the run). The faults the
-simulators have already (lost, late and garbled replies) can be used by the same names. Without `--sim`, a run on
-simulators says that its verdict means nothing. A record of a simulated run is marked in every output.
+**Readings** are a value, or `follows` a setting (`rail.volts`, `rail.amps`, `sink.level`, a board's output). With `while` they are 0
+unless that supply, load or output is on. `no_value` is a reading without a value. Those of a board are set in its simulator, the others
+take the place of what the simulated instrument says, and only once it has answered.
+
+**Faults** happen `at` a step or a round of a sweep (right before it does anything, once), or `after_s` seconds. `for_s` ends a wrong
+reading, `no_answer` or `cable` again.
+
+| Of | Faults |
+| --- | --- |
+| a supply, a load | `ovp_trip`, `ocp_trip` (off, and held off), `no_answer`, `cable`, `ignores` (it answers, and does nothing that it is told) |
+| a board | `cable`, `restart`, `hang`; and once, to the next thing it is sent: `lost_command`, `lost_reply`, `late_reply`, `garbled_reply`, `wrong_reply`, `ignored` |
+| any other instrument | `no_answer`, `cable` |
+| a reading | another value, `no_value`, `{ramp_to: 95, over_s: 20}`; of a board also the faults of its file (`open`) and `nan`. An output of a board then does that whatever it is told: a relay that is welded |
+| `run` | `abort` (a person stops it), `emergency_abort`, `safe_state` (from somewhere else) |
+
+Each fault is a note in the record as it happens. Without `--sim`, a run on simulators says that its verdict means nothing. A record of a
+simulated run is marked in every output, and a copy of the simulation file is in its folder (`sim.yaml`).
 
 From Python and `pytest`:
 
@@ -291,7 +308,7 @@ Each step ends with something that works, tests first.
 
 1. **Plan and `--check`** (built on 2026-12-31): format, sweeps, binding, all refusals including K18. No instrument is switched yet.
 2. **Runner on simulators** (built on 2026-12-31): actions, `on_fail`, teardown, verdicts, exit codes, `RunRecord` with journal, `--json`, `--junit`.
-3. **Guards and faults:** shared clock, simulation files, trips, Emergency Abort. Tests for every row of "How a run ends", and for
+3. **Guards and faults** (built on 2026-12-31): shared clock, simulation files, trips, Emergency Abort. Tests for every row of "How a run ends", and for
    each fault at each step of one plan: whatever happens, every output is off, or the record says that it may not be.
 4. **Python API, guide, examples:** `run_plan`, a guide, two plans that also run in CI.
 5. **On the bench**, with the owner: the Hantek and its generator, the OpenLCR or a Fluke, and the Nucleo, without a supply

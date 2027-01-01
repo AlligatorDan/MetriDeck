@@ -41,6 +41,8 @@ def _bindings(ctx: click.Context, param: click.Parameter, given: tuple[str, ...]
               help="Which instrument plays a role (default: the one with the role's name). Can be given more than once.")
 @click.option("--bench", type=click.Path(exists=True, dir_okay=False), help="A file with such bindings; --bind goes first.")
 @click.option("--fake", is_flag=True, help="Simulated instruments. A role without an instrument gets one that suits it.")
+@click.option("--sim", type=click.Path(exists=True, dir_okay=False), metavar="FILE",
+              help="With --fake: what the simulated instruments read, and which faults happen when.")
 @click.option("--uut", default="", metavar="NAME", help="What is tested, such as its serial number: for the record.")
 @click.option("--operator", default="", metavar="NAME", help="Who tests it: for the record.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path), default=None, metavar="DIR",
@@ -48,20 +50,21 @@ def _bindings(ctx: click.Context, param: click.Parameter, given: tuple[str, ...]
 @click.option("--junit", type=click.Path(dir_okay=False, path_type=Path), default=None, metavar="FILE",
               help="Write the result as JUnit XML, too, for a CI system.")
 @click.pass_context
-def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool, uut: str,
-        operator: str, out_dir: Path | None, junit: Path | None) -> None:
+def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool, sim: str | None,
+        uut: str, operator: str, out_dir: Path | None, junit: Path | None) -> None:
     """Carry out a test plan: a YAML file with the steps of a board test. So far only on simulators (--fake).
 
     The whole plan is checked first. Everything that is wrong with it is listed with its line, and nothing is switched.
     However the run ends, what it has switched on is switched off again. Ctrl-C stops it; a second Ctrl-C is an Emergency
-    Abort, which uses the Safe State of the whole bench.
+    Abort, which uses the Safe State of the whole bench. So does a guard of the plan whose reading is not good.
 
     \b
-    Exit codes: 0 passed, or done without a check; 1 a limit was not met; 2 something did not work;
-    130 stopped by a person.
+    Exit codes: 0 passed, or done without a check; 1 a limit was not met; 2 something did not work, or a
+    guard tripped; 130 stopped by a person.
     """
     from .runner.bind import load_bench
     from .runner.check import check_plan, problems_as_json
+    from .runner.faults import load_simulation
     from .runner.fields import PlanError
     from .runner.plan import load_plan
 
@@ -69,6 +72,8 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
     if not (only_check or fake):
         raise click.UsageError("a plan can only be carried out on simulators so far: add --fake, or --check to look for "
                                "mistakes with your own instruments", ctx)
+    if sim and not fake:
+        raise click.UsageError("--sim says what simulated instruments read: it needs --fake", ctx)
     if only_check and (uut or operator or out_dir or junit):
         raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out or --junit", ctx)
     with _exit_codes(ctx):
@@ -78,6 +83,7 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
                 raise CliError(f"--bind: the plan has no role {unknown[0]!r} (it has: {', '.join(loaded.roles) or 'none'})")
             checked = check_plan(loaded, {**(load_bench(bench) if bench else {}), **bindings}, fake=fake,
                                  can_answer=sys.stdin.isatty() and not as_json)
+            simulation = load_simulation(sim, checked) if sim else None
         except PlanError as exc:
             if as_json:
                 click.echo(json.dumps(problems_as_json(exc), indent=2))
@@ -91,7 +97,7 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
         from .runner.run import Runner
 
         runner = Runner(checked, uut=uut, operator=operator, runs_dir=out_dir, ask=None if fake else _ask,
-                        on_event=None if as_json else _progress(checked))
+                        on_event=None if as_json else _progress(checked), simulation=simulation)
         with _ctrl_c(runner):
             record = runner.run()
         click.echo(json.dumps(record.to_json(), indent=2, ensure_ascii=False) if as_json else "\n".join(_result(record)))
@@ -144,6 +150,8 @@ def _progress(checked: CheckedPlan) -> Any:
             click.echo(f"{_WORDS.get(event['status'], event['status'])} {event['step']:<{width}}  {said}")
         elif event["event"] == "retry":
             click.echo(f"again {event['step']:<{width}}  {event['why']}")
+        elif event["event"] == "trip":
+            click.echo(f"TRIP  {event['reason']}: {event['why']}. The Safe State of the whole bench was asked for")
         elif event["event"] == "note":
             click.echo(f"note: {event['text']}", err=True)
     return show
@@ -155,11 +163,17 @@ def _result(record: RunRecord) -> list[str]:
     if retried:
         lines.append(f"Passed only when it was repeated: {', '.join(retried)}")
     if record.outputs:
-        words = {"may_be_on": "MAY STILL BE ON", "unconfirmed": "switched off, but cannot say so: look at it"}
+        words = {"may_be_on": "MAY STILL BE ON", "unconfirmed": "switched off, but not confirmed: look at it"}
         lines.append("Outputs: " + ", ".join(f"{o.name} {words.get(o.state, o.state)}" for o in record.outputs.values()))
+    if record.guards:
+        lines.append("Guards: " + ", ".join(map(str, record.guards)))
+    if record.trip is not None:
+        lines.append(f"Supplies, loads and boards {'would stay' if record.simulated else 'stay'} locked until each is enabled again.")
     lines.append(f"Record: {record.folder}")
     if record.simulated:
-        lines.append("These were simulated instruments: the result says nothing about a board.")
+        lines.append(f"These were simulated instruments, which read what {record.sim} says: the result says nothing about a board."
+                     if record.sim else "These were simulated instruments, and without --sim they know nothing of a board: the "
+                                        "verdict means nothing.")
     return lines
 
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from metrideck.records.run_record import RunRecord
+from metrideck.runner.faults import parse_simulation
 from metrideck.runner.opened import Got
 from metrideck.runner.run import Runner
 
@@ -45,7 +46,9 @@ class Bench:
         self.events: list[dict[str, Any]] = []
         self.runner: Runner
 
-    def go(self, text: str = SMALL, at: At | None = None, *, uut: str = "", ask=None, on_event=None, **binding: str) -> RunRecord:
+    def go(self, text: str = SMALL, at: At | None = None, *, uut: str = "", ask=None, on_event=None, sim: str = "", clock=None,
+           **binding: str) -> RunRecord:
+        """`sim`: the text of a simulation file, without its first line. `clock`: a real one, so that guards have threads."""
         happens = dict(at or {})
 
         def heard(event) -> None:
@@ -55,7 +58,9 @@ class Bench:
             if on_event is not None:
                 on_event(event)
 
-        self.runner = Runner(check(text, **binding), uut=uut, runs_dir=self.folder, ask=ask, on_event=heard)
+        checked = check(text, **binding)
+        simulation = parse_simulation(f"metrideck_sim: 1\n{sim}", checked, source="sim.yaml") if sim else None
+        self.runner = Runner(checked, uut=uut, runs_dir=self.folder, ask=ask, on_event=heard, simulation=simulation, clock=clock)
         record = self.runner.run()
         assert not happens, f"never came to {list(happens)}"
         assert RunRecord.load(record.folder) == record          # what is on the disk is what was returned

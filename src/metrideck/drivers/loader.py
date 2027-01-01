@@ -101,6 +101,7 @@ def registration_from_profile(profile: ScpiProfile, *, source: str = "yaml") -> 
         timeout_ms: int = 3000,
         options: dict[str, Any] | None = None,
         instrument_id: str | None = None,
+        clock: Any = None,
     ) -> ScpiProfileDriver:
         return ScpiProfileDriver.open(
             profile,
@@ -109,6 +110,7 @@ def registration_from_profile(profile: ScpiProfile, *, source: str = "yaml") -> 
             timeout_ms=timeout_ms,
             options=options,
             instrument_id=instrument_id,
+            clock=clock,
         )
 
     return DriverRegistration(
@@ -290,20 +292,24 @@ class DriverRegistry:
         timeout_ms: int = 3000,
         options: dict[str, Any] | None = None,
         instrument_id: str | None = None,
+        clock: Any = None,
     ):
+        """`clock`: for a simulated instrument that shares its time with others. One that has no use for it does not get it."""
         reg = self.get(model_id)
         if reg is None or reg.open_driver is None:
             raise ValueError(f"no driver registered for model {model_id!r}")
         kwargs: dict[str, Any] = {"fake": fake, "timeout_ms": timeout_ms, "options": options}
         try:
             params = inspect.signature(reg.open_driver).parameters
-            accepts_inst_id = "instrument_id" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            takes_any = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            accepts_inst_id = "instrument_id" in params or takes_any
+            accepts_clock = "clock" in params or reg.io is not None
         except (TypeError, ValueError):
-            accepts_inst_id = False
+            accepts_inst_id = accepts_clock = False
         if accepts_inst_id:
             kwargs["instrument_id"] = instrument_id
+        if accepts_clock and clock is not None:
+            kwargs["clock"] = clock
         return reg.open_driver(endpoint, **kwargs)
 
     def open_for_log(self, model: str, endpoint: str | None, *, instrument_id: str, options: dict, fake: bool,

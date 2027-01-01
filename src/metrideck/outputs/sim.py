@@ -165,6 +165,10 @@ class SimInstrument:
         self.load_mode = "CC"
         self.levels = dict(_LOAD_LEVELS)
         self.hook: Callable[[str, SimConnection], None] | None = None    # called on every received command
+        self.tripped: set[str] = set()          # outputs whose own protection (OVP, OCP) holds them off
+        self.silent = False                     # it takes no command and answers nothing, on a connection that is fine
+        self.deaf = False                       # it answers every question, and does nothing that it is told
+        self.unplugged = False                  # no connection to it
         names = profile.switches if self.supply else ()
         self._templates: list[_Template] = []
         for name, spec in profile.commands.items():
@@ -189,6 +193,8 @@ class SimInstrument:
 
     def connect(self, timeout_ms: int = 3000) -> SimConnection:
         with self._lock:
+            if self.unplugged:
+                raise DsoError(f"sim://{self.profile.id}: no connection")
             conn = SimConnection(self, next(self._numbers), timeout_ms)
             self.connections.append(conn)
             return conn
@@ -213,6 +219,21 @@ class SimInstrument:
         """Somebody switches the output on the front panel."""
         with self._lock:
             self._physical(channel, on, kind="front")
+
+    def trip(self, channel: str) -> None:
+        """Its own protection switches the output off, and holds it off whatever it is told."""
+        with self._lock:
+            self.tripped.add(channel)
+            self._physical(channel, False, kind="front")
+
+    def unplug(self) -> None:
+        with self._lock:
+            self.unplugged = True
+            for conn in self.connections:
+                conn.lost = True
+
+    def plug_in(self) -> None:
+        self.unplugged = False
 
     def replace_unit(self, *, serial: str) -> None:
         """Another unit of the same model now answers at this address."""
@@ -269,7 +290,7 @@ class SimInstrument:
             self._event("recv", cmd, conn)
             if self.hook is not None:
                 self.hook(cmd, conn)
-            if self._take_fault("ignore", cmd) is not None:
+            if self.silent or self.deaf and not cmd.split(" ")[0].endswith("?") or self._take_fault("ignore", cmd) is not None:
                 self._event("ignored", cmd, conn)
             elif self._take_fault("delay", cmd) is not None:
                 self._event("delayed", cmd, conn)
@@ -326,7 +347,7 @@ class SimInstrument:
         if t.name in ("set_output", "set_input", "read_output_state", "read_input_state"):
             if t.kind == "write":
                 on = (g.get("on_off") or "").upper() == "ON" or g.get("on_10") == "1"
-                self._physical(ch, on)
+                self._physical(ch, on and ch not in self.tripped)
                 return None
             if t.spec.bitmask:
                 reg = sum(1 << bit for c, bit in t.spec.bitmask.items() if self._state_seen(c))

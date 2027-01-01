@@ -23,7 +23,7 @@ def test_a_plan_is_read():
     rail = found.roles["rail"]
     assert (rail.kind, rail.channel, rail.max_volts, rail.max_amps, rail.max_watts) == ("supply", "CH1", 13.0, 1.5, None)
     assert [(g.read, g.trip, g.every_s, g.readings) for g in found.guards] == [
-        ("fixture.t_board", "THERMAL_TRIP", 0.5, 2), ("fixture.lid", "INTERLOCK_OPEN", 0.5, 2)]
+        ("fixture.t_board", "THERMAL_TRIP", 0.5, 2), ("fixture.lid", "INTERLOCK_OPEN", 0.5, 1)]
     sweep = found.steps[3]
     assert isinstance(sweep, Sweep) and sweep.values == {"i_out": ("0.1", "500m", "1.0")} and sweep.on_fail == "continue"
     assert [s.line for s in found.steps] == [line_of(f"- id: {name}", BUCK) for name in (

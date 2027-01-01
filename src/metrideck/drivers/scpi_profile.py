@@ -582,12 +582,14 @@ class ScpiProfileDriver:
         timeout_ms: int = 3000,
         options: dict[str, Any] | None = None,
         instrument_id: str | None = None,
+        clock: Any = None,
     ) -> "ScpiProfileDriver":
+        """`clock`: of a simulated supply or load, if it shares its time with others."""
         if profile.archetype in ("power_stimulus", "electronic_load"):
             from ..outputs.driver import open_output_driver       # a supply or load: only through its engine
 
             return open_output_driver(profile, endpoint, fake=fake, timeout_ms=timeout_ms, options=options,
-                                      instrument_id=instrument_id)
+                                      instrument_id=instrument_id, clock=clock)
         opts = dict(options or {})
         if fake:
             return make_fake_profile_driver(profile)

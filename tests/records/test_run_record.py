@@ -7,7 +7,8 @@ from datetime import datetime
 
 import pytest
 
-from metrideck.records.run_record import JOURNAL, RECORD, Journal, RunRecord, StepRecord, Value, new_run_folder, read_journal
+from metrideck.records.run_record import (JOURNAL, RECORD, GuardRecord, Journal, RunRecord, StepRecord, TripRecord, Value, new_run_folder,
+                                          read_journal)
 
 STARTED = {"event": "run_started", "t": 0.0, "at": "2026-12-31T14:30:00.000+01:00", "id": "r", "plan": "p", "source": "p.yaml",
            "sha256": "0", "uut": "SN", "operator": "", "version": "0.6.0", "simulated": False,
@@ -154,3 +155,20 @@ def test_folders(tmp_path):
 def test_a_name_stays_in_the_folder(tmp_path, name):
     folder = new_run_folder(tmp_path / "runs", datetime(2026, 12, 31), name, name)
     assert folder.is_dir() and folder.parent == tmp_path / "runs" and folder.resolve().parent == (tmp_path / "runs").resolve()
+
+
+def test_guards_and_a_trip_are_kept(tmp_path):
+    record = RunRecord(id="x", verdict="TRIPPED", folder=tmp_path, sim="good.yaml",
+                       guards=[GuardRecord("fixture.t_board", "THERMAL_TRIP", max=80.0, count=3, first=25.0, last=95.0, lowest=25.0,
+                                           highest=95.0, shown_in="degC")],
+                       trip=TripRecord("THERMAL_TRIP", "fixture.t_board", "95 degC", 95.0, "degC", 12.5))
+    record.save()
+    assert RunRecord.load(tmp_path) == record and str(record.guards[0]) == "fixture.t_board 25 to 95 degC"
+
+
+def test_a_record_of_v0_6_0_has_none(tmp_path):
+    data = RunRecord(id="x").to_json()
+    for key in ("guards", "trip", "sim"):
+        del data[key]
+    found = RunRecord.from_json(data)
+    assert found.guards == [] and found.trip is None and found.sim == ""
