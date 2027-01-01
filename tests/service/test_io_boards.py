@@ -330,9 +330,9 @@ def test_raw_text_is_refused(io):
     with io.raw() as send:
         reply = send("scpi_write", cmd="K1 1")
         assert not reply["ok"] and "io_" not in reply["message"]     # in words a user knows
-        connections = len(io.board._streams)
+        wait_until(lambda: io.board._streams, timeout=10)            # the service's own, in the background
         assert not send("fluke_identity")["ok"] and not send("scpi_query", cmd="STATUS?")["ok"]
-        assert len(io.board._streams) == connections                 # nobody else connects to it
+        assert len(io.board._streams) == 1                           # nobody else connects to it
     assert "K1 1" not in io.board.received
 
 
