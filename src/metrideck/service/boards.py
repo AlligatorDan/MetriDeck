@@ -172,9 +172,9 @@ class Boards:
             if only_looks:
                 return None
             raise DsoError(str(exc)) from exc
-        latch = io.latch
         if not io.on_record() <= set(profile.outputs) or not io.close(only_if_free=True):
             return None                                         # (or somebody has just opened it)
+        latch = io.latch                                        # (only now: there may have been a Safe State until then)
         from ..drivers.loader import REGISTRY
 
         REGISTRY.reload()

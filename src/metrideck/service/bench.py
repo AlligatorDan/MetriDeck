@@ -57,6 +57,10 @@ class BenchStop:
     def and_failed(self, more: Iterable[BenchResult]) -> BenchStop:
         return replace(self, results=in_order([*more, *self.results]))
 
+    def without(self, instruments: Collection[str]) -> BenchStop:
+        """These are asked again, so what they have said no longer counts."""
+        return replace(self, results=tuple(r for r in self.results if r.instrument not in instruments))
+
     def and_also(self, other: BenchStop) -> BenchStop:
         return BenchStop(in_order([*self.results, *other.results]), self.locked | other.locked,
                          self.record_errors | other.record_errors)

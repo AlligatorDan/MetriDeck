@@ -180,6 +180,21 @@ def test_nor_does_it_enable_one_whose_lock_could_not_be_written_to_disk(io, monk
     wait_until(lambda: io.note()["bench-fixture@com7"]["latch"])        # and the next service knows it, too
 
 
+def test_nor_one_that_is_locked_while_the_file_is_taken_over(io, monkeypatch):
+    def disk_is_full(*_args, **_kw):
+        raise OSError("no space left on the disk")
+    close = io.io.close
+
+    def locked_just_before(**kw):
+        io.io.safe_state("somebody else")                       # (everything is safe then, so the board is free again)
+        return close(**kw)
+    monkeypatch.setattr(io.service._boards.notes(), "save_state", disk_is_full)
+    monkeypatch.setattr(io.io, "close", locked_just_before)
+    io.edit("safe: 100", "safe: 80")
+    view = io.client().view()
+    assert view.output("fan").safe == 80.0 and view.latched and view.lock.by == "somebody else"
+
+
 def test_a_file_that_is_read_again_while_the_service_stops(io, monkeypatch):
     """The controller for the new description is not left behind: it would keep the port."""
     made, go_on, make = threading.Event(), threading.Event(), io.service._boards._controller

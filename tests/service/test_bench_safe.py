@@ -24,6 +24,7 @@ from metrideck.outputs.sim import SimInstrument
 from metrideck.service import bench as bench_module
 from metrideck.service import boards as boards_module
 from metrideck.service import launch
+from metrideck.service import server as server_module
 from metrideck.service.bench import BenchResult
 from metrideck.service.boards import Boards
 
@@ -292,6 +293,35 @@ def test_a_board_that_is_being_removed_is_made_safe_too(bench):
     wait_until(lambda: bench.rig.service._slots["fixture"].retiring, timeout=5)
     assert outcomes(bench.safe())[("fixture", "dut_power")] == "confirmed"
     assert bench.board.outputs["dut_power"] == "off"
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+def test_a_board_whose_changed_file_is_just_being_taken_over_is_made_safe_too(bench, monkeypatch, in_time):
+    """It has no controller for a moment."""
+    service, closed, go_on = bench.rig.service, threading.Event(), threading.Event()
+    make = service._boards._controller
+
+    def slowly(*args, **kw):
+        closed.set()
+        go_on.wait(20)
+        return make(*args, **kw)
+    monkeypatch.setattr(service._boards, "_controller", slowly)
+    monkeypatch.setattr(server_module, "_NEW_CONTROLLER_WAIT_S", 10.0 if in_time else 0.1)
+    bench.supply_on()
+    bench.rig.edit("safe: 100", "safe: 80")
+    old = bench.rig.io
+    opens = threading.Thread(target=service._look_at_the_file_of, args=("fixture",))
+    opens.start()
+    assert closed.wait(5) and old._worker.closing
+    if in_time:
+        threading.Timer(0.3, go_on.set).start()
+    found = outcomes(bench.safe())
+    assert not bench.supply.is_on("CH1") and found[("psu1", "CH1")] == "confirmed"
+    assert found[("fixture", "dut_power")] == found[("fixture", "fan")] == ("confirmed" if in_time else "failed")
+    go_on.set()
+    opens.join(5)
+    assert bench.rig.io is not old and bench.rig.io.view().latched is in_time
+    assert bench.board.outputs["fan"] == (80.0 if in_time else 100.0)
 
 
 # ---- what may still be on comes first ---------------------------------------------------------------------------

@@ -72,6 +72,9 @@ def _finite(value: object) -> float | None:
 _REGISTRY_LOCK_WAIT_S = 2.0
 # Whoever asks for the status waits 1 s for it, and takes no answer for no service.
 _FILES_WAIT_S = 0.3
+# A Safe State of the bench that has found a board between two controllers waits this long for the new one, once
+# everything else is switched off.
+_NEW_CONTROLLER_WAIT_S = 3.0
 _SAYS_WHAT_IT_WANTS_S = 0.2
 
 STOPPING_FILE = "stopping.json"        # while stopping: the ports of the meters still being waited for
@@ -1958,16 +1961,23 @@ class ScopeService:
         """On any connection: every supply, load and I/O board, also one that is being removed."""
         with self._state:
             slots, unusable = dict(self._slots), dict(self._unusable)
-        stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None},
-                                {ident: slot.board for ident, slot in slots.items() if slot.board is not None},
+            boards = {ident: slot.board for ident, slot in slots.items() if slot.board is not None}
+        stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None}, boards,
                                 by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
+        failed = {r.instrument for r in stop.results if r.outcome == "failed"}
+        done = {r.instrument for r in stop.results} - failed
+        changing = any(io.closed and ident not in done for ident, io in boards.items())
         if unusable:                    # (only now: a Safe State waits for no file)
             self._look_at_unusable_boards(_FILES_WAIT_S)
+        if changing and self._reload_lock.acquire(timeout=_NEW_CONTROLLER_WAIT_S):
+            self._reload_lock.release()                 # its changed description file has been taken over now
+        if unusable or changing:
             with self._state:
-                before, slots, unusable = set(slots), dict(self._slots), dict(self._unusable)
-            stop = stop.and_also(bench.safe_bench(
-                {}, {ident: slot.board for ident, slot in slots.items() if ident not in before and slot.board is not None},
-                by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S))
+                slots, unusable = dict(self._slots), dict(self._unusable)
+            new = {ident: slot.board for ident, slot in slots.items()
+                   if slot.board not in (None, boards.get(ident)) and ident not in done}
+            stop = stop.without(new).and_also(bench.safe_bench({}, new, by=conn.client.name, pid=conn.client.pid,
+                                                               timeout=bench.WITHIN_S))
         stop = stop.and_failed([*self._nobody_looks_after(slots.values()), *(
             bench.BenchResult(ident, "all outputs", "failed", f"it cannot be used: {why}") for ident, why in unusable.items())])
         return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")

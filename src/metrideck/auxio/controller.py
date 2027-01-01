@@ -322,6 +322,11 @@ class IoController(Watch):
             return not self.loan.to and (
                 not self._needed_locked() or not self._access.sessions and self._contact.state == "lost")
 
+    @property
+    def closed(self) -> bool:
+        """It does nothing any more: the board may have another controller by now."""
+        return self._worker.closing
+
     def on_record(self) -> set[str]:
         """The outputs that may be away from their safe values, by the note on disk."""
         return self._note.outputs
