@@ -227,3 +227,37 @@ def test_what_a_person_answers(typed, question, answer):
     got = []
     CliRunner().invoke(click.command()(lambda: got.append(_ask("Green?", question))), input=typed)
     assert got == [answer]
+
+
+# ---- an output that has no Ω, as a pipe on Windows -------------------------------------------------------------
+OHMS = changed("measure: {read: dmm.vdc, min: 3 V, max: 3.6 V}", "measure: {read: dmm.res, min: 1 Ω, max: 2 Ω}", SMALL)
+
+
+@pytest.mark.parametrize("before", [(), ("--json",)])
+def test_an_output_without_the_ohm_sign(tmp_path, before):
+    path = tmp_path / "ohms.yaml"
+    path.write_text(OHMS, "utf-8")
+    xml = tmp_path / "out.xml"
+    pipe = CliRunner(charset="cp1252")
+    r = pipe.invoke(main, [*before, "run", str(path), "--fake", "--out", str(tmp_path / "runs"), "--junit", str(xml)])
+    assert r.exit_code == 1 and "Ω" in xml.read_text("utf-8"), r.output
+    if before:
+        data = json.loads(r.stdout)
+        assert data["verdict"] == "FAIL" and "Ω" in data["why"]
+    else:
+        assert "FAIL: small. vout: dmm.res" in r.stdout and "ohm" in r.stdout and "Outputs: rail.CH1 off" in r.stdout
+    checked = pipe.invoke(main, [*before, "run", str(path), "--fake", "--check"])
+    assert checked.exit_code == 0, checked.output
+    path.write_text(changed("max: 2 Ω", "max: 2 A", OHMS), "utf-8")             # the mistake names Ω
+    wrong = pipe.invoke(main, [*before, "run", str(path), "--fake", "--check"])
+    assert wrong.exit_code == 2 and (json.loads(wrong.stdout)["ok"] is False if before else "error: " in wrong.stderr)
+
+
+def test_the_junit_file_is_there_before_the_result_is_printed(go, tmp_path, monkeypatch):
+    from metrideck import cli_run
+
+    def broken(_record):
+        raise OSError("nobody reads stdout")
+    monkeypatch.setattr(cli_run, "_result", broken)
+    r = go(SMALL, "--junit", str(tmp_path / "out.xml"))
+    assert r.exit_code == 2 and (tmp_path / "out.xml").exists()

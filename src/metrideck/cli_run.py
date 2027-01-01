@@ -34,6 +34,20 @@ def _bindings(ctx: click.Context, param: click.Parameter, given: tuple[str, ...]
     return found
 
 
+def _fits(text: str, *, err: bool = False) -> str:
+    """As the output can take it. A Windows pipe (cp1252) has no ohm sign, and that must not cost the result of a run."""
+    encoding = getattr(sys.stderr if err else sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.replace("Ω", "ohm").encode(encoding, "replace").decode(encoding)
+    return text
+
+
+def _say(text: str, *, err: bool = False) -> None:
+    click.echo(_fits(text, err=err), err=err)
+
+
 @click.command()
 @click.argument("plan", type=click.Path(exists=True, dir_okay=False))
 @click.option("--check", "only_check", is_flag=True, help="Only look for mistakes. No instrument is opened or switched.")
@@ -88,10 +102,10 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
             if as_json:
                 click.echo(json.dumps(problems_as_json(exc), indent=2))
             else:
-                click.echo("\n".join(f"error: {line}" for line in str(exc).splitlines()), err=True)
+                _say("\n".join(f"error: {line}" for line in str(exc).splitlines()), err=True)
             ctx.exit(2)
         if only_check:
-            click.echo(json.dumps({"ok": True, **checked.to_json()}, indent=2) if as_json else "\n".join(_shown(checked)))
+            _say(json.dumps({"ok": True, **checked.to_json()}, indent=2) if as_json else "\n".join(_shown(checked)))
             return
         from .runner.junit import write_junit
         from .runner.run import Runner
@@ -100,9 +114,11 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
                         on_event=None if as_json else _progress(checked), simulation=simulation)
         with _ctrl_c(runner):
             record = runner.run()
-        click.echo(json.dumps(record.to_json(), indent=2, ensure_ascii=False) if as_json else "\n".join(_result(record)))
-        if junit is not None:
-            write_junit(record, junit)
+        try:                                        # the file first, whatever becomes of the printing; and the result is
+            if junit is not None:                   # printed, whatever becomes of the file
+                write_junit(record, junit)
+        finally:                                    # (JSON in ASCII, which every output takes)
+            _say(json.dumps(record.to_json(), indent=2) if as_json else "\n".join(_result(record)))
         ctx.exit(record.exit_code)
 
 
@@ -131,8 +147,8 @@ def _ctrl_c(runner: Runner) -> Iterator[None]:
 def _ask(text: str, question: bool) -> bool | None:
     try:
         if question:
-            return click.confirm(f"{text}  Passed?", default=None)
-        click.prompt(f"{text}  (Enter when it is done)", default="", show_default=False)
+            return click.confirm(_fits(f"{text}  Passed?"), default=None)
+        click.prompt(_fits(f"{text}  (Enter when it is done)"), default="", show_default=False)
         return True
     except click.Abort:
         return None
@@ -147,13 +163,13 @@ def _progress(checked: CheckedPlan) -> Any:
 
         if event["event"] == "step_ended":
             said = event["why"] or ", ".join(str(Value(**v)) for v in event["values"]) or what[event["step"]]
-            click.echo(f"{_WORDS.get(event['status'], event['status'])} {event['step']:<{width}}  {said}")
+            _say(f"{_WORDS.get(event['status'], event['status'])} {event['step']:<{width}}  {said}")
         elif event["event"] == "retry":
-            click.echo(f"again {event['step']:<{width}}  {event['why']}")
+            _say(f"again {event['step']:<{width}}  {event['why']}")
         elif event["event"] == "trip":
-            click.echo(f"TRIP  {event['reason']}: {event['why']}. The Safe State of the whole bench was asked for")
+            _say(f"TRIP  {event['reason']}: {event['why']}. The Safe State of the whole bench was asked for")
         elif event["event"] == "note":
-            click.echo(f"note: {event['text']}", err=True)
+            _say(f"note: {event['text']}", err=True)
     return show
 
 
