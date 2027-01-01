@@ -638,8 +638,11 @@ def test_a_failed_hantek_poll_is_a_deck_notice_until_the_next_good_frame(qtbot, 
                                    {":TIMebase:SCALe": "500e-6"})
         assert page.deck.notice_label.text() == ""     # the scope answers again
 
+        tile = page.deck.tile_widgets()[0]
+        assert "LAST VALUE" not in tile.badge_label.text()
         page.on_hantek_poll_failed(NO_TRIGGER)
         assert said in page.deck.notice_label.text()
+        assert tile.badge_label.text() == "LAST VALUE"
         page.stop_live_all()                             # leaving the tab, or Pause
         assert page.deck.notice_label.text() == ""
     finally:

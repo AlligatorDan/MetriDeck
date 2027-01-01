@@ -366,11 +366,12 @@ class MetersPage(QWidget):
     def on_hantek_poll_failed(self, message: str) -> None:
         """A frame for the Hantek tiles failed (the scope worker says each problem once): the deck's notice says
         so, named as the Hantek's, until the next good frame or until this tab stops polling the scope. The tiles
-        keep the last good frame's values."""
+        keep the last good frame's values, marked as old."""
         if not self._polling_scope:
             return                          # a poll that was running when polling stopped: nobody asked for it
         text = f"{MODELS[HANTEK.model].display_name}: {message}"
         self.deck.set_runtime_notice(HANTEK.id, text)
+        self.deck.mark_old(HANTEK.id)
         self.message.emit(text)
 
     @Slot(int)
