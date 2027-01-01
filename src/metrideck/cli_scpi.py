@@ -696,6 +696,21 @@ def _scope_capture_variant(
     _emit(ctx, summary, text)
 
 
+def _switch_off_again(drv, instrument_id: str, channel: int) -> bool:
+    """Undo `--enable`. A failure is said and answered with False, so that it does not hide an earlier error."""
+    try:
+        drv.set_channel(channel, enabled=False)
+        if drv.channel_enabled(channel):
+            raise DsoError("the scope still reports it on")
+    except BaseException as exc:
+        click.echo(f"error: CH{channel} of {instrument_id} was off before and may still be on: "
+                   f"{str(exc) or type(exc).__name__}", err=True)
+        if not isinstance(exc, Exception):
+            raise
+        return False
+    return True
+
+
 def _scope_measure_variant(
     ctx: click.Context,
     instrument: registry.InstrumentConfig,
@@ -710,18 +725,26 @@ def _scope_measure_variant(
         raise CliError(f"--computed: the values of {instrument.id} are always computed from the samples. "
                          "Leave --computed out")
     drv = _open_scpi_scope(ctx, instrument)
+    restored = True
     try:
-        if enable:
-            drv.set_channel(channel, enabled=True)
-        cap = drv.capture(channels=[channel])
+        was_off = enable and not drv.channel_enabled(channel)
         try:
-            results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
-        except ValueError as exc:
-            raise CliError(str(exc)) from exc
+            if was_off:
+                drv.set_channel(channel, enabled=True)
+            cap = drv.capture(channels=[channel])
+            try:
+                results = {item: drv.measure(channel, item, capture_obj=cap) for item in items}
+            except ValueError as exc:
+                raise CliError(str(exc)) from exc
+        finally:
+            if was_off:
+                restored = _switch_off_again(drv, instrument.id, channel)
     finally:
         drv.close()
     lines = [f"CH{channel} {k} = {'--' if v is None else f'{v:g}'}" for k, v in results.items()]
     _emit(ctx, results, "\n".join(lines))
+    if not restored:
+        ctx.exit(2)
 
 
 SCPI_SCOPE_VARIANTS = {
