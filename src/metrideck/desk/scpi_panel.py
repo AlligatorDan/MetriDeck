@@ -77,6 +77,9 @@ def urgent_pool() -> QThreadPool:
     return _URGENT_POOL
 
 
+# an output's state while an OFF of it is not confirmed: nothing else is known, or it reads OFF all the same
+_OFF_OWED = "may be ON (OFF not confirmed)"
+_OFF_UNPROVEN = "OFF, not confirmed: may be ON"
 _BOX_WIDTH = 104        # of a setting: the same in every row
 _LOAD_UNIT_SUFFIX: dict[str, str] = {"CC": " A", "CV": " V", "CR": " Ω", "CP": " W"}
 
@@ -115,6 +118,8 @@ class _Output:
             return "UNKNOWN"
         if self.stale:
             return f"UNKNOWN (was {v.state.upper()} at {self._clock})" if v.state != "unknown" else "UNKNOWN"
+        if v.needs_off and not _needs_word(v):
+            return {"on": "ON (OFF not confirmed)", "off": _OFF_UNPROVEN}.get(v.state, _OFF_OWED)
         if not v.reportable:
             if v.uncertain:
                 return "UNKNOWN (may be ON)"
@@ -131,6 +136,11 @@ class _Output:
 
     @property
     def tip(self) -> str:
+        owed = self.view is not None and self.view.needs_off
+        return self._tip + (" Its OFF is not confirmed: it may still be on." if owed else "")
+
+    @property
+    def _tip(self) -> str:
         v = self.view
         if v is None:
             return "Nothing has been read from the instrument yet. It may be on."
@@ -146,8 +156,7 @@ class _Output:
             return "The instrument has not said what this output is doing. It may be on."
         by = ""
         if v.state == "on" and v.responsible:       # (it may only have tried to switch it off)
-            by = (f" {_who(v)} answers for it: an OFF of it is not confirmed." if v.needs_off else
-                  f" Switched on by {_who(v)}.")
+            by = f" {_who(v)} answers for it." if v.needs_off else f" Switched on by {_who(v)}."
         return f"Reported by the instrument at {self._clock}.{by}"
 
     @property
@@ -656,7 +665,8 @@ class ScpiInstrumentPanel(QWidget):
         line.setContentsMargins(10, 4, 0, 4)
         line.setSpacing(10)
         title = Column(name, "CH1", "Load")
-        state = Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", "UNKNOWN (was OFF at 00:00:00)")
+        state = Column("UNKNOWN", "UNKNOWN (OFF sent: look at it)", _OFF_OWED, _OFF_UNPROVEN,
+                       "UNKNOWN (was OFF at 00:00:00)")
         off, on = Side("OFF", "off"), Side("ON", "on")
         for button in (off, on):
             button.setAccessibleName(f"{name} {button.text()}")

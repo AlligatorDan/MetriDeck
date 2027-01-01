@@ -18,7 +18,7 @@ from click.core import ParameterSource
 from .cli_fluke import CliError, _exit_codes, saying_what_was_saved
 from .drivers.loader import REGISTRY
 from .drivers.protocols import SafeStateResult
-from .drivers.scpi_profile import ScpiProfileDriver, checked_safe_state_results
+from .drivers.scpi_profile import LOAD_INPUT, ScpiProfileDriver, checked_safe_state_results
 from .errors import DsoError, SafeStateError
 from .instruments import registry
 from .instruments.models import all_models
@@ -332,6 +332,17 @@ def psu():
     """Control programmable SCPI DC power supplies (PowerStimulus profiles/plugins)."""
 
 
+def _owed_off(drv: Any, ch: str) -> tuple[dict[str, bool], str]:
+    """Whether an OFF of this output was asked for and is not confirmed, as of the last look: for its JSON, and in
+    words. Nothing for a plugin that knows nothing of that."""
+    view = getattr(drv, "last_view", None)
+    if view is None:
+        return {}, ""
+    o = view.output(ch)
+    said = "its OFF is not confirmed" + ("" if o.state == "on" else ", it may still be ON")
+    return {"needs_off": o.needs_off}, f"  ({said})" if o.needs_off else ""
+
+
 def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, str | None]:
     """One channel's JSON, its line of text, and the error if it could not be read: whether it is on is told
     all the same."""
@@ -340,7 +351,10 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
     except DsoError as e:
         state = getattr(drv, "output_state", None)
         on = None if state is None else state(ch).on
-        return {"output_on": on, "error": str(e)}, f"{ch}: {_state_text(on)}  could not be read: {e}", str(e)
+        owed, said = _owed_off(drv, ch)
+        return ({"output_on": on, **owed, "error": str(e)}, f"{ch}: {_state_text(on)}{said}  could not be read: {e}",
+                str(e))
+    owed, said = _owed_off(drv, ch)
     data = {
         "voltage_v": r.voltage_v,
         "current_a": r.current_a,
@@ -348,10 +362,11 @@ def _read_supply(drv: ScpiProfileDriver, ch: str) -> tuple[dict[str, Any], str, 
         "output_on": r.output_on,
         "voltage_set_v": r.voltage_set_v,
         "current_set_a": r.current_set_a,
+        **owed,
     }
     v_txt = "-" if r.voltage_v is None else format_eng(r.voltage_v, "V")
     i_txt = "-" if r.current_a is None else format_eng(r.current_a, "A")
-    return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}", None
+    return data, f"{ch}: {_state_text(r.output_on)}  {v_txt}  {i_txt}{said}", None
 
 
 def _read_switch(drv: Any, ch: str) -> tuple[dict[str, Any], str, str | None]:
@@ -362,8 +377,9 @@ def _read_switch(drv: Any, ch: str) -> tuple[dict[str, Any], str, str | None]:
         known = state(ch)
         on, may_be_on = known.on, known.may_be_on
     said = "may be ON" if on is None and may_be_on else _state_text(on)
-    return ({"output_on": on, "may_be_on": bool(may_be_on), "reportable": False},
-            f"{ch}: {said}  (it cannot report itself: look at it)", None)
+    owed, unconfirmed = _owed_off(drv, ch)
+    return ({"output_on": on, "may_be_on": bool(may_be_on), "reportable": False, **owed},
+            f"{ch}: {said}  (it cannot report itself: look at it){unconfirmed}", None)
 
 
 @psu.command(name="status")
@@ -511,14 +527,16 @@ def _emit_load(ctx: click.Context, target: str, drv: ScpiProfileDriver) -> None:
     except DsoError as e:
         state = getattr(drv, "output_state", None)
         on = None if state is None else state().on
-        _emit(ctx, {"instrument": target, "input_on": on, "error": str(e)},
-              f"{target}: {_state_text(on)}  could not be read: {e}")
+        owed, said = _owed_off(drv, LOAD_INPUT)
+        _emit(ctx, {"instrument": target, "input_on": on, **owed, "error": str(e)},
+              f"{target}: {_state_text(on)}{said}  could not be read: {e}")
         raise
+    owed, said = _owed_off(drv, LOAD_INPUT)
     values = [(r.voltage_v, "V"), (r.current_a, "A"), (r.power_w, "W")]
     _emit(ctx, {"instrument": target, "input_on": r.input_on, "mode": r.mode, "level_set": r.level_set,
-                "voltage_v": r.voltage_v, "current_a": r.current_a, "power_w": r.power_w},
+                "voltage_v": r.voltage_v, "current_a": r.current_a, "power_w": r.power_w, **owed},
           f"{target}: {_state_text(r.input_on)}  {r.mode}  "
-          + "  ".join("-" if value is None else format_eng(value, unit) for value, unit in values))
+          + "  ".join("-" if value is None else format_eng(value, unit) for value, unit in values) + said)
 
 
 def _change_load(ctx: click.Context, target: str, *, mode: str | None = None, level: float | None = None,

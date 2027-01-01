@@ -47,10 +47,10 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck instruments add <model> <address-or-port> [--id NAME]` | Register a LAN scope (`192.168.1.50:5025`), a Hantek 2C/2D handheld (`COM7`), SCPI meter/PSU, Fluke ScopeMeter (`COM6`), or OpenLCR |
 | `metrideck instruments list` / `remove ID` / `scan [--add]` | Manage registered bench instruments |
 | `metrideck instruments forget PORT_OR_ADDRESS [--model MODEL]` | Say that you have looked, and that a supply, load or I/O board that was left on there is off. Only for one that is no longer in the instrument list. `--model` says which one, if several have had that port. It switches nothing |
-| `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, or waits for `confirm-off` (starts no service) |
+| `metrideck status` | Show who holds or controls each registered instrument, and any supply or load output that is on, may be on, waits for `confirm-off`, or has an OFF that is not confirmed (starts no service) |
 | `metrideck meter read <target> [--function VDC] [--field primary] [--fake]` | Take one reading from a configured SCPI DMM or profile |
 | `metrideck meter watch <target> [--interval 1.0] [--count N] [--fake]` | Stream live SCPI meter readings |
-| `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say) |
+| `metrideck psu status <target> [--channel CH1] [--fake]` | Read channel voltages, currents, setpoints, and output states (`UNKNOWN` if the supply did not say). While an OFF or Safe State of an output is not confirmed, its line says so, and `needs_off` is `true` in `--json` (`load status` does the same) |
 | `metrideck psu set <target> --channel CH1 --voltage 5.0 --current 0.5 [--on/--off] [--fake]` | Set voltage/current limits (enforcing profile bounds & readback verification). `--off` is sent first, `--on` last |
 | `metrideck psu on <target> [--channel CH1]` / `psu off <target> [--channel CHANNEL]` | Switch one output on (default `CH1`), or off (default: every output, one ordinary OFF each) |
 | `metrideck psu safe <target>` | Safe State: every output off now, ahead of anything queued, and a result for each (exit `2` if one may still be on). Nothing is switched on or changed again until `psu rearm` |

@@ -6,11 +6,12 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from metrideck.cli import main
+from metrideck.cli import _status_line, main
 from metrideck.drivers.loader import REGISTRY
 from metrideck.drivers.scpi_profile import LOAD_INPUT
 from metrideck.errors import DsoError
 from metrideck.outputs.driver import LoadDriver, LocalBackend, SupplyDriver
+from metrideck.outputs.wire import to_wire
 
 from .rig import LOAD, OFF1, OFF2, SUPPLY, Bench
 
@@ -128,3 +129,59 @@ def test_psu_off_says_what_the_last_look_says(psu, ignored, outcome):
     res = psu.run("psu", "off", SUPPLY)
     assert json.loads(res.output.splitlines()[0])["outputs"]["CH1"] == outcome, res.output
     assert psu.sim.is_on("CH1") is (outcome == "failed") and (res.exit_code == 0) is (outcome == "confirmed")
+
+
+def _said(c: _Cli) -> tuple[dict, str, str]:
+    """One output as `psu status` or `load status` has it (its JSON and its line), and `metrideck status` of it."""
+    args = ("load", "status", LOAD) if c.model == LOAD else ("psu", "status", SUPPLY)
+    res = c.run(*args)
+    assert res.exit_code == 0, res.output                       # it can be read, whatever its OFF did
+    data = json.loads(res.output)
+    text = CliRunner().invoke(main, list(args)).output
+    return (data if c.model == LOAD else data["channels"][c.ch], text.splitlines()[0],
+            _status_line(c.model, {"port": "COM1", "state": "open", "outputs": to_wire(c.engine.view())}))
+
+
+@pytest.mark.parametrize("model", ["psu", "load"])
+def test_an_off_that_is_not_confirmed_is_said_until_it_is(request, model):
+    """After a Safe State that did not work, also once the output has been read again."""
+    c = request.getfixturevalue(model)
+    c.sim.press(c.ch, True)
+    c.sim.ignore(c.off, 1000)
+    assert c.run(model, "safe", c.model).exit_code == 2
+    for _ in range(2):
+        data, line, overview = _said(c)
+        assert data["needs_off"] is True and data["output_on" if model == "psu" else "input_on"] is True
+        assert "its OFF is not confirmed" in line and f"{c.ch} ON" in overview
+        assert "its OFF is not confirmed" in overview
+    c.sim._faults.clear()
+    assert c.run(model, "off", c.model).exit_code == 0
+    data, line, overview = _said(c)
+    assert data["needs_off"] is False and "not confirmed" not in line and c.ch not in overview
+
+
+def test_an_output_that_reads_off_without_its_off_being_confirmed_may_still_be_on(psu):
+    """Its OFF never got there, and then it reads OFF."""
+    psu.run("psu", "on", SUPPLY)
+    psu.sim.fail(OFF1, when="before", exc=DsoError("no answer"), count=1000)
+    psu.run("psu", "safe", SUPPLY)
+    psu.sim.press("CH1", False)
+    data, line, overview = _said(psu)
+    assert psu.engine.view().output("CH1").needs_off and data["output_on"] is False and data["needs_off"] is True
+    assert "its OFF is not confirmed, it may still be ON" in line
+    assert "CH1 may be ON" in overview and "its OFF is not confirmed" in overview
+
+
+def test_an_output_that_cannot_report_itself_may_still_be_on_until_somebody_has_looked(psu):
+    psu.run("psu", "on", SUPPLY, "--ch", "CH3")
+    psu.run("psu", "safe", SUPPLY)
+    psu.ch = "CH3"
+
+    def said():
+        data = json.loads(psu.run("psu", "status", SUPPLY, "--ch", "CH3").output)["channels"]["CH3"]
+        return data["needs_off"], _said(psu)[2]
+    needs_off, overview = said()
+    assert needs_off is True and "CH3 OFF sent, not confirmed, may still be ON: `confirm-off`" in overview
+    psu.run("psu", "confirm-off", SUPPLY, "--ch", "CH3")
+    needs_off, overview = said()
+    assert needs_off is False and "CH3" not in overview

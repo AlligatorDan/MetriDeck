@@ -1376,13 +1376,15 @@ def _outputs_notes(engine: dict) -> list[str]:
         notes.append("after a Safe State: nothing goes on until `rearm`")
     for o in engine.get("outputs") or ():
         name, by = o.get("channel", "?"), f" by {o['responsible']}" if o.get("responsible") else ""
+        owed = ": its OFF is not confirmed" if o.get("needs_off") else ""
         if o.get("state") == "on":
-            notes.append(f"{name} ON{by}")
+            notes.append(f"{name} ON{by}{owed}")
         elif (not o.get("reportable", True) or o.get("contradicted")) and o.get("last_command") is False and not o.get("uncertain") and (
                 o.get("responsible") or o.get("needs_off")):
-            notes.append(f"{name} OFF sent, not confirmed: `confirm-off` once you have looked")
-        elif o.get("state") == "unknown" and (o.get("last_command") or o.get("needs_off") or o.get("uncertain")):
-            notes.append(f"{name} may be ON{by}")
+            notes.append(f"{name} OFF sent, not confirmed{', may still be ON' if owed else ''}: `confirm-off` once you "
+                         "have looked")
+        elif owed or o.get("state") == "unknown" and (o.get("last_command") or o.get("uncertain")):
+            notes.append(f"{name} may be ON{by}{owed}")
     if engine.get("blocked"):
         notes.append(str(engine["blocked"]))
     return notes
