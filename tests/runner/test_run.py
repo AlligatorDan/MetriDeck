@@ -575,3 +575,12 @@ def test_a_wait_until_in_the_teardown_that_runs_out_of_time(bench, more, verdict
 def test_a_failed_teardown_check_does_not_hide_a_run_that_was_stopped(bench):
     record = bench.go(_with_a_check(", on_timeout: fail"), {"settle": Runner.stop})
     assert (record.verdict, record.exit_code) == ("ABORTED", 130)
+
+
+@pytest.mark.parametrize("step", ["{id: v, measure: {read: scope.ch1.vpp, min: 1}}",
+                                  "{id: v, wait_until: {read: scope.ch1.vpp, min: 1, timeout_s: 1}}"])
+def test_no_reading_from_a_stopped_scope(bench, step):
+    def stop(runner):
+        runner.bench.opened["scope"].driver.running = False
+    record = bench.go(plan(f"- {step}", "scope: {is: scope}"), {"v": stop})
+    assert record.verdict == "ERROR" and "stopped" in record.why and not record.step("v").values
