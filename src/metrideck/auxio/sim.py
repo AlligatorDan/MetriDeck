@@ -104,6 +104,13 @@ class SimBoard:
             self._silent_until = self.clock() + silent
             self.all_safe()
 
+    def hang(self) -> None:
+        """Its firmware stops for good, its timer included; a `restart` ends that."""
+        with self._lock:
+            self._look_at_the_pins()
+            self._print(self.clock())
+            self._hung = True
+
     def connect(self) -> SimStream:
         with self._lock:
             if self.clock() < self._unplugged_until:

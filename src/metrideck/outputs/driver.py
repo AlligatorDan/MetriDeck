@@ -531,15 +531,16 @@ def _truthy(value: Any) -> bool:
 
 def open_output_driver(profile: ScpiProfile, endpoint: str | None = None, *, fake: bool = False,
                        timeout_ms: int = 3000, options: dict[str, Any] | None = None,
-                       instrument_id: str | None = None, name: str | None = None) -> OutputDriver:
-    """A `SupplyDriver` or `LoadDriver`. A real one only through the service, by its registered name."""
+                       instrument_id: str | None = None, name: str | None = None, clock: Any = None) -> OutputDriver:
+    """A `SupplyDriver` or `LoadDriver`. A real one only through the service, by its registered name. `clock`: of a
+    simulated one, if it shares its time with others; it can be called and has `sleep`."""
     opts = dict(options or {})
     keep = _truthy(opts.get("keep_outputs_on", False))
     cls = SupplyDriver if profile.archetype == SUPPLY else LoadDriver
     name = name or program_name()
     if fake:
         sim = SimInstrument(profile)
-        clock = _VirtualClock()
+        clock = _VirtualClock() if clock is None else clock
 
         def local() -> LocalBackend:
             engine = OutputEngine(compiled(profile), sim.connect, instrument_id=instrument_id or profile.id,

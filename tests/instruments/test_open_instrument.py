@@ -28,3 +28,17 @@ def test_a_meter_is_opened_by_its_own_name(model, kind, monkeypatch):
     monkeypatch.setattr(getattr(opened, kind), "connect", lambda *args, **kw: asked.append((args, kw)))
     metrideck.open_instrument(InstrumentConfig("left-one", model, "COM7"))
     assert asked[0][0] == ("left-one",) and asked[0][1]["expect_port"] == "COM7"
+
+
+def test_simulated_instruments_can_share_their_time():
+    from metrideck.auxio.sim import VirtualClock
+
+    clock = VirtualClock()
+    with metrideck.open_instrument("kiprim-dc310s", fake=True, clock=clock) as rail, metrideck.open_instrument("owon-oel3015", fake=True, clock=clock) as sink:
+        before = clock()
+        rail.apply_output("CH1", volts=5, amps=1, on=True)
+        between = clock()
+        sink.apply_input(mode="CC", level=0.5, on=True)
+        assert before < between < clock()
+    with metrideck.open_instrument("owon-xdm1041", fake=True, clock=clock) as meter:          # (one that has no use for it)
+        assert meter.read_measurements(["primary"])["primary"].value

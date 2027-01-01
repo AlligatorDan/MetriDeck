@@ -23,6 +23,10 @@ def to_junit(record: RunRecord) -> str:
     properties = ET.SubElement(suite, "properties")
     for name in ("id", "uut", "operator", "verdict", "why", "simulated", "sha256", "version"):
         ET.SubElement(properties, "property", name=name, value=_text(getattr(record, name)))
+    if record.sim:
+        ET.SubElement(properties, "property", name="sim", value=_text(record.sim))
+    if record.trip is not None:
+        ET.SubElement(properties, "property", name="trip", value=_text(record.trip.reason))
     for name, role in record.roles.items():
         ET.SubElement(properties, "property", name=f"role.{name}", value=_text(f"{role.instrument} ({role.model}) {role.identity}"))
     counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
@@ -40,8 +44,8 @@ def to_junit(record: RunRecord) -> str:
     whole = case("run", None)
     if record.verdict not in _ENDED_WELL:
         mark(whole, "error", f"{record.verdict}: {record.why}")
-    if record.notes:
-        ET.SubElement(whole, "system-out").text = _text("\n".join(record.notes))
+    if lines := [*(f"guard: {guard}" for guard in record.guards), *record.notes]:
+        ET.SubElement(whole, "system-out").text = _text("\n".join(lines))
     for key, number in counts.items():
         suite.set(key, str(number))
     root = ET.Element("testsuites")

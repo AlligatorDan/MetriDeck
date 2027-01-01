@@ -64,7 +64,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck report <record> ... [--group] [--name ...] [--out DIR]` | Excel report of saved captures, LCR sweeps and batches, and logs ([below](#reports-of-saved-records)). `metrideck report --list` shows what there is |
 | `metrideck run <plan.yaml> --check [--bind ROLE=INSTRUMENT] [--bench FILE]` | Look for mistakes in a test plan, each with its line. Nothing is opened or switched |
-| `metrideck run <plan.yaml> --fake [--uut NAME] [--operator NAME] [--out DIR] [--junit FILE]` | Carry out a test plan on simulators; on real instruments it is not possible yet. Exit `0` passed or nothing checked, `1` a limit was not met, `2` something did not work, `130` stopped by a person. Ctrl-C stops it and switches everything off; a second one is an Emergency Abort |
+| `metrideck run <plan.yaml> --fake [--sim FILE] [--uut NAME] [--operator NAME] [--out DIR] [--junit FILE]` | Carry out a test plan on simulators; on real instruments it is not possible yet. Exit `0` passed or nothing checked, `1` a limit was not met, `2` something did not work or a guard tripped, `130` stopped by a person. Ctrl-C stops it and switches everything off; a second one is an Emergency Abort. `--sim`: what the simulated instruments read, and which faults happen when ([below](#a-simulated-board-for-a-test-plan)) |
 | `metrideck log --read hantek:ch1.freq --read fixture:t_board --every 8 --duration 30m` | Synchronized logging of scopes, meters, supplies, loads and I/O boards (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
 For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).
@@ -88,6 +88,39 @@ metrideck report sweep.lcr-sweep.json bench.csv --name "Board 7" --out reports
 - Exit code 2: a record was not found or cannot be read, or the report could not be written. No half-written folder is left behind.
 
 From Python: `metrideck.records.library.Library`, `metrideck.records.find` and `metrideck.records.report.export_report`.
+
+### A simulated board for a test plan
+
+Simulated instruments know nothing of the board that the plan is for: the multimeter does not show what the supply gives. What a good board would make them read stands in a file of its own, and so do faults, to see that the plan notices them and that everything goes off:
+
+```yaml
+metrideck_sim: 1
+readings:
+  dmm.primary: {is: 5.02, while: rail}        # 0 while the supply `rail` is off
+  rail.CH1.current: {follows: sink.level}     # rail.volts, rail.amps, sink.level, or an output of a board
+  fixture.t_board: 31
+faults:
+  - {at: load, rail: ocp_trip}                # right before the step `load`
+  - {after_s: 300, fixture.t_board: {ramp_to: 95, over_s: 20}}
+  - {at: vout, dmm.primary: 4.2, for_s: 1}    # good again after a second
+```
+
+`metrideck run plan.yaml --fake --sim good_board.yaml` uses it; with `--check` it is only looked through for mistakes. Time is simulated, so ten minutes of waiting take a moment.
+
+- **Supplies and loads:** `ovp_trip`, `ocp_trip`, `no_answer`, `cable`, `ignores` (it answers, but does nothing that it is told).
+- **I/O boards:** `cable`, `restart`, `hang`, and for the next message only `lost_command`, `lost_reply`, `late_reply`, `garbled_reply`, `wrong_reply`, `ignored`. An input can also have a fault of its description file (`open`). An output that is given a value does that whatever it is told, like a welded relay.
+- **Other instruments:** `no_answer`, `cable`, and for any reading `no_value`.
+- **The run itself:** `run: abort`, `emergency_abort`, or `safe_state` (from another program).
+
+**Guards** in a plan are readings that are watched from the first step to the end of the teardown:
+
+```yaml
+guards:
+  - {read: fixture.t_board, max: 80, trip: THERMAL_TRIP}
+  - {read: fixture.lid, must_be: closed, trip: INTERLOCK_OPEN}
+```
+
+If one trips, the Safe State of the whole bench is used at once, whatever the run is doing, and the verdict is `TRIPPED`. A limit counts after two readings in a row (`readings: 2`), a named value, a lost contact or an instrument that does not answer at once. A reading without a value is a `SENSOR_FAULT`. A run whose guard is not good at the start does not start. Guards are read by the program that carries out the plan, every half second (`every_s: 0.5`). If that program hangs, they are not read: where something can be damaged or someone hurt, use a cut-off that does not need a PC.
 
 ### Outputs and safe state
 

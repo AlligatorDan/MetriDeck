@@ -9,7 +9,7 @@ import math
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from .. import bench_safe_state, open_instrument
 from .. import hardware as hw
@@ -29,6 +29,7 @@ NAME = "metrideck run"                      # what other programs see
 _ASK_AGAIN_S = 0.1                          # whether a scope has triggered
 _STEP_OF_A_DIV = 0.1                        # so exactly the Hantek takes a level or an offset
 _GENERATOR_STEP_V = 0.01
+_KEEP_UP_S = 0.25                           # simulated: at least so often a board hears from us
 _FROM_RESULT = {"confirmed": "off", "unconfirmed": "unconfirmed", "failed": "may_be_on"}
 Pause = Callable[[float], None]
 
@@ -40,6 +41,14 @@ class Got:
     value: float | str | None
     unit: str | None = None
     why: str = ""
+    at: float | None = None                 # when it was read, if it is not new; on any clock
+    lost: bool = False                      # there is no contact with the instrument
+
+
+class Scene(Protocol):
+    """What simulated instruments read (`faults.Scene`)."""
+
+    def read(self, name: str, got: Got) -> Got: ...
 
 
 class Opened:
@@ -50,6 +59,7 @@ class Opened:
     def __init__(self, bound: BoundRole, driver: Any) -> None:
         self.bound, self.driver = bound, driver
         self.roles = [bound]
+        self.lock = threading.RLock()                       # (a guard reads it from a thread of its own)
 
     def who(self) -> dict[str, str]:
         """`identity`, `serial`, `firmware`, as far as it says."""
@@ -62,6 +72,10 @@ class Opened:
         m = self.driver.read_measurements([name])[name]
         return Got(None, m.unit or None, "overload" if m.overload else "no reading") if m.value is None or m.overload else \
             Got(float(m.value), m.unit or None)
+
+    def look(self, bound: BoundRole, name: str) -> Got:
+        """The same for a guard."""
+        return self.read(bound, name, lambda _seconds: None)
 
     def locked(self) -> str:
         """Not empty: a Safe State has locked it."""
@@ -155,7 +169,9 @@ class SupplyOrLoad(Opened):
         if out.state == "off" and not out.needs_off and not out.uncertain:
             return OutputRecord(name, "off")
         if out.needs_word() and out.last_command is False and not out.uncertain:
-            return OutputRecord(name, "unconfirmed", "it was switched off, and cannot report itself: look at it")
+            return OutputRecord(name, "unconfirmed", "it was switched off. It says so, but it said the same when it was "
+                                "told to go on: look at it" if out.contradicted else
+                                "it was switched off, and cannot report itself: look at it")
         return OutputRecord(name, "may_be_on", trouble or f"it says {out.state}")
 
     def safe_state(self) -> None:
@@ -181,6 +197,21 @@ class Board(Opened):
         if found.fault is not None or found.value is None:
             return Got(None, found.unit or None, f"fault: {found.fault}" if found.fault else "not read yet")
         return Got(found.value if isinstance(found.value, str) else float(found.value), found.unit or None)
+
+    def look(self, bound: BoundRole, name: str) -> Got:
+        """What is known of it: it is read all the time anyway."""
+        view = self.driver.view()
+        if view.contact != "open":
+            return Got(None, why="no contact with the board", lost=True)
+        found = next((reading for reading in view.inputs if reading.channel == name), None)
+        if found is None:
+            out = view.output(name)
+            if out.state == "unknown" or out.value is None:
+                return Got(None, out.unit or None, "the board does not say what it is")
+            return Got(out.value if isinstance(out.value, str) else float(out.value), out.unit or None)
+        if found.fault is not None or found.value is None:
+            return Got(None, found.unit or None, f"fault: {found.fault}" if found.fault else "not read yet", lost=found.fault == "stale")
+        return Got(found.value if isinstance(found.value, str) else float(found.value), found.unit or None, at=found.at)
 
     def set(self, outputs: Mapping[str, float | str]) -> dict[str, float | str]:
         """What the board then reads back, or was told."""
@@ -437,13 +468,35 @@ class Lcr(Opened):
 
 
 # ---- all of them ----------------------------------------------------------------------------------------------
-class OpenBench:
-    """Every instrument of the plan's roles. `opened`: by role."""
+class _EngineTime:
+    """The shared time, as a simulated supply or load waits for it. A board has to hear from us meanwhile, or it goes safe by
+    itself: in reality the service sees to that."""
 
-    def __init__(self, roles: Mapping[str, BoundRole], *, simulated: bool) -> None:
-        """Raises `DsoError` if one cannot be opened or is locked: then all are closed again, and nothing was switched."""
+    def __init__(self, clock: Any, boards: Callable[[], list[Board]]) -> None:
+        self._clock, self._boards = clock, boards
+
+    def __call__(self) -> float:
+        return self._clock()
+
+    def sleep(self, seconds: float) -> None:
+        while seconds > _KEEP_UP_S:
+            self._clock.sleep(_KEEP_UP_S)
+            seconds -= _KEEP_UP_S
+            for board in self._boards():
+                with contextlib.suppress(DsoError):
+                    board.driver.view()
+        self._clock.sleep(seconds)
+
+
+class OpenBench:
+    """Every instrument of the plan's roles. `opened`: by role. `scene`: of a simulated bench, what its instruments read."""
+
+    def __init__(self, roles: Mapping[str, BoundRole], *, simulated: bool, clock: Any = None) -> None:
+        """`clock`: the one that all simulated instruments share. Raises `DsoError` if one cannot be opened or is locked: then
+        all are closed again, and nothing was switched."""
         self.simulated = simulated
         self.opened: dict[str, Opened] = {}
+        self.scene: Scene | None = None
         by_unit: dict[str, Opened] = {}
         try:
             for name, bound in roles.items():
@@ -451,7 +504,9 @@ class OpenBench:
                     there.roles.append(bound)
                 else:
                     try:
-                        there = by_unit[bound.unit] = _open(bound, simulated)
+                        there = by_unit[bound.unit] = _open(
+                            bound, simulated, clock if clock is None or bound.limits is None else
+                            _EngineTime(clock, lambda: [each for each in by_unit.values() if isinstance(each, Board)]))
                     except (DsoError, ValueError, OSError) as exc:
                         raise DsoError(f"{name} ({bound.instrument}) cannot be opened: {exc}") from exc
                     if locked := there.locked():
@@ -465,6 +520,29 @@ class OpenBench:
                     each.close(clean=True)
             raise
         self.units = list(by_unit.values())
+
+    def _with(self, name: str) -> tuple[Opened, BoundRole, str]:
+        role, _, reading = name.partition(".")
+        opened = self.opened[role]
+        return opened, next(b for b in opened.roles if b.role.name == role), reading
+
+    def read(self, name: str, pause: Pause) -> Got:
+        """`ROLE.READING`: the instrument is asked."""
+        opened, bound, reading = self._with(name)
+        with opened.lock:
+            got = opened.read(bound, reading, pause)
+        return got if self.scene is None else self.scene.read(name, got)
+
+    def look(self, name: str) -> Got:
+        """The same for a guard: what is known of a board will do."""
+        opened, bound, reading = self._with(name)
+        with opened.lock:
+            got = opened.look(bound, reading)
+        return got if self.scene is None else self.scene.read(name, got)
+
+    def sampled(self, role: str, capture: Capture, channel: int, item: str) -> Got:
+        got = sampled(capture, channel, item)
+        return got if self.scene is None else self.scene.read(f"{role}.ch{channel}.{item}", got)
 
     def locked(self) -> str:
         """Not empty: a Safe State has locked something that this run has switched, or would switch."""
@@ -519,10 +597,11 @@ class OpenBench:
                 yield f"{each.bound.role.name} was not closed properly: {exc}"
 
 
-def _open(bound: BoundRole, simulated: bool) -> Opened:
+def _open(bound: BoundRole, simulated: bool, clock: Any = None) -> Opened:
     # `keep_outputs_on`: whatever the instrument list says, if this program dies, what it has switched on goes off
     options = {"keep_outputs_on": False} if bound.limits is not None or bound.board is not None else None
-    driver = open_instrument(bound.config if bound.config is not None else bound.instrument, fake=simulated, options=options)
+    driver = open_instrument(bound.config if bound.config is not None else bound.instrument, fake=simulated, options=options,
+                             clock=clock)
     kinds: tuple[tuple[type, type[Opened]], ...] = (
         (OutputDriver, SupplyOrLoad), (IoDriver, Board), (Scope, Hantek), (ScpiScopeBase, NetworkScope), (FlukeScopeMeter, Fluke),
         (OpenLCR, Lcr))

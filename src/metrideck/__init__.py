@@ -47,8 +47,10 @@ def open_instrument(
     fake: bool = False,
     timeout_ms: int = 3000,
     options: dict[str, Any] | None = None,
+    clock: Any = None,
 ):
-    """Open any registered SCPI profile, driver plugin, or configured instrument by id/model."""
+    """Open any registered SCPI profile, driver plugin, or configured instrument by id/model. `clock`: one for several
+    simulated supplies, loads and boards, so that time passes for all of them alike (it can be called, and has `sleep`)."""
     inst_id: str | None = None
     if isinstance(target, _registry.InstrumentConfig):
         inst_id = target.id
@@ -85,6 +87,7 @@ def open_instrument(
         timeout_ms=timeout_ms,
         options=merged_opts,
         instrument_id=inst_id if address is None else None,
+        clock=clock if fake else None,
     )
 
 

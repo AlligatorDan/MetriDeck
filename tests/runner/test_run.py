@@ -40,7 +40,7 @@ def test_pass(bench):
     assert seen == {"rail": "on", "sink": "on"} and states(record) == ALL_OFF
     assert statuses(record) == {"power": "done", "load": "done", "settle": "done", "vout": "passed", "after": "passed",
                                 "teardown.load_off": "done"}
-    assert record.seconds == 600 and time.monotonic() - began < 30       # the clock of simulated runs is made up
+    assert 600 < record.seconds < 610 and time.monotonic() - began < 30       # the clock of simulated runs is made up
     assert record.simulated and record.uut == "SN-001" and record.folder.name.endswith("_small_SN-001")
     vout = record.step("vout").values[0]
     assert (vout.name, vout.unit, vout.min, vout.max, vout.ok) == ("dmm.vdc", "V", 3.0, 3.6, True)
@@ -176,7 +176,7 @@ def test_emergency_abort(bench):
     def abort(runner):
         runner.emergency_abort()
         runner.emergency_abort()                                # (pressed twice)
-        runner._safe.join()
+        runner._safe[0].join()
         locked.append(runner.bench.locked())
     record = bench.go(at={"settle": abort})
     assert (record.verdict, record.exit_code, record.why) == ("ABORTED", 130, "Emergency Abort")
@@ -310,10 +310,10 @@ def test_an_instrument_that_cannot_be_opened(bench, monkeypatch):
 
     closed, works = [], opened._open
 
-    def one_is_missing(bound, simulated):
+    def one_is_missing(bound, simulated, clock):
         if bound.role.name == "dmm":
             raise OSError("COM7 is not there")
-        there = works(bound, simulated)
+        there = works(bound, simulated, clock)
         close = there.close
         there.close = lambda *, clean: (closed.append(bound.role.name), close(clean=clean))
         return there
@@ -520,7 +520,7 @@ def test_what_is_in_the_folder(bench):
     assert load_bench(record.folder / "bench.yaml")["fixture"] == "bench-fixture"
     assert list(read_journal(record.folder / JOURNAL)) == bench.events
     assert set(record.roles) == {"rail", "sink", "scope", "dmm", "fixture"}
-    assert any("guards of the plan were not watched" in note for note in record.notes)
+    assert [(g.read, g.count > 0) for g in record.guards] == [("fixture.t_board", True), ("fixture.lid", True)]
 
 
 def test_a_run_that_was_cut_off(bench):

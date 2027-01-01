@@ -86,7 +86,7 @@ def test_pass(go, tmp_path):
     r = go(SMALL, "--uut", "SN-1", "--operator", "me", "--junit", str(tmp_path / "out.xml"))
     assert r.exit_code == 0, r.output
     assert "PASS: small, SN-1" in r.output and "Outputs: rail.CH1 off, sink off" in r.output
-    assert "says nothing about a board" in r.output
+    assert "the verdict means nothing" in r.output
     folder, = folders(tmp_path)
     assert str(folder) in r.output and json.loads((folder / "run.json").read_text("utf-8"))["operator"] == "me"
     assert 'errors="0"' in (tmp_path / "out.xml").read_text("utf-8")
@@ -103,6 +103,64 @@ def test_as_json(go):
     r = go(changed("max: 3.6 V", "max: 3.1 V", SMALL), before=("--json",))
     data = json.loads(r.stdout)
     assert r.exit_code == 1 and data["verdict"] == "FAIL" and data["simulated"] is True and data["exit_code"] == 1
+
+
+SIM = """\
+metrideck_sim: 1
+readings:
+  dmm.primary: {is: 5.02, while: rail}
+  scope.ch1.vpp: 0.012
+  fixture.t_board: 31
+"""
+TOO_HOT = SIM + "faults:\n  - {at: relay, fixture.t_board: 95}\n"
+
+
+@pytest.fixture
+def sim(go, tmp_path):
+    def run(text: str, *args: str, **kw):
+        path = tmp_path / "good_board.yaml"
+        path.write_text(text, "utf-8")
+        return go(BUCK, "--bind", "fixture=bench-fixture", "--sim", str(path), *args, **kw)
+    return run
+
+
+def test_a_simulated_board(sim):
+    r = sim(SIM)
+    assert r.exit_code == 0 and "PASS: 5 V buck board" in r.output, r.output
+    assert "which read what good_board.yaml says: the result says nothing about a board" in r.output
+    assert "Guards: fixture.t_board 31 to 31 degC, fixture.lid closed" in r.output
+
+
+def test_a_guard_trips(sim, tmp_path):
+    r = sim(TOO_HOT, "--junit", str(tmp_path / "out.xml"))
+    assert r.exit_code == 2 and "TRIPPED: 5 V buck board. THERMAL_TRIP: fixture.t_board 95 degC (it has to be at most 80)" in r.output
+    assert "TRIP  THERMAL_TRIP" in r.output and "locked until each is enabled again" in r.output
+    xml = (tmp_path / "out.xml").read_text("utf-8")
+    assert 'name="trip" value="THERMAL_TRIP"' in xml and "TRIPPED: THERMAL_TRIP" in xml and "guard: fixture.t_board 31 to 95" in xml
+    data = json.loads(sim(TOO_HOT, before=("--json",)).stdout)
+    assert data["trip"]["reason"] == "THERMAL_TRIP" and data["guards"][0]["highest"] == 95 and data["sim"] == "good_board.yaml"
+
+
+def test_a_mistake_in_a_simulation_file(sim, tmp_path):
+    r = sim(SIM.replace("dmm.primary", "dmm.primry"))
+    assert r.exit_code == 2 and "good_board.yaml:3: " in r.output and "did you mean 'primary'" in r.output
+    assert not folders(tmp_path)
+
+
+def test_a_simulation_file_is_checked_with_the_plan(cli, tmp_path):
+    path = tmp_path / "sim.yaml"
+    path.write_text(SIM.replace("t_board: 31", "t_board: 900"), "utf-8")
+    r = cli(BUCK, *FAKE, "--sim", str(path))
+    assert r.exit_code == 2 and "sim.yaml:5: " in r.output
+    path.write_text(SIM, "utf-8")
+    assert cli(BUCK, *FAKE, "--sim", str(path)).exit_code == 0
+    r = cli(BUCK, "--check", "--sim", str(path))
+    assert r.exit_code == 2 and "it needs --fake" in r.output
+
+
+def test_a_run_that_does_not_start(sim, tmp_path):
+    r = sim(SIM.replace("t_board: 31", "t_board: 95"))
+    assert r.exit_code == 2 and "does not start: a guard would end it at once" in r.output and not folders(tmp_path)
 
 
 def test_a_mistake_carries_nothing_out(go, tmp_path):

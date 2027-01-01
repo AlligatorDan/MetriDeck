@@ -15,7 +15,7 @@ from .actions import (Action, Capture, Compute, LcrSweep, Measure, Operator, Run
                       SetScope, Wait, WaitUntil, _channel_of, places_of)
 from .expand import PlannedStep
 from .fields import Limits, Word
-from .opened import AScope, Board, Got, Hantek, Lcr, OpenBench, SupplyOrLoad, sampled
+from .opened import AScope, Board, Got, Hantek, Lcr, OpenBench, SupplyOrLoad
 
 _ASK_EVERY_S = 0.2                          # `wait_until`
 
@@ -91,9 +91,7 @@ def _outcome(values: list[Value], files: list[str] | None = None) -> Outcome:
 
 
 def _read(run: Running, name: Word) -> Got:
-    role, _, reading = name.partition(".")
-    opened = run.bench.opened[role]
-    return opened.read(next(b for b in opened.roles if b.role.name == role), reading, run.pause)
+    return run.bench.read(name, run.pause)
 
 
 # ---- one for each action -----------------------------------------------------------------------------------------
@@ -168,7 +166,7 @@ def _capture(a: Capture, step: PlannedStep, run: Running) -> Outcome:
         return _outcome(values)
     values = []
     for key, (channel, item, limits) in checks.items():
-        values.append(judged(str(key), sampled(capture, channel, item), limits))
+        values.append(judged(str(key), run.bench.sampled(a.role, capture, channel, item), limits))
         run.results[f"{step.name}.ch{channel}.{item}"] = _in_base_units(values[-1])
     return _outcome(values, [run.save_capture(capture, settings, step.name)])
 
