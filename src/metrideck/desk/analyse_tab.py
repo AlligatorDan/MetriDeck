@@ -734,9 +734,7 @@ class AnalyseTab(QWidget):
         def run():
             result = analyses.run(trace, tool, params)
             if math_def is not None:
-                result.channel = ch
-                if result.error:
-                    result.error = result.error.replace("CH0", ch)
+                analyses.name_math(result, ch)
             if result.error:                # nothing useful to put in a report: not recorded
                 return result, trace.srate, None, None
             entry = analyses.entry(result, channel=ch if math_def is not None else None,

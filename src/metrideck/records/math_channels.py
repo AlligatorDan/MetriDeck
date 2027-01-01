@@ -364,7 +364,7 @@ def _evaluate_one(d: MathDef, traces: dict[int, Trace], results: dict[str, Trace
     first = inputs[0]
     return Trace(channel=0, volts=_compute(d, inputs), srate=first.srate, vdiv=0.0,
                  offset=0.0, trigger_offset=first.trigger_offset,
-                 sample_resolution=None, unit=unit)
+                 sample_resolution=None, unit=unit, clipped_input=any(t.clipped for t in inputs))
 
 
 def evaluate(defs: list[MathDef], traces: dict[int, Trace],

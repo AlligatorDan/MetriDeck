@@ -227,6 +227,7 @@ class Trace:
     envelope: tuple[np.ndarray, np.ndarray] | None = None
     # the values of the lowest and highest sample the instrument can send, where its decoder knows them
     rails: tuple[float, float] | None = None
+    clipped_input: bool = False           # made from a trace that is clipped (a math channel)
 
     @property
     def count(self) -> float:
@@ -256,7 +257,9 @@ class Trace:
     def clipped(self) -> bool:
         """Whether the signal reaches an end of the range of its samples: `rails` where the decoder gave them, else the
         rails of the Hantek ADC. A Hantek sample is never beyond a rail: if one is, the scale is not from the scope but
-        estimated by an importer, and says nothing."""
+        estimated by an importer, and says nothing. A math channel is clipped if a trace it is made from is."""
+        if self.clipped_input:
+            return True
         if self.rails is not None and self.unit == "V":
             v, half = self._finite_volts(), (self.sample_resolution or 0.0) / 2
             return bool(len(v) and (v.min() <= self.rails[0] + half or v.max() >= self.rails[1] - half))
@@ -409,7 +412,8 @@ class Trace:
         envelope = None if self.envelope is None else (self.envelope[0][a:b].copy(), self.envelope[1][a:b].copy())
         return Trace(self.channel, self.volts[a:b].copy(), self.srate, self.vdiv, self.offset,
                      trigger_offset=self.trigger_index - a, sample_resolution=self.sample_resolution,
-                     unit=self.unit, envelope=envelope, rails=self.rails)
+                     unit=self.unit, envelope=envelope, rails=self.rails,
+                     clipped_input=self.clipped_input)
 
 
 class _Find:

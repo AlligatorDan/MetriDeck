@@ -193,10 +193,15 @@ def _math_rerun(e: dict, capture: Capture, math: list[dict],
         out = run(res, tool, params)
     except ValueError as err:
         return AnalysisResult(tool, mid, params, {}, error=str(err))
-    out.channel = mid
-    if out.error:                               # the math trace's own number is a placeholder: name the math id
-        out.error = out.error.replace("CH0", mid)
-    return out
+    return name_math(out, mid)
+
+
+def name_math(result: AnalysisResult, mid: str) -> AnalysisResult:
+    """The math trace's own number is a placeholder: name the math id in what the result says."""
+    result.channel = mid
+    result.error = result.error and result.error.replace("CH0", mid)
+    result.warning = result.warning and result.warning.replace("CH0", mid)
+    return result
 
 
 def rerun(e: dict, capture: Capture, math: list[dict] = (),
