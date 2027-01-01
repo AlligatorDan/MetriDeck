@@ -2619,6 +2619,9 @@ class FlukePanel(QWidget):
                 continue
             self._missing_fields.discard(name)
             value = settings[name]
+            # typed and not sent yet: the field keeps it, and `shown` still becomes the meter's value
+            typed = (widget.currentText() if isinstance(widget, QComboBox) and widget.isEditable()
+                     and widget.hasFocus() and widget.currentText() != getattr(widget, "shown", "") else None)
             try:
                 if name in ("A coupling", "B coupling", "A bandwidth", "B bandwidth", "Trigger type", "Trigger source"):
                     self._set_combo(widget, value)
@@ -2658,6 +2661,8 @@ class FlukePanel(QWidget):
             shown_text = widget.text() if hasattr(widget, "text") else widget.currentText()
             widget.shown = shown_text
             self._form_readback[name] = shown_text
+            if typed is not None:
+                widget.setEditText(typed)
             if name in sent:
                 ok = value == sent[name]
                 self._flash_widget(widget, ok, "" if ok else
