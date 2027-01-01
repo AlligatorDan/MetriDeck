@@ -63,10 +63,12 @@ def _left(entry: dict) -> dict:
 
 class Boards:
     def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
-                 power_off_of: Callable[[int], Callable[[], bool]], on_change: Callable[[], None]) -> None:
+                 power_off_of: Callable[[int], Callable[[], bool]], on_change: Callable[[], None],
+                 listed: Callable[[], Iterable[tuple[str, str]]] = lambda: ()) -> None:
         """`folder`: where the notes about the boards are kept. `open_board`: instead of the real connection (tests).
         `power_off_of`: tells of a program, by its process id, whether its supplies and loads are off. `on_change`: a board
-        is not as it was."""
+        is not as it was. `listed`: model and endpoint of every board, which are locked if the notes are damaged."""
+        self._listed = listed
         self._folder, self._open_board, self._power_off_of = folder, open_board, power_off_of
         self._on_change = _Aside(on_change)
         self._notes: ObligationStore | None = None
@@ -128,7 +130,7 @@ class Boards:
 
     def notes(self) -> ObligationStore:
         if self._notes is None:
-            self._notes = ObligationStore(self._folder(), BOARDS_FILE)
+            self._notes = ObligationStore(self._folder(), BOARDS_FILE, self._listed)
         return self._notes
 
     def look_for_what_is_left(self, boards: Iterable[InstrumentConfig], unusable: Iterable[InstrumentConfig] = ()) -> None:

@@ -51,6 +51,49 @@ def test_a_corrupt_file_is_set_aside_not_acted_on(tmp_path):
     assert store.load("a")["records"] == RECORD
 
 
+DAMAGED = [b"{not json", b"", b"\x00" * 40, b"\xff\xfe{}", b"[1, 2]"]
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_after_a_damaged_file_every_listed_instrument_is_locked_until_it_is_enabled_again(tmp_path, damaged):
+    (tmp_path / OBLIGATIONS_FILE).write_bytes(damaged)
+    a, b = record_key("m", "e"), record_key("m", "f")
+
+    def store() -> ObligationStore:                     # (each time another service)
+        return ObligationStore(tmp_path, listed=lambda: [("m", "e"), ("m", "f")])
+    for entry in (store().load(a), store().load(b)):
+        assert entry["records"] == [] and not entry["latch"]["pending"] and "damaged" in entry["latch"]["by"]
+    assert (tmp_path / "outputs-obligations.corrupt").read_bytes() == damaged
+    store().save_state(a, records=[], latch=None, **UNIT)
+    assert store().load(a) is None and store().load(b)["latch"]
+
+
+def test_a_damaged_file_stays_until_the_locks_can_be_written(tmp_path, monkeypatch):
+    (tmp_path / OBLIGATIONS_FILE).write_bytes(b"{")
+    store = ObligationStore(tmp_path, listed=lambda: [("m", "e")])
+    with monkeypatch.context() as full:
+        full.setattr(store, "_write", caught_disk_full)
+        assert store.load("m@e")["latch"]
+        assert (tmp_path / OBLIGATIONS_FILE).read_bytes() == b"{"
+        with pytest.raises(OSError, match="disk full"):         # nor is it enabled then
+            store.save_state("m@e", records=[], latch=None, **UNIT)
+    assert store.load("m@e")["latch"] and (tmp_path / OBLIGATIONS_FILE).read_bytes() != b"{"
+
+
+def caught_disk_full(_data) -> None:
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("damaged", DAMAGED)
+def test_another_program_only_looks_at_a_damaged_file(tmp_path, damaged):
+    """Or the service would never learn of it."""
+    (tmp_path / OBLIGATIONS_FILE).write_bytes(damaged)
+    with pytest.raises(OSError, match="damaged"):
+        ObligationStore(tmp_path).look()
+    assert [f.name for f in tmp_path.iterdir()] == [OBLIGATIONS_FILE]
+    assert (tmp_path / OBLIGATIONS_FILE).read_bytes() == damaged
+
+
 # ---- an ON is on record before it goes out --------------------------------------------------------------------------
 def _record_at(b, cmd: str) -> list:
     """What is on record each time `cmd` reaches the instrument."""

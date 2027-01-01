@@ -198,7 +198,7 @@ All three are subclasses of `metrideck.NotInControl`.
 - **The front panel is not covered.** An output switched on at the instrument is seen as ON at the next look, but nobody answers for it. Within 3 s of a confirmed OFF it is taken for an OFF that did not hold, and switched off again.
 - **An output that cannot report itself** (CH3 of an SPD3303X) is only ever as off as the last command sent to it. A person has to look.
 - **The engine binds an instrument to the first unit it sees at that address.** If another unit of the same model is put there, it is refused until the service is restarted.
-- **The record of what may still be on** (`outputs-obligations.json` in the service directory) survives a restart of the service: the instrument is switched off once it is recognised, and stays blocked until then. A record that cannot be read is set aside as `outputs-obligations.corrupt` and logged as an error: what it said is then not known, so check the instruments yourself.
+- **The record of what may still be on** (`outputs-obligations.json` in the service directory) survives a restart of the service: the instrument is switched off once it is recognised, and stays blocked until then. If that record is damaged, nobody knows what was on, so every supply and load in the instrument list is locked as after a Safe State, until somebody enables it again with `rearm`. Nothing is switched off for it: check the instruments yourself first. The damaged file is kept as `outputs-obligations.corrupt`.
 - **Python driver plugins for supplies and loads are not under the engine.** Only YAML profiles are. A plugin does its own switching, and the service does not switch off what a crashed plugin left on.
 
 > [!WARNING]

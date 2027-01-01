@@ -284,7 +284,7 @@ class ScopeService:
         # (`instance_lock`), the registry's lock, `_state`
         self._reload_lock = threading.Lock()
         self._boards = Boards(lambda: self._endpoint_dir or service_dir(), open_fluke_link, self._power_off_of,
-                              self._changed)
+                              self._changed, lambda: self._listed(boards=True))
         self._ports = bare_port.BarePorts(self._state, lambda: self._slots, self._changed, open_port,
                                           lambda pid: "service stopping" if self._stopping else self._programs.why(pid))
         self._wanted = {config.id: config for config in instruments or () if config.id != HANTEK.id}
@@ -370,8 +370,21 @@ class ScopeService:
 
     def _supply_records(self) -> ObligationStore:
         if self._records is None:
-            self._records = ObligationStore(self._endpoint_dir or service_dir())
+            self._records = ObligationStore(self._endpoint_dir or service_dir(), listed=lambda: self._listed(boards=False))
         return self._records
+
+    def _listed(self, *, boards: bool) -> list[tuple[str, str]]:
+        """Model and endpoint of every I/O board, or else of every supply and load, that the service has or is to have."""
+        from ..drivers.loader import REGISTRY
+
+        def is_one(model: str) -> bool:
+            found = REGISTRY.get(model)
+            if found is None:
+                return False
+            return found.io is not None if boards else (
+                found.profile is not None and found.profile.archetype in ("power_stimulus", "electronic_load"))
+        configs = [*self._wanted.values(), *(slot.config for slot in list(self._slots.values()))]
+        return [(c.model, c.endpoint) for c in configs if is_one(c.model)]
 
     # ---- lifecycle -------------------------------------------------------------------
     def start(self) -> Endpoint:
