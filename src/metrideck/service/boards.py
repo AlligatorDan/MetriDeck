@@ -148,12 +148,13 @@ class Boards:
         """Now. Empty if it is gone."""
         return text_now(slot.board.profile) or ""
 
-    def after_a_change_of_its_file(self, slot: InstrumentSlot, text: str) -> IoController | None:
+    def after_a_change_of_its_file(self, slot: InstrumentSlot, text: str, *, only_looks: bool = False) -> IoController | None:
         """The description file is looked at whenever a program opens the board. If `text`, what it says now, is something
         else than before, a new controller for it, which the caller puts in the place of the old one, now closed. While a
         program uses the board, or something is away from its safe value, the old description stays in force, and the view
         says so. Only if the board cannot be reached, the new one may be what it takes, as long as it still has what may be
-        on. With the reload lock held."""
+        on. A file with a mistake is an error for whoever wants to change something; for a program that `only_looks`, or makes
+        safe, the old description goes on counting, as it does for `metrideck safe`. With the reload lock held."""
         io = slot.board
         if not text or fingerprint(text) == io.profile.fingerprint:
             io.remark = ""
@@ -163,11 +164,14 @@ class Boards:
             return None
         try:
             profile = io_profile_from_text(text, source=io.profile.source).with_options(slot.config.options_dict)
+            if profile.id != slot.config.model:
+                raise ValueError(f"{profile.source} describes {profile.id!r} now, and no longer {slot.config.model!r}, which "
+                                 f"{slot.config.id} is: change it back, or remove the instrument and add it again")
         except ValueError as exc:
+            io.remark = f"Its description file cannot be used, so what it said before counts: {exc}"
+            if only_looks:
+                return None
             raise DsoError(str(exc)) from exc
-        if profile.id != slot.config.model:
-            raise DsoError(f"{profile.source} describes {profile.id!r} now, and no longer {slot.config.model!r}, which "
-                           f"{slot.config.id} is: change it back, or remove the instrument and add it again")
         latch = io.latch
         if not io.on_record() <= set(profile.outputs) or not io.close(only_if_free=True):
             return None                                         # (or somebody has just opened it)
@@ -199,7 +203,7 @@ class Boards:
         if h.get("aux_io") != IO_VERSION:
             raise DsoError(f"{slot.config.id} is an I/O board, used through {CAPABILITY}, which this program does not "
                            "speak: update it to the MetriDeck version of the running service")
-        conn.io_urgent = bool(h.get("io_urgent"))
+        conn.io_urgent, conn.io_looks = bool(h.get("io_urgent")), h.get("io_looks") is True
         conn.io, conn.io_session = slot.board, self.open_session(conn, slot.board, slot, c)
         return {"features": [CAPABILITY], "session": conn.io_session, "view": to_wire(slot.board.view())}
 
@@ -207,8 +211,10 @@ class Boards:
         def on_wait() -> None:
             if _has_gone(conn):
                 self.gone(conn)
+        only_safe = "was removed from the instrument list, or changed there" if slot.retiring else \
+            "was opened only to look at it" if conn.io_looks else ""
         return io.open_session(c.name, pid=c.pid, on_wait=on_wait, keep_outputs_on=c.keep_outputs_on, window=c.kind == "gui",
-                               only_safe="was removed from the instrument list, or changed there" if slot.retiring else "")
+                               only_safe=only_safe)
 
     def gone(self, conn: Any) -> None:
         """Its connection has ended. Without `io_end` before, the program has crashed. (If somebody stops it just then, that

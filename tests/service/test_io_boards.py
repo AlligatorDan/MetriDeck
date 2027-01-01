@@ -209,6 +209,17 @@ def test_a_file_that_was_broken_meanwhile(io):
     assert io.client().view().output("fan").safe == 90.0
 
 
+def test_whoever_opened_it_only_to_look_changes_nothing(io):
+    io.edit("safe: 100", "safe: 200")
+    with io.client("looks", only_looks=True) as c:
+        assert c.refresh().output("fan").safe == 100.0 and "0 to 100" in c.view().note
+        for change in (lambda: c.set("dut_power", "on"), lambda: c.run("move", {"steps": 1}), lambda: c.check_timer(1)):
+            with pytest.raises(DsoError, match="only to look"):
+                change()
+        assert io.board.history == []
+        assert [r.outcome for r in c.safe_state().results] == ["confirmed"] * 2
+
+
 def test_a_file_that_describes_another_board_now(io):
     io.edit("bench-fixture", "something-else")
     with pytest.raises(DsoError, match="something-else"):

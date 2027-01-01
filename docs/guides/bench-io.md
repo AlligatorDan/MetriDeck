@@ -477,7 +477,7 @@ Each takes `--fake`, and `metrideck --json io ...` gives JSON. Exit code 2 means
 
 `metrideck status` shows all instruments at once: who controls a board, which of its outputs are not at their safe values, and whether it is locked.
 
-`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. If the description file has a mistake and no program uses the board, they only name the mistake: correct it first. `metrideck status` and `metrideck safe` work in any case.
+`status`, `read`, `errors`, `safe` and `rearm` also work for a board that the running service still has but the instrument list or the description file no longer has, or not like that. They say so, and on which port it is. The same goes for a description file with a mistake: what it said before counts for these commands, and `status` names the mistake. Nothing else can be done with the board until you correct it. If the service was started after the mistake was made, it does not know the board, and these commands fail. `metrideck status` and `metrideck safe` work in any case.
 
 If a command fails while it controls the board, everything on the board is made safe, also what an earlier command had left on. A typing mistake changes nothing.
 

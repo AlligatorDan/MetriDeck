@@ -208,6 +208,28 @@ def test_safe_with_a_file_that_is_saved_half_way(io, run):
     assert r.exit_code == 0 and "dut_power  off" in r.output, r.output
 
 
+@pytest.mark.parametrize("old, new, why", [("outputs:", "outputs: [", "io try"), ("safe: 100", "safe: 200", "0 to 100"),
+                                          ("id: bench-fixture", "id: something-else", "no description file")])
+def test_with_a_mistake_in_its_file_a_free_board_can_be_looked_at_and_made_safe(io, run, old, new, why):
+    """No program uses it, so the file would count from now on."""
+    assert run("io", "status", "fixture").exit_code == 0
+    io.edit(old, new)
+    REGISTRY.reload()
+    r = run("io", "status", "fixture")
+    assert r.exit_code == 0 and "dut_power  off" in r.output and "description file cannot be used" in r.output, r.output
+    assert "To change something:" in r.output and why in r.output, r.output
+    for args, said in ((("read", "fixture", "lid"), "lid: closed"), (("errors", "fixture"), "no errors"),
+                       (("safe", "fixture"), "fan: 100 % (confirmed)"), (("rearm", "fixture"), "enabled again")):
+        r = run("io", *args)
+        assert r.exit_code == 0 and said in r.output, r.output
+    history = list(io.board.history)
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 2 and io.board.history == history
+    io.edit(new, old)
+    REGISTRY.reload()
+    assert run("io", "set", "fixture", "dut_power", "on").exit_code == 0
+    assert "cannot be used" not in run("io", "status", "fixture").output
+
+
 def test_an_output_that_has_another_name_in_the_new_file(io, run):
     io.client("long test").set("fan", 40)
     io.edit("dut_power", "relay")

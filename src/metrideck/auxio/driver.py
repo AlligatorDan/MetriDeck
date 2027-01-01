@@ -233,5 +233,5 @@ def open_running_board(instrument_id: str, *, name: str) -> IoDriver | None:
     found = launch.service_entry(instrument_id, leaving=True)
     if found is None or not found[1].get("io"):
         return None
-    client = IoClient.connect(found[0], instrument_id, name=name)
+    client = IoClient.connect(found[0], instrument_id, name=name, only_looks=True)
     return IoDriver(client.profile, client, instrument_id=instrument_id, where=str(found[1].get("port")))

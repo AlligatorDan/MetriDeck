@@ -149,6 +149,7 @@ class _Conn:
         self.io = None                 # the controller of the I/O board it is connected to (see boards.py)
         self.io_session: str | None = None
         self.io_urgent = False         # a connection for one Safe State
+        self.io_looks = False          # its program changes nothing: it looks, and may make the board safe
         self.ended = False             # the program has ended its session with the engine or controller, or is gone
         self.next_session: str | None = None    # its program was stopped: what it goes on with from its next request on
         self._why_next = ""            # what that program is told
@@ -1284,7 +1285,7 @@ class ScopeService:
         conn.timeout_ms = self._checked_timeout(h.get("timeout_ms") or 3000)
         conn.wait_s = h.get("wait_s")
         if not h.get("io_urgent"):      # (a Safe State waits for no file)
-            self._look_at_the_file_of(instrument)
+            self._look_at_the_file_of(instrument, only_looks=h.get("io_looks") is True)
         self._forget_ended_programs()   # (this may be a new one, with the number of a stopped one)
         with self._state:
             if self._stopping:
@@ -1342,9 +1343,10 @@ class ScopeService:
                 raise _Closed() from e
         return reply, b""
 
-    def _look_at_the_file_of(self, instrument: object) -> None:
+    def _look_at_the_file_of(self, instrument: object, *, only_looks: bool = False) -> None:
         """An I/O board is about to be opened: if its description file has changed, that counts from now on. (Unless the disk
-        hangs: then what the file said before is as good as anything.)"""
+        hangs: then what the file said before is as good as anything.) `only_looks`: see
+        `Boards.after_a_change_of_its_file`."""
         if isinstance(instrument, str) and instrument in self._unusable:
             self._look_at_unusable_boards(_FILES_WAIT_S)
         with self._state:
@@ -1357,7 +1359,7 @@ class ScopeService:
         try:
             if slot.retiring:
                 return
-            new = self._boards.after_a_change_of_its_file(slot, text)
+            new = self._boards.after_a_change_of_its_file(slot, text, only_looks=only_looks)
             if new is not None:
                 with self._state:
                     slot.board, too_late = new, self._stopping
