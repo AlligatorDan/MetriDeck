@@ -50,6 +50,10 @@ def _with(data: dict, value, *path: str) -> dict:
         (_without(_raw("siglent_sdl1020x"), "commands", "set_input"), "set_input"),
         (_with(_raw("siglent_spd3303x"), "OUTPut {ch},ON", "commands", "set_output", "write"), "on_off"),
         (_with(_raw("siglent_spd3303x"), "OUTPut {on_off}", "commands", "set_output", "write"), "ch"),
+        *((_with(_raw("siglent_spd3303x"), text, "commands", cmd, attr), f"{cmd}.*{attr} must contain {{ch}}")
+          for cmd, attr, text in (("set_voltage", "write", "VOLTage {value:.4f}"), ("set_voltage", "query", "VOLTage?"),
+                                  ("set_current", "write", "CURRent {value:.4f}"), ("set_current", "query", "CURRent?"),
+                                  ("read_voltage", "query", "MEASure:VOLTage?"), ("read_current", "query", "MEASure:CURRent?"))),
         (_with(_raw("siglent_spd3303x"), {"outputs": True}, "safe_state"), "off"),
         (_with(_raw("siglent_spd3303x"), {"output": False}, "safe_state"), "output"),
         (_with(_raw("siglent_sdl1020x"), {"input": "on"}, "safe_state"), "off"),

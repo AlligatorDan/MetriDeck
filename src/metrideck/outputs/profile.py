@@ -265,6 +265,13 @@ def _compile(p: ScpiProfile) -> ProtectedProfile:
                 raise ValueError(f"{source}: {name}.query {text!r} is not a single query on one line (a header "
                                  "ending in ?, and at most one argument)")
             queries[_normal(text)] = text
+    if supply and len(settable) > 1:
+        for name in ("set_voltage", "set_current", "read_voltage", "read_current"):
+            spec = p.commands.get(name) or CommandSpec()
+            for attr, template in (("write", spec.write), ("query", spec.query)):
+                if template and "ch" not in {field_name for _text, field_name, *_ in string.Formatter().parse(template)}:
+                    raise ValueError(f"{source}: command {name!r} {attr} must contain {{ch}} when there are several "
+                                     "channels, or it is about whichever one is selected")
     return ProtectedProfile(profile=p, kind="supply" if supply else "load", outputs=p.switches,
                             settable=tuple(settable), modes=modes,
                             late_command_window_s=p.late_command_window_ms / 1000.0, limits=limits,
