@@ -155,6 +155,7 @@ class RunRecord:
     guards: list[GuardRecord] = field(default_factory=list)
     trip: TripRecord | None = None
     notes: list[str] = field(default_factory=list)
+    not_safe: str = ""                      # a Safe State of the run that was not confirmed: for what
     folder: Path | None = field(default=None, compare=False)
 
     # ---- from events ------------------------------------------------------------------------------------------
@@ -184,6 +185,9 @@ class RunRecord:
             self.guards = [_made(GuardRecord, g) for g in event["guards"]]
         elif kind == "trip":
             self.trip = _made(TripRecord, event)
+        elif kind == "not_safe":
+            self.not_safe = "; ".join(filter(None, (self.not_safe, event["text"])))
+            self.notes.append(f"the Safe State was not confirmed: {event['text']}")
         elif kind == "note":
             self.notes.append(event["text"])
         elif kind == "run_ended":

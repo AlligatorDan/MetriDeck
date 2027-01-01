@@ -120,7 +120,7 @@ guards:
   - {read: fixture.lid, must_be: closed, trip: INTERLOCK_OPEN}
 ```
 
-If one trips, the Safe State of the whole bench is used at once, whatever the run is doing, and the verdict is `TRIPPED`. A limit counts after two readings in a row (`readings: 2`), a named value, a lost contact or an instrument that does not answer at once. A reading without a value is a `SENSOR_FAULT`. A run whose guard is not good at the start does not start. Guards are read by the program that carries out the plan, every half second (`every_s: 0.5`). If that program hangs, they are not read: where something can be damaged or someone hurt, use a cut-off that does not need a PC.
+If one trips, the Safe State of the whole bench is used at once, whatever the run is doing, and the verdict is `TRIPPED`. A limit counts after two readings in a row (`readings: 2`), a named value, a lost contact or an instrument that does not answer at once. A reading without a value is a `SENSOR_FAULT`. A run whose guard is not good at the start does not start. Guards are read by the program that carries out the plan, every half second (`every_s: 0.5`). If that program hangs, they are not read: where something can be damaged or someone hurt, use a cut-off that does not need a PC. If a Safe State of the run (after a trip or an Emergency Abort) could not be confirmed, the result says so and for what: look at the bench.
 
 ### Outputs and safe state
 

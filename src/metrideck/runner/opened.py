@@ -578,7 +578,7 @@ class OpenBench:
             try:
                 each.safe_state()
             except Exception as exc:  # noqa: BLE001 - the others go on
-                failed.append(str(exc))
+                failed.append(f"{each.bound.role.name}: {str(exc) or type(exc).__name__}")
 
         for kind in (SupplyOrLoad, Board):                  # (a relay does not open under load)
             threads = [threading.Thread(target=ask, args=(each,), daemon=True) for each in self.units if isinstance(each, kind)]

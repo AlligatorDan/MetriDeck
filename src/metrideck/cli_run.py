@@ -183,7 +183,9 @@ def _result(record: RunRecord) -> list[str]:
         lines.append("Outputs: " + ", ".join(f"{o.name} {words.get(o.state, o.state)}" for o in record.outputs.values()))
     if record.guards:
         lines.append("Guards: " + ", ".join(map(str, record.guards)))
-    if record.trip is not None:
+    if record.not_safe:
+        lines.append("The Safe State was not confirmed, so do not rely on it: look at the bench.")
+    elif record.trip is not None:
         lines.append(f"Supplies, loads and boards {'would stay' if record.simulated else 'stay'} locked until each is enabled again.")
     lines.append(f"Record: {record.folder}")
     if record.simulated:

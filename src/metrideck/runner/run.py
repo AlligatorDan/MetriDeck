@@ -115,8 +115,14 @@ class Runner:
         thread.start()
 
     def _make_safe(self) -> None:
-        if left := self.bench.safe_state():
+        try:
+            left = self.bench.safe_state()
+        except Exception as exc:  # noqa: BLE001 - this thread must not end without a word
+            log.exception("the Safe State")
+            left = f"{type(exc).__name__}: {exc}"
+        if left:
             log.error("after the Safe State: %s", left)
+            self._tell("not_safe", text=left)
 
     # ---- the run ----------------------------------------------------------------------------------------------
     def run(self) -> RunRecord:
@@ -141,6 +147,10 @@ class Runner:
             if not end.safe and (made_safe := self._made_safe()) is not None:       # (only now, while it switched off)
                 before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
                 end = _Ends(made_safe.verdict, f"{made_safe.why}. Before that: {before}", code=made_safe.code, safe=True)
+            if self.record.not_safe:
+                why = f"{end.why}. " if end.why else ""
+                end = _Ends(end.verdict, f"{why}The Safe State was not confirmed: {self.record.not_safe}", code=end.code,
+                            safe=end.safe)
             if left := self.record.not_off:
                 end = _Ends("ERROR", "may still be on: " + "; ".join(f"{o.name} ({o.detail})" for o in left)
                             + (f". Before that: {end.verdict}{f', {end.why}' if end.why else ''}"), safe=end.safe)
@@ -337,6 +347,8 @@ class Runner:
     def _switch_off(self) -> None:
         for thread in self._safe:
             thread.join(_SAFE_WAIT_S)
+        if any(thread.is_alive() for thread in self._safe):
+            self._tell("not_safe", text=f"it did not answer within {_SAFE_WAIT_S:g} s")
         results = {out.name: out for out in self.bench.switch_off()}
         for name, out in self.record.outputs.items():
             if out.state == "may_be_on" and name not in results:
