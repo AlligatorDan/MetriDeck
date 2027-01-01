@@ -188,6 +188,8 @@ Commands without a state of their own, such as "move 200 steps" or "start a meas
 
 Without `identify`, a board that only has inputs is asked the first of its `reads` after it is connected, until it answers. A board that can only be told something (`actions` and nothing else) cannot be asked at all: that it is gone shows at the next command.
 
+`identify` also shows MetriDeck where late answers end. Without it, an answer that came too late could be taken for the answer to the next question if the two look alike, such as `"{t1}"` and `"{t2}"`. MetriDeck then does not use that answer and asks again, so for a while the board may get some questions twice. Answers that begin with a word of their own (`"T1={t1}"`) cannot be mixed up.
+
 ### Keepalive and error
 
 | Key | Meaning |
