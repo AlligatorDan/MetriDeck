@@ -72,16 +72,30 @@ _CLEAR_MEMORY_WARNING = ("clear-memory erases all of the meter's memories (what 
                          "as saved setups). This cannot be undone. Nothing was sent; add --yes to go ahead.")
 
 
-def _named_fluke_model(ctx: click.Context | None):
-    """The `ModelDescription` of the ScopeMeter `-i` named, or None for "whatever meter this ends up
-    reaching". `-i` is resolved by the root callback, before a `fluke` command's arguments are parsed, which
-    is the only moment those arguments can know which meter they are for: Click's choices are fixed at import
-    time, and a Fluke 190 is in no instrument list to look in - it is reached only by `-i` naming it, so a
-    `-i` that named one is the only way the arguments can tell. With no `-i`, or an `-i` that names no
-    ScopeMeter, the letters are the 123's, exactly as they always were."""
-    if ctx is None or not getattr(ctx, "obj", None) or ctx.obj.get("instrument_name") is None:
+def _argument_meter(ctx: click.Context | None) -> InstrumentConfig | None:
+    """The instrument a command line's arguments are for, decided before anything is opened: the one `-i`
+    names; without `-i`, in the `fluke` group, the only configured ScopeMeter that the command will then reach
+    (see `_service_instrument`). None for anything else, which is the Fluke 123: `--fake`, and `--direct`
+    without `-i`, included."""
+    if ctx is None or not getattr(ctx, "obj", None):
         return None
-    selected = ctx.obj.get("instrument")
+    if ctx.obj.get("instrument_name") is not None:
+        return ctx.obj.get("instrument")
+    if "fluke_port" not in ctx.obj or any(ctx.obj.get(flag) for flag in ("fake", "fluke_fake", "fluke_direct")):
+        return None
+    meters, port = _configured_meters(), ctx.obj["fluke_port"]
+    if port:
+        meters = [config for config in meters if config.port == normalize_port(port)]
+    return meters[0] if len(meters) == 1 else None
+
+
+def _named_fluke_model(ctx: click.Context | None):
+    """The `ModelDescription` of the ScopeMeter the arguments are for (`_argument_meter`: the one `-i` names,
+    or the only configured one), or None for "whatever meter this ends up reaching". `-i` is resolved by the
+    root callback, before a `fluke` command's arguments are parsed, which is the only moment those arguments
+    can know which meter they are for: Click's choices are fixed at import time. With no such meter the
+    letters are the 123's."""
+    selected = _argument_meter(ctx)
     if selected is None or selected.model not in PROFILES:
         return None
     return MODELS.get(selected.model)
@@ -94,17 +108,12 @@ def _meter_letters(ctx: click.Context | None) -> tuple[str, ...]:
 
 
 def _named_fluke_profile(ctx: click.Context | None) -> FlukeProfile:
-    """The profile of the ScopeMeter this command line names, decided the same way and at the same moment as
-    `_named_fluke_model`: `-i` naming a meter the instrument list or the running service reports is the only
-    way the arguments can know which meter they are for, and it is decided without opening or looking for
-    anything. Every other command line - `--fake` (always this program's simulated 123), a plain `--port`, or
-    nothing - is the Fluke 123 this group has always driven, and keeps its numbers."""
-    if ctx is None or not getattr(ctx, "obj", None):
-        return PROFILE_123
-    selected = ctx.obj.get("instrument")
-    if ctx.obj.get("instrument_name") is not None and selected is not None:
-        return PROFILES.get(selected.model, PROFILE_123)
-    return PROFILE_123
+    """The profile of the ScopeMeter this command line is for, decided the same way and at the same moment as
+    `_named_fluke_model`, without opening or looking for anything. Every other command line - `--fake` (always
+    this program's simulated 123), an unconfigured `--port`, `--direct` without `-i`, or several meters - is
+    the Fluke 123 this group has always driven, and keeps its numbers."""
+    selected = _argument_meter(ctx)
+    return PROFILE_123 if selected is None else PROFILES.get(selected.model, PROFILE_123)
 
 
 def _refuse_fake_of_other_model(ctx: click.Context) -> None:
@@ -1066,24 +1075,13 @@ def screen(ctx, meter: Fluke123, out):
 class _Register(click.ParamType):
     """A setup register of the meter this command line names: the registers its profile has (`store_registers`
     - 1 to 10 for a Fluke 120 family, 1 to 15 for a 190C or Series II) rather than the 123's ten
-    whatever the meter was. The range is read at parse time from `-i` (or the sole configured Fluke meter),
+    whatever the meter was. The range is read at parse time (`_named_fluke_profile`),
     and the answer is Click's own `IntRange` of that range, so a 123's refusal of a register outside 1 to 10
     is the words it has always used, and the meter's own `_register` still bounds what reaches the wire."""
     name = "integer"
 
-    def _profile(self, ctx: click.Context | None) -> FlukeProfile:
-        if ctx is not None and getattr(ctx, "obj", None):
-            if ctx.obj.get("instrument_name") is not None:
-                return _named_fluke_profile(ctx)
-            if not (ctx.obj.get("fluke_fake") or ctx.obj.get("fake") or ctx.obj.get("fluke_direct")
-                    or ctx.obj.get("fluke_port")):
-                meters = _configured_meters()
-                if len(meters) == 1:
-                    return PROFILES.get(meters[0].model, PROFILE_123)
-        return _named_fluke_profile(ctx)
-
     def convert(self, value, param, ctx):
-        registers = self._profile(ctx).store_registers
+        registers = _named_fluke_profile(ctx).store_registers
         return click.IntRange(registers[0], registers[-1]).convert(value, param, ctx)
 
 
@@ -1091,7 +1089,7 @@ class _QsRegister(_Register):
     """A setup register `QS` can read (`qs_registers`, falling back to `store_registers` for Click bounds)."""
 
     def convert(self, value, param, ctx):
-        profile = self._profile(ctx)
+        profile = _named_fluke_profile(ctx)
         registers = profile.qs_registers or profile.store_registers
         return click.IntRange(registers[0], registers[-1]).convert(value, param, ctx)
 
@@ -1229,13 +1227,10 @@ _NO_WRITABLE = "No settings of this meter can be set yet"
 
 
 def _settings_model_id(ctx: click.Context) -> str:
-    """The registry model id of the meter these arguments are for, decided before anything is opened:
-    the one `-i` names, or the 123 this group drives by default (as `_named_fluke_profile` decides)."""
-    if ctx.obj.get("instrument_name") is not None:
-        selected = ctx.obj.get("instrument")
-        if selected is not None and selected.model in PROFILES:
-            return selected.model
-    return _MODEL
+    """The registry model id of the meter these arguments are for, decided before anything is opened
+    (as `_named_fluke_profile` decides), or the 123 this group drives by default."""
+    selected = _argument_meter(ctx)
+    return selected.model if selected is not None and selected.model in PROFILES else _MODEL
 
 
 def _settings_backup_dir(ctx: click.Context) -> Path:
