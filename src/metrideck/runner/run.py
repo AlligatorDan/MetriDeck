@@ -16,6 +16,7 @@ from ..records.library import Library
 from ..records.run_record import (BENCH, EXIT_CODES, JOURNAL, PLAN, SIM, Journal, OutputRecord, RunRecord, TripRecord, Value,
                                   new_run_folder)
 from ..waveform import Capture
+from .actions import WaitUntil
 from .check import CheckedPlan, CheckedStep
 from .faults import Scene, Simulation
 from .guards import Guards
@@ -76,6 +77,7 @@ class Runner:
         self._deciding, self._telling = threading.Lock(), threading.RLock()
         self._ending = False                                # the teardown: a stop does not cut it short
         self.asking = False                                 # a person is being asked
+        self._not_met: list[_Ends] = []                     # `wait_until` of the teardown
         self.bench: OpenBench
         self.guards: Guards
 
@@ -133,6 +135,7 @@ class Runner:
             self._ending = True
             if not end.safe:
                 self._shielded(self._teardown)
+                end = self._with_the_teardown(end)
             self._shielded(self._end_guards)
             self._shielded(self._switch_off)
             if not end.safe and (made_safe := self._made_safe()) is not None:       # (only now, while it switched off)
@@ -230,10 +233,25 @@ class Runner:
         for step in self.checked.teardown:
             if self._safe:
                 return
+            check = isinstance(step.action, WaitUntil)
             try:
-                self._carry_out(step)
+                if (failed := self._carry_out(step).failed) and check:
+                    self._not_met.append(_Ends("FAIL", f"{step.name}: {failed}"))
+                    self._tell("note", text=f"{step.name} failed: {failed}")
             except _Ends as end:
                 self._tell("note", text=f"{step.name} did not work: {end.why}")
+                if check and end.verdict == "ERROR":
+                    self._not_met.append(end)
+
+    def _with_the_teardown(self, end: _Ends) -> _Ends:
+        """A switch-off of the teardown that does not work is made up for afterwards, but a `wait_until` that is not met
+        there counts as one in the steps. It never makes a verdict better."""
+        rank = {"DONE": 0, "PASS": 0, "FAIL": 1, "ERROR": 2}
+        worst = max(self._not_met, key=lambda each: rank[each.verdict], default=None)
+        if worst is None or end.verdict not in rank or rank[worst.verdict] <= rank[end.verdict]:
+            return end
+        before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
+        return _Ends(worst.verdict, f"{worst.why}. Before that: {before}")
 
     def _carry_out(self, step: CheckedStep) -> Outcome:
         """One step with its retries. Raises `_Ends` if the run ends with it."""
