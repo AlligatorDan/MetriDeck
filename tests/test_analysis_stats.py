@@ -174,3 +174,20 @@ def test_the_standard_deviation_is_that_of_these_values():
     """Not the estimate for others from the same source, which divides by one less."""
     from metrideck.analysis import describe
     assert describe([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]).std == pytest.approx(2.0)
+
+
+def test_a_record_with_very_fine_resolution_has_a_bounded_histogram():
+    """Issue #93: one bin per count made billions of bins of a 32-bit file."""
+    v = np.array([-1.0, 0.0, 0.0, 1.0])
+    edges, counts = histogram(v, count=2.0 / 2**31)
+    assert len(counts) <= 65_536 and len(edges) == len(counts) + 1
+    assert counts.sum() == len(v) and edges[0] < v.min() and edges[-1] > v.max()
+    widths = np.diff(edges)
+    np.testing.assert_allclose(widths, widths[0], rtol=1e-6)
+
+
+def test_a_16_bit_record_still_has_one_bin_per_count():
+    count = 0.001
+    edges, counts = histogram(np.array([-32768, 0, 32767]) * count, count=count)
+    assert len(counts) == 65_536
+    np.testing.assert_allclose(np.diff(edges), count)

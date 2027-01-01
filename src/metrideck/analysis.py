@@ -351,9 +351,13 @@ def cycles(volts, srate: float, *, level: float | None = None, count: float | No
     return Cycles(a + offset, period, high, period - high, 100.0 * high / period)
 
 
+MAX_COUNT_BINS = 65_536         # one bin per count up to a 16-bit record; finer ones have several counts in a bin
+
+
 def histogram(volts, *, bins: int | None = None, count: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(bin edges, counts). Default: one bin per ADC count (centred on the count) when `count` is given,
-    else 256 bins over the range."""
+    else 256 bins over the range. A record with more than `MAX_COUNT_BINS` counts in its range has the same
+    whole number of counts in every bin."""
     v, _ = trim_nonfinite(volts)
     v = v[np.isfinite(v)]
     if len(v) == 0:
@@ -361,7 +365,8 @@ def histogram(volts, *, bins: int | None = None, count: float | None = None) -> 
     if bins is None and count:
         lo = np.floor(v.min() / count + 0.5) - 0.5
         hi = np.floor(v.max() / count + 0.5) + 0.5
-        edges = np.arange(lo, hi + 0.5) * count
+        per_bin = max(1.0, np.ceil((hi - lo) / MAX_COUNT_BINS))
+        edges = (lo + per_bin * np.arange(np.ceil((hi - lo) / per_bin) + 1)) * count
         c, e = np.histogram(v, bins=edges)
         return e, c
     c, e = np.histogram(v, bins=bins or 256)
