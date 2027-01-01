@@ -150,11 +150,12 @@ def test_a_unit_that_is_not_known_is_kept_with_a_note(tmp_path, heading, unit):
     assert repr(unit) in imported.settings["Import notes"]
 
 
-def test_a_name_after_the_channel_is_not_taken_for_a_unit_but_is_said(tmp_path):
+@pytest.mark.parametrize("name", ["Vout", "Vo", "R1"])
+def test_a_name_after_the_channel_is_not_taken_for_a_unit_but_is_said(tmp_path, name):
     path = tmp_path / "scope.csv"
-    path.write_text("time_s,CH1_Vout\n" + _rows(lambda i: f"{i * 1e-3:g},100"), encoding="utf-8")
+    path.write_text(f"time_s,CH1_{name}\n" + _rows(lambda i: f"{i * 1e-3:g},100"), encoding="utf-8")
     imported = import_capture(path)
-    assert imported.capture.ch1.unit == "V" and "'Vout'" in imported.settings["Import notes"]
+    assert imported.capture.ch1.unit == "V" and repr(name) in imported.settings["Import notes"]
 
 
 @pytest.mark.parametrize("unit", ["J", "V/s"])

@@ -157,7 +157,7 @@ def _column_unit(label: str, below: str, declared: str, notes: list[str] | None 
     # MetriDeck's own "value_J". After "ch1_" may stand a name ("ch1_Vout"), so there only what looks like a unit is one.
     own = re.fullmatch(r"(value|ch\d+)_(.+)", label, re.IGNORECASE)
     suffix = _unknown_unit(own.group(2)) if own else ""
-    if suffix and (own.group(1).lower() == "value" or len(suffix) <= 2 or re.search(r"[/·²³^*]", suffix)):
+    if suffix and (own.group(1).lower() == "value" or len(suffix) == 1 or re.search(r"[/·²³^*]", suffix)):
         texts.append(suffix)
         suffix = ""
     for text in (*texts, bracket.group(1) if bracket else below, declared):
