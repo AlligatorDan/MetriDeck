@@ -300,6 +300,36 @@ def test_but_not_if_it_leaves_out_what_may_still_be_on(make_io):
     wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
 
 
+# ---- a board that does not answer ------------------------------------------------------------------------------
+def test_who_looks_at_a_board_that_does_not_answer_waits_for_one_try_only(io, monkeypatch):
+    """Each try may take 10 s: an Arduino needs time to start. The next one is made all the same, and at once."""
+    connects, go_on, connect = [], [threading.Event(), threading.Event()], io.io._connect
+
+    def opens(_patience) -> None:
+        connects.append(None)
+        go_on[min(len(connects), 2) - 1].wait(20)
+        raise ExchangeFailed("nobody there", kind="lost")
+
+    def link():
+        made = connect()
+        made.open = opens
+        return made
+    monkeypatch.setattr(io.io, "_connect", link)
+    c, views = io.client(), []
+    wait_until(lambda: len(connects) == 1, timeout=5)           # (the first try begins when the board is opened)
+    looks = threading.Thread(target=lambda: views.append(c.refresh()))
+    looks.start()
+    wait_until(lambda: io.io._worker._others, timeout=5)
+    go_on[0].set()
+    looks.join(10)
+    try:
+        assert views and views[0].contact == "lost" and "nobody there" in views[0].last_error.why
+        assert {r.fault for r in views[0].inputs} == {"stale"}
+        wait_until(lambda: len(connects) == 2, timeout=5)
+    finally:
+        go_on[1].set()
+
+
 # ---- a board that is taken out of the list ----------------------------------------------------------------------
 @BOTH
 def test_a_board_that_was_removed_can_be_made_safe_until_it_is_gone(io):
