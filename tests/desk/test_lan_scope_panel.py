@@ -6,7 +6,7 @@ import pytest
 pytest.importorskip("PySide6")
 pytest.importorskip("pytestqt")
 
-from PySide6.QtCore import QThreadPool  # noqa: E402
+from PySide6.QtCore import QThreadPool, Qt  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
 from metrideck.records.library import Library  # noqa: E402
@@ -452,3 +452,29 @@ def test_closing_does_not_ask_while_the_generator_is_off(made, monkeypatch):  # 
     asked = _answer(monkeypatch)
     win.close()
     assert not win.isVisible() and asked == []
+
+
+# ---- nothing is shown as a setting of the scope before it was read
+
+def test_the_controls_are_empty_until_the_scope_is_read_and_opening_the_page_reads_it(page, qtbot):
+    panel, sim, _link = page()
+    sim.ch_state[1].update(vdiv=5.0, coupling="AC", probe=10.0)
+    fields = [*panel.vdiv_edits.values(), *panel.offset_edits.values(), panel.timebase_edit, panel.trig_level]
+    lists = [*panel.coupling_combos.values(), *panel.probe_combos.values(), panel.mdepth_combo,
+             panel.trig_source, panel.trig_slope, panel.trig_mode]
+    assert [f.text() for f in fields] == [""] * len(fields)
+    assert [box.currentText() for box in lists] == [""] * len(lists)
+    assert all(box.checkState() == Qt.PartiallyChecked for box in panel.ch_boxes.values())
+    panel.show()
+    idle(qtbot, panel)
+    assert (panel.vdiv_edits[1].text(), panel.coupling_combos[1].currentText(), panel.probe_combos[1].currentText()) \
+        == ("5 V", "AC", "10x")
+    assert panel.ch_boxes[1].checkState() == Qt.Checked and panel.ch_boxes[3].checkState() == Qt.Unchecked
+
+
+def test_a_click_on_a_tick_that_was_not_read_switches_the_channel_on(page, qtbot):
+    panel, sim, _link = page()
+    sim.ch_state[3]["on"] = False
+    panel.ch_boxes[3].click()
+    idle(qtbot, panel)
+    assert sim.ch_state[3]["on"] and panel.ch_boxes[3].checkState() == Qt.Checked
