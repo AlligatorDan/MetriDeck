@@ -106,6 +106,7 @@ class OpenLcrPanel(QWidget):
     """3-column desktop workbench for the FNIRSI LC1020E (OpenLCR)."""
 
     reading_updated = Signal(object)  # LcrReading
+    reading_lost = Signal()          # no new reading comes for now: the last one is old
     sweep_saved = Signal(object)      # LcrSweepRecord
     batch_saved = Signal(object)      # LcrBatchRecord
     message = Signal(str)
@@ -137,6 +138,7 @@ class OpenLcrPanel(QWidget):
         self._reason: str | None = None
         self._last_reading: LcrReading | None = None
         self._reading_old = False
+        self._sweeping = False
         self._sweep_points: list[SweepPoint] = []
         self._last_sweep: SweepResult | None = None
         self._last_batch: BatchResult | None = None
@@ -578,6 +580,7 @@ class OpenLcrPanel(QWidget):
         self.save_sweep_button.setEnabled(False)
         self.export_sweep_button.setEnabled(False)
         self._busy_text = "Running frequency sweep…"
+        self._sweeping = True
         params = {
             "freqs": freqs,
             "func": self.func_combo.currentText(),
@@ -829,6 +832,7 @@ class OpenLcrPanel(QWidget):
     @Slot()
     def _on_contact_lost(self) -> None:
         """The values on screen are the last ones, not present ones: say so."""
+        self.reading_lost.emit()
         if self._last_reading is None or self._reading_old:
             return
         self._reading_old = True
@@ -910,7 +914,10 @@ class OpenLcrPanel(QWidget):
         self._busy = bool(busy)
         if self._busy:
             self.status_row.show_busy(self._busy_text or "Working…")
+            if self._auto_batch_active or self._sweeping:     # the worker reads no live values during these
+                self.reading_lost.emit()
         else:
+            self._sweeping = False
             # Another job finishing - one queued ahead of the auto batch, say - says nothing about the auto
             # batch; only auto_batch_ended takes Auto-Stab down (review finding 10)
             if not self._auto_batch_active:
@@ -923,6 +930,7 @@ class OpenLcrPanel(QWidget):
 
     @Slot(str)
     def _on_worker_failed(self, text: str) -> None:
+        self.reading_lost.emit()            # a reading that failed (a working one takes the mark off again)
         self._show_error(text)
 
     # ---- Rendering helpers ----------------------------------------------------------------
