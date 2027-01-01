@@ -655,6 +655,8 @@ class FlukePanel(QWidget):
             self.worker.trend.connect(self._on_trend)   # decodes no setup of its own (review I1)
         if hasattr(self.worker, "reading_info"):        # what each display slot holds, and its unit (a slot meter)
             self.worker.reading_info.connect(self._on_reading_info)
+        if hasattr(self.worker, "reading_config_failed"):   # a DMM function the meter did not take
+            self.worker.reading_config_failed.connect(self._on_reading_config_failed)
         if hasattr(self.worker, "readings_paused"):     # a 199C's readings wait while its TrendPlot records
             self.worker.readings_paused.connect(self._on_readings_paused)
         if hasattr(self.worker, "readings_failed"):     # the readings (not the clock, not a save) did not come
@@ -1654,6 +1656,14 @@ class FlukePanel(QWidget):
             else ""
         )
         self._ask_set_dmm.emit(fn, rel, probe)
+
+    @Slot(str, str)
+    def _on_reading_config_failed(self, slot: str, _reason: str) -> None:
+        """The boxes go back to what the meter was last read as: the reason is said by the Meters page. The meter
+        may have changed all the same, so it is read again."""
+        if slot == "DMM" and self._is_190_2ch:
+            self._sync_dmm_controls()
+            QTimer.singleShot(0, self._ask_refresh.emit)
 
     def _sync_dmm_controls(self) -> None:
         if not self._is_190_2ch or self.dmm_mode_combo is None:
