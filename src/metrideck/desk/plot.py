@@ -1567,14 +1567,17 @@ class WaveformView(QWidget):
             label = self._channel_name(ch, tr.unit)
             accent = colours.text(ch, self._dark)
             bits: list[str] = []
+            # a min/max record: `volts` is the middle of each pair, so peak-to-peak comes from the pairs
+            # and there is no rms to give
+            env = None if tr.envelope is None else self._envelope.get(ch)
             try:
-                vpp = tr.vpp()
+                vpp = tr.vpp() if tr.envelope is None else None if env is None else env[1] - env[0]
                 if vpp is not None and np.isfinite(vpp):
                     bits.append(f"{_fmt_cursor(float(vpp), tr.unit, 3)}pp")
             except Exception:  # noqa: BLE001
                 pass
             try:
-                rms = tr.rms()
+                rms = tr.rms() if tr.envelope is None else None
                 if rms is not None and np.isfinite(rms):
                     bits.append(f"{_fmt_cursor(float(rms), tr.unit, 3)} rms")
             except Exception:  # noqa: BLE001

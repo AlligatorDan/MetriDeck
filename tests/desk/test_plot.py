@@ -2095,3 +2095,13 @@ def test_a_deep_math_result_and_band_are_drawn_again_when_zoomed(qtbot):
 
     assert in_view(v._math_curves["M1"].getOriginalDataset()[0]) >= 100
     assert in_view(v.bands[2].getData()[0]) >= 200                        # both edges of the band
+
+
+def test_footer_of_a_min_max_record_takes_peak_to_peak_from_the_pairs(qtbot):
+    n = 300
+    lo, hi = np.full(n, -5.0), np.full(n, 5.0)
+    v = WaveformView()
+    qtbot.addWidget(v)
+    v.show_capture(Capture({1: Trace(1, (lo + hi) / 2, 1e3, 2.0, 0.0, envelope=(lo, hi))}, True))
+    text = v._stats_label.text()
+    assert "10.0 Vpp" in text and "rms" not in text
