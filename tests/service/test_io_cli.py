@@ -10,6 +10,7 @@ import yaml
 from click.testing import CliRunner
 
 from metrideck import cli_io
+from metrideck.auxio.controller import BOARDS_FILE
 from metrideck.auxio.profile import load_io_profile
 from metrideck.cli import main
 from metrideck.drivers.loader import REGISTRY
@@ -86,6 +87,45 @@ def test_the_status_of_everything_says_who_uses_a_board_and_what_is_on(make_io, 
     assert "Safe State by" in line() and "until the board is enabled again" in line() and "dut_power" not in line()
     assert run("io", "rearm", "fixture").exit_code == 0
     wait_until(lambda: line().split(maxsplit=3)[3] == "free", timeout=5)
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_the_status_of_everything_says_what_is_left_on_when_no_service_runs(make_io, run, tmp_path, removed):
+    io = make_io(keepalive=None)
+    assert "not running" not in run("status").output
+    io.client().set("dut_power", "on")
+    if removed:
+        io.board.unplug()
+        io.close_all()
+        io.remove()
+        wait_until(lambda: "fixture" not in io.service._slots, timeout=10)
+        assert "nobody looks after it" in run("status").output
+        io.service.stop()
+    else:
+        io.dies()
+    notes = (tmp_path / BOARDS_FILE).read_bytes()
+    r = run("status")
+    assert r.exit_code == 0 and "service not running" in r.output, r.output
+    assert "bench-fixture on COM7: dut_power" in r.output and "may not be at the safe value" in r.output
+    assert "metrideck safe" in r.output and (tmp_path / BOARDS_FILE).read_bytes() == notes
+    left = json.loads(run("--json", "status").stdout)["io_left"]
+    assert [(b["model"], b["endpoint"]) for b in left] == [("bench-fixture", "COM7")] and "dut_power" in left[0]["outputs"]
+
+
+def test_when_no_service_runs_and_everything_is_safe_there_is_nothing_to_say(io, run):
+    run("io", "set", "fixture", "dut_power", "on")
+    io.service.stop()
+    assert run("status").output == "MetriDeck service not running\n"
+    assert json.loads(run("--json", "status").stdout) == {"instruments": {}}
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+def test_notes_that_cannot_be_read_are_said_and_left_alone(io, run, tmp_path, text):
+    io.service.stop()
+    (tmp_path / BOARDS_FILE).write_text(text, "utf-8")
+    r = run("--json", "status")
+    assert r.exit_code == 0 and "cannot be read" in r.stderr and json.loads(r.stdout) == {"instruments": {}}
+    assert (tmp_path / BOARDS_FILE).read_text("utf-8") == text
 
 
 def test_status_of_a_board_that_is_not_there(io, run):

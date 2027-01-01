@@ -1390,6 +1390,26 @@ def _outputs_notes(engine: dict) -> list[str]:
     return notes
 
 
+def _status_without_a_service(ctx: click.Context) -> None:
+    """Nobody looks after the I/O boards then, so what the last service could not make safe is said here."""
+    from .service.boards import left_by_the_last_service
+    from .service.endpoint import service_dir
+
+    left: list[dict] = []
+    try:
+        left = left_by_the_last_service(service_dir())
+    except (OSError, ValueError) as e:
+        click.echo(f"warning: what the last service left on at I/O boards is not known, as its notes cannot be read: {e}",
+                   err=True)
+    if ctx.obj["json"]:
+        click.echo(json.dumps({"instruments": {}, **({"io_left": left} if left else {})}))      # stdout stays JSON
+    click.echo(_NOT_RUNNING, err=ctx.obj["json"])
+    for b in left:
+        click.echo(f"{b['model']} on {b['endpoint']}: {', '.join(b['outputs'])} may not be at the safe value, by the notes of "
+                   "the last service, and nobody looks after it now. `metrideck safe` starts the service, and says what "
+                   "became of it", err=ctx.obj["json"])
+
+
 @main.command()
 @click.pass_context
 def status(ctx: click.Context):
@@ -1399,9 +1419,7 @@ def status(ctx: click.Context):
     with _exit_codes(ctx):
         current = _service_status()
         if current is None:
-            if ctx.obj["json"]:
-                click.echo(json.dumps({"instruments": {}}))      # stdout stays JSON
-            click.echo(_NOT_RUNNING, err=ctx.obj["json"])
+            _status_without_a_service(ctx)
             return
         if "instruments" in current:
             data = {"instruments": current["instruments"]}

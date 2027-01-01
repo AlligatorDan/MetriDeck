@@ -44,6 +44,23 @@ class UnusableBoard(ValueError):
     """The options it was added with do not fit its description file (any more)."""
 
 
+def left_by_the_last_service(folder: Path) -> list[dict]:
+    """While no service runs: what may be away from its safe value, by the notes of the last one, as in `Boards.left`. It
+    only reads them. `OSError` or `ValueError`: they cannot be read."""
+    try:
+        notes = json.loads((folder / BOARDS_FILE).read_text("utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(notes, dict):
+        raise ValueError("they are damaged")
+    return [_left(entry) for entry in notes.values() if isinstance(entry, dict) and entry.get("records")]
+
+
+def _left(entry: dict) -> dict:
+    return {"model": entry.get("model"), "endpoint": entry.get("endpoint"),
+            "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())})}
+
+
 class Boards:
     def __init__(self, folder: Callable[[], Path], open_board: Callable[[InstrumentConfig], Stream] | None,
                  power_off_of: Callable[[int], Callable[[], bool]], on_change: Callable[[], None]) -> None:
@@ -120,9 +137,7 @@ class Boards:
         is `unusable` is named (`listed`): it is still in the list, and is made safe once that is corrected."""
         known, before = {record_key(c.model, c.endpoint) for c in boards}, self.left
         listed = {record_key(c.model, c.endpoint): c.id for c in unusable}
-        self.left = [{"model": entry.get("model"), "endpoint": entry.get("endpoint"),
-                      "outputs": sorted({name for record in entry["records"] for name in record.get("outputs", ())}),
-                      **({"listed": listed[key]} if key in listed else {})}
+        self.left = [{**_left(entry), **({"listed": listed[key]} if key in listed else {})}
                      for key, entry in self.notes().entries().items() if key not in known and entry.get("records")]
         for board in self.left:
             if board not in before:
