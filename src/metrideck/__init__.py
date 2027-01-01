@@ -22,7 +22,7 @@ from .drivers import (
     WaveformSource,
 )
 from .errors import (CheckFailed, ControlDenied, ControlEnded, DsoError, ExchangeFailed, Interrupted, InvalidMeasurement,
-                     NoTrigger, NotInControl, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
+                     NoTrigger, NotInControl, PlanFailed, Preempted, ProtocolError, SafeStateError, SafeStateLatched, ScopeBusy,
                      ScopeNotFound, ScopeTimeout, SettingMismatch, StaleDecision, UncertainExecution,
                      VerificationFailed, WaitsForItself)
 from .importers import ImportFormatError, ImportedCapture, import_capture
@@ -107,7 +107,7 @@ __all__ = [
     "DRIVER_REGISTRY",
     "DriverRegistration", "DsoError", "ElectronicLoad", "ExchangeFailed", "FakeHantek2xx2", "FakeLCR", "FakeRigolDHO",
     "FakeScpiTransport", "FakeSiglentHD", "Hantek2xx2", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement", "IoDriver",
-    "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PowerReading", "PowerStimulus", "Preempted",
+    "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PlanFailed", "PowerReading", "PowerStimulus", "Preempted",
     "ProtocolError", "Reading", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",

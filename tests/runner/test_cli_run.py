@@ -191,7 +191,7 @@ def test_ctrl_c(monkeypatch):
     import signal
     import threading
 
-    from metrideck.cli_run import _ctrl_c
+    from metrideck.runner.api import stopped_by_ctrl_c
 
     if threading.current_thread() is not threading.main_thread():
         pytest.skip("signals need the main thread")
@@ -207,7 +207,7 @@ def test_ctrl_c(monkeypatch):
         def emergency_abort(self):
             self.did.append("emergency")
     runner, before = FakeRunner(), signal.getsignal(signal.SIGINT)
-    with _ctrl_c(runner):
+    with stopped_by_ctrl_c(runner):
         signal.raise_signal(signal.SIGINT)
         signal.raise_signal(signal.SIGINT)
         assert runner.did == ["stop", "emergency"]

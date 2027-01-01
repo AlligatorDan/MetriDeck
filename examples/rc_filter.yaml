@@ -1,0 +1,46 @@
+# An RC low-pass filter, 1 kΩ and 100 nF, with a Hantek DSO2D15 and its generator: is the corner at 1.59 kHz?
+#
+# So far MetriDeck carries out test plans on simulators only. From this folder:
+#   metrideck run rc_filter.yaml --fake --sim rc_filter.sim.yaml --uut DEMO
+#
+# The guide: docs/guides/test-plans.md
+metrideck_plan: 1
+name: RC low-pass 1k 100n
+
+roles:
+  gen:   {is: generator}
+  scope: {is: scope}
+
+steps:
+  - operator: {do: "Generator to the filter's input and to CH1, the filter's output to CH2"}
+  - id: setup
+    set_scope:
+      role: scope
+      ch1: {enabled: true, scale: 1, offset: 0, coupling: DC}
+      ch2: {enabled: true, scale: 1, offset: 0, coupling: DC}
+      timebase: {scale: 1m}
+      trigger: {source: ch1, level: 0, slope: rise, sweep: auto}
+
+  - id: response
+    sweep: {freq: [159, 1.59k, 15.9k]}              # a tenth of the corner, the corner, ten times the corner
+    steps:
+      - set_generator: {role: gen, shape: sine, freq: $freq, amplitude: 4, on: true}
+      - wait: {seconds: 0.2}
+      - id: shot
+        capture:
+          role: scope
+          channels: [1, 2]
+          check:
+            ch1.vpp: {min: 3.8 V, max: 4.2 V}       # is the signal there at all?
+            ch2.vpp: {}                             # without a limit it is only recorded
+      - id: gain
+        compute: {ratio: [shot.ch2.vpp, shot.ch1.vpp]}
+
+  # Each against the gain far below the corner. A result of another round has its full name, in quotes.
+  - id: corner                                      # 1/√2, within the tolerance of the parts
+    compute: {ratio: ["response[freq=1.59k].gain", "response[freq=159].gain"], min: 0.64, max: 0.77}
+  - id: stop_band
+    compute: {ratio: ["response[freq=15.9k].gain", "response[freq=159].gain"], max: 0.13}
+
+teardown:
+  - set_generator: {role: gen, on: false}

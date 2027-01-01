@@ -299,8 +299,13 @@ class Runner:
         self.guards.look_if_due()
         if self._safe or self._stop.is_set() and not self._ending:
             raise self._stopped()
-        if not self._ending and self.bench.locked() and (end := self._made_safe()) is not None:
+        if self._ending:
+            return
+        if self.bench.locked() and (end := self._made_safe()) is not None:
             raise end
+        if (lost := self.bench.lost()) is not None:
+            self.guards.look_at(lost[0])                    # (if that is what they are for, it is a trip)
+            raise self._made_safe() or _Ends("ERROR", lost[1])      # (a Safe State from elsewhere may have come just now)
 
     # ---- the end ----------------------------------------------------------------------------------------------
     def _shielded(self, what: Callable[[], None]) -> None:
