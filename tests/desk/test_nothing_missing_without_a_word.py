@@ -113,7 +113,7 @@ def test_the_extremes_of_a_min_max_record_are_reported(tmp_path):
     rows = list(csv.reader(path.open(encoding="utf-8")))
     assert rows[0] == ["time_s", "value_A", "value_A_min", "value_A_max"]
     assert [float(r[3]) for r in rows[1:]] == list(high)
-    t, v = report._drawn(cap.ch1)
+    t, v = report.drawn(cap.ch1)
     assert v.max() == 2.5 and v.min() == -3.0 and len(t) == len(v) == 8
 
 

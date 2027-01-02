@@ -149,7 +149,7 @@ The details are in the [release notes](release-notes.md); the former task lists 
 **Build order.** Each step is usable by itself, and the first two need no GUI:
 
 1. **P4.0**, then **P4.1** with **P4.2**: the headless runner on simulators, with its faults, and JSON and JUnit XML results.
-2. **P4.5:** HTML and Excel reports from the `RunRecord`.
+2. **P4.5:** HTML and Excel reports from the `RunRecord` (built, except for what is listed there).
 3. **P4.3:** mask testing, as a function first and then as a step.
 4. **P4.4:** the Run tab, last, once the plan format has settled.
 
@@ -182,7 +182,9 @@ The details are in the [release notes](release-notes.md); the former task lists 
   * **Live Execution Monitor:** UUT serial/metadata entry, step-by-step live status badges (`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIPPED`), inline measured values vs. limits (`VOUT = 3.301 V [3.20..3.40 V] PASS`), live trace/sweep preview of the active step, interactive prompts for `operator_prompt` steps (*"Move probe to TP4 and click Continue"*), and a prominent **Pause / Emergency Abort (Safe-Stop)** control. An `operator_prompt` must never hold up **Safe State**.
   * **Live Bench & Aux I/O Strip:** Displays active guard status, live probe temperatures, relay states, and fan PWM duty alongside step verdicts, plus manual safe-state controls once a run pauses or aborts.
   * **Library Run History:** Group all captures, meter logs, LCR sweeps, and auxiliary telemetry generated during a test run under one `RunRecord` indexed by UUT serial number and overall verdict.
-* **[P4.5] Automatic Multi-Format Test Reports (HTML / PDF / Excel / JSON)**
+* **[P4.5] Automatic Multi-Format Test Reports (HTML / PDF / Excel / JSON)** ([design](superpowers/specs/2027-01-02-run-reports-design.md))
+  * ✅ **Built:** `report.html` after every `metrideck run` (or only after failed ones), `report.xlsx` with `--excel`, both again at any time with `metrideck report RUN`. A browser prints the HTML or makes a PDF of it.
+  * **Still open:** curves of what the guards have read over time (the record has only the lowest, highest and last reading), mask-failure overlays (with P4.3), and the button in the Run tab (P4.4).
   * Trigger automatic report generation at workflow completion (configurable on all runs or fail-only):
     * **Self-Contained HTML (and optional PDF):** Single-file artifact embedding UUT metadata, instrument/node inventory and firmware versions, executive PASS/FAIL summary table, per-step limit checks, synchronized auxiliary telemetry plots (temperature/fan duty vs. time), anomaly jump tables, mask-failure overlays, and LCR/rail sweep charts (no Excel required).
     * **Excel (`.xlsx`) + Raw Archive:** Summary sheet + linked CSV/Parquet/NPZ artifacts for deep offline engineering review.

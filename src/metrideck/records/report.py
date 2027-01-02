@@ -258,7 +258,7 @@ def write_trace_csv(path: Path, trace: Trace) -> None:
     _write_columns(Path(path), trace_csv_header(trace), [trace.time_from_trigger, trace.volts, *(trace.envelope or ())])
 
 
-def _drawn(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
+def drawn(trace: Trace) -> tuple[np.ndarray, np.ndarray]:
     """What a chart shows: the samples, or of a min/max record both ends of each pair, so no spike is lost."""
     t = trace.time_from_trigger
     if trace.envelope is None:
@@ -664,7 +664,7 @@ def _record_block(book: _Book, rec: CaptureRecord, folder: Path, sections: dict[
             write_trace_csv(folder / name, traces[ch])
             csv_names.append(name)
     x_title = f"Time ({t_unit}, 0 = trigger)"
-    thinned = {ch: thin_minmax(*_drawn(tr)) for ch, tr in traces.items()}
+    thinned = {ch: thin_minmax(*drawn(tr)) for ch, tr in traces.items()}
     if sections["waveform_chart"]:
         book.keep(row, _CHART_ROWS * len(traces))              # the charts of one capture stay together
         for ch in keys:

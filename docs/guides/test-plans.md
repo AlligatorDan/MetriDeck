@@ -15,6 +15,7 @@ A **test plan** is a YAML file that says which instruments a board test needs, w
 - [How a run ends](#how-a-run-ends)
 - [A simulated board](#a-simulated-board)
 - [From Python and `pytest`](#from-python-and-pytest)
+- [The report of a run](#the-report-of-a-run)
 - [The record of a run](#the-record-of-a-run)
 
 ---
@@ -235,6 +236,22 @@ def test_goes_safe_when_it_overheats(tmp_path):
 
 In a CI system that knows nothing of Python, `--junit result.xml` writes the result as JUnit XML, and the exit code says whether it passed.
 
+## The report of a run
+
+After every run there is a `report.html` in its folder: the verdict, what went wrong, every reading with its limits, charts of sweeps and captures, what the guards have read, what became of the outputs, the instruments, and the plan itself. It is one file that every browser opens, without a network, so you can send it to somebody. Print it from there, or save it as a PDF.
+
+```powershell
+metrideck run buck_board.yaml --fake --excel              # report.xlsx, too: the same numbers, to filter and calculate with
+metrideck run buck_board.yaml --fake --report failed      # only if the run did not pass; never: none
+metrideck report --list                                   # the test runs stand at the end
+metrideck report "2026-12-31_143000_5 V buck board_SN-001"    # both reports again, by the name of the run or its folder
+```
+
+- Captures that were moved or deleted since are named in the report, but not drawn. The links to those in the Library only work on this PC.
+- At most 40 captures are drawn, those of failed steps first. The report says how many it left out.
+- A report that cannot be written is a warning. The exit code says only how the run ended.
+- `run_plan` writes none by itself. From Python: `write_html(run)` and `write_excel(run)` from `metrideck.records.run_report`.
+
 ## The record of a run
 
 Each run has a folder in `Documents\MetriDeck\runs` (`--out` or `runs_dir` puts it somewhere else):
@@ -244,6 +261,7 @@ Each run has a folder in `Documents\MetriDeck\runs` (`--out` or `runs_dir` puts 
 | `run.json` | The record: verdict, instruments, every step with its values and limits, what the guards have read, what became of the outputs |
 | `journal.jsonl` | The same line by line, written as it happens. If there is no `run.json`, the run did not end properly |
 | `plan.yaml`, `bench.yaml`, `sim.yaml` | The plan as it was, which instrument had which role, and the simulated board |
+| `report.html`, `report.xlsx` | [The reports](#the-report-of-a-run), made from the record |
 | `captures` | Captures and sweeps of a simulated run. Those of a real one will go into the Library |
 
 `RunRecord.load(folder)` from `metrideck.records.run_record` reads it again.

@@ -20,6 +20,11 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - While a file or folder is chosen, the **Safe State** button stays within reach (K57). For that, MetriDeck uses a file window of its own as soon as the instrument list has a supply, a load or an I/O board. Without one, the window of the system stays.
 - Beside the button stands how many outputs are on or may be on. Point at it to see which, click it to go there.
 
+### New: reports of test runs
+
+- `metrideck run` writes a `report.html` into the folder of the run: one file with the verdict, what went wrong, all readings with their limits, and charts of sweeps and captures. A browser prints it or saves it as a PDF. `--report failed` or `never` changes when, and `--excel` adds a workbook.
+- `metrideck report` takes test runs, too, by name or folder, and makes their reports again. `metrideck report --list` shows them.
+
 ### Fixed: supplies, loads and I/O boards
 
 - An OFF or Safe State that could not be confirmed is said for as long as it is not, in `metrideck status`, `psu status`, `load status` and the desktop panel. Before, the next reading took the warning away ([#48](https://github.com/AlligatorDan/MetriDeck/issues/48)).
