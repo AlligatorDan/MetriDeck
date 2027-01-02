@@ -28,7 +28,7 @@ from ..instruments.fluke.setup_map_199c import AUTO_BLOCKER_MESSAGE, AUTO_OFF_RE
 from ..instruments.fluke.writable import SetReadbackError
 from ..instruments.models import MODELS
 from ..instruments.registry import InstrumentConfig, find_instrument, normalize_port
-from .worker import Cancelled, ScopeWorker, is_outage
+from .worker import Cancelled, ScopeWorker, is_outage, runs_on
 
 log = logging.getLogger("metrideck.desk")
 
@@ -220,14 +220,14 @@ class _FlukeControl(QObject):
 
     @Slot()
     def ask_release(self) -> None:
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self._owner._ctrl_thread):
             QMetaObject.invokeMethod(self, "ask_release", Qt.QueuedConnection)
             return
         self._owner._do_ask_release()
 
     @Slot()
     def override(self) -> None:
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self._owner._ctrl_thread):
             QMetaObject.invokeMethod(self, "override", Qt.QueuedConnection)
             return
         self._owner._do_override()
@@ -261,7 +261,8 @@ class _FlukeControl(QObject):
     @Slot()
     def finish(self) -> None:
         self._owner._cleanup_ctrl()
-        self.thread().quit()
+        if self._owner._ctrl_thread is not None:
+            self._owner._ctrl_thread.quit()
 
 
 def _jumped(before: float | None, now: float | None) -> bool:
@@ -492,13 +493,14 @@ class FlukeWorker(QObject):
     @Slot()
     def _finish(self) -> None:
         self._cleanup()
-        self.thread().quit()
+        if self.qthread is not None:
+            self.qthread.quit()
 
     def _cleanup(self) -> None:
         if self._cleaned:
             return
         self._cleaned = True
-        if QThread.currentThread() is self.thread():
+        if runs_on(self.qthread):
             if self._poll_timer is not None:
                 self._poll_timer.stop()
             if self._live_timer is not None:
@@ -522,7 +524,7 @@ class FlukeWorker(QObject):
                     pass
 
     def _cleanup_ctrl(self) -> None:
-        if self._ctrl is not None and QThread.currentThread() is self._ctrl.thread():
+        if self._ctrl is not None and runs_on(self._ctrl_thread):
             if self._override_timer is not None:
                 self._override_timer.stop()
         with self._state_lock:
@@ -645,7 +647,7 @@ class FlukeWorker(QObject):
                 self._override_held = False
                 self._override_meter = None
         if clear_override and self._override_timer is not None:
-            if QThread.currentThread() is self._override_timer.thread():
+            if runs_on(self._ctrl_thread):
                 self._ctrl.stop_override_timer(clear_gen)
             else:
                 self._release_timer_stop.emit(clear_gen)
@@ -1627,7 +1629,7 @@ class FlukeWorker(QObject):
             # later runs as an ordinary download and does not act as if the override were still held (ruling I2)
             self._consent_pending = False
         if self._override_timer is not None:
-            if QThread.currentThread() is self._override_timer.thread():
+            if runs_on(self._ctrl_thread):
                 self._ctrl.stop_override_timer(release_gen)
             else:
                 self._release_timer_stop.emit(release_gen)

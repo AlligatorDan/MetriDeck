@@ -43,6 +43,16 @@ def is_outage(e: BaseException) -> bool:
     return isinstance(e, ScopeNotFound) or (isinstance(e, DsoError) and str(e).startswith(_OUTAGE))
 
 
+def runs_on(thread: QThread | None) -> bool:
+    """Whether the caller runs on `thread`, the one an object was moved to; None: it was never moved, so it lives on
+    the GUI thread.
+
+    Never ask the object itself (`QObject.thread()`). In PySide6 6.10.2 to 6.11.1 (6.12.1 is fine), an object on the
+    GUI thread that was asked and is garbage collected later can take Qt's own main thread object with it, and the next
+    event loop then crashes the program (tests/desk/test_main_thread_object.py)."""
+    return QThread.isMainThread() if thread is None else QThread.currentThread() is thread
+
+
 class ScopeWorker(QObject):
     status_changed = Signal(object)        # StatusView, the Hantek's place in the service's status
     service_status = Signal(object)        # the service's own status dict, every instrument (None: no service)
@@ -201,7 +211,8 @@ class ScopeWorker(QObject):
     @Slot()
     def _finish(self) -> None:
         self._cleanup()
-        self.thread().quit()
+        if self.qthread is not None:
+            self.qthread.quit()
 
     def _cleanup(self) -> None:
         if self._cleaned:
@@ -209,7 +220,7 @@ class ScopeWorker(QObject):
         self._cleaned = True
         self._live = False
         self._meter_live = False
-        if QThread.currentThread() is self.thread():
+        if runs_on(self.qthread):
             for timer in (self._live_timer, self._override_timer, self._poll_timer):
                 if timer is not None:
                     timer.stop()
@@ -675,7 +686,7 @@ class ScopeWorker(QObject):
     @Slot(bool)
     def set_meter_live(self, on: bool) -> None:
         """Start/stop scope polling for Meters watch-deck Hantek tiles independently of Waveforms Live."""
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "set_meter_live", Qt.QueuedConnection, Q_ARG(bool, bool(on)))
             return
         was_streaming = self._live or self._meter_live
