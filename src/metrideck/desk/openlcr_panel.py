@@ -301,9 +301,23 @@ class OpenLcrPanel(QWidget):
         self._primary_curve = self.sweep_plot.plot(
             [], [], name="Primary", pen=pg.mkPen("#f2c744", width=2), symbol="o", symbolSize=7
         )
-        self._secondary_curve = self.sweep_plot.plot(
+        # the second quantity on an axis of its own: farads and ohms, say, are many decades apart
+        item = self.sweep_plot.getPlotItem()
+        item.showAxis("right")
+        self._secondary_view = pg.ViewBox()
+        self._secondary_view.setZValue(item.vb.zValue() - 1)        # the mouse goes on moving the first one
+        item.scene().addItem(self._secondary_view)
+        item.getAxis("right").linkToView(self._secondary_view)
+        self._secondary_view.setXLink(item)
+        item.vb.sigResized.connect(self._sync_secondary_view)
+        self._secondary_curve = pg.PlotDataItem(
             [], [], name="Secondary", pen=pg.mkPen("#3fc1f5", width=2), symbol="s", symbolSize=6
         )
+        self._secondary_curve.setLogMode(True, False)
+        self._secondary_view.addItem(self._secondary_curve)
+        self._sweep_legend.addItem(self._secondary_curve, "Secondary")
+        self._sweep_zoomed = False                  # somebody looks at a part of it
+        item.vb.sigRangeChangedManually.connect(lambda *_a: setattr(self, "_sweep_zoomed", True))
         center_layout.addWidget(self.sweep_plot, 2)
 
         self.sweep_table = QTableWidget(0, 6)
@@ -464,10 +478,11 @@ class OpenLcrPanel(QWidget):
         self._dark = bool(dark)
         bg, fg = _PLOT_THEMES[self._dark]
         self.sweep_plot.setBackground(bg)
-        for axis_name in ("bottom", "left"):
+        for axis_name, colour in (("bottom", fg), ("left", colours.text("ch1", self._dark)),
+                                  ("right", colours.text("ch2", self._dark))):
             ax = self.sweep_plot.getAxis(axis_name)
             ax.setPen(fg)
-            ax.setTextPen(fg)
+            ax.setTextPen(colour)
         self._primary_curve.setPen(pg.mkPen(colours.trace("ch1", self._dark), width=2))
         self._primary_curve.setSymbolBrush(colours.trace("ch1", self._dark))
         self._secondary_curve.setPen(pg.mkPen(colours.trace("ch2", self._dark), width=2))
@@ -573,6 +588,7 @@ class OpenLcrPanel(QWidget):
             return
         self._clear_error()
         self._sweep_points.clear()
+        self._sweep_zoomed = False
         self._last_sweep = None
         self.sweep_table.setRowCount(0)
         self._primary_curve.setData([], [])
@@ -978,6 +994,17 @@ class OpenLcrPanel(QWidget):
         if points:
             p_param, p_unit = main[0] or "Primary", main[1]
             self.sweep_plot.setLabel("left", f"{p_param} ({p_unit})" if p_unit else p_param)
+        s_param, s_unit = second
+        right = self.sweep_plot.getAxis("right")
+        right.setStyle(showValues=bool(sx))
+        right.setLabel((f"{s_param} ({s_unit})" if s_unit else s_param or "Secondary") if sx else "")
+        if (px or sx) and not self._sweep_zoomed:       # (both: with AUTO the two need not have the same frequencies)
+            self.sweep_plot.setXRange(math.log10(min(px + sx)), math.log10(max(px + sx)), padding=0.03)
+
+    def _sync_secondary_view(self) -> None:
+        main = self.sweep_plot.getPlotItem().vb
+        self._secondary_view.setGeometry(main.sceneBoundingRect())
+        self._secondary_view.linkedViewChanged(main, self._secondary_view.XAxis)
 
     def _append_batch_row(self, row: BatchRow) -> None:
         r = self.batch_table.rowCount()

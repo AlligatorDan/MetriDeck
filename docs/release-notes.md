@@ -49,6 +49,13 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - Live readings of a Fluke no longer overwrite a setting while it is being typed ([#84](https://github.com/AlligatorDan/MetriDeck/issues/84)), and its function box goes back when a change fails ([#97](https://github.com/AlligatorDan/MetriDeck/issues/97)).
 - The limits of an LCR batch cannot be edited while Auto-Stab runs, as a change had no effect ([#74](https://github.com/AlligatorDan/MetriDeck/issues/74)).
 
+- **Math channels** with a Siglent, Rigol or Hantek 2C/2D scope are kept for that scope and saved with its captures, as with the Hantek DSO2D15. Before, they were gone when the page was closed, and no capture had them.
+- A math channel in another unit than the input on the left axis, such as watts beside volts, has an axis of its own. Before, both shared one, and the smaller of the two could be a flat line.
+- The minimum, average and maximum on a tile of **Meters** are those of all readings since **Reset stats**, not only of the last 60. The two ways to draw the trend line are called **Fit** and **Zero** now, instead of **Rel** and **Abs**.
+- The plot of an LCR sweep has an axis for each of the two quantities.
+- The **Library** lists saved LCR sweeps and batches, and their times are local time, not UTC, there and in **Report**.
+- **Show in folder**, and opening a log or a report, work on Linux and macOS too. Tested without such a desktop.
+
 ### Fixed: command line and test plans
 
 - `metrideck lcr batch` keeps the parts it has measured when it is stopped or the meter is lost ([#73](https://github.com/AlligatorDan/MetriDeck/issues/73)).

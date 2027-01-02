@@ -47,7 +47,7 @@ EVENT_FIELDS = {
 POLARITY_KINDS = ("pulses", "runts")
 SPECTRUM_UNITS = ("dBV", "V", "Vrms")
 TAB_TOOLS = ("measurements", "stats", "events", "spectrum")     # tool tab order: the most used first
-NO_CAPTURES = "No captures yet. Go to the Capture tab and press Capture (or open an .npz from the Library)."
+NO_CAPTURES = "No captures yet. Press Capture in the Waveforms or Meters tab (or open an .npz from the Library)."
 # events: what the width and value columns mean for each kind
 _EVENT_COLUMNS = {"pulses": ("Width", "Level"), "gaps": ("Length", "Level"), "runts": ("Width", "Peak"),
                   "outside": ("Width", "Peak"), "period_outliers": ("Period", "Level")}

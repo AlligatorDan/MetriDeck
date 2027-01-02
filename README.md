@@ -105,7 +105,7 @@ MetriDeck has eight tabs ([ADR 001](docs/adr/001-meter-workspace.md)). The red *
 - **Log (`Ctrl+5`):** Multi-instrument synchronized CSV/Parquet logging of scopes, meters, supplies, loads and I/O boards, with **Correlation triggers** (`>`, `<`, `outside`, and `is` for the named values of a board) that bookmark events or trigger synchronized scope captures into one Library group.
 - **Analyse (`Ctrl+6`):** Run **Measurements**, **Statistics** (period jitter, widths, duty, histogram), **Find events** (pulses, gaps, runts, outside limits, period outliers), and **Spectrum** (peaks + THD) on saved or imported captures.
 - **Report (`Ctrl+7`):** Export formatted Excel workbooks (`.xlsx`) with **Summary**, **Chart data**, LCR sweep log-X charts, PASS/FAIL batch tables, and correlated logs (auto-capping raw CSV dumps above 500k points while linking full-resolution Parquet/HDF5 files).
-- **Library (`Ctrl+8`):** Manage captures, edit names/notes inline, open external `.npz`/`.parquet`/`.h5` captures (**Open capture…**), or import third-party scope files (**Import…**, `Ctrl+I`).
+- **Library (`Ctrl+8`):** Manage captures, find logs, LCR sweeps and batches, and reports, edit names/notes inline, open external `.npz`/`.parquet`/`.h5` captures (**Open capture…**), or import third-party scope files (**Import…**, `Ctrl+I`).
 
 ![MetriDeck capturing a simulated waveform and zooming in on a 10 us glitch](docs/images/metrideck-demo-glitch.png)
 
