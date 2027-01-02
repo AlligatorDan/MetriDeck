@@ -53,6 +53,20 @@ def test_a_signal_stops_the_service_in_order(tmp_path, name, args):
     assert f"{name}: stopping" in log and "scope service stopped" in log
 
 
+def test_the_log_names_the_signal_however_late_its_thread_gets_to_it(tmp_path):
+    first = """
+import logging
+info = logging.Logger.info
+def late(self, msg, *args, **kw):
+    if msg == "%s: stopping":
+        time.sleep(0.5)
+    info(self, msg, *args, **kw)
+logging.Logger.info = late"""
+    done = run(tmp_path, "--no-tray", first=first, then="signal.raise_signal(signal.SIGTERM)")
+    assert done.stdout.splitlines()[-1] == "generator on: False endpoint: None code: 0", done
+    assert "SIGTERM: stopping" in (tmp_path / "service.log").read_text(encoding="utf-8")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no signals from one process to another")
 @pytest.mark.parametrize("name", SIGNALS)
 def test_a_signal_from_another_process(tmp_path, name):
