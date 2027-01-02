@@ -257,6 +257,11 @@ def ask_the_service(name: str) -> BenchStop:
         except ServiceGone:                 # it stopped just now
             if not again:
                 raise
+    return with_what_is_not_there(stop)
+
+
+def with_what_is_not_there(stop: BenchStop) -> BenchStop:
+    """What is in the instrument list and not in the service counts as `failed`."""
     return stop.and_failed(_not_reached({*stop.locked, *(r.instrument for r in stop.results)}))
 
 

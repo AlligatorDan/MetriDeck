@@ -14,7 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRectF, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QFontDatabase, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyledItemDelegate, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
@@ -32,6 +32,7 @@ from . import setup_form
 from .bench_view import BENCH_WAIT_S     # how long Capture all waits for an instrument it does not hold
 from .capture_bar import CaptureMeta, StatusRow
 from .capture_tab import capture_style, live_style
+from .files import choose_file, choose_new_file
 from ..records.library import Library
 from .math_keeper import MathKeeper
 from .plot import WaveformView
@@ -1493,15 +1494,15 @@ class FlukePanel(QWidget):
         self._to_override.emit()
 
     def _save_setup_to_file(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Save the meter's setup",
-                                              str(self.library.dir / proposed_setup_name(self.config.id)),
-                                              "MetriDeck setup (*.fluke-setup.json)")
+        path = choose_new_file(self, "Save the meter's setup",
+                               str(self.library.dir / proposed_setup_name(self.config.id)),
+                               "MetriDeck setup (*.fluke-setup.json)")
         if path:
             self._ask_save_setup.emit(path)
 
     def _load_setup_from_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Program a saved setup into the meter", str(self.library.dir),
-                                              "MetriDeck setup (*.fluke-setup.json)")
+        path = choose_file(self, "Program a saved setup into the meter", str(self.library.dir),
+                           "MetriDeck setup (*.fluke-setup.json)")
         if not path:
             return
         # Choosing the file is not agreeing to lose what the meter is set to now: this writes its whole setup,
@@ -1514,9 +1515,9 @@ class FlukePanel(QWidget):
         self._ask_refresh.emit()
 
     def _screenshot_to_file(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Save the meter's screen",
-                                              str(self.library.dir / proposed_screenshot_name(self.config.id)),
-                                              "PNG image (*.png)")
+        path = choose_new_file(self, "Save the meter's screen",
+                               str(self.library.dir / proposed_screenshot_name(self.config.id)),
+                               "PNG image (*.png)")
         if path:
             self._ask_screenshot.emit(path)
 

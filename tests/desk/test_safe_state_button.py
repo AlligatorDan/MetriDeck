@@ -9,10 +9,12 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QPoint, Qt, QThreadPool, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, Qt, QThreadPool, QTimer  # noqa: E402
+from PySide6.QtGui import QKeyEvent  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QLabel, QLineEdit, QMenu, QMessageBox,  # noqa: E402
+                               QPushButton)
 
-from metrideck.desk import window as window_module  # noqa: E402
+from metrideck.desk import files, window as window_module  # noqa: E402
 from metrideck.desk.safe_state import SafeStateButton, SafeStateInReach, SafeStateWindow  # noqa: E402
 from metrideck.errors import DsoError  # noqa: E402
 from metrideck.instruments import registry  # noqa: E402
@@ -421,3 +423,157 @@ def test_a_question_that_has_to_be_answered_first_has_the_button_too(qtbot, desk
     box.open()
     qtbot.waitUntil(lambda: not box.isVisible(), timeout=4000)
     assert seen == [True, True]
+
+
+def test_a_question_asked_by_a_question_has_it_too(qtbot, desk, service):
+    """The second one blocks the first, and the button below that."""
+    win, seen = desk(config(SUPPLY)), []
+    first = QDialog(win)
+    first.open()
+    qtbot.waitUntil(lambda: first.findChild(SafeStateInReach) is not None, timeout=2000)
+    second = QMessageBox(QMessageBox.Question, "Replace", "Really?", QMessageBox.Yes | QMessageBox.No, first)
+    second.open()
+    qtbot.waitUntil(lambda: second.findChild(SafeStateInReach) is not None, timeout=2000)
+    near = second.findChild(SafeStateInReach)
+    assert near.isVisible()
+    qtbot.mouseClick(near.button, Qt.LeftButton)
+    qtbot.waitUntil(lambda: service.names == ["MetriDeck"], timeout=2000)
+    second.reject()
+    first.reject()
+    assert seen == []
+
+
+# ---- with the keyboard -------------------------------------------------------------------------------------------
+def asked(service, times: int) -> bool:
+    return service.names == ["MetriDeck"] * times
+
+
+def test_the_keys_ask_at_once_wherever_the_cursor_is(qtbot, desk, service):
+    win = desk(config(SUPPLY))
+    field = QLineEdit("3.3 V", win)
+    field.show()
+    qtbot.keyClick(field, Qt.Key_F12, Qt.ControlModifier)
+    qtbot.waitUntil(lambda: asked(service, 1), timeout=2000)
+    assert field.text() == "3.3 V"
+
+    box = QMessageBox(QMessageBox.Question, "Delete capture", "Really?", QMessageBox.Yes | QMessageBox.No, win)
+    box.open()
+    qtbot.keyClick(box.button(QMessageBox.No), Qt.Key_F12, Qt.ControlModifier)
+    qtbot.waitUntil(lambda: asked(service, 2), timeout=2000)
+    assert box.isVisible()
+    box.reject()
+
+    menu = QMenu(win)
+    menu.addAction("Something")
+    menu.popup(win.pos())
+    qtbot.keyClick(menu, Qt.Key_F12, Qt.ControlModifier)
+    qtbot.waitUntil(lambda: asked(service, 3), timeout=2000)
+    menu.close()
+
+
+def test_other_keys_and_a_key_that_is_held_down_do_not(qtbot, desk, service):
+    win = desk(config(SUPPLY))
+    for more in (Qt.NoModifier, Qt.ShiftModifier, Qt.AltModifier, Qt.ControlModifier | Qt.ShiftModifier):
+        qtbot.keyClick(win, Qt.Key_F12, more)
+    held = QKeyEvent(QEvent.KeyPress, Qt.Key_F12, Qt.ControlModifier, "", True)
+    QApplication.sendEvent(win, held)
+    qtbot.wait(50)
+    assert service.names == []
+
+
+def test_with_nothing_to_switch_the_keys_do_nothing(qtbot, desk, service):
+    win = desk()
+    qtbot.keyClick(win, Qt.Key_F12, Qt.ControlModifier)
+    qtbot.wait(50)
+    assert service.names == [] and not files._own, "and files are chosen in the window of the system"
+
+
+def test_the_keys_are_where_people_look_for_them(desk):
+    win = desk(config(SUPPLY))
+    assert "Ctrl+F12" in win.safe_state_button.toolTip()
+    assert any("F12" in line and "Safe State" in line for line in win.shortcut_lines())
+    used = [a.shortcut().toString() for top in win.menuBar().actions() for a in top.menu().actions()]
+    assert "Ctrl+F12" not in used
+
+
+# ---- while a file is chosen --------------------------------------------------------------------------------------
+@pytest.fixture
+def picking(qtbot, desk, monkeypatch):
+    """`picking(choose, act)`: what `choose` gives, while `act` does something with the window it opens."""
+    from PySide6.QtWidgets import QDialog as Dialog
+    monkeypatch.setattr(QFileDialog, "exec", REAL_EXEC)
+    win = desk(config(SUPPLY))
+
+    def pick(choose, act):
+        def while_it_is_open() -> None:
+            picker = QApplication.activeModalWidget()
+            try:
+                act(picker)
+            finally:
+                if picker.isVisible():
+                    Dialog.reject(picker)
+        QTimer.singleShot(300, while_it_is_open)
+        return choose(win)
+    return pick
+
+
+REAL_EXEC = QFileDialog.exec            # (the tests of the desktop answer every dialog themselves, except here)
+
+
+def test_the_button_can_be_reached_while_a_file_is_chosen(qtbot, picking, service, tmp_path):
+    def act(picker) -> None:
+        assert isinstance(picker, QFileDialog) and picker.testOption(QFileDialog.DontUseNativeDialog)
+        near = picker.findChild(SafeStateInReach)
+        assert near is not None and near.isVisible()
+        qtbot.mouseClick(near.button, Qt.LeftButton)
+        qtbot.waitUntil(lambda: asked(service, 1), timeout=2000)
+        qtbot.keyClick(picker, Qt.Key_F12, Qt.ControlModifier)
+        qtbot.waitUntil(lambda: asked(service, 2), timeout=2000)
+        assert picker.isVisible()
+    assert picking(lambda win: files.choose_file(win, "Open", str(tmp_path), "All files (*)"), act) == ""
+
+
+def test_what_is_chosen_there(picking, tmp_path):
+    there = tmp_path / "setup.json"
+    there.write_text("{}")
+
+    def take(name):
+        def act(picker) -> None:
+            if name is not None:
+                picker.selectFile(name)
+            picker.accept()
+        return act
+    kinds = "Layout JSON (*.json)"
+    got = picking(lambda win: files.choose_file(win, "Open", str(tmp_path), kinds), take("setup.json"))
+    assert got and files.Path(got) == there
+    got = picking(lambda win: files.choose_new_file(win, "Save", str(tmp_path / "proposed.json"), kinds), take(None))
+    assert got and files.Path(got) == tmp_path / "proposed.json"
+    got = picking(lambda win: files.choose_new_file(win, "Save", str(tmp_path), kinds), take("other"))
+    assert got and files.Path(got) == tmp_path / "other.json"
+    got = picking(lambda win: files.choose_folder(win, "Folder", str(tmp_path)), take(None))
+    assert got and files.Path(got) == tmp_path
+
+
+# ---- what is on, beside the button -------------------------------------------------------------------------------
+def test_what_is_on_stands_beside_the_button(qtbot, desk):
+    win = desk(config(SUPPLY))
+    status = published(lock(SUPPLY, 1, latched=False), lock("fixture", 2, latched=False, kind="io"))
+    assert not win.what_is_on.isVisible()
+    supply, board = status["instruments"][SUPPLY]["outputs"], status["instruments"]["fixture"]["io"]
+    supply["outputs"] = [{"channel": "CH1", "state": "on", "responsible": "soak.py"}, {"channel": "CH2", "state": "off"}]
+    win._on_service_status(status)
+    assert win.what_is_on.isVisible() and win.what_is_on.text() == "1 on"
+    assert win.what_is_on.toolTip() == f"{SUPPLY} CH1 is on (set by soak.py)"
+    board["outputs"] = [{"channel": "fan", "state": "unknown", "value": None, "asked": 100.0, "safe": 0.0, "unit": "%"}]
+    win._on_service_status(status)
+    assert win.what_is_on.text() == "1 on, 1 may be on"
+    qtbot.mouseClick(win.what_is_on, Qt.LeftButton)
+    assert win.tabs.currentWidget() is win.supplies_page and win.supplies_page.current() == SUPPLY
+    supply["outputs"] = []
+    win._on_service_status(status)
+    qtbot.mouseClick(win.what_is_on, Qt.LeftButton)
+    assert win.tabs.currentWidget() is win.io_page
+    win._on_service_status(None)
+    assert not win.what_is_on.isVisible()
+    right = win.safe_state_button.mapTo(win, QPoint(win.safe_state_button.width(), 0)).x()
+    assert win.width() - 20 <= right <= win.width()

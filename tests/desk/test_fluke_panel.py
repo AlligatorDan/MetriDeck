@@ -673,7 +673,7 @@ def test_destructive_actions_ask_first(qtbot, library, monkeypatch):
     asked: list[str] = []
     Btn = QMessageBox.StandardButton
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or Btn.No)
-    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getOpenFileName",
+    monkeypatch.setattr("metrideck.desk.files.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
     for words in (("default setup",), ("reset",), ("clear memories",), ("power off",)):
         menu_action(panel, *words).trigger()
@@ -711,9 +711,9 @@ def test_store_setup_asks_for_a_register_and_leaves_the_panel_as_it_is(qtbot, li
 def test_setup_and_screenshot_files_go_to_and_from_the_meter(qtbot, library, monkeypatch):
     panel, worker = build(qtbot, library)
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
-    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getSaveFileName",
+    monkeypatch.setattr("metrideck.desk.files.QFileDialog.getSaveFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.png"), "")))
-    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getOpenFileName",
+    monkeypatch.setattr("metrideck.desk.files.QFileDialog.getOpenFileName",
                         staticmethod(lambda *a, **k: (str(library.dir / "meter.fluke-setup.json"), "")))
     panel.screenshot_button.click()
     panel.save_setup_button.click()
@@ -976,7 +976,7 @@ def test_proposed_screenshot_and_setup_names_include_timestamp(qtbot, library, m
 
     monkeypatch.setattr("metrideck.desk.fluke_panel.datetime", _FixedDatetime)
     proposed: list[str] = []
-    monkeypatch.setattr("metrideck.desk.fluke_panel.QFileDialog.getSaveFileName",
+    monkeypatch.setattr("metrideck.desk.files.QFileDialog.getSaveFileName",
                         staticmethod(lambda _p, _t, path, *_a: (proposed.append(path) or "", "")))
     panel, _ = build(qtbot, library)
     panel.screenshot_button.click()

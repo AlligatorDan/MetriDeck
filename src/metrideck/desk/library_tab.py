@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -16,7 +16,7 @@ from .. import colours
 from ..config import DeskConfig
 from ..records.library import (CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark,
                                is_log_group)
-from .files import open_path, show_in_folder
+from .files import choose_file, choose_folder, open_path, show_in_folder
 from .listing import CaptureLister
 from ..quantities import eng, points, short_channel_label
 from .swatch import channels_icon
@@ -255,7 +255,7 @@ class FoldersDialog(QDialog):
         self.resize(560, 0)
 
     def _browse(self, e: QLineEdit, label: str) -> None:
-        d = QFileDialog.getExistingDirectory(self, label, e.text())
+        d = choose_folder(self, label, e.text())
         if d:
             e.setText(d)
 
@@ -756,7 +756,7 @@ class LibraryTab(QWidget):
 
     # ---- buttons -------------------------------------------------------------------------------
     def _on_open(self) -> None:
-        path, _f = QFileDialog.getOpenFileName(
+        path = choose_file(
             self,
             "Open capture",
             str(self.library.dir),
@@ -783,7 +783,7 @@ class LibraryTab(QWidget):
     def _on_import(self) -> None:
         if not self.import_button.isEnabled():
             return
-        path, _f = QFileDialog.getOpenFileName(
+        path = choose_file(
             self,
             "Import oscilloscope capture",
             str(self.library.dir),

@@ -151,6 +151,9 @@ def _no_modal_dialogs(monkeypatch):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
+    from metrideck.desk import files
+
+    monkeypatch.setattr(files, "_own", False)           # (a window with a supply sets it)
     shown = []
 
     def box(kind):

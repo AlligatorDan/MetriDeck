@@ -19,7 +19,6 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -52,6 +51,7 @@ from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK, InstrumentConfig
 from ..units import format_eng
 from .. import colours
+from .files import choose_file, choose_new_file
 from .status import instrument_view, view as scope_status_view
 
 PRESETS: tuple[tuple[str, str], ...] = (
@@ -2665,12 +2665,12 @@ class MeterWatchDeck(QWidget):
 
     def _prompt_export_layout(self) -> None:
         suggested = f"{self._active_layout or 'metrideck-layout'}.json"
-        path, _f = QFileDialog.getSaveFileName(self, "Export tile layout", suggested, "Layout JSON (*.json)")
+        path = choose_new_file(self, "Export tile layout", suggested, "Layout JSON (*.json)")
         if path:
             self.export_layout_file(path)
 
     def _prompt_import_layout(self) -> None:
-        path, _f = QFileDialog.getOpenFileName(self, "Import tile layout", "", "Layout JSON (*.json)")
+        path = choose_file(self, "Import tile layout", "", "Layout JSON (*.json)")
         if path:
             try:
                 self.import_layout_file(path)

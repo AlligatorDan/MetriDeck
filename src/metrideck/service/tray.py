@@ -15,8 +15,10 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from ..desk.launch import apply_app_icon
+from ..desk.safe_state import SafeStateButton, SafeStateWindow
 from ..instruments.models import MODELS, get_model
 from ..instruments.registry import HANTEK
+from .bench import with_what_is_not_there
 from .server import ScopeService
 from .theme import apply_dark
 
@@ -95,15 +97,25 @@ class ServiceTray(QObject):
         apply_app_icon(app)                     # its dialogs (Show clients, Stop service) are MetriDeck's; the tray
         self._tray = QSystemTrayIcon(_icon("green"))    # icon itself is the status dot
         menu = QMenu()
+        # the button of the desktop, which nobody sees: it asks on a thread of its own, and the window says what became of it
+        self._safe = SafeStateButton(lambda by: with_what_is_not_there(service.bench_safe(by, os.getpid())), by="the tray icon")
+        self._safe_window = SafeStateWindow(can_enable=False)
+        self._safe.finished.connect(self._safe_window.show_stop)
+        self._safe.failed.connect(self._safe_window.show_error)
+        safe = QAction("Safe State: switch everything off", menu)
+        safe.triggered.connect(self._safe.click)
         self._desk = QAction("Open MetriDeck", menu)
         self._desk.triggered.connect(self.open_desk)
         clients = QAction("Show clients", menu)
         clients.triggered.connect(self.show_clients)
         stop = QAction("Stop service", menu)
         stop.triggered.connect(self.stop_service)
-        for a in (self._desk, clients, stop):
-            menu.addAction(a)
-        self._menu, self._actions = menu, (self._desk, clients, stop)
+        menu.addActions([self._desk, clients])
+        menu.addSeparator()           # (it asks no question: apart from what stands beside it)
+        menu.addAction(safe)
+        menu.addSeparator()
+        menu.addAction(stop)
+        self._menu, self._actions, self._safe_action = menu, (self._desk, clients, safe, stop), safe
         self._tray.setContextMenu(menu)
         self._color = "green"
         self._changed.connect(self.refresh)
@@ -144,6 +156,8 @@ class ServiceTray(QObject):
             self._color = colour
             self._tray.setIcon(_icon(colour))
         self._tray.setToolTip(tip)
+        self._safe_action.setVisible(bool(st.get("io_left") or st.get("unusable")) or
+                                    any("outputs" in e or "io" in e for e in st["instruments"].values()))
 
     def tooltip(self) -> str:
         return self._tray.toolTip()
@@ -231,4 +245,5 @@ class ServiceTray(QObject):
             self._closed = True
         self._remove_listener()
         self._watcher.join(1.0)
+        self._safe_window.hide()
         self._tray.hide()
