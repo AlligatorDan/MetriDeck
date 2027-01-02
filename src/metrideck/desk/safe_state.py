@@ -15,10 +15,12 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from ..instruments.models import get_model
 from ..service.bench import BenchStop, ask_the_service
+from ..service.whats_on import OnNow
 from .. import colours
 from .busy_popup import GOES_ON_TRYING, result_colour, result_text
 from .notice import Notice
 
+KEYS = "Ctrl+F12"                               # nothing else has it, and it changes nothing in a text field
 NAME = "MetriDeck"                              # who it is said to be
 SWITCHED = {"power_stimulus", "electronic_load", "aux_io"}
 _TEXT, _UNDER_WAY = "Safe State", "Safe State…"
@@ -37,13 +39,13 @@ class SafeStateButton(QPushButton):
     finished, failed = Signal(object), Signal(str)
     _answered = Signal(object, str)
 
-    def __init__(self, ask: Callable[[str], BenchStop] = ask_the_service) -> None:
+    def __init__(self, ask: Callable[[str], BenchStop] = ask_the_service, *, by: str = NAME) -> None:
         super().__init__(_TEXT)
-        self.ask = ask
+        self.ask, self._by = ask, by
         self._running = 0
         self.setStyleSheet(colours.danger_button("3px 14px"))       # (the row of the tabs gives it no more height)
         self.setToolTip("Switch off every supply and load, and put every I/O board at its safe values, whoever controls them. "
-                        "At once, without a question.")
+                        f"At once, without a question ({KEYS}).")
         self.setFocusPolicy(Qt.TabFocus)        # a click leaves the cursor in the field where somebody is typing
         self.clicked.connect(lambda: self._go())
         self._answered.connect(self._has_answered, Qt.QueuedConnection)
@@ -66,7 +68,7 @@ class SafeStateButton(QPushButton):
     def _ask(self) -> None:
         stop, error = None, ""
         try:
-            stop = self.ask(NAME)
+            stop = self.ask(self._by)
         except Exception as exc:  # noqa: BLE001 - it is shown
             error = str(exc) or type(exc).__name__
         with contextlib.suppress(RuntimeError):             # the window has gone, and nobody listens
@@ -81,6 +83,35 @@ class SafeStateButton(QPushButton):
             self.failed.emit(error)
         else:
             self.finished.emit(stop)
+
+
+class WhatIsOn(QPushButton):
+    """How many outputs are on, and which, beside the Safe State button. Hidden while MetriDeck knows of none: that is no
+    promise that everything is off. `asked`: the instrument to show."""
+
+    asked = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._first = ""
+        self.setFlat(True)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.clicked.connect(lambda: self.asked.emit(self._first))
+        self.hide()
+
+    def apply_theme(self, dark: bool) -> None:
+        self.setStyleSheet(f"QPushButton {{ border: none; padding: 3px 6px; font-weight: 600; color: {colours.text('amber', dark)}; }}"
+                           "QPushButton:hover, QPushButton:focus { text-decoration: underline; }")
+
+    def show_these(self, found: list[OnNow]) -> None:
+        sure = sum(one.sure for one in found)
+        maybe = len(found) - sure
+        self.setText(", ".join([f"{sure} on"] * bool(sure) + [f"{maybe} may be on"] * bool(maybe)))
+        self.setToolTip("\n".join(one.text for one in found))
+        self.setAccessibleDescription(self.toolTip())
+        self._first = found[0].instrument if found else ""
+        self.setVisible(bool(found))
 
 
 class SafeStateInReach(QWidget):
@@ -114,8 +145,10 @@ class SafeStateWindow(Notice):
 
     enable = Signal(str, object)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, can_enable: bool = True) -> None:
+        """`can_enable` False: it only says what happened, and that the way back is in MetriDeck."""
         super().__init__(parent)
+        self._can_enable = can_enable
         self.setWindowTitle("Safe State")
         self.rows: dict[str, _Row] = {}
         self._status: dict | None = None
@@ -136,9 +169,10 @@ class SafeStateWindow(Notice):
                   ("Once you have looked at it, click Confirm OFF on its card in Supplies & Loads." if by_hand else "", None)]
         lines += [(f"{ident}: the Safe State could not be put on record ({why}): a restarted service would not know of it.",
                    "amber") for ident, why in stop.record_errors.items()]
-        lines += [("Everything is locked: nothing is switched on or changed until you enable it again, one by one."
+        how = "one by one" if self._can_enable else "in MetriDeck"
+        lines += [(f"Everything is locked: nothing is switched on or changed until you enable it again, {how}."
                    if stop.locked else "", None)]
-        self.rows = {ident: _Row(ident) for ident in stop.locked}
+        self.rows = {ident: _Row(ident) for ident in stop.locked} if self._can_enable else {}
         for ident, row in self.rows.items():
             row.enable.connect(partial(self.enable.emit, ident))
         self._show_locks()

@@ -13,6 +13,13 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - **Python:** `apply_output(on=...)` and `apply_input(on=...)` take only `True`, `False` or `None`. Text such as `"off"`, which used to switch the output **on**, is a `ValueError` there. `set_output` and `set_input` switch on only for what equals `True` ([#90](https://github.com/AlligatorDan/MetriDeck/issues/90)).
 - **Scripts that measure or capture with a LAN scope:** `measure --enable` switches a channel that was off back off when it ends ([#72](https://github.com/AlligatorDan/MetriDeck/issues/72)), and a clipped signal has no voltage values any more ([#71](https://github.com/AlligatorDan/MetriDeck/issues/71)).
 
+### New: Safe State within reach
+
+- **Ctrl+F12** is **Safe State** in every window of MetriDeck, also while a question is open or a file is chosen.
+- The menu of the service's tray icon has **Safe State: switch everything off**, for when MetriDeck is closed or behind another program. Enable the instruments again in MetriDeck or on the command line.
+- While a file or folder is chosen, the **Safe State** button stays within reach (K57). For that, MetriDeck uses a file window of its own as soon as the instrument list has a supply, a load or an I/O board. Without one, the window of the system stays.
+- Beside the button stands how many outputs are on or may be on. Point at it to see which, click it to go there.
+
 ### Fixed: supplies, loads and I/O boards
 
 - An OFF or Safe State that could not be confirmed is said for as long as it is not, in `metrideck status`, `psu status`, `load status` and the desktop panel. Before, the next reading took the warning away ([#48](https://github.com/AlligatorDan/MetriDeck/issues/48)).

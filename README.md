@@ -96,7 +96,7 @@ Launch the desktop app with `metrideck` (or `metrideck --demo`, `python -m metri
 
 ## Desktop app overview
 
-MetriDeck has eight tabs ([ADR 001](docs/adr/001-meter-workspace.md)). The red **Safe State** button at the top right is in sight on all of them: it switches every supply, load and I/O board off in order (supplies, loads and fans first, relays after). See **[Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md)** for a full walkthrough.
+MetriDeck has eight tabs ([ADR 001](docs/adr/001-meter-workspace.md)). The red **Safe State** button at the top right is in sight on all of them (`Ctrl+F12`, also while a question is open): it switches every supply, load and I/O board off in order (supplies, loads and fans first, relays after). See **[Desktop Supplies, I/O & Safe State](docs/guides/desktop-supplies-io-and-safe-state.md)** for a full walkthrough.
 
 - **Waveforms (`Ctrl+1`):** Bench oscilloscopes (**Hantek DSO2D15**, **Siglent HD**, **Rigol DHO**, **Hantek 2C/2D** with hantek2xx2-fw) with a Scope-First Canvas layout (top instrument pill strip, collapsible right-hand inspector, **+ Math** `M1`–`M4` channels, draggable **A**/**B** cursors, **Scope view / Fit signals**) plus **All instruments** for parallel **Capture all**.
 - **Meters (`Ctrl+2`):** Dedicated workspace for **Fluke ScopeMeters**, **OpenLCR**, **SCPI bench DMMs** and the multimeter of a **Hantek 2C/2D** handheld beneath a configurable **Live Watch Deck** (presets, adjustable columns, sparklines, **Live All**, plus optional supply/load tiles), saved memory recall, impedance sweeps, and component batch grading.

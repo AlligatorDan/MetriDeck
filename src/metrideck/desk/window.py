@@ -30,11 +30,13 @@ from ..instruments.registry import HANTEK, load_instruments
 from ..qt_gc import collect_garbage_on_gui_thread  # noqa: F401 - re-exported (moved to metrideck.qt_gc)
 from ..service.bench import out_of_reach
 from ..service.theme import apply_dark, apply_light, desk_stylesheet
+from ..service.whats_on import what_is_on
 from .. import colours
 from . import status as st
 from .analyse_tab import AnalyseTab
 from .busy_popup import Busy
 from .capture_tab import CaptureTab
+from .files import use_own_windows
 from ..config import DeskConfig, DeviceMath
 from .instruments_page import BENCH, InstrumentsPage
 from .io_page import IoPage
@@ -46,7 +48,7 @@ from .log_worker import LogWorker
 from .meters_page import MetersPage
 from ..records.report import app_version
 from .report_tab import ReportTab
-from .safe_state import SafeStateButton, SafeStateInReach, SafeStateWindow, can_be_switched
+from .safe_state import KEYS, SafeStateButton, SafeStateInReach, SafeStateWindow, WhatIsOn, can_be_switched
 from .status import StatusView
 from .supplies_page import SuppliesPage
 
@@ -272,8 +274,11 @@ class MainWindow(QMainWindow):
         corner = QWidget()
         corner_row = QHBoxLayout(corner)
         corner_row.setContentsMargins(0, 2, 8, 2)
+        self.what_is_on = WhatIsOn()
+        corner_row.addWidget(self.what_is_on)
         corner_row.addWidget(self.safe_state_button)
         self.tabs.setCornerWidget(corner, Qt.TopRightCorner)
+        self.what_is_on.asked.connect(self._show_instrument_that_is_on)
         self.safe_state_button.finished.connect(self.safe_state_window.show_stop)
         self.safe_state_button.failed.connect(self.safe_state_window.show_error)
         QApplication.instance().installEventFilter(self)   # single-key shortcuts vs type-ahead, see eventFilter
@@ -479,8 +484,13 @@ class MainWindow(QMainWindow):
         focused button. Ctrl/Alt shortcuts and Esc still work."""
         # (not in an `event` of its own: Qt would then delete this window through Python, with Python's lock held,
         # and wait for threads of the window that need the lock: for ever)
-        if event.type() == QEvent.WindowBlocked and obj is self:
+        if event.type() == QEvent.WindowBlocked and isinstance(obj, QWidget) and obj.isWindow():     # (this one, or a question)
             QTimer.singleShot(0, self, self._keep_safe_state_in_reach)      # (the question is not in sight yet)
+        if (event.type() == QEvent.KeyPress and event.key() == Qt.Key_F12
+                and event.modifiers() & ~Qt.KeypadModifier == Qt.ControlModifier and not self.safe_state_button.isHidden()):
+            if not event.isAutoRepeat():        # (here and not a QShortcut, which is dead while a question is open)
+                self.safe_state_button.click()
+            return True
         if (event.type() == QEvent.ShortcutOverride and len(event.text()) == 1 and event.text().isprintable()
                 and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
                 and isinstance(obj, QWidget)
@@ -664,7 +674,7 @@ class MainWindow(QMainWindow):
         self.report_tab.export()
 
     def shortcut_lines(self) -> list[str]:
-        out = []
+        out = [f"{QKeySequence(KEYS).toString(QKeySequence.NativeText):<14} Safe State, also while a question is open"]
         for top in self.menuBar().actions():
             m = top.menu()
             for a in (m.actions() if m else []):
@@ -741,7 +751,7 @@ class MainWindow(QMainWindow):
         (apply_dark if dark else apply_light)(QApplication.instance())
         self.setStyleSheet(desk_stylesheet(dark))
         for w in (self.capture_tab, self.log_tab, self.analyse_tab, self.report_tab,
-                  self.library_tab, self.desk_status):
+                  self.library_tab, self.desk_status, self.what_is_on):
             w.apply_theme(dark)
         self.instruments_page.apply_theme(dark)
         self.meters_page.apply_theme(dark)
@@ -816,6 +826,7 @@ class MainWindow(QMainWindow):
         self.busy.set_status(status, self._me_pid)
         self.safe_state_window.set_status(status)
         self._offer_safe_state()
+        self.what_is_on.show_these(what_is_on(status))
         self.meters_page.set_status(status, self._me_pid)
         self.supplies_page.set_status(status, self._me_pid)
         self.io_page.set_status(status, self._me_pid)
@@ -843,7 +854,15 @@ class MainWindow(QMainWindow):
     def _offer_safe_state(self) -> None:
         """Its button is there as soon as the list, or the service, has something that it could switch off."""
         in_service = ((self._service_status or {}).get("instruments") or {}).values()
-        self.safe_state_button.setVisible(self._can_be_switched or any("outputs" in e or "io" in e for e in in_service))
+        there = self._can_be_switched or any("outputs" in e or "io" in e for e in in_service)
+        self.safe_state_button.setVisible(there)
+        use_own_windows(there)
+
+    def _show_instrument_that_is_on(self, ident: str) -> None:
+        page = self.supplies_page if ident in self.supplies_page.panels else self.io_page
+        self.tabs.setCurrentWidget(page)
+        if ident in page.panels:
+            page.select(ident)
 
     def _log_instruments(self) -> list[tuple[str, str]]:
         """What the Log tab offers readings for, as (id, model): every instrument the service names, or the
