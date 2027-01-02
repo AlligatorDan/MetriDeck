@@ -79,6 +79,7 @@ class InstrumentSlot:
         self._control = threading.Condition(self.state_lock)    # `_sessions` below
         # A LAN scope: what to send when a client's lock ends, such as RUN after a capture that stopped it
         self._on_release: dict[ClientInfo, str] = {}
+        self._on_leave: dict[ClientInfo, str] = {}      # the same, for when its connection ends
         self._gone = False                      # retired and closed: never opened again; `_in_use` held
         self._timer_lock = threading.Lock()
         self._timer: threading.Timer | None = None
@@ -237,6 +238,33 @@ class InstrumentSlot:
                 log.info("%s: sent %s for %s", self.config.id, cmd, _who(client))
             except Exception as e:  # noqa: BLE001 - the hand-over it is part of must go on
                 log.warning("%s: could not send %s for %s: %s", self.config.id, cmd, _who(client), e)
+
+    def send_on_leave(self, c: ClientInfo, cmd: str | None) -> None:
+        """Send `cmd` when the connection of `c` ends, however it does. None: there is nothing to do any more.
+
+        Somebody else may hold the instrument then, so this is only for what does not disturb them."""
+        self.broker.check(c)
+        if self.engine is not None:
+            raise DsoError(f"{self.config.id} is a power supply or load: it is changed only through its engine")
+        with self.state_lock:
+            if cmd is None:
+                self._on_leave.pop(c, None)
+            else:
+                self._on_leave[c] = cmd
+
+    def left(self, c: ClientInfo) -> None:
+        """The connection of `c` has ended. Never raises. A closed port is not opened for this."""
+        with self.state_lock:
+            cmd = self._on_leave.pop(c, None)
+        if cmd is None:
+            return
+        try:
+            with self._in_use:
+                if self._link is not None:
+                    self._open_and_run(c, lambda link: link.write(cmd))
+                    log.info("%s: sent %s for %s, which has left", self.config.id, cmd, _who(c))
+        except Exception as e:  # noqa: BLE001 - the end of a connection must go on
+            log.warning("%s: could not send %s for %s: %s", self.config.id, cmd, _who(c), e)
 
     # ---- the link ---------------------------------------------------------------------------------
 

@@ -62,7 +62,7 @@ def test_the_service_starts_a_scope_again_that_a_capture_had_stopped(start_servi
         if cmd.strip().upper() == read and not stopped:
             stopped.append(not sim.running)
             if how == "killed":
-                scope.transport.abandon()
+                scope.transport._remote._sock.shutdown(socket.SHUT_RDWR)
             else:
                 other = RemoteScpiTransport.connect(service.endpoint, "bench", kind="gui")
                 threading.Thread(target=lambda: (other.override(), other.close()), daemon=True).start()

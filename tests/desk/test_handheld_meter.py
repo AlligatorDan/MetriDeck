@@ -1,4 +1,7 @@
 """The multimeter of a handheld scope in the desktop: it shows readings, and never stops the scope by itself."""
+import threading
+import time
+
 import pytest
 
 pytest.importorskip("PySide6")
@@ -192,3 +195,26 @@ def test_the_log_tab_says_when_the_multimeter_can_be_read(made):  # noqa: F811
     tab.set_instruments([("handheld", "hantek-2xx2")])
     box = tab.reading_checks["handheld:primary"]
     assert box.text() == "Multimeter" and "while" in box.toolTip() and "handheld:ch2.freq" in tab.reading_checks
+
+
+def test_a_slow_reading_does_not_cost_the_next_turn(rig, qtbot, monkeypatch):
+    panel, _sim, _link, _deck, idle = rig
+    done, go = [], threading.Event()
+    monkeypatch.setattr(panel, "request_read", lambda *, kind="read": panel._enqueue(
+        kind, lambda _drv: go.wait(5), lambda _res, _err: done.append(time.monotonic())))
+    panel.start_polling(30)
+    panel._on_poll_tick()
+    panel._on_poll_tick()                                   # the timer, while that reading still runs
+    go.set()
+    qtbot.waitUntil(lambda: len(done) == 2, timeout=5000)   # not only after another 30 s
+    assert done[1] - done[0] >= 0.2                         # other programs get their turn
+    qtbot.wait(400)
+    assert len(done) == 2
+    go.clear()
+    panel._on_poll_tick()
+    panel._on_poll_tick()
+    panel.stop_polling()
+    go.set()
+    idle()
+    qtbot.wait(400)
+    assert len(done) == 3
