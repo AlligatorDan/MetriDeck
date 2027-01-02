@@ -35,6 +35,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - **Live** with a Hantek 2C/2D handheld shows about 20 captures a second instead of one or two. With the new **Remote mode** box it gets up to about 60, and the instrument does not draw its own traces meanwhile. Tested in the simulator of the firmware's author, not yet on an instrument.
 - **Live** with a Siglent or Rigol scope asks for the next capture as soon as the scope is ready, instead of twice a second at most, and reads all settings only once a second or when the capture shows a change. Tested with MetriDeck's simulators only.
 - A reading of an SCPI multimeter, a supply or a load that takes longer than a second no longer costs the next one its turn in the desktop.
+- A program that uses one scope connection from several threads, as the desktop does, is no longer told "lost the scope lock" when one thread is through just before another takes over. Nothing had been lost.
 - `capture` and `measure` with a LAN scope say when the scope is stopped and its record is old ([#86](https://github.com/AlligatorDan/MetriDeck/issues/86)).
 - A check refuses a single shot that was taken before V/div or the offset was changed ([#70](https://github.com/AlligatorDan/MetriDeck/issues/70)).
 - CSV import keeps units that it does not know, such as `value_J` or `speed (m/s)`, and no longer reads them as volts ([#80](https://github.com/AlligatorDan/MetriDeck/issues/80)).

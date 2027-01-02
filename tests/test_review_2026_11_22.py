@@ -106,10 +106,98 @@ def test_m5_concurrent_hold_threads(tmp_path):
         for th in threads:
             th.join(timeout=15)
         assert not errors
-        assert t._depth == 0 and t._reserved == 0
+        assert t._depth == 0 and not t._acquiring
         assert svc.status()["holder"] is None
         t.close()
     finally:
+        svc.stop()
+
+
+@pytest.mark.parametrize("waiters", [1, 3])
+def test_a_hold_that_ends_before_a_waiting_thread_wakes_up(tmp_path, waiters):
+    """The others then take the scope themselves. They were told "lost the scope lock", and nothing had been lost."""
+    svc = ScopeService(lambda r, ms: FakeTransport(), endpoint_dir=tmp_path, idle_s=30)
+    t = RemoteTransport.connect(svc.start(), name="shared-t", kind="gui", pid=2222)
+    try:
+        wait, request = t._state.wait, t._request
+        asleep, first_is_through = threading.Semaphore(0), threading.Event()
+        errors, answers = [], []
+
+        def wakes_up_late(timeout=None):
+            if first_is_through.is_set():
+                return wait(timeout)
+            t._state.release()
+            asleep.release()
+            first_is_through.wait(10)
+            return t._state.acquire()
+
+        def until_the_others_wait(header, *args, **kwargs):
+            if header["op"] == "acquire" and not first_is_through.is_set():
+                for _ in range(waiters):
+                    assert asleep.acquire(timeout=10)
+            return request(header, *args, **kwargs)
+
+        t._state.wait, t._request = wakes_up_late, until_the_others_wait
+        begun = threading.Event()
+
+        def first():
+            with t.hold():
+                answers.append(t.query("*IDN?"))
+            first_is_through.set()
+
+        def other():
+            begun.wait(10)
+            try:
+                with t.hold():
+                    answers.append(t.query("*IDN?"))
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=first, daemon=True)] + [threading.Thread(target=other, daemon=True) for _ in range(waiters)]
+        threads[0].start()
+        until = time.monotonic() + 5
+        while not t._acquiring and time.monotonic() < until:
+            time.sleep(0.005)
+        begun.set()
+        for th in threads[1:]:
+            th.start()
+        for th in threads:
+            th.join(timeout=15)
+        assert not any(th.is_alive() for th in threads) and errors == [] and len(answers) == 1 + waiters
+        assert t._depth == 0 and not t._acquiring and svc.status()["holder"] is None
+    finally:
+        t.close()
+        svc.stop()
+
+
+def test_a_refused_hold_refuses_those_who_wait_with_it_and_nobody_after_that(tmp_path):
+    svc = ScopeService(lambda r, ms: FakeTransport(), endpoint_dir=tmp_path, idle_s=30)
+    ep = svc.start()
+    holder = RemoteTransport.connect(ep, name="holder", kind="gui", pid=1)
+    t = RemoteTransport.connect(ep, name="shared-t", kind="gui", pid=2222)
+    try:
+        said = []
+
+        def try_it():
+            try:
+                with t.hold(wait_s=0.5):
+                    said.append("held")
+            except BaseException as e:  # noqa: BLE001
+                said.append(str(e))
+
+        threads = [threading.Thread(target=try_it, daemon=True) for _ in range(3)]
+        with holder.hold():
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=15)
+        assert len(said) == 3 and "held" not in said and any("held by holder" in text for text in said)
+        with t.hold():
+            assert "DSO2D15" in t.query("*IDN?")
+        assert svc.status()["holder"] is None
+    finally:
+        t.close()
+        holder.close()
         svc.stop()
 
 
