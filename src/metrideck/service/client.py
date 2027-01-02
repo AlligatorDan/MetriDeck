@@ -88,9 +88,8 @@ class RemoteTransport:
         self._lock = threading.RLock()          # one request/reply at a time on the socket
         self._state = threading.Condition()     # the hold() depth and the close state
         self._depth = 0                         # outstanding hold() levels (inside the block)
-        self._reserved = 0                      # hold() levels waiting for their acquire
         self._acquiring = False                 # an acquire is running
-        self._acquired: bool | None = None      # did it succeed?
+        self._refused = False                   # the last one failed
         self._in_flight = 0                     # requests sent and not answered yet
         self._closing = False                   # close() is running: no new requests
         self._override_held = False             # override() left us holding; release() lets go
@@ -442,22 +441,17 @@ class RemoteTransport:
         `wait_s`: not granted within it raises `ScopeBusy` with the holder; None: the `wait_s` given to
         `connect`."""
         with self._state:
-            outermost = self._depth == 0 and self._reserved == 0 and not self._acquiring
+            while self._acquiring:
+                # another thread is taking the scope: its acquire covers us too, wait for it
+                self._state.wait(0.5)
+                if not self._acquiring and self._refused:
+                    raise DsoError("lost the scope lock")
+            # (nobody has it, also if that thread is through with it already: then it is our turn)
+            outermost = self._depth == 0
             if outermost:
-                self._acquiring = True
-                self._acquired = None
-                self._reserved += 1
+                self._acquiring, self._refused = True, False
             else:
-                self._reserved += 1
-                try:
-                    while self._acquiring:
-                        # another thread is taking the scope: its acquire covers us too, wait for it
-                        self._state.wait(0.5)
-                finally:
-                    self._reserved -= 1
-                acquired = self._acquired
-                if acquired:
-                    self._depth += 1
+                self._depth += 1
         if outermost:
             # The acquire may queue for a long time; it must not keep the client from being closed.
             request = {"op": "acquire"} if wait_s is None else {"op": "acquire", "wait_s": wait_s}
@@ -465,27 +459,19 @@ class RemoteTransport:
                 self._request(request, waits=True)
             except BaseException:
                 with self._state:
-                    self._acquiring = False
-                    self._acquired = False
-                    self._reserved -= 1
+                    self._acquiring, self._refused = False, True
                     self._state.notify_all()
                 raise
             with self._state:
                 self._acquiring = False
-                self._acquired = True
-                self._reserved -= 1
                 self._depth += 1
                 self._state.notify_all()
-        elif not acquired:
-            raise DsoError("lost the scope lock")
         try:
             yield
         finally:
             with self._state:
                 self._depth -= 1
                 last = self._depth == 0
-                if last:
-                    self._acquired = None
             if last:
                 try:
                     self._request({"op": "release"})

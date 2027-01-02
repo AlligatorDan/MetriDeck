@@ -279,7 +279,7 @@ def test_after_a_crash_the_old_file_counts_until_the_board_is_safe(make_io):
     REGISTRY.reload()
     io.start()
     wait_until(lambda: io.board.outputs["dut_power"] == "off", timeout=5)
-    wait_until(lambda: not io.note(), timeout=5)
+    wait_until(lambda: not io.note() and not io.io.on_record(), timeout=5)         # (it knows a moment after the disk)
     assert [o.channel for o in io.client().view().outputs] == ["fan"]              # and then the new one
 
 
