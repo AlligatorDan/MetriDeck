@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import html
-import os
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
@@ -11,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QGroupBox, QHBoxLayout, QLabel, QLineE
 
 from .capture_tab import capture_style
 from ..config import DeskConfig
+from .files import open_path
 from ..records.find import logs_of, report_name
 from ..records.library import LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark, safe_name
 from .listing import CaptureLister
@@ -406,8 +406,8 @@ class ReportTab(QWidget):
         if path is None:
             return
         try:
-            os.startfile(str(path))                     # Windows only
-        except (OSError, AttributeError) as e:
+            open_path(path)
+        except OSError as e:
             QMessageBox.warning(self, "Report", f"Could not open {path}: {e}")
 
     # ---- export --------------------------------------------------------------------------------

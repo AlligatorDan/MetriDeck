@@ -35,6 +35,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - **Live** with a Hantek 2C/2D handheld shows about 20 captures a second instead of one or two. With the new **Remote mode** box it gets up to about 60, and the instrument does not draw its own traces meanwhile. Tested in the simulator of the firmware's author, not yet on an instrument.
 - **Live** with a Siglent or Rigol scope asks for the next capture as soon as the scope is ready, instead of twice a second at most, and reads all settings only once a second or when the capture shows a change. Tested with MetriDeck's simulators only.
 - A reading of an SCPI multimeter, a supply or a load that takes longer than a second no longer costs the next one its turn in the desktop.
+- A program that uses one scope connection from several threads, as the desktop does, is no longer told "lost the scope lock" when one thread is through just before another takes over. Nothing had been lost.
 - `capture` and `measure` with a LAN scope say when the scope is stopped and its record is old ([#86](https://github.com/AlligatorDan/MetriDeck/issues/86)).
 - A check refuses a single shot that was taken before V/div or the offset was changed ([#70](https://github.com/AlligatorDan/MetriDeck/issues/70)).
 - CSV import keeps units that it does not know, such as `value_J` or `speed (m/s)`, and no longer reads them as volts ([#80](https://github.com/AlligatorDan/MetriDeck/issues/80)).
@@ -44,10 +45,18 @@ Fixes from a search through the whole code. Everything here was tested with simu
 
 - Tiles of Fluke and OpenLCR meters and of the Hantek are marked as old when their readings stop ([#65](https://github.com/AlligatorDan/MetriDeck/issues/65), [#96](https://github.com/AlligatorDan/MetriDeck/issues/96)).
 - Zooming into a deep capture shows its real samples ([#81](https://github.com/AlligatorDan/MetriDeck/issues/81)), the footer gives the right Vpp for a record of minimum and maximum pairs ([#83](https://github.com/AlligatorDan/MetriDeck/issues/83)), and **Fit signals** works for signals of a few millivolts ([#94](https://github.com/AlligatorDan/MetriDeck/issues/94)).
+- **Analyse** keeps the capture and shows the result if the list of captures is read again at the very moment a run saves its result. Before, the plot could go blank.
 - **Ctrl+E** in the Report tab waits for the list of captures, so none is left out ([#82](https://github.com/AlligatorDan/MetriDeck/issues/82)).
 - The page of a LAN scope reads the settings of the scope when it opens, instead of showing made-up ones ([#95](https://github.com/AlligatorDan/MetriDeck/issues/95)).
 - Live readings of a Fluke no longer overwrite a setting while it is being typed ([#84](https://github.com/AlligatorDan/MetriDeck/issues/84)), and its function box goes back when a change fails ([#97](https://github.com/AlligatorDan/MetriDeck/issues/97)).
 - The limits of an LCR batch cannot be edited while Auto-Stab runs, as a change had no effect ([#74](https://github.com/AlligatorDan/MetriDeck/issues/74)).
+
+- **Math channels** with a Siglent, Rigol or Hantek 2C/2D scope are kept for that scope and saved with its captures, as with the Hantek DSO2D15. Before, they were gone when the page was closed, and no capture had them.
+- A math channel in another unit than the input on the left axis, such as watts beside volts, has an axis of its own. Before, both shared one, and the smaller of the two could be a flat line.
+- The minimum, average and maximum on a tile of **Meters** are those of all readings since **Reset stats**, not only of the last 60. The two ways to draw the trend line are called **Fit** and **Zero** now, instead of **Rel** and **Abs**.
+- The plot of an LCR sweep has an axis for each of the two quantities.
+- The **Library** lists saved LCR sweeps and batches, and their times are local time, not UTC, there and in **Report**.
+- **Show in folder**, and opening a log or a report, work on Linux and macOS too. Tested without such a desktop.
 
 ### Fixed: command line and test plans
 

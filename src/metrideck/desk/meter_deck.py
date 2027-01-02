@@ -10,7 +10,7 @@ import itertools
 import json
 import math
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -556,7 +556,8 @@ def _trace_metric(trace: object, metric: str) -> float | None:
 
 
 class SparklineWidget(QWidget):
-    """Lightweight QPainter rolling sparkline strip with min/avg/max tracking and Rel/Abs scaling."""
+    """Lightweight QPainter strip of the last values. The minimum, average and maximum are those of all values since
+    `clear`, not only of the ones that are drawn."""
 
     def __init__(
         self,
@@ -576,6 +577,7 @@ class SparklineWidget(QWidget):
         self.min_val: float | None = None
         self.avg_val: float | None = None
         self.max_val: float | None = None
+        self._count = 0                         # so many values are in these three
         self.setMinimumHeight(34)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -603,14 +605,14 @@ class SparklineWidget(QWidget):
                 self.update()
 
     def scale_bounds(self) -> tuple[float, float] | None:
-        """Return `(y_min, y_max)` used for rendering under the active trend mode (`relative` or `absolute`)."""
-        if self.min_val is None or self.max_val is None:
+        """`(y_min, y_max)` of what is drawn, under the active trend mode (`relative` or `absolute`)."""
+        drawn = [v for v in self._samples if v is not None]
+        if not drawn:
             return None
+        lo, hi = min(drawn), max(drawn)
         if self._trend_mode == "absolute":
-            lo = min(0.0, self.min_val)
-            hi = max(100.0, self.max_val) if self._unit == "%" else max(0.0, self.max_val)
-            return lo, hi
-        return self.min_val, self.max_val
+            return min(0.0, lo), max(100.0 if self._unit == "%" else 0.0, hi)
+        return lo, hi
 
     def push(self, value: float | None) -> None:
         val: float | None
@@ -623,30 +625,29 @@ class SparklineWidget(QWidget):
                 f = float("nan")
             val = f if math.isfinite(f) else None
         self._samples.append(val)
-        self._recompute_stats()
+        if val is not None:
+            self._count += 1
+            self.min_val = val if self.min_val is None else min(self.min_val, val)
+            self.max_val = val if self.max_val is None else max(self.max_val, val)
+            self.avg_val = val if self.avg_val is None else self.avg_val + (val - self.avg_val) / self._count
+        self.update()
+
+    def stats(self) -> tuple[int, float | None, float | None, float | None]:
+        return self._count, self.min_val, self.avg_val, self.max_val
+
+    def restore(self, samples: Iterable[float | None], stats: tuple) -> None:
+        """`samples` and `stats` of another strip for the same reading."""
+        self._samples.clear()
+        self._samples.extend(samples)
+        self._count, self.min_val, self.avg_val, self.max_val = stats
         self.update()
 
     def clear(self) -> None:
-        self._samples.clear()
-        self.min_val = None
-        self.avg_val = None
-        self.max_val = None
-        self.update()
+        self.restore((), (0, None, None, None))
 
     def apply_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
         self.update()
-
-    def _recompute_stats(self) -> None:
-        finite = [v for v in self._samples if v is not None]
-        if not finite:
-            self.min_val = None
-            self.avg_val = None
-            self.max_val = None
-            return
-        self.min_val = min(finite)
-        self.max_val = max(finite)
-        self.avg_val = sum(finite) / len(finite)
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
         del event
@@ -995,11 +996,11 @@ class MeterReadoutTile(QFrame):
 
     def _sync_trend_button(self) -> None:
         is_abs = self._trend_mode == "absolute"
-        self.trend_mode_button.setText("Abs" if is_abs else "Rel")
+        self.trend_mode_button.setText("Zero" if is_abs else "Fit")
         self.trend_mode_button.setToolTip(
-            "Trend scale: Absolute (zero-anchored) — click to switch to Relative (min–max)"
+            "The trend line is drawn from zero. Click to fit it to its lowest and highest value"
             if is_abs
-            else "Trend scale: Relative (auto-scaled min–max) — click to switch to Absolute (zero-anchored)"
+            else "The trend line is fitted to its lowest and highest value. Click to draw it from zero"
         )
 
     def set_conflict(self, reason: str) -> None:
@@ -1013,6 +1014,7 @@ class MeterReadoutTile(QFrame):
     def snapshot_live_state(self) -> dict[str, Any]:
         return {
             "samples": self.sparkline.samples(),
+            "stats": self.sparkline.stats(),
             "last_value": self._last_value,
             "last_unit": self._last_unit,
             "badge": self._badge,
@@ -1024,9 +1026,7 @@ class MeterReadoutTile(QFrame):
         self._last_unit = self._stats_unit = unit
         self._last_value = state.get("last_value")
         self.sparkline.set_unit(unit)
-        self.sparkline.clear()
-        for sample in state.get("samples", ()):
-            self.sparkline.push(sample)
+        self.sparkline.restore(state["samples"], state["stats"])
         self.value_label.setText(format_reading_value(self._last_value, unit))
         self._refresh_stats_text(unit)
         self._badge = str(state.get("badge") or "")
@@ -1259,10 +1259,10 @@ class MeterWatchDeck(QWidget):
         self.layouts_button.setToolTip("Save, recall, delete, import, or export named watch-deck tile layouts")
         self.layouts_button.setMenu(self._layouts_menu)
 
-        self.trend_mode_button = QPushButton("Trend: Rel")
+        self.trend_mode_button = QPushButton("Trend: Fit")
         self.trend_mode_button.setCheckable(True)
         self.trend_mode_button.setToolTip(
-            "Switch all tile sparklines between Relative (auto-scaled min–max) and Absolute (zero-anchored)"
+            "How the trend lines of all tiles are drawn: fitted to their lowest and highest value, or from zero"
         )
 
         self.reset_stats_button = QPushButton("Reset stats")
@@ -2406,7 +2406,7 @@ class MeterWatchDeck(QWidget):
 
         self.trend_mode_button.blockSignals(True)
         self.trend_mode_button.setChecked(self._trend_mode == "absolute")
-        self.trend_mode_button.setText("Trend: Abs" if self._trend_mode == "absolute" else "Trend: Rel")
+        self.trend_mode_button.setText("Trend: Zero" if self._trend_mode == "absolute" else "Trend: Fit")
         self.trend_mode_button.blockSignals(False)
 
     def _on_trend_mode_clicked(self) -> None:

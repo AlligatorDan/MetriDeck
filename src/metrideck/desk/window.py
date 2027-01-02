@@ -359,6 +359,8 @@ class MainWindow(QMainWindow):
         self.meters_page.trend_log_saved.connect(lambda _path: self.library_tab.refresh())
         self.meters_page.sweep_saved.connect(self.report_tab.on_lcr_saved)
         self.meters_page.batch_saved.connect(self.report_tab.on_lcr_saved)
+        self.meters_page.sweep_saved.connect(self.library_tab.on_lcr_saved)
+        self.meters_page.batch_saved.connect(self.library_tab.on_lcr_saved)
         self.meters_page.message.connect(self.show_message)
         self.meters_page.selected.connect(lambda _ident: self._on_instrument_changed())
         self.meters_page.scope_selected.connect(self._show_hantek)

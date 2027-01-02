@@ -595,7 +595,7 @@ class InstrumentsPage(QWidget):
         instruments_status = (self._service or {}).get("instruments") or {}
         for config in lan_scopes:
             if config.id not in self.panels:
-                panel = ScpiScopePanel(config, self.library, fake=self.demo)
+                panel = ScpiScopePanel(config, self.library, fake=self.demo, device_math=self._device_math)
                 panel.capture_saved.connect(lambda _rec: self.refresh_bench())
                 panel.capture_saved.connect(self.capture_saved)
                 panel.controls_changed.connect(self.refresh_bench)

@@ -164,7 +164,7 @@ def test_add_whole_group_leaves_a_ungrouped_picking_itself_out(rig):
 
 def test_export_runs_and_enables_buttons(rig, monkeypatch):
     calls = []
-    monkeypatch.setattr(rt.os, "startfile", lambda p: calls.append(str(p)), raising=False)
+    monkeypatch.setattr(rt, "open_path", lambda p: calls.append(str(p)))
     rig.save()
     rig.check(0)
     rig.tab.name_edit.setText("my run")

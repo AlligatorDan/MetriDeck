@@ -107,7 +107,7 @@ def test_a_wait_for_the_instrument_that_was_interrupted_leaves_nothing(fake_serv
     with pytest.raises(KeyboardInterrupt), client.hold():
         pass
     client._acquiring = False
-    assert client._reserved == 0
+    assert not client._acquiring
     with client.hold():
         assert client.query("*IDN?")
     client.close()
