@@ -170,12 +170,15 @@ def _save_evidence(scope: Scope, item, outdir: Path) -> list[Path]:
         saved.append(outdir / f"{stem}.png")
     except ImportError:
         pass
+    if scope.last_mask is not None and not scope.last_mask.passed:
+        saved.append(outdir / f"{stem}_mask.svg")
+        saved[-1].write_text(scope.last_mask.svg(item.name), encoding="utf-8")
     return saved
 
 
 @pytest.fixture
 def scope(metrideck_session: Scope, request):
-    metrideck_session.last_capture = None
+    metrideck_session.last_capture = metrideck_session.last_mask = None
     metrideck_session.not_restored = []
     stack = ExitStack()
     # before the yield a Preempted propagates: the setup hook stops the run (a fixture that swallowed it

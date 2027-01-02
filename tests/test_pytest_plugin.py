@@ -102,6 +102,32 @@ def test_failure_without_capture_still_records_one(pytester):
     assert list((pytester.path / "evidence").glob("*.npz"))
 
 
+def test_a_mask_that_fails_leaves_its_picture(pytester):
+    pytester.makepyfile("""
+        def test_board(scope):
+            scope.ch1.scale = 2
+            good = scope.capture()
+            scope.check_mask(1, good, tol_v=0.5)             # passes: leaves nothing for the next test
+
+        def test_another_reason():
+            pass
+
+        def test_without_a_mask(scope):
+            scope.check(1, "freq", 2000, 3000)
+
+        def test_bad_board(scope):
+            scope.ch1.scale = 2
+            good = scope.capture()
+            good.ch1.volts[1000:1200] += 20
+            scope.check_mask(1, good, tol_v=0.5)
+    """)
+    r = pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider")
+    r.assert_outcomes(passed=2, failed=2)
+    pictures = list((pytester.path / "metrideck-artifacts").glob("*_mask.svg"))
+    assert len(pictures) == 1 and "test_bad_board" in pictures[0].name, pictures
+    assert "<svg" in pictures[0].read_text(encoding="utf-8")
+
+
 def test_passing_test_writes_no_artifacts(pytester):
     pytester.makepyfile("""
         def test_board(scope):

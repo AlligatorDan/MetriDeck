@@ -29,6 +29,16 @@ class Line:
 
 
 @dataclass(frozen=True)
+class Band:
+    """The area between two lines, behind everything else."""
+
+    x: Sequence[float]
+    low: Sequence[float]
+    high: Sequence[float]
+    colour: str
+
+
+@dataclass(frozen=True)
 class _Axis:
     low: float
     high: float
@@ -98,12 +108,12 @@ def _finite(values: Iterable[float]) -> list[float]:
 
 
 def chart(lines: Sequence[Line], *, title: str, x_name: str, y_name: str, x_unit: str = "", y_unit: str = "", log_x: bool = False,
-          limits: tuple[float | None, float | None] = (None, None)) -> str:
+          limits: tuple[float | None, float | None] = (None, None), bands: Sequence[Band] = ()) -> str:
     """The chart, or "" if there is nothing to draw. `limits`: two dashed lines. A value that is not finite is a gap. `title` is
     for those who cannot see it; `x_name` and `y_name` stand at the axes, with the unit."""
     bounds = [v for v in limits if v is not None and math.isfinite(v)]
     xs = [v for line in lines for v in _finite(line.x) if not log_x or v > 0]
-    ys = [v for line in lines for v in _finite(line.y)]
+    ys = [v for line in lines for v in _finite(line.y)] + [v for band in bands for side in (band.low, band.high) for v in _finite(side)]
     if not xs or not ys:
         return ""
     x_axis = _logarithmic(xs, x_unit) if log_x and max(xs) > min(xs) else _linear(xs, x_unit, room=any(ln.points for ln in lines))
@@ -128,6 +138,10 @@ def chart(lines: Sequence[Line], *, title: str, x_name: str, y_name: str, x_unit
     middle = _TOP + tall / 2
     out.append(f'<text x="14" y="{middle:.1f}" text-anchor="middle" transform="rotate(-90 14 {middle:.1f})">'
                f'{escape(_named(y_name, y_axis.unit))}</text>')
+    for band in bands:
+        edge = [*zip(band.x, band.high), *reversed([*zip(band.x, band.low)])]
+        out.append(f'<path d="M{"L".join(f"{px(float(x)):.1f} {py(float(y)):.1f}" for x, y in edge)}Z" fill="{band.colour}" '
+                   f'fill-opacity="0.3"/>')
     for bound in bounds:
         out.append(f'<path d="M{_LEFT} {py(bound):.1f}H{_LEFT + wide}" stroke="{_LIMIT}" stroke-dasharray="6 4"/>')
     for line in lines:
@@ -156,4 +170,4 @@ def _drawn(line: Line, px, py, *, positive: bool) -> str:
             + "".join(marks))
 
 
-__all__ = ["Line", "chart", "suits_log"]
+__all__ = ["Band", "Line", "chart", "suits_log"]

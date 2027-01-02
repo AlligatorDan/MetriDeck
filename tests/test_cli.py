@@ -213,6 +213,7 @@ EXPECTED_ROOT_COMMANDS = (
     "lcr",
     "load",
     "log",
+    "mask",
     "measure",
     "meter",
     "mod",

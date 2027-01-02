@@ -174,9 +174,10 @@ The details are in the [release notes](release-notes.md); the former task lists 
   * Extend `--fake` instruments and I/O nodes with scriptable fault triggers (*"Faults happen on schedule. A real supply does not trip its overvoltage protection on demand; a virtual one trips at a virtual time you pick, so a safe-state test is a few lines of pytest"* — [Galois Labs, Oct 2026](https://galoislabs.ai/blog/edgesim-open-source-bench-simulator)):
     * PSU OVP/OCP trip, instrument comms timeout, out-of-spec measurement, mid-step operator abort.
     * Open thermocouple (`open`), simulated thermal runaway crossing guard limits, and an interlock opening mid-step. Simulated temperatures that follow load and fan speed belong here too, as the guards need them.
-* **[P4.3] Golden-Waveform Mask Testing**
-  * Add `check_mask(channel, reference_npz, tol_v=..., tol_t=...)` usable both standalone and as a workflow step. The alignment at the trigger is the same as for reference-trace overlays ([planned features](planned-features.md)); build it once.
-  * Auto-generate failure overlay PNGs highlighting out-of-mask regions whenever a mask check fails.
+* **[P4.3] Golden-Waveform Mask Testing** ([design](superpowers/specs/2027-01-02-waveform-masks-design.md), approved)
+  * ✅ **Built:** `metrideck mask`, `scope.check_mask()` and `trace.mask()`, with a picture (SVG) of what is outside.
+  * **Next, after the bench session:** `mask` as an entry of `capture` in test plans, and the picture in the report of the run.
+  * The alignment at the trigger is the same as for reference-trace overlays ([planned features](planned-features.md)).
 * **[P4.4] Workflow Authoring & Live Execution Monitor GUI (Run Tab)**
   * **Structured Workflow Builder:** Form- and list-based editor for adding, reordering, parameterizing, and editing data-driven limits on typed steps—round-tripping cleanly to git-friendly YAML (no opaque binary plans, no node-graph bloat).
   * **Live Execution Monitor:** UUT serial/metadata entry, step-by-step live status badges (`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIPPED`), inline measured values vs. limits (`VOUT = 3.301 V [3.20..3.40 V] PASS`), live trace/sweep preview of the active step, interactive prompts for `operator_prompt` steps (*"Move probe to TP4 and click Continue"*), and a prominent **Pause / Emergency Abort (Safe-Stop)** control. An `operator_prompt` must never hold up **Safe State**.

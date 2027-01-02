@@ -20,6 +20,10 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - While a file or folder is chosen, the **Safe State** button stays within reach (K57). For that, MetriDeck uses a file window of its own as soon as the instrument list has a supply, a load or an I/O board. Without one, the window of the system stays.
 - Beside the button stands how many outputs are on or may be on. Point at it to see which, click it to go there.
 
+### New: masks
+
+- `metrideck mask` compares a saved capture with one of a good board: does it stay within so many volts and so much time around it? It says where it does not, and `--svg` draws it. In Python: `scope.check_mask()` and `trace.mask()` ([guide](guides/cli-and-python-api.md#masks-a-waveform-against-a-good-one)).
+
 ### New: reports of test runs
 
 - `metrideck run` writes a `report.html` into the folder of the run: one file with the verdict, what went wrong, all readings with their limits, and charts of sweeps and captures. A browser prints it or saves it as a PDF. `--report failed` or `never` changes when, and `--excel` adds a workbook.
