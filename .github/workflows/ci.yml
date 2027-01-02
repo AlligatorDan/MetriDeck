@@ -10,10 +10,63 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # every commit on main has a run of its own: one that waits would be dropped when the next one comes, and that one may
+  # have changed nothing but documents
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    # nothing but documents has changed: only the tests that read them run, and "Build & verify artifacts"
+    name: What has changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      # a pull request is checked out as its merge into the base branch, which is the first parent
+      - name: Look for anything but documents
+        id: look
+        env:
+          BEFORE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          code=true
+          [ "$BEFORE" = "HEAD^1" ] || git fetch --quiet --depth=1 origin "$BEFORE" || true
+          if changed=$(git diff --name-only --no-renames "$BEFORE" HEAD --) && [ -n "$changed" ]; then
+            echo "$changed"
+            echo "$changed" | grep -qvE '^(docs/.*|[^/]+\.md)$' || code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Set up Python 3.14
+        if: steps.look.outputs.code == 'false'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Run the tests that read documents
+        if: steps.look.outputs.code == 'false'
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            fontconfig
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[plot,gui,fluke,io,dev]"
+          python -m pytest -n auto --timeout=180 --timeout-method=thread $(grep -rlE '"(docs|README)' tests --include='test_*.py')
+
   verify-artifacts:
     name: Build & verify artifacts (${{ matrix.target.os }}, Python ${{ matrix.target.python }})
     runs-on: ${{ matrix.target.os }}
@@ -77,6 +130,8 @@ jobs:
 
   test:
     name: Core & desktop (${{ matrix.target.os }}, Python ${{ matrix.target.python }}, shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 25
     strategy:
@@ -130,6 +185,8 @@ jobs:
   oldest-packages:
     # exactly the lower limits in pyproject.toml: they are what somebody with older packages is promised
     name: Oldest packages (Python 3.12, shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -171,6 +228,8 @@ jobs:
   io-boards:
     # headless-only install: tests/auxio has zero PySide6 imports, saving ~500 MB per shard
     name: I/O boards (${{ matrix.target.os }}, Python ${{ matrix.target.python }}, shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 30
     strategy:
@@ -207,6 +266,8 @@ jobs:
   bench-tool:
     # tests/bench_tool waits for simulated instruments most of the time, so more workers run than cores
     name: Bench test script (${{ matrix.target.os }}, Python ${{ matrix.target.python }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: 15
     strategy:
@@ -240,14 +301,21 @@ jobs:
         run: python -m pytest -n 8 -p no:pytest-qt --dist worksteal --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 tests/bench_tool
 
   fault-model:
-    # every fault at every exchange with a supply or load: the suite above does a tenth of them
-    name: Output engine fault model (shard ${{ matrix.shard }})
+    # every fault at every exchange with a supply or load (the suite above does a tenth of them), and with an I/O board
+    name: Fault model (${{ matrix.slice.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        # the I/O boards take five times as long as the supplies and loads
+        slice:
+          - {name: "supplies & loads", cmd: "tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py"}
+          - {name: "I/O boards 1/3", cmd: "--shard=1/3 tests/auxio/test_fault_list.py"}
+          - {name: "I/O boards 2/3", cmd: "--shard=2/3 tests/auxio/test_fault_list.py"}
+          - {name: "I/O boards 3/3", cmd: "--shard=3/3 tests/auxio/test_fault_list.py"}
 
     steps:
       - name: Checkout repository
@@ -265,24 +333,27 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
-      - name: Run the whole fault model
+      - name: Run every fault of ${{ matrix.slice.name }}
         env:
           METRIDECK_FAULTS: all
           METRIDECK_RANDOM_PROGRAMS: "20000"
-        run: python -m pytest -n auto -p no:pytest-qt --dist worksteal --shard=${{ matrix.shard }} tests/outputs/test_fault_model.py tests/outputs/test_random_programs.py tests/auxio/test_fault_list.py --timeout=600 --timeout-method=thread
+        run: python -m pytest -n auto -p no:pytest-qt --dist worksteal ${{ matrix.slice.cmd }} --timeout=600 --timeout-method=thread
 
   random-boards:
     # description files, boards, faults and moments that nobody has thought of, plus compiled sketches & random stops
     name: Random I/O boards (${{ matrix.slice.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # the stops wait for real time to pass, at a tenth of a core for each worker, so more of them run than cores
         slice:
           - {name: "virtual boards 1/2", cmd: "python -m pytest -n auto -p no:pytest-qt --dist worksteal --shard=1/2 tests/auxio/test_any_board.py --timeout=900 --timeout-method=thread"}
           - {name: "virtual boards 2/2", cmd: "python -m pytest -n auto -p no:pytest-qt --dist worksteal --shard=2/2 tests/auxio/test_any_board.py --timeout=900 --timeout-method=thread"}
-          - {name: "stops & compiled sketches", cmd: "python -m pytest -n auto -p no:pytest-qt --dist worksteal tests/auxio/test_programs_and_faults.py tests/service/test_stop_at_any_time.py tests/service/test_stop_a_program_at_any_time.py --timeout=900 --timeout-method=thread"}
+          - {name: "stops & compiled sketches", cmd: "python -m pytest -n 12 -p no:pytest-qt --dist worksteal tests/auxio/test_programs_and_faults.py tests/service/test_stop_at_any_time.py tests/service/test_stop_a_program_at_any_time.py --timeout=900 --timeout-method=thread"}
 
     steps:
       - name: Checkout repository
@@ -310,6 +381,8 @@ jobs:
 
   windows-bundle:
     name: Windows standalone bundle
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
