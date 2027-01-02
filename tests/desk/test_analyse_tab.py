@@ -1423,3 +1423,37 @@ def test_stored_list_survives_a_huge_digit_channel(rig, int_digit_limit):
 
     rig.select(rig.win.library.list_captures()[0])
     assert rig.tab.stored_list.count() == 2
+
+
+def test_a_listing_while_a_run_writes_its_result_does_not_take_the_capture_away(rig, monkeypatch):
+    """The run replaces the capture's .json, and a look at it just then fails. The tab took that for a capture that
+    cannot be used: the plot went blank, and the result was never shown."""
+    import threading
+    from metrideck.desk import analyse_tab as at
+    from metrideck.records import analyses
+    rec = rig.save()
+    rig.select(rec)
+    writes, go_on, real = threading.Event(), threading.Event(), analyses.run
+
+    def held(*a, **k):
+        writes.set()
+        assert go_on.wait(10)
+        return real(*a, **k)
+
+    monkeypatch.setattr(analyses, "run", held)
+    rig.tab.select_tool("measurements")
+    with rig.qtbot.waitSignal(rig.tab.analysed):
+        rig.tab.run_button.click()
+        assert writes.wait(5)
+        with monkeypatch.context() as unreadable:
+            for name, says in (("sidecar_current", False), ("reload_verified", None)):
+                unreadable.setattr(at, name, lambda _rec, says=says: says)
+            for absent in (False, True):                # (Windows may even say that the file is not there)
+                unreadable.setattr(at, "sidecar_absent", lambda _rec, absent=absent: absent)
+                rig.tab._rebuild(rig.win.lister.records)
+                assert rig.tab._rec is not None and rig.tab._rec.npz == rec.npz and rig.tab._cap is not None
+        go_on.set()
+    assert rig.tab.table.rowCount() > 0 and rig.tab.hint_label.isHidden()
+    rig.idle()
+    rig.win.lister.wait()
+    assert len(rig.tab._rec.analyses) == 1 and rig.tab._record_verified

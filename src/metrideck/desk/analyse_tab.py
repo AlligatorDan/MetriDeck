@@ -486,6 +486,9 @@ class AnalyseTab(QWidget):
             entries.append((f"Opened – {opened.name}", opened))
         n_header = len(entries)
         entries += [(f"{r.name}  ({r.created_label})", r) for r in recs]
+        # a run on the capture shown may be writing its sidecar right now: that it cannot be read then says nothing
+        # against it, and the next listing comes when the run is through
+        running = any(t.kind == "run" and t.rec is not None and t.rec.npz == shown for t in self._tasks)
         for i, (text, rec) in enumerate(entries):
             # A record whose sidecar is confirmed absent (no sidecar file, the .npz readable) is
             # usable like a verified one (final review I1, R-A4); only an unreadable sidecar
@@ -493,7 +496,9 @@ class AnalyseTab(QWidget):
             # sidecar is gone is shown as the bare .npz read, never with metadata the disk no
             # longer holds (final review round 2, R-A8).
             if rec is not None and not rec.error and not sidecar_current(rec):
-                if sidecar_absent(rec):
+                if running and rec.npz == shown:
+                    rec = reload_verified(rec) or self._rec
+                elif sidecar_absent(rec):
                     rec = _bare_record(rec)
                 elif i >= n_header and rec._sidecar_version is not None:
                     # A verified listing record whose sidecar has since advanced on disk (e.g. a
