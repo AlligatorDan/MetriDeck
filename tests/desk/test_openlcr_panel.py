@@ -331,11 +331,20 @@ def test_panel_sweep_table_plot_save_and_export(qtbot, library: Library, tmp_pat
         assert panel.sweep_table.rowCount() == 4
         assert [panel.sweep_table.item(r, 0).text() for r in range(4)] == ["100", "1000", "10000", "100000"]
 
-        # Sweep plot has primary & secondary curves in log-X mode
-        items = panel.sweep_plot.listDataItems()
-        assert len(items) == 2
-        px, py = items[0].getData()
-        assert len(px) == 4 and len(py) == 4
+        # Two curves over log-X, each with its own axis: the two quantities may be many decades apart
+        px, py = panel._primary_curve.getData()
+        sx, sy = panel._secondary_curve.getData()
+        assert list(px) == list(sx) == pytest.approx([2, 3, 4, 5])
+        assert len(py) == len(sy) == 4
+        assert panel._primary_curve.getViewBox() is panel.sweep_plot.getPlotItem().vb
+        assert panel._secondary_curve.getViewBox() is panel._secondary_view
+        assert panel.sweep_plot.getAxis("right").linkedView() is panel._secondary_view
+        for view, values in ((panel.sweep_plot.getPlotItem().vb, py), (panel._secondary_view, sy)):
+            view.updateAutoRange()
+            lo, hi = view.viewRange()[1]
+            assert lo <= min(values) and max(values) <= hi
+            assert hi - lo <= 2 * max(max(values) - min(values), abs(max(values)) * 1e-3)      # it fills its axis
+        assert panel.sweep_plot.getAxis("right").labelText not in ("", panel.sweep_plot.getAxis("left").labelText)
 
         panel.save_sweep_button.click()
         assert len(saved_sweeps) == 1

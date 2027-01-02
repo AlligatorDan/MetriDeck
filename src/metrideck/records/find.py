@@ -11,6 +11,7 @@ from typing import Iterable, Union
 from ..storage import CAPTURE_SUFFIXES
 from .library import (BATCH_SUFFIX, READ_TRIES, SWEEP_SUFFIX, CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library,
                       batch_record, capture_record, sweep_record)
+from .run_record import JOURNAL, RECORD, RunRecord
 
 
 class RecordNotFound(ValueError):
@@ -114,6 +115,33 @@ def list_records(library: Library, logs_dir: Path) -> list[Record]:
     """Everything a report can be made of, newest first."""
     records = [*library.list_captures(), *library.list_lcr_sweeps(), *library.list_lcr_batches(), *list_logs(logs_dir)]
     return sorted(records, key=lambda r: (r.created_epoch_seconds, file_of(r).name), reverse=True)
+
+
+def is_run(path: Path) -> bool:
+    """Is this the folder of a run of a test plan?"""
+    return any((path / name).is_file() for name in (RECORD, JOURNAL))
+
+
+def find_run(text: str, runs_dir: Path) -> Path | None:
+    """The folder of a run: as a path, by a file of the record in it, or by its name in `runs_dir`. None: it is not one."""
+    path = Path(text)
+    if path.is_file() and path.name in (RECORD, JOURNAL):
+        path = path.absolute().parent
+    elif not path.is_dir() and path.name == text:
+        path = Path(runs_dir) / text
+    return path if is_run(path) else None
+
+
+def list_runs(runs_dir: Path) -> tuple[list[RunRecord], list[str]]:
+    """The runs in this folder, newest first, and why others cannot be read."""
+    runs, left_out = [], []
+    for folder in Path(runs_dir).iterdir() if Path(runs_dir).is_dir() else ():
+        if is_run(folder):
+            try:
+                runs.append(RunRecord.load(folder))
+            except (OSError, ValueError) as exc:
+                left_out.append(f"{folder.name}: {exc}")
+    return sorted(runs, key=lambda run: run.id, reverse=True), left_out
 
 
 def open_record(path: Path) -> Record:

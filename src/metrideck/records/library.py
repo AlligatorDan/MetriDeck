@@ -219,6 +219,16 @@ def _parse_iso_datetime(value: str | None, fallback_path: Path) -> datetime:
         return datetime.fromtimestamp(0)
 
 
+def _local_label(dt: datetime) -> str:
+    """Date and time of this computer, as captures have them: LCR files hold UTC."""
+    if dt.tzinfo is not None:
+        try:
+            dt = dt.astimezone().replace(tzinfo=None)
+        except (OSError, OverflowError, ValueError):
+            pass
+    return dt.isoformat(sep=" ", timespec="seconds")
+
+
 def _epoch_seconds(dt: datetime) -> float:
     try:
         return dt.timestamp()
@@ -248,7 +258,7 @@ class LcrSweepRecord:
 
     @property
     def created_label(self) -> str:
-        return self.created.isoformat(sep=" ", timespec="seconds")
+        return _local_label(self.created)
 
     @property
     def created_epoch_seconds(self) -> float:
@@ -284,7 +294,7 @@ class LcrBatchRecord:
 
     @property
     def created_label(self) -> str:
-        return self.created.isoformat(sep=" ", timespec="seconds")
+        return _local_label(self.created)
 
     @property
     def created_epoch_seconds(self) -> float:

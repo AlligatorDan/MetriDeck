@@ -1978,12 +1978,15 @@ class ScopeService:
             return bench.power_off_of(pid, [slot.engine for slot in self._slots.values() if slot.engine is not None])
 
     def _op_bench_safe(self, conn: _Conn, h: dict, payload: bytes):
-        """On any connection: every supply, load and I/O board, also one that is being removed."""
+        return _OK, json.dumps(dataclasses.asdict(self.bench_safe(conn.client.name, conn.client.pid))).encode("utf-8")
+
+    def bench_safe(self, by: str, pid: int) -> bench.BenchStop:
+        """A Safe State of every supply, load and I/O board, also one that is being removed."""
         with self._state:
             slots, unusable = dict(self._slots), dict(self._unusable)
             boards = {ident: slot.board for ident, slot in slots.items() if slot.board is not None}
         stop = bench.safe_bench({ident: slot.engine for ident, slot in slots.items() if slot.engine is not None}, boards,
-                                by=conn.client.name, pid=conn.client.pid, timeout=bench.WITHIN_S)
+                                by=by, pid=pid, timeout=bench.WITHIN_S)
         failed = {r.instrument for r in stop.results if r.outcome == "failed"}
         done = {r.instrument for r in stop.results} - failed
         changing = any(io.closed and ident not in done for ident, io in boards.items())
@@ -1996,11 +1999,9 @@ class ScopeService:
                 slots, unusable = dict(self._slots), dict(self._unusable)
             new = {ident: slot.board for ident, slot in slots.items()
                    if slot.board not in (None, boards.get(ident)) and ident not in done}
-            stop = stop.without(new).and_also(bench.safe_bench({}, new, by=conn.client.name, pid=conn.client.pid,
-                                                               timeout=bench.WITHIN_S))
-        stop = stop.and_failed([*self._nobody_looks_after(slots.values()), *(
+            stop = stop.without(new).and_also(bench.safe_bench({}, new, by=by, pid=pid, timeout=bench.WITHIN_S))
+        return stop.and_failed([*self._nobody_looks_after(slots.values()), *(
             bench.BenchResult(ident, "all outputs", "failed", f"it cannot be used: {why}") for ident, why in unusable.items())])
-        return _OK, json.dumps(dataclasses.asdict(stop)).encode("utf-8")
 
     def _nobody_looks_after(self, slots: Iterable[InstrumentSlot]) -> list[bench.BenchResult]:
         """What is on record as switched on, by instruments that no slot has: nobody can switch it off."""

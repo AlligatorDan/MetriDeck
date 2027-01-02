@@ -261,3 +261,41 @@ def test_the_junit_file_is_there_before_the_result_is_printed(go, tmp_path, monk
     monkeypatch.setattr(cli_run, "_result", broken)
     r = go(SMALL, "--junit", str(tmp_path / "out.xml"))
     assert r.exit_code == 2 and (tmp_path / "out.xml").exists()
+
+
+# ---- the report of the run -------------------------------------------------------------------------------------
+TOO_LOW = changed("max: 3.6 V", "max: 3.1 V", SMALL)
+
+
+@pytest.mark.parametrize("text, args, files", [
+    (SMALL, (), {"report.html"}), (TOO_LOW, (), {"report.html"}), (SMALL, ("--excel",), {"report.html", "report.xlsx"}),
+    (SMALL, ("--report", "failed"), set()), (TOO_LOW, ("--report", "failed", "--excel"), {"report.html", "report.xlsx"}),
+    (TOO_LOW, ("--report", "never"), set())])
+def test_when_there_is_a_report(go, tmp_path, text, args, files):
+    r = go(text, *args)
+    assert r.exit_code == (1 if text is TOO_LOW else 0), r.output
+    [folder] = folders(tmp_path)
+    assert {p.name for p in folder.glob("report.*")} == files
+    assert all(f"Report: {folder / name}" in r.stdout for name in files)
+
+
+@pytest.mark.parametrize("trouble", [OSError("the disk is full"), RuntimeError("a mistake"), KeyboardInterrupt()])
+@pytest.mark.parametrize("text, code", [(SMALL, 0), (TOO_LOW, 1)])
+def test_a_report_that_cannot_be_written_changes_nothing_about_the_result(go, monkeypatch, trouble, text, code):
+    from metrideck.records import run_report
+
+    def broken(_record):
+        raise trouble
+    monkeypatch.setattr(run_report, "write_html", broken)
+    r = go(text)
+    assert r.exit_code == code and "the report could not be written" in r.stderr and "metrideck report" in r.stderr
+
+
+def test_json_stays_json_with_a_report(go, tmp_path):
+    r = go(SMALL, "--excel", before=("--json",))
+    assert json.loads(r.stdout)["verdict"] == "PASS" and len(list(folders(tmp_path)[0].glob("report.*"))) == 2
+
+
+def test_wrong_report_options(cli, go):
+    assert "leave out --report never" in go(SMALL, "--report", "never", "--excel").output
+    assert "takes no --uut" in cli(SMALL, "--check", "--excel").output

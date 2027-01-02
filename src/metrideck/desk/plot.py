@@ -14,6 +14,7 @@ import copy
 import dataclasses
 import math
 import time
+from itertools import zip_longest
 
 import numpy as np
 import pyqtgraph as pg
@@ -806,6 +807,9 @@ class WaveformView(QWidget):
         item.vb.sigResized.connect(self._sync_views)
         item.vb.sigXRangeChanged.connect(self._reduce_for_view)
         self._views = {1: item.vb, 2: self.vb2}
+        self._math_sides: list[tuple[pg.AxisItem, pg.ViewBox]] = []    # right of CH2's axis: one for each unit
+        self._math_views: dict[str, pg.ViewBox] = {}                   # where the curve of each math channel is
+        self._time_limits: dict = {}
         self.curves: dict[int, pg.PlotDataItem] = {}
         self.bands: dict[int, pg.PlotCurveItem] = {}      # min/max traces: the filled band behind the line
         self.colours = CH_COLOURS
@@ -943,8 +947,9 @@ class WaveformView(QWidget):
 
     def _sync_views(self) -> None:
         item = self.plot.getPlotItem()
-        self.vb2.setGeometry(item.vb.sceneBoundingRect())
-        self.vb2.linkedViewChanged(item.vb, self.vb2.XAxis)
+        for vb in (self.vb2, *(vb for _ax, vb in self._math_sides)):
+            vb.setGeometry(item.vb.sceneBoundingRect())
+            vb.linkedViewChanged(item.vb, vb.XAxis)
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -1115,7 +1120,7 @@ class WaveformView(QWidget):
         defs = mc.parse_defs(self._math_raw)
         self._math_results = mc.evaluate(defs, self._traces, self._name_of) if defs else {}
         for mid in [m for m in self._math_curves if m not in self._math_results]:
-            self._views[1].removeItem(self._math_curves.pop(mid))
+            self._math_views.pop(mid).removeItem(self._math_curves.pop(mid))
         for mid, res in self._math_results.items():
             curve = self._math_curves.get(mid)
             if not isinstance(res, Trace):
@@ -1124,17 +1129,62 @@ class WaveformView(QWidget):
                     curve.setData([], [])
                     curve.setVisible(False)
                 continue
-            if curve is None:
-                curve = _PeakPlotDataItem(connect="finite")
-                curve.setDownsampling(auto=True, method="peak")
-                curve.setClipToView(True)
-                self._views[1].addItem(curve)
-                self._math_curves[mid] = curve
-            self._set_record(curve, res)
+            self._set_record(curve or self._add_math_curve(mid, self._views[1]), res)
         self._reduce_for_view()
         self._style_math_curves()
         self._math_cost = max(0.0, self._clock() - t0)
         self._sync_math_bar()
+
+    def _math_by_axis(self) -> tuple[list[str], list[list[str]]]:
+        """The shown math channels on the left axis, and those on each axis of their own. Volts and watts have no common
+        scale: one in another unit than the channels on the left gets an axis, shared only with its like."""
+        units = {tr.unit for ch, tr in self._traces.items() if ch != 2 and self.channel_visible(ch)}
+        left: list[str] = []
+        own: dict[str, list[str]] = {}
+        for mid in self._math_shown():
+            unit = self._math_results[mid].unit
+            units = units or {unit}                     # no channel there: the first one's
+            (left if unit in units else own.setdefault(unit, [])).append(mid)
+        return left, list(own.values())
+
+    def _place_math(self) -> tuple[list[str], list[list[str]]]:
+        """Each shown math curve to its axis. As `_math_by_axis`."""
+        (left, own), moved = self._math_by_axis(), False
+        while len(self._math_sides) < len(own):
+            self._add_math_side()
+        for (ax, _vb), mids in zip_longest(self._math_sides, own):
+            (ax.show if mids else ax.hide)()
+        for mids, vb in [(left, self._views[1]), *((mids, vb) for mids, (_ax, vb) in zip(own, self._math_sides))]:
+            for mid in mids:
+                if self._math_views[mid] is not vb:             # (pyqtgraph moves no curve that has data)
+                    self._math_views[mid].removeItem(self._math_curves[mid])
+                    self._set_record(self._add_math_curve(mid, vb), self._math_results[mid])
+                    moved = True
+        if moved:
+            self._reduce_for_view()
+            self._style_math_curves()
+        return left, own
+
+    def _add_math_curve(self, mid: str, vb: pg.ViewBox) -> pg.PlotDataItem:
+        curve = _PeakPlotDataItem(connect="finite")
+        curve.setDownsampling(auto=True, method="peak")
+        curve.setClipToView(True)
+        vb.addItem(curve)
+        self._math_curves[mid], self._math_views[mid] = curve, vb
+        return curve
+
+    def _add_math_side(self) -> None:
+        item = self.plot.getPlotItem()
+        ax, vb = pg.AxisItem("right"), pg.ViewBox()
+        ax.enableAutoSIPrefix(False)
+        item.layout.addItem(ax, 2, 3 + len(self._math_sides))
+        vb.setZValue(item.vb.zValue() - 1)              # the mouse goes on moving the channels
+        item.scene().addItem(vb)
+        ax.linkToView(vb)
+        vb.setXLink(item)
+        vb.setLimits(**self._time_limits)
+        self._math_sides.append((ax, vb))
+        self._sync_views()
 
     def _refresh_math_view(self) -> None:
         """Visibility, names, axes, scaling and readout after the math channels or their visibility changed."""
@@ -1232,8 +1282,10 @@ class WaveformView(QWidget):
                          for ch in chs)
 
     def _label_axes(self) -> None:
-        math_ids = self._math_shown()
-        math_shown = bool(math_ids)
+        math_ids, own = self._place_math()
+        math_shown = bool(math_ids)                     # (on the left axis, in the unit of the channels there)
+        for (ax, _vb), mids in zip(self._math_sides, own):
+            self._label_math_axis(ax, mids)
         ch1_shown = 1 in self._traces and self.channel_visible(1)
         ch2_shown = 2 in self._traces and self.channel_visible(2)
         # the left axis carries CH1 and every channel above 2 (they share its view); the right one CH2
@@ -1242,17 +1294,7 @@ class WaveformView(QWidget):
         for side, chs in (("left", left_chs), ("right", right_chs)):
             ax = self.plot.getAxis(side)
             if side == "left" and math_shown and not chs:          # the math channels alone on the left axis
-                ax.setStyle(showValues=True)
-                if len(math_ids) == 1:                             # one: in its colour
-                    mid = math_ids[0]
-                    dc = math_colour(mid, self._dark)
-                    ax.setLabel(_channel_header(self._math_header(mid), self._math_results[mid].unit), color=dc)
-                else:                                              # 'M1 A − B, M2 A + B'
-                    dc = self._fg
-                    ax.setLabel(", ".join(_channel_header(self._math_header(m), self._math_results[m].unit)
-                                          for m in math_ids), color=dc)
-                ax.setPen(pg.mkPen(self._fg))
-                ax.setTextPen(pg.mkPen(dc))
+                self._label_math_axis(ax, math_ids)
                 continue
             if not chs:
                 ax.setStyle(showValues=False)
@@ -1274,18 +1316,7 @@ class WaveformView(QWidget):
             if side == "left" and math_shown:
                 if not ch1_shown:                                  # 'C, D (V) · M1 A − B': the others stay named
                     text, colour = self._names_header(chs), self._fg
-                units = {self._traces[ch].unit for ch in chs}
-                parts = []
-                for mid in math_ids:
-                    unit = self._math_results[mid].unit
-                    if unit in units:                              # same unit: named only when CH1 is hidden
-                        if not ch1_shown:
-                            parts.append(self._math_header(mid))
-                    else:                                          # its own unit: named in its own colour
-                        parts.append(f"<span style='color: {math_colour(mid, self._dark)}'>"
-                                     f"{_channel_header(self._math_header(mid), unit)}</span>")
-                if parts:
-                    text = " · ".join([text, *parts])
+                    text = " · ".join([text, *map(self._math_header, math_ids)])
             ax.setStyle(showValues=True)
             ax.setLabel(text, color=colour)
             ax.setPen(pg.mkPen(self._fg))                          # the grid follows the axis pen: keep it neutral
@@ -1299,6 +1330,14 @@ class WaveformView(QWidget):
         grid_ch = 1 if left_active or not ch2_shown else 2
         self.plot.getAxis("left").setGrid(int(0.25 * 255) if grid_ch == 1 else False)
         self.plot.getAxis("right").setGrid(int(0.25 * 255) if grid_ch == 2 else False)
+
+    def _label_math_axis(self, ax: pg.AxisItem, mids: list[str]) -> None:
+        """An axis with nothing but math channels on it: one in its colour, several as 'M1 A − B, M2 A + B'."""
+        colour = math_colour(mids[0], self._dark) if len(mids) == 1 else self._fg
+        ax.setStyle(showValues=True)
+        ax.setLabel(", ".join(_channel_header(self._math_header(m), self._math_results[m].unit) for m in mids), color=colour)
+        ax.setPen(pg.mkPen(self._fg))
+        ax.setTextPen(pg.mkPen(colour))
 
     def set_title(self, title: str | None) -> None:
         self.plot.setTitle(title or None, color=self._fg, size="10pt")
@@ -1611,20 +1650,22 @@ class WaveformView(QWidget):
     def _scale_vertical(self, channels: tuple[int, ...] = (1, 2)) -> None:
         """Each channel on the scope's divisions (or fitted to its signal), with ticks on the divisions.
         Channels above 2 share the left view, so a change to one rescales CH1's side."""
-        math_shown = bool(self._math_shown())
+        left, own = self._place_math()
+        for (_ax, vb), mids in zip(self._math_sides, own):
+            self._fit_range(vb, self._math_envelopes(mids))
         for ch in dict.fromkeys(1 if c > 2 else c for c in channels):
             side = _AXIS.get(ch)
             if side is None:
                 continue
             ax, vb, tr = self.plot.getAxis(side), self._views[ch], self._traces.get(ch)
             ch_shown = tr is not None and self.channel_visible(ch)
-            left_with_math = (ch == 1 and math_shown)
+            left_with_math = ch == 1 and bool(left)
             extra = [c for c in sorted(self._traces) if c > 2 and self.channel_visible(c)] if ch == 1 else []
             if not ch_shown and not left_with_math and not extra:
                 ax.setTicks(None)
                 continue
-            rng = (division_range(tr, self._settings)
-                   if tr is not None and not self.fitted and (ch_shown or left_with_math) else None)
+            in_its_unit = ch_shown or left_with_math and tr is not None and self._math_results[left[0]].unit == tr.unit
+            rng = division_range(tr, self._settings) if tr is not None and not self.fitted and in_its_unit else None
             if rng is None:                             # fitted, or the scale is unknown
                 ax.setTicks(None)
                 envs: list[tuple[float, float]] = []
@@ -1637,17 +1678,8 @@ class WaveformView(QWidget):
                     if env is not None:
                         envs.append(env)
                 if left_with_math:
-                    for res in (self._math_results[m] for m in self._math_shown()):
-                        finite_m = res.volts[np.isfinite(res.volts)]
-                        if len(finite_m):
-                            envs.append((float(finite_m.min()), float(finite_m.max())))
-                if envs:
-                    lo = min(a for a, _ in envs)
-                    hi = max(b for _, b in envs)
-                    # the margin follows the signal's size; a flat one (to rounding) needs a fixed one
-                    flat = hi - lo <= 1e-9 * max(abs(lo), abs(hi))
-                    pad = 1e-3 if flat else (hi - lo) * 0.08
-                    vb.setYRange(lo - pad, hi + pad, padding=0)
+                    envs += self._math_envelopes(left)
+                self._fit_range(vb, envs)
                 continue
             lo, hi = rng
             vdiv = (hi - lo) / (2 * DIVS)
@@ -1655,17 +1687,31 @@ class WaveformView(QWidget):
             ticks = [(lo + k * vdiv, f"{lo + k * vdiv:.4g}") for k in range(2 * DIVS + 1)]
             ax.setTicks([ticks, []])
 
+    def _math_envelopes(self, mids: list[str]) -> list[tuple[float, float]]:
+        finite = (r.volts[np.isfinite(r.volts)] for r in (self._math_results[m] for m in mids))
+        return [(float(v.min()), float(v.max())) for v in finite if len(v)]
+
+    @staticmethod
+    def _fit_range(vb: pg.ViewBox, envs: list[tuple[float, float]]) -> None:
+        if envs:
+            lo = min(a for a, _ in envs)
+            hi = max(b for _, b in envs)
+            # the margin follows the signal's size; a flat one (to rounding) needs a fixed one
+            flat = hi - lo <= 1e-9 * max(abs(lo), abs(hi))
+            pad = 1e-3 if flat else (hi - lo) * 0.08
+            vb.setYRange(lo - pad, hi + pad, padding=0)
+
     def _limit_time(self, span: tuple[float, float] | None) -> None:
         """Keep zoom, pan and the cursors within the captured record (None: no limits, nothing shown)."""
         if span is None or not span[1] > span[0]:
-            for vb in self._views.values():
-                vb.setLimits(xMin=-NO_LIMIT, xMax=NO_LIMIT, maxXRange=None)
+            self._time_limits = dict(xMin=-NO_LIMIT, xMax=NO_LIMIT, maxXRange=None)
             bounds = (None, None)
         else:
             t0, t1 = span
-            for vb in self._views.values():
-                vb.setLimits(xMin=t0, xMax=t1, maxXRange=t1 - t0)
+            self._time_limits = dict(xMin=t0, xMax=t1, maxXRange=t1 - t0)
             bounds = (t0, t1)
+        for vb in (*self._views.values(), *(vb for _ax, vb in self._math_sides)):
+            vb.setLimits(**self._time_limits)
         for c in self.cursors:
             c.setBounds(bounds)
 

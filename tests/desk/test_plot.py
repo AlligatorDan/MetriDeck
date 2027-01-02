@@ -1778,7 +1778,8 @@ def test_set_math_draws_curve_and_readout(qtbot):
     np.testing.assert_allclose(v.math_traces()["M1"].volts, cap.traces[1].volts * cap.traces[2].volts)
     assert v.math_traces()["M1"].unit == "W"
     assert v._math_curves["M1"].opts["pen"].color().name() == math_colour("M1", True)
-    assert v._math_curves["M1"] in v._views[1].addedItems
+    (axis, side), = v._math_sides                   # watts are on neither the axis of the volts nor of the amps
+    assert v._math_curves["M1"] in side.addedItems and axis.linkedView() is side
     text = v.readout_text()
     assert "M1 CH1 × CH2 (W)" in text
     assert " W" in text.splitlines()[1]
@@ -1998,14 +1999,38 @@ def test_math_in_other_units_keeps_a_coloured_axis_label(qtbot):
     qtbot.addWidget(v)
     v.show_capture(_vi_capture())
     v.set_math([_math("mul")])                      # W, with CH1 (V) visible on the left axis
-    label = v.plot.getAxis("left").labelText
-    assert "M1 CH1 × CH2 (W)" in label and math_colour("M1", True) in label
-    assert label.startswith("CH1")
-    v.set_channel_visible(1, False)                 # nothing left but the math channel
+    (axis, side), = v._math_sides
+    assert axis.labelText == "M1 CH1 × CH2 (W)" and axis.isVisible()
+    assert axis.labelStyle["color"] == math_colour("M1", True)
+    assert "M1" not in v.plot.getAxis("left").labelText
+    v.set_channel_visible(1, False)                 # the left axis is free, and the math channel takes it
     assert v.plot.getAxis("left").labelText == "M1 CH1 × CH2 (W)"
-    v.set_math([_math("sub", 1, 1)])                # same unit as CH1 (V): not added while CH1 is shown
+    assert not axis.isVisible()
+    v.set_math([_math("sub", 1, 1)])                # same unit as CH1 (V): with CH1, on its axis
     v.set_channel_visible(1, True)
     assert "M1" not in v.plot.getAxis("left").labelText
+    assert not axis.isVisible() and v._math_curves["M1"] in v._views[1].addedItems
+
+
+def test_math_in_other_units_does_not_squash_the_channel(qtbot):
+    """12 V at 2 A is 24 W; at 400 V it is kilowatts, and the channel was a flat line beside them."""
+    v = WaveformView()
+    qtbot.addWidget(v)
+    t = np.arange(1000) / 1e6
+    wave = np.sin(2 * np.pi * 1e4 * t)
+    v.show_capture(Capture({1: Trace(1, 400 * wave, 1e6, 100.0, 0.0, unit="V", trigger_offset=0),
+                            2: Trace(2, 10 * wave, 1e6, 5.0, 0.0, unit="A", trigger_offset=0)}, True))
+    before = v._views[1].viewRange()[1]
+    v.set_math([_math("mul"), _math("div", mid="M2"), {"id": "M3", "expr": {"op": "abs", "args": [{"math": "M1"}]}}])
+    assert v._views[1].viewRange()[1] == before
+    axes = {ax.labelText: vb for ax, vb in v._math_sides if ax.isVisible()}
+    assert len(axes) == 2                           # one for each unit: W for M1 and M3, and V/A for M2
+    watts = next(vb for text, vb in axes.items() if "(W)" in text)
+    assert v._math_curves["M1"] in watts.addedItems
+    lo, hi = watts.viewRange()[1]
+    assert lo <= 0 and 4000 <= hi <= 12000
+    for vb in axes.values():                        # and the same time under every curve
+        assert vb.viewRange()[0] == pytest.approx(v._views[1].viewRange()[0])
 
 
 def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
@@ -2017,9 +2042,9 @@ def test_math_in_other_units_names_itself_beside_c_and_d(qtbot):
     v.show_capture(_four_channel_capture())
     v.set_math([{"id": "M1", "expr": {"op": "integrate", "args": [{"ch": 1}]}}])      # V·s
     v.set_channel_visible(1, False)
-    label = v.plot.getAxis("left").labelText
-    assert label.startswith("C, D (V) \u00b7 ") and "M1 \u222b A (V·s)" in label
-    assert math_colour("M1", True) in label
+    assert v.plot.getAxis("left").labelText.startswith("C, D (V)")
+    (axis, _side), = v._math_sides
+    assert axis.labelText == "M1 \u222b A (V·s)" and axis.labelStyle["color"] == math_colour("M1", True)
 
 
 def test_show_saved_capture_evaluates_math_once(qtbot, monkeypatch):

@@ -21,6 +21,8 @@ from metrideck.datalog import (
 from metrideck.datalog import definition as definition_module
 from metrideck.instruments.models import MODELS, ModelDescription
 
+from .test_runner import _VirtualStop
+
 STARTED = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
 REF_MAIN = ReadingRef("fluke123", "A.main")
 REF_HZ = ReadingRef("hantek", "ch1.freq")
@@ -41,6 +43,12 @@ class StepClock:
 
     def pc(self) -> datetime:
         return STARTED + timedelta(seconds=self.t)
+
+
+def finished(runner: LogRunner, clock: StepClock) -> str:
+    """Why the log ended. The pauses between its rows pass on `clock`: nothing really waits."""
+    runner.stop_event = _VirtualStop(clock)
+    return runner.run()
 
 
 class ScriptedSource:
@@ -364,7 +372,7 @@ def test_runner_bookmark_only_vs_capture_only_vs_both(tmp_path):
         on_row=lambda row: row_events.append(row["events"]),
         on_notice=lambda k, e: notices.append((k, e)),
     )
-    assert runner_bm.run() == "rows"
+    assert finished(runner_bm, clock) == "rows"
     assert saved_bm == []
     assert row_events == [[], [("bookmark", {"row": 1, "reading": "fluke123:A.main", "value": 2.9,
                                              "rule": "fluke123:A.main < 3.1", "label": "sag", "action": "bookmark"})], []]
@@ -397,7 +405,7 @@ def test_runner_bookmark_only_vs_capture_only_vs_both(tmp_path):
         save_capture=saver_with_trigger,
         clock=clock.now, now=clock.pc,
     )
-    assert runner_cap.run() == "rows"
+    assert finished(runner_cap, clock) == "rows"
     assert len(saved_cap) == 1
     assert saved_cap[0][0] == "hantek" and saved_cap[0][1] == 1
     assert saved_cap[0][2]["label"] == "sag"
@@ -428,7 +436,7 @@ def test_runner_bookmark_only_vs_capture_only_vs_both(tmp_path):
         save_capture=lambda c, s, i, r: tmp_path / "both" / f"{i}-{r}.npz",
         clock=clock.now, now=clock.pc,
     )
-    assert runner_both.run() == "rows"
+    assert finished(runner_both, clock) == "rows"
     events_both = [json.loads(line) for line in w_both.journal_path.read_text(encoding="utf-8").splitlines()]
     assert [e["kind"] for e in events_both] == ["bookmark", "waveform"]
     assert events_both[0]["triggered_capture"] == "hantek"
@@ -456,7 +464,7 @@ def test_runner_cooldown_and_none_nan_safety(tmp_path):
         save_capture=lambda c, s, i, r: saved_rows.append(r) or tmp_path / f"{i}-{r}.npz",
         clock=clock.now, now=clock.pc,
     )
-    assert runner.run() == "rows"
+    assert finished(runner, clock) == "rows"
     assert saved_rows == [0, 5]
     events = [json.loads(line) for line in w.journal_path.read_text(encoding="utf-8").splitlines()]
     bookmarks = [e for e in events if e["kind"] == "bookmark"]
@@ -473,7 +481,7 @@ def test_an_is_fires_when_the_value_appears(tmp_path):
     writer = CsvLogWriter(tmp_path, d, {"fixture": source}, started=STARTED)
     runner = LogRunner(d, {"fixture": source}, writer, clock=clock.now, now=clock.pc,
                        on_notice=lambda kind, event: marks.append(event["row"]) if kind == "bookmark" else None)
-    assert runner.run() == "rows" and marks == [0, 3, 8]
+    assert finished(runner, clock) == "rows" and marks == [0, 3, 8]
 
 
 def test_runner_deduplicates_multiple_firing_rules_and_periodic_waveform(tmp_path):
@@ -502,7 +510,7 @@ def test_runner_deduplicates_multiple_firing_rules_and_periodic_waveform(tmp_pat
         save_capture=lambda c, s, i, r: captures.append((i, r)) or tmp_path / f"{i}-{r}.npz",
         clock=clock.now, now=clock.pc,
     )
-    assert runner.run() == "rows"
+    assert finished(runner, clock) == "rows"
     # Row 0: both rules fire -> 2 bookmarks, but only 1 capture on hantek
     # Row 1: rule 1 fires + waveform_every=2 -> 1 bookmark, and only 1 capture on hantek
     assert captures == [("hantek", 0), ("hantek", 1)]
@@ -525,7 +533,7 @@ def test_runner_backward_compat_without_triggers(tmp_path):
         save_capture=lambda c, s, i, r: tmp_path / f"{i}-{r}.npz",
         clock=clock.now, now=clock.pc,
     )
-    assert runner.run() == "rows"
+    assert finished(runner, clock) == "rows"
     meta = json.loads(w.sidecar_path.read_text(encoding="utf-8"))
     assert meta["counts"] == {"errors": 0, "settings_changes": 0, "delays": 0, "waveforms": 2}
     events = [json.loads(line) for line in w.journal_path.read_text(encoding="utf-8").splitlines()]

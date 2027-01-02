@@ -43,7 +43,7 @@ MetriDeck separates measurement tools from live outputs with zero duplicated pan
 | `Ctrl+7` | **Report** | Excel (`.xlsx`) workbooks and linked data exports |
 | `Ctrl+8` | **Library** | Saved/imported captures, groups, and log files |
 
-The red **Safe State** button stays pinned at the top right across all eight tabs.
+The red **Safe State** button stays pinned at the top right across all eight tabs. `Ctrl+F12` does the same.
 
 ---
 
@@ -162,7 +162,7 @@ If you stopped an interactive session (such as a Python REPL or notebook) and wa
 
 ## One Safe State for the whole bench
 
-Clicking the red **Safe State** button at the top right (or running `metrideck safe` / `metrideck.bench_safe_state()`) commands **every supply, load, and I/O board** into its safe state in one action, with no confirmation dialog, regardless of which program is in control.
+Clicking the red **Safe State** button at the top right, or pressing `Ctrl+F12` in any window of MetriDeck (or running `metrideck safe` / `metrideck.bench_safe_state()`) commands **every supply, load, and I/O board** into its safe state in one action, with no confirmation dialog, regardless of which program is in control.
 
 ### Switch-off order
 
@@ -176,7 +176,13 @@ To avoid opening fixture relays under live load while never stalling indefinitel
 After the button runs, the **Safe State** result window lists every output — placing anything that **may still be on** or requires physical confirmation at the top — along with an **Enable again** button for each instrument (matching `metrideck psu rearm`, `metrideck load rearm`, and `metrideck io rearm`). Nothing on a locked instrument can be switched on or changed until it is re-enabled, even across a service restart.
 
 > [!IMPORTANT]
-> **While a question is open** that has to be answered first (such as **Delete capture**), a **Safe State** button stands right below it. The only windows that cover the button are those for choosing a file or folder, which belong to Windows ([K57](../known-issues.md#io-boards)): close them, or run `metrideck safe` in any terminal window.
+> **While a question is open** that has to be answered first (such as **Delete capture**), or while you choose a file or folder, a **Safe State** button stands right below that window, and `Ctrl+F12` works too. For that, MetriDeck uses a file window of its own instead of the one of Windows as soon as the instrument list has a supply, a load or an I/O board.
+
+**While MetriDeck is closed or behind another program:** right-click the icon of the service in the notification area and choose **Safe State: switch everything off**. It asks no question, and a window says what became of each output. Enable the instruments again in MetriDeck or on the command line.
+
+### What is on
+
+Beside the button stands how many outputs are on, such as **2 on, 1 may be on**: outputs of supplies and loads that are on, and outputs of I/O boards that are not at their safe value. Point at it to see which ones and who switched them. Click it to go there. If nothing stands there, MetriDeck knows of none. That does not prove that everything is off: it cannot know about an output that nobody has read or switched yet. The signal generator of the Hantek is not counted, as a Safe State does not switch it.
 
 ---
 

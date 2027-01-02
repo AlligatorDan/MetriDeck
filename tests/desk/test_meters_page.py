@@ -269,11 +269,13 @@ def test_sparkline_tracks_min_avg_max_and_clear(qtbot):
     assert spark.avg_val == pytest.approx(2.0)
     assert spark.max_val == pytest.approx(3.0)
 
-    # Rolling window of 4 drops the earliest 1.0 when pushing 5.0 -> [3.0, None, 2.0, 5.0]
+    # The line holds four values, so the 1.0 is no longer drawn. The statistics still have it.
     spark.push(5.0)
-    assert spark.min_val == pytest.approx(2.0)
+    assert spark.samples() == [3.0, None, 2.0, 5.0]
+    assert spark.scale_bounds() == pytest.approx((2.0, 5.0))
+    assert spark.min_val == pytest.approx(1.0)
     assert spark.max_val == pytest.approx(5.0)
-    assert spark.avg_val == pytest.approx((3.0 + 2.0 + 5.0) / 3.0)
+    assert spark.avg_val == pytest.approx((1.0 + 3.0 + 2.0 + 5.0) / 4.0)
 
     spark.apply_theme(False)
     spark.repaint()
@@ -281,7 +283,30 @@ def test_sparkline_tracks_min_avg_max_and_clear(qtbot):
     assert spark.min_val is None
     assert spark.avg_val is None
     assert spark.max_val is None
+    assert spark.scale_bounds() is None
 
+
+def test_the_statistics_of_a_tile_are_those_of_all_readings_since_reset(qtbot):
+    """They were those of the last 60 readings, so a short peak was forgotten after a minute or so."""
+    deck = MeterWatchDeck([InstrumentConfig("fluke123", "fluke123", "COM8"), InstrumentConfig("openlcr", "openlcr", "COM7")])
+    qtbot.addWidget(deck)
+    tile = deck.tile_widgets()[0]
+    values = [12.0] + [5.0] * 199 + [1.0] + [5.0] * 99
+    for value in values:
+        tile.update_reading(value, unit="V")
+    assert 12.0 not in tile.sparkline.samples() and 1.0 not in tile.sparkline.samples()
+    assert (tile.sparkline.min_val, tile.sparkline.max_val) == (1.0, 12.0)
+    assert tile.sparkline.avg_val == pytest.approx(sum(values) / len(values))
+
+    deck.remove_tile(deck.tiles()[-1])  # a change of the layout: the other tiles are made anew
+    again = deck.tile_widgets()[0]
+    assert again is not tile
+    assert again.sparkline.stats() == tile.sparkline.stats()
+    again.update_reading(20.0, unit="V")
+    assert again.sparkline.max_val == 20.0
+    assert again.sparkline.avg_val == pytest.approx((sum(values) + 20.0) / (len(values) + 1))
+    deck.reset_stats_button.click()
+    assert again.sparkline.stats() == (0, None, None, None)
 
 def test_format_reading_value_units():
     assert format_reading_value(None, "V") == "–"

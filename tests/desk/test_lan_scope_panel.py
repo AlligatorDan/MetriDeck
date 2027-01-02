@@ -9,6 +9,7 @@ pytest.importorskip("pytestqt")
 from PySide6.QtCore import QThreadPool, Qt  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
+from metrideck.config import DeviceMath  # noqa: E402
 from metrideck.records.library import Library  # noqa: E402
 from metrideck.desk import scpi_scope_panel, setup_form  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
@@ -569,3 +570,100 @@ def test_a_click_on_a_tick_that_was_not_read_switches_the_channel_on(page, qtbot
     panel.ch_boxes[3].click()
     idle(qtbot, panel)
     assert sim.ch_state[3]["on"] and panel.ch_boxes[3].checkState() == Qt.Checked
+
+
+# ---- math channels: kept for the scope and saved with its captures, as with the Hantek DSO2D15
+
+MUL = {"id": "M1", "expr": {"op": "mul", "args": [{"ch": 1}, {"ch": 2}]}}
+SUB = {"id": "M1", "expr": {"op": "sub", "args": [{"ch": 1}, {"ch": 2}]}}
+
+
+@pytest.fixture
+def with_math(page, qtbot):
+    """`with_math(kind)`: a page whose scope has both inputs on, and what it saved."""
+    def make(kind="siglent"):
+        panel, sim, _link = page(kind)
+        for ch in (1, 2):
+            sim.ch_state[ch]["on"] = True
+        panel.saved, panel.changed = [], []
+        panel.capture_saved.connect(panel.saved.append)
+        panel.record_changed.connect(panel.changed.append)
+        return panel
+
+    return make
+
+
+def on_disk(panel, name):
+    return next(r for r in panel.library.list_captures() if r.name == name)
+
+
+@pytest.mark.parametrize("kind", ["siglent", "rigol", "handheld"])
+def test_math_is_saved_with_a_capture(with_math, qtbot, kind):
+    panel = with_math(kind)
+    panel.view.edit_math([MUL])
+    panel.request_capture()
+    idle(qtbot, panel)
+    assert on_disk(panel, panel.saved[0].name).math == [MUL]
+    assert panel.last_capture_math == [MUL]
+
+    panel.view.edit_math([SUB])                         # on the capture that is shown: its file follows
+    assert on_disk(panel, panel.saved[0].name).math == [SUB]
+    assert panel.last_capture_math == [SUB] and [r.math for r in panel.changed] == [[SUB]]
+
+
+def test_math_is_saved_with_capture_all(with_math, qtbot):
+    panel = with_math()
+    panel.view.edit_math([MUL])
+    panel.request_bench_capture("run", {"id": "g", "started": "2027-01-02T10:00:00", "instruments": ["bench"]})
+    idle(qtbot, panel)
+    assert on_disk(panel, panel.saved[0].name).math == [MUL]
+
+
+def test_math_is_saved_with_a_live_frame(with_math, qtbot):
+    panel = with_math()
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: panel.last_capture is not None, timeout=5000)
+    panel.stop_live()
+    idle(qtbot, panel)
+    panel.view.edit_math([MUL])
+    assert panel.changed == [] and panel.library.list_captures() == []      # a frame has no file
+    panel.request_save_current_frame()
+    panel.view.edit_math([SUB])                         # while it is being saved
+    idle(qtbot, panel)
+    assert on_disk(panel, panel.saved[0].name).math == [SUB]
+
+
+def test_math_edited_during_a_capture_reaches_its_file(with_math, qtbot):
+    panel = with_math()
+    panel.view.edit_math([MUL])
+    panel.request_capture()
+    panel.view.edit_math([SUB])
+    idle(qtbot, panel)
+    assert on_disk(panel, panel.saved[0].name).math == [SUB] == panel.last_capture_math
+
+
+def test_math_that_cannot_be_written_is_said(with_math, qtbot):
+    panel = with_math()
+    panel.request_capture()
+    idle(qtbot, panel)
+
+    def locked(*_args, **_kwargs):
+        raise OSError("the file is locked")
+
+    panel.library.set_math = locked
+    panel.view.edit_math([MUL])
+    assert len(panel.said) == 1 and "Math not saved" in panel.said[0] and "the file is locked" in panel.said[0]
+
+
+def test_math_is_kept_for_each_scope(made, qtbot):
+    win, _worker, cfg = made
+    scope = InstrumentConfig("bench", "siglent-sds800x-hd", address=ADDRESS)
+    math = DeviceMath(cfg)
+    math.set("bench", [MUL])
+    math.set("other", [SUB])
+    panel = ScpiScopePanel(scope, win.library, fake=True, device_math=math)
+    qtbot.addWidget(panel)
+    assert panel.view.math() == [MUL]
+    panel.view.edit_math([])
+    assert math.get("bench") == [] and math.get("other") == [SUB]
+    panel.shutdown()

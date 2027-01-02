@@ -486,3 +486,51 @@ def test_stop_asks_if_a_supply_stays_on_while_the_boards_go_safe(qtbot, fake_ser
         qtbot.waitUntil(service.is_stopped, timeout=5000)
     finally:
         tray.close()
+
+
+def test_safe_state_from_the_tray(qtbot, described, monkeypatch):
+    """At once, without a question and without MetriDeck. It works also while the desktop is closed."""
+    service, asked = described.service, []
+    psu = OutputClient.connect(described.endpoint, "psu1", name="charger.py")
+    psu.apply("CH1", volts=5.0, amps=0.5, on=True)
+    real = service.bench_safe
+    monkeypatch.setattr(service, "bench_safe", lambda by, pid: asked.append((by, threading.current_thread())) or real(by, pid))
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        (action,) = [a for a in tray._menu.actions() if "Safe State" in a.text()]
+        assert action.isVisible()
+        action.trigger()
+        window = tray._safe_window
+        qtbot.waitUntil(window.isVisible, timeout=10000)
+        assert psu.view().output("CH1").state == "off" and "CH1" in window.text()
+        (by, thread), = asked
+        assert by == "the tray icon" and thread is not threading.main_thread()
+        assert not window.isModal() and window.rows == {} and "in MetriDeck" in window.text()
+        qtbot.waitUntil(lambda: "locked by Safe State" in tray.tooltip(), timeout=3000)
+    finally:
+        tray.close()
+        psu.close()
+    assert not tray._safe_window.isVisible()
+
+
+def test_safe_state_from_the_tray_that_fails_says_so(qtbot, described, monkeypatch):
+    def broken(by, pid):
+        raise OSError("the notes cannot be read")
+
+    monkeypatch.setattr(described.service, "bench_safe", broken)
+    tray = ServiceTray(described.service, QApplication.instance())
+    try:
+        tray._safe_action.trigger()
+        qtbot.waitUntil(tray._safe_window.isVisible, timeout=5000)
+        assert "SAFE STATE FAILED" in tray._safe_window.text() and "The notes cannot be read" in tray._safe_window.text()
+    finally:
+        tray.close()
+
+
+def test_no_safe_state_in_the_tray_with_nothing_to_switch(qtbot, metered):
+    service, _bench, _client, _ = metered
+    tray = ServiceTray(service, QApplication.instance())
+    try:
+        assert not tray._safe_action.isVisible()
+    finally:
+        tray.close()

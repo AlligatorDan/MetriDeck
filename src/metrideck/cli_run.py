@@ -60,9 +60,12 @@ def _say(text: str, *, err: bool = False) -> None:
               help="Where the folder of the run goes (default: MetriDeck\\runs in the documents folder).")
 @click.option("--junit", type=click.Path(dir_okay=False, path_type=Path), default=None, metavar="FILE",
               help="Write the result as JUnit XML, too, for a CI system.")
+@click.option("--report", "when", type=click.Choice(["always", "failed", "never"]), default="always", show_default=True,
+              help="When to write report.html into the folder of the run. failed: unless the run has passed or is done.")
+@click.option("--excel", is_flag=True, help="Write report.xlsx, too, whenever there is a report.")
 @click.pass_context
 def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str], bench: str | None, fake: bool, sim: str | None,
-        yes: bool, uut: str, operator: str, out_dir: Path | None, junit: Path | None) -> None:
+        yes: bool, uut: str, operator: str, out_dir: Path | None, junit: Path | None, when: str, excel: bool) -> None:
     """Carry out a test plan: a YAML file with the steps of a board test. With --fake, on simulators.
 
     The whole plan is checked first. Everything that is wrong with it is listed with its line, and nothing is switched.
@@ -82,8 +85,10 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
     as_json, fake = bool(ctx.obj["json"]), bool(fake or ctx.obj.get("fake"))
     if sim and not fake:
         raise click.UsageError("--sim says what simulated instruments read: it needs --fake", ctx)
-    if only_check and (uut or operator or out_dir or junit or yes):
-        raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out, --junit or --yes", ctx)
+    if excel and when == "never":
+        raise click.UsageError("--excel needs a report: leave out --report never", ctx)
+    if only_check and (uut or operator or out_dir or junit or excel or yes):
+        raise click.UsageError("--check carries nothing out, so it takes no --uut, --operator, --out, --junit, --excel or --yes", ctx)
     somebody_there = _has_terminal() and not as_json
     with _exit_codes(ctx):
         try:
@@ -118,6 +123,8 @@ def run(ctx: click.Context, plan: str, only_check: bool, bindings: dict[str, str
                 write_junit(record, junit)
         finally:                                    # (JSON in ASCII, which every output takes)
             _say(json.dumps(record.to_json(), indent=2) if as_json else "\n".join(_result(record)))
+        if when == "always" or when == "failed" and record.exit_code:
+            _write_reports(record, excel=excel, quiet=as_json)
         ctx.exit(record.exit_code)
 
 
@@ -131,6 +138,21 @@ def _may_start(checked: CheckedPlan, uut: str, what: list[str]) -> bool:
         return click.confirm("Start?", default=False)
     except click.Abort:
         return False
+
+
+def _write_reports(record: RunRecord, *, excel: bool, quiet: bool) -> None:
+    """One that cannot be written changes nothing about the result of the run: it can be made again from the record."""
+    from .records.run_report import write_excel, write_html
+
+    for write in (write_html, *([write_excel] if excel else [])):
+        try:
+            path = write(record)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - whatever it is, the exit code has to say how the run ended
+            _say(f"warning: the report could not be written: {exc or type(exc).__name__}. "
+                 f'To try again: metrideck report "{record.folder}"', err=True)
+        else:
+            if not quiet:
+                _say(f"Report: {path}")
 
 
 def _ask(text: str, question: bool) -> bool | None:

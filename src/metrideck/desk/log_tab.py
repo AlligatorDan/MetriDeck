@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
                                QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -28,6 +28,7 @@ from .. import colours
 from ..config import DeskConfig
 from ..records.library import Library
 from .capture_tab import capture_style
+from .files import choose_file, choose_new_file
 from .io_rows import unit_shown
 from .log_worker import LogWorker
 from ..quantities import reading_label
@@ -596,7 +597,7 @@ class LogTab(QWidget):
         if not parquet_available():
             self._say('Parquet export requires pyarrow: install with pip install "metrideck[parquet]"')
             return
-        path, _f = QFileDialog.getSaveFileName(
+        path = choose_new_file(
             self, "Export log to Parquet", str(csv_path.with_suffix(".parquet")), "Parquet file (*.parquet)"
         )
         if not path:
@@ -765,8 +766,7 @@ class LogTab(QWidget):
     # ---- presets -----------------------------------------------------------------------------------------
 
     def _save_preset(self) -> None:
-        path, _f = QFileDialog.getSaveFileName(self, "Save log preset", str(Path.home()),
-                                               "Log preset (*.json)")
+        path = choose_new_file(self, "Save log preset", str(Path.home()), "Log preset (*.json)")
         if not path:
             return
         try:
@@ -777,8 +777,7 @@ class LogTab(QWidget):
         self._say(f"Log preset saved: {path}")
 
     def _load_preset(self) -> None:
-        path, _f = QFileDialog.getOpenFileName(self, "Load log preset", str(Path.home()),
-                                               "Log preset (*.json)")
+        path = choose_file(self, "Load log preset", str(Path.home()), "Log preset (*.json)")
         if not path:
             return
         try:

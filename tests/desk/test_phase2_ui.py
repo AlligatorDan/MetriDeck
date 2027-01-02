@@ -880,14 +880,14 @@ def test_sparkline_relative_vs_absolute_trend_mode_and_persistence(qtbot, tmp_pa
     qtbot.addWidget(deck)
 
     assert deck.trend_mode() == "relative"
-    assert deck.trend_mode_button.text() == "Trend: Rel"
-    assert all(w.trend_mode() == "relative" and w.trend_mode_button.text() == "Rel" for w in deck.tile_widgets())
+    assert deck.trend_mode_button.text() == "Trend: Fit"
+    assert all(w.trend_mode() == "relative" and w.trend_mode_button.text() == "Fit" for w in deck.tile_widgets())
 
     # Toggle whole deck to Absolute
     deck.trend_mode_button.click()
     assert deck.trend_mode() == "absolute"
-    assert deck.trend_mode_button.text() == "Trend: Abs"
-    assert all(w.trend_mode() == "absolute" and w.trend_mode_button.text() == "Abs" for w in deck.tile_widgets())
+    assert deck.trend_mode_button.text() == "Trend: Zero"
+    assert all(w.trend_mode() == "absolute" and w.trend_mode_button.text() == "Zero" for w in deck.tile_widgets())
 
     # Override tile 0 back to Relative while preserving its sparkline samples
     t0 = deck.tile_widgets()[0]
@@ -895,7 +895,7 @@ def test_sparkline_relative_vs_absolute_trend_mode_and_persistence(qtbot, tmp_pa
     t0.update_reading(5.1, unit="V")
     t0.trend_mode_button.click()
     assert t0.trend_mode() == "relative"
-    assert t0.trend_mode_button.text() == "Rel"
+    assert t0.trend_mode_button.text() == "Fit"
     assert t0.sparkline.samples() == [5.0, 5.1]
     assert deck.tile_widgets()[1].trend_mode() == "absolute"
 
@@ -907,7 +907,7 @@ def test_sparkline_relative_vs_absolute_trend_mode_and_persistence(qtbot, tmp_pa
     qtbot.addWidget(restored)
     restored.load_state(DeskConfig.load(cfg_path).meter_deck)
     assert restored.trend_mode() == "absolute"
-    assert restored.trend_mode_button.text() == "Trend: Abs"
+    assert restored.trend_mode_button.text() == "Trend: Zero"
     restored.recall_layout("Abs Mix")
     assert restored.tile_widgets()[0].trend_mode() == "relative"
     assert restored.tile_widgets()[1].trend_mode() == "absolute"

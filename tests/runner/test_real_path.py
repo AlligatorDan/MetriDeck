@@ -533,6 +533,17 @@ def test_it_does_not_ask(bench, cli):
     assert cli(POWER + CHECK, "--yes", json=True).exit_code == 0
 
 
+def test_the_report_shows_what_went_into_the_library(bench, cli):
+    """The capture of a real run is not in the folder of the run."""
+    r = cli(GENERATOR + wait(1) + SHOT, "--yes", "--excel")
+    assert r.exit_code == 0, r.output
+    folder, = (bench.folder / "runs").iterdir()
+    page, (shot,) = (folder / "report.html").read_text("utf-8"), RunRecord.load(folder).step("shot").files
+    assert Path(shot).is_relative_to(bench.folder / "library") and Path(shot).as_uri() in page
+    assert page.count("<svg") == 1 and "cannot be shown" not in page and "Simulated instruments" not in page
+    assert (folder / "report.xlsx").stat().st_size > 0
+
+
 def test_nobody_is_there_to_be_asked(bench, cli):
     for r in (cli(POWER + CHECK), cli(POWER + CHECK, says="y\n", json=True)):
         assert r.exit_code == 2 and "switches rail on real instruments" in r.output and "--yes" in r.output

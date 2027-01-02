@@ -44,7 +44,6 @@ The entries below apply to `v0.6.0`. "Reproduced" means with simulators or sampl
 | K54 | An answer that comes after its time counts from when MetriDeck reads it | Nobody listens between two messages, so contact with a board can seem open for up to a quarter of `timeout_s` longer than it was, or up to a second with several Modbus modules. The timer of the firmware does not depend on that | Seen on the simulator |
 | K55 | If a line typed in the terminal changes something later, or again and again, everything on the board is made safe | MetriDeck reads every output after the line and takes what it finds for what was wanted. An output that changes after that was changed by nobody MetriDeck knows of | By design. Put such a function into the description file as an action |
 | K56 | A board that another program uses without having it in the instrument list has no place in the I/O tab | `metrideck status` and `metrideck io status` show it, and a Safe State covers it | By design, for now |
-| K57 | While the window that chooses a file or folder is open, the **Safe State** button cannot be clicked | That window belongs to Windows. Close it, or run `metrideck safe` in a terminal window. Every question of MetriDeck itself has a **Safe State** button of its own | By design |
 
 ## Meters, logs and analysis
 

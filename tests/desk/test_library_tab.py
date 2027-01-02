@@ -729,3 +729,41 @@ def test_timebase_from_hantek_or_fluke_setting():
 
 def test_library_header_says_timebase():
     assert lt.CAPTURE_HEADERS[4] == "Timebase"
+
+
+# ---- LCR sweeps and batches --------------------------------------------------------------------------------
+def test_lcr_sweeps_and_batches_are_listed(rig, monkeypatch):
+    """They were saved "to Library", and the Library did not show them."""
+    from metrideck.instruments.openlcr import BatchSpec, CapacitorDut, FakeLCRLink, OpenLCR
+
+    shown = []
+    monkeypatch.setattr(lt, "show_in_folder", lambda path: shown.append(path))
+    rig.tab.refresh()
+    assert rig.tab.lcr_table.isHidden() and rig.tab.lcr_label.isHidden()
+
+    library, lcr = rig.win.library, OpenLCR(FakeLCRLink(CapacitorDut(100e-6, esr_ohm=0.25)))
+    session = lcr.batch_session(BatchSpec(nominal=100e-6, unit="F", tol_pct=10.0), name="Bag of 100 µF")
+    session.record_manual(label="C1")
+    batch = library.save_lcr_batch(session.result(), notes="from the drawer")
+    sweep = library.save_lcr_sweep(lcr.sweep([100, 1000, 10000], name="One of them"))
+    bad = library.save_lcr_sweep(lcr.sweep([100], name="Cut off"))
+    bad.path.write_text("{", encoding="utf-8")
+    rig.win.meters_page.sweep_saved.emit(sweep)                 # as the page of the meter says it
+    t = rig.tab.lcr_table
+    assert not t.isHidden() and not rig.tab.lcr_label.isHidden()
+    rows = {t.item(r, 0).data(lt.Qt.UserRole).path: [t.item(r, c).text() for c in range(t.columnCount())]
+            for r in range(t.rowCount())}
+    assert set(rows) == {batch.path, sweep.path, bad.path}
+    assert rows[sweep.path][1:3] == ["One of them", "Sweep"] and rows[sweep.path][3].startswith("3 points, ")
+    assert rows[batch.path][1:] == ["Bag of 100 µF", "Batch", "1 part: 1 PASS, 0 FAIL", "from the drawer"]
+    assert rows[bad.path][3] == "Damaged"
+    assert rows[sweep.path][0] == f"{lt.datetime.fromtimestamp(sweep.created.timestamp()):%Y-%m-%d %H:%M:%S}"   # not UTC
+
+    row = next(r for r in range(3) if t.item(r, 0).data(lt.Qt.UserRole).path == batch.path)
+    t.cellDoubleClicked.emit(row, 0)                            # nothing is selected yet
+    assert shown == []
+    t.selectRow(row)
+    t.cellDoubleClicked.emit(row, 0)
+    assert shown == [batch.csv_path]
+    rig.tab.refresh()
+    assert rig.tab._selected_lcr().path == batch.path           # and it stays selected

@@ -1,22 +1,22 @@
-"""MetriDeck's Library tab: browse, rename, annotate, open and delete captures; list report folders."""
+"""MetriDeck's Library tab: browse, rename, annotate, open and delete captures; list logs, LCR files and report folders."""
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSizePolicy, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import colours
 from ..config import DeskConfig
-from ..records.library import CaptureRecord, Library, display_group, group_mark, is_log_group
+from ..records.library import (CaptureRecord, LcrBatchRecord, LcrSweepRecord, Library, display_group, group_mark,
+                               is_log_group)
+from .files import choose_file, choose_folder, open_path, show_in_folder
 from .listing import CaptureLister
 from ..quantities import eng, points, short_channel_label
 from .swatch import channels_icon
@@ -27,6 +27,7 @@ GROUP_COL = CAPTURE_HEADERS.index("Group")
 CHANNELS_COL = CAPTURE_HEADERS.index("Channels")
 LOG_HEADERS = ("Time", "Name", "Rows", "Instruments", "Stopped")
 LOG_PATH_COL = 0
+LCR_HEADERS = ("Time", "Name", "Kind", "Result", "Notes")
 SORT_ROLE = Qt.UserRole + 1
 NAME_MAX = 420                              # px: the Name column fits its longest name up to this width
 GREY = QBrush(QColor(140, 140, 140))
@@ -254,7 +255,7 @@ class FoldersDialog(QDialog):
         self.resize(560, 0)
 
     def _browse(self, e: QLineEdit, label: str) -> None:
-        d = QFileDialog.getExistingDirectory(self, label, e.text())
+        d = choose_folder(self, label, e.text())
         if d:
             e.setText(d)
 
@@ -337,6 +338,22 @@ class LibraryTab(QWidget):
         self.logs_table.customContextMenuRequested.connect(self._log_menu)
         self.logs_table.cellDoubleClicked.connect(lambda _r, _c: self.show_selected_log())
 
+        # OpenLCR sweeps and component batches; hidden as long as there are none
+        self.lcr_label = QLabel("LCR sweeps and batches (double-click to show the file in its folder)")
+        self.lcr_table = QTableWidget(0, len(LCR_HEADERS))
+        self.lcr_table.setHorizontalHeaderLabels(LCR_HEADERS)
+        self.lcr_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.lcr_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.lcr_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.lcr_table.setShowGrid(False)
+        self.lcr_table.setMinimumHeight(70)
+        self.lcr_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.lcr_table.horizontalHeader().setStretchLastSection(True)
+        self.lcr_table.verticalHeader().hide()
+        self.lcr_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lcr_table.customContextMenuRequested.connect(self._lcr_menu)
+        self.lcr_table.cellDoubleClicked.connect(lambda _r, _c: self.show_selected_lcr())
+
         self.analyse_button = QPushButton("Analyse")
         self.analyse_button.setToolTip("Open the selected capture in the Analyse tab (double-click)")
         self.report_button = QPushButton("Add to report")
@@ -383,6 +400,8 @@ class LibraryTab(QWidget):
         lay.addLayout(buttons)
         lay.addWidget(QLabel("Logs (double-click to show the log in its folder)"))
         lay.addWidget(self.logs_table, 2)
+        lay.addWidget(self.lcr_label)
+        lay.addWidget(self.lcr_table, 2)
         lay.addWidget(QLabel("Reports (double-click to open the folder)"))
         lay.addWidget(self.reports_table, 2)
         lay.addWidget(self.folders_label)
@@ -391,8 +410,9 @@ class LibraryTab(QWidget):
 
     # ---- listing -------------------------------------------------------------------------------
     def refresh(self) -> None:
-        """Reports, logs and folders now; the captures when the background listing arrives."""
+        """Reports, logs, LCR files and folders now; the captures when the background listing arrives."""
         self.lister.refresh()
+        self._fill_lcr()
         self._fill_reports()
         self._fill_logs()
         self.folders_label.setText(f"Captures: {self.library.dir}    Logs: {self.config.logs_dir}    "
@@ -577,12 +597,59 @@ class LibraryTab(QWidget):
 
     def show_selected_log(self) -> None:
         path = self.selected_log()
-        if path is None:
-            return
+        if path is not None:
+            self._show_in_folder(path)
+
+    def _show_in_folder(self, path: Path | str) -> None:
         try:
-            subprocess.Popen(["explorer", "/select,", path])        # Windows: the folder, file selected
+            show_in_folder(path)
         except OSError as e:
             self.message.emit(f"Could not open the folder: {e}")
+
+    # ---- LCR sweeps and batches ----------------------------------------------------------------
+    def _fill_lcr(self) -> None:
+        """Every saved sweep and batch of an OpenLCR, newest first."""
+        found = sorted([*self.library.list_lcr_sweeps(), *self.library.list_lcr_batches()],
+                       key=lambda r: (r.created_epoch_seconds, r.path.name), reverse=True)
+        t = self.lcr_table
+        chosen = self._selected_lcr()
+        t.setRowCount(len(found))
+        for r, rec in enumerate(found):
+            if isinstance(rec, LcrSweepRecord):
+                kind, result = "Sweep", f"{rec.points} points, {rec.func}/{rec.sec}"
+            else:
+                kind, result = "Batch", f"{rec.total} part{'' if rec.total == 1 else 's'}: {rec.pass_count} PASS, {rec.fail_count} FAIL"
+                result += f", {rec.open_count} OPEN" if rec.open_count else ""
+            for c, text in enumerate((rec.created_label, rec.name, kind, "Damaged" if rec.error else result, rec.notes)):
+                it = QTableWidgetItem(text)
+                it.setData(Qt.UserRole, rec)
+                it.setToolTip(rec.error or (text if c in (NAME_COL, len(LCR_HEADERS) - 1) else rec.path.name))
+                if rec.error:
+                    it.setForeground(GREY)
+                t.setItem(r, c, it)
+            if chosen is not None and rec.path == chosen.path:
+                t.selectRow(r)
+        for c in range(len(LCR_HEADERS) - 1):
+            t.resizeColumnToContents(c)
+        t.setColumnWidth(NAME_COL, min(t.columnWidth(NAME_COL), NAME_MAX))
+        self.lcr_label.setVisible(bool(found))
+        t.setVisible(bool(found))
+
+    def _selected_lcr(self) -> LcrSweepRecord | LcrBatchRecord | None:
+        sel = self.lcr_table.selectedItems()
+        return sel[0].data(Qt.UserRole) if sel else None
+
+    def show_selected_lcr(self) -> None:
+        rec = self._selected_lcr()
+        if rec is not None:                 # the table of values, which other programs open, if it is there
+            self._show_in_folder(rec.csv_path if rec.csv_path.exists() else rec.path)
+
+    def _lcr_menu(self, pos) -> None:
+        if self.lcr_table.itemAt(pos) is None:
+            return
+        m = QMenu(self)
+        m.addAction("Show in folder").triggered.connect(self.show_selected_lcr)
+        m.exec(self.lcr_table.viewport().mapToGlobal(pos))
 
     def _log_menu(self, pos) -> None:
         if self.logs_table.itemAt(pos) is None:
@@ -594,6 +661,9 @@ class LibraryTab(QWidget):
 
     def on_capture_saved(self, _rec=None) -> None:
         self.refresh()
+
+    def on_lcr_saved(self, _rec=None) -> None:
+        self._fill_lcr()
 
     def showEvent(self, event) -> None:
         self.refresh()
@@ -629,12 +699,8 @@ class LibraryTab(QWidget):
 
     def _on_show(self) -> None:
         rec = self._selected()
-        if rec is None:
-            return
-        try:
-            subprocess.Popen(["explorer", "/select,", str(rec.npz)])      # Windows: the folder, file selected
-        except OSError as e:
-            self.message.emit(f"Could not open the folder: {e}")
+        if rec is not None:
+            self._show_in_folder(rec.npz)
 
     def _rename(self) -> None:
         sel = self.captures_table.selectedItems()
@@ -690,7 +756,7 @@ class LibraryTab(QWidget):
 
     # ---- buttons -------------------------------------------------------------------------------
     def _on_open(self) -> None:
-        path, _f = QFileDialog.getOpenFileName(
+        path = choose_file(
             self,
             "Open capture",
             str(self.library.dir),
@@ -717,7 +783,7 @@ class LibraryTab(QWidget):
     def _on_import(self) -> None:
         if not self.import_button.isEnabled():
             return
-        path, _f = QFileDialog.getOpenFileName(
+        path = choose_file(
             self,
             "Import oscilloscope capture",
             str(self.library.dir),
@@ -786,6 +852,6 @@ class LibraryTab(QWidget):
         if it is None:
             return
         try:
-            os.startfile(it.data(Qt.UserRole))              # Windows only
-        except (OSError, AttributeError) as e:
+            open_path(it.data(Qt.UserRole))
+        except OSError as e:
             QMessageBox.warning(self, "Reports", f"Could not open {it.data(Qt.UserRole)}: {e}")

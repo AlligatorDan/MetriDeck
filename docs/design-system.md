@@ -27,28 +27,30 @@ Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py)
 
 | Token | Dark | Light | Usage |
 | --- | --- | --- | --- |
-| `bg` (Window canvas) | `#181b21` | `#eff1f5` | Main tab canvas, recessed areas behind cards |
+| `bg` (Window canvas) | `#1b1d22` | `#efefef` | Main tab canvas, recessed areas behind cards |
 | `surface` (Elevated card) | `#232730` | `#ffffff` | `QGroupBox` cards, `#benchLaneCard`, table headers |
-| `footer_surface` | `#20232b` | `#ffffff` | `#waveformFooter` elevated plot footer |
-| `recessed` (Input / pill fill) | `#171a21` | `#f4f6fa` | `QLineEdit`, `QComboBox`, `QSpinBox`, `#flukeKVTable` value pills, lists & tables |
-| `border` | `#353b4a` | `#cfd5df` | Card outlines, input borders, option pill outlines |
-| `border_subtle` | `#2a2f3b` | `#dfe4ec` | Row hairlines, splitter handles, tab bar bottom hairline |
+| `footer_surface` (in `plot.py`) | `#20232b` | `#ffffff` | `#waveformFooter` elevated plot footer |
+| `recessed` (Input / pill fill) | `#15171c` | `#f8f9fb` | `QLineEdit`, `QComboBox`, `QSpinBox`, `#flukeKVTable` value pills, lists & tables |
+| `border` | `#323744` | `#cfd5df` | Card outlines, input borders, option pill outlines |
+| `border_subtle` | `#282c36` | `#dce1e8` | Row hairlines, splitter handles, tab bar bottom hairline |
 | `fg` (Primary text) | `#e6e9ef` | `#181c24` | Primary labels, active values, headings |
-| `muted` (Secondary text) | `#9aa3b2` | `#5a6372` | Form row labels, inactive tab labels, table headers, folder paths |
-| `accent` (Interactive focus / active) | `#3b82f6` | `#2563eb` | Active tab underline, focused input border, active instrument pill border |
-| `btn_bg` / `btn_hover` / `btn_pressed` | `#2b303c` / `#353c4c` / `#222733` | `#ffffff` / `#eef1f6` / `#e2e7f0` | Standard secondary buttons |
+| `muted` (Secondary text) | `#949cab` | `#5c6474` | Form row labels, inactive tab labels, table headers, folder paths |
+| `accent` (Interactive focus / active) | `#3b82f6` | `#1f6fbf` | Active tab underline, focused input border, active instrument pill border |
+| `btn_bg` / `btn_hover` / `btn_pressed` | `#272b35` / `#313643` / `#1f232c` | `#ffffff` / `#f0f3f7` / `#e3e8ef` | Standard secondary buttons |
 
 ### Semantic Actions & Channel Identity
 
+The channels have two colours in the light theme: one for lines, bars and swatches (`colours.trace`) and a darker one for text (`colours.text`).
+
 | Role | Dark | Light | Where Used |
 | --- | --- | --- | --- |
-| **Primary CTA** (`capture_style`) | `#1f6feb` (blue fill, white text) | `#1f6feb` | `Capture`, `Capture all`, `Run`, `Start`, `Export`, `Run Sweep` |
+| **Primary CTA** (`capture_style`) | `#1f6fbf` (blue fill, white text) | `#1f6fbf` | `Capture`, `Capture all`, `Run`, `Start`, `Export`, `Run Sweep` |
 | **Active Live / Streaming** (`live_style`) | Green fill while frames stream | Green fill | `Live` toggle button (only green while actively streaming), `Live · Pause` in watch deck |
-| **Channel 1 / A** (`ch1`) | `#f2c744` | `#8a6500` | Trace, axis, swatch, channel button, `QGroupBox[accent="ch1"]` 3 px left bar |
-| **Channel 2 / B** (`ch2`) | `#3fc1f5` | `#00628c` | Trace, axis, swatch, channel button, `QGroupBox[accent="ch2"]` 3 px left bar |
-| **Channel 3 / C** (`ch3`) | `#5cd68a` | `#157a3c` | 4-channel scopes (`QGroupBox[accent="ch3"]`) |
-| **Channel 4 / D** (`ch4`) | `#f59a4a` | `#b25000` | 4-channel scopes (`QGroupBox[accent="ch4"]`) |
-| **Generator** (`gen`) | `#e070d8` | `#8a2585` | DDS / AWG card (`QGroupBox[accent="gen"]`) and status indicator |
+| **Channel 1 / A** (`ch1`) | `#f2c744` | line `#b8860b`, text `#8a6500` | Trace, axis, swatch, channel button, `QGroupBox[accent="ch1"]` 3 px left bar |
+| **Channel 2 / B** (`ch2`) | `#3fc1f5` | line `#0077aa`, text `#00628c` | Trace, axis, swatch, channel button, `QGroupBox[accent="ch2"]` 3 px left bar |
+| **Channel 3 / C** (`ch3`) | `#5fd38d` | line `#1d8a4c`, text `#17703d` | 4-channel scopes (`QGroupBox[accent="ch3"]`) |
+| **Channel 4 / D** (`ch4`) | `#ff8c69` | line `#c2502b`, text `#a3411f` | 4-channel scopes (`QGroupBox[accent="ch4"]`) |
+| **Generator** (`gen`) | `#e070d8` | line `#a0309a`, text `#8a2585` | DDS / AWG card (`QGroupBox[accent="gen"]`) and status indicator |
 | **Status Dots** (`green` / `amber` / `red`) | `colours.trace(...)` | `colours.trace(...)` | Top instrument strip pills, status bar, BenchView lane headers, watch deck tiles |
 
 ---
@@ -115,7 +117,7 @@ Defined in [`src/metrideck/service/theme.py`](../src/metrideck/service/theme.py)
   - Dynamically fit table height to rows (`_fit_readings_height`, `_fit_settings_height`) and hide `Other settings` when it has zero rows under a settings form.
 
 ### 4.4 Primary vs. Secondary Actions
-- Reserve `capture_style(dark)` (solid `#1f6feb` blue fill) for the **one primary action per view**:
+- Reserve `capture_style(dark)` (solid `#1f6fbf` blue fill) for the **one primary action per view**:
   - Waveforms: `Capture` / `Capture A+B` / `Capture all`
   - Meters (OpenLCR): `Run Sweep`
   - Log: `Start`

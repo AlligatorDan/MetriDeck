@@ -10,6 +10,7 @@ Follows `docs/design-system.md` identically to `CaptureTab`:
 """
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from collections import deque
@@ -43,6 +44,7 @@ from . import setup_form
 from .capture_bar import CaptureMeta
 from .capture_tab import capture_style, live_style
 from ..records.library import Library
+from .math_keeper import MathKeeper
 from .plot import WaveformView
 from ..quantities import parse_typed
 from .status import instrument_view
@@ -102,6 +104,7 @@ class ScpiScopePanel(QWidget):
         *,
         fake: bool = False,
         driver: ScpiScopeBase | None = None,
+        device_math=None,
     ) -> None:
         super().__init__(parent)
         self.config = config
@@ -134,7 +137,6 @@ class ScpiScopePanel(QWidget):
         self._last_capture_name: str | None = None
         self._last_capture_settings: dict[str, str] | None = None
         self._last_capture_record: object = None
-        self._last_capture_math: list[dict] = []
         self._last_summary = "settings not read"
         self._settings_seen = False
         self._bench_saving: object = None
@@ -159,6 +161,9 @@ class ScpiScopePanel(QWidget):
         self._confirmed: dict[QWidget, str | bool | None] = {}     # what a list or tick box goes back to if the scope refuses
 
         self._build_ui()
+        # the math of this scope: kept for it, saved with every capture, and written again to the one shown when edited
+        self.math_keeper = MathKeeper(self, config.id, self.view, library, device_math, self._math_failed,
+                                      on_rewritten=self._on_math_rewritten)
         self.primary_capture_button = self.capture_button
         self.capture_buttons = {"normal": self.capture_button}
         self.refresh_button = self.read_button
@@ -179,7 +184,19 @@ class ScpiScopePanel(QWidget):
 
     @property
     def last_capture_math(self) -> list[dict]:
-        return list(self._last_capture_math)
+        """The math the bench lane draws: the saved record's own, else this page's setup."""
+        rec = self._last_capture_record
+        return self.view.math() if rec is None else copy.deepcopy(list(rec.math))
+
+    def _math_failed(self, text: str) -> None:
+        self._status_label.setText("Error")
+        self._status_label.setToolTip(text)
+        self.message.emit(self._named(text))
+
+    def _on_math_rewritten(self, fresh) -> None:
+        if self._last_capture_record is not None and self._last_capture_record.npz == fresh.npz:
+            self._last_capture_record = fresh
+        self.record_changed.emit(fresh)
 
     # ---- UI construction (Option B: Scope-First Canvas) ------------------------------------------
     def _build_ui(self) -> None:
@@ -524,6 +541,7 @@ class ScpiScopePanel(QWidget):
         self.stop_live()
         depth = self._selected_depth()
         name, notes = self.meta.take()
+        math = self.view.math()
         self._capturing = True
         self.capture_button.setEnabled(False)
 
@@ -534,6 +552,7 @@ class ScpiScopePanel(QWidget):
                 name=name,
                 notes=notes,
                 settings=st,
+                math=math,
             )
             return cap, st, rec
 
@@ -611,17 +630,21 @@ class ScpiScopePanel(QWidget):
         cap = self._last_capture
         st = dict(self._last_capture_settings or {})
         name, notes = self.meta.take()
+        math, save = self.view.math(), object()
+        self.math_keeper.begin(save, cap)               # an edit from now on waits for the file
 
         def _save(_drv: Any):
-            return self.library.save_capture(cap, name=name, notes=notes, settings=st)
+            return self.library.save_capture(cap, name=name, notes=notes, settings=st, math=math)
 
         def _done(rec: Any, error: str) -> None:
             if error or rec is None:
+                self.math_keeper.saved(save, None, cap, False)
                 return
             if self._last_capture is cap:                       # else Live has gone on to the next frame
                 self._last_capture_record = rec
                 self._last_capture_name = rec.name
                 self.view.set_capture_info(rec.name, cap, st)
+            self.math_keeper.saved(save, rec, cap, False)
             self.meta.advance(rec.name)
             self.capture_saved.emit(rec)
             self.message.emit(f"{self._display_name}: saved frame {rec.name}")
@@ -638,6 +661,10 @@ class ScpiScopePanel(QWidget):
             self._show_settings(st, typed_too=False)        # somebody may have turned a knob
         self.view.set_capture_info(None if live else self._last_capture_name, cap, st, live=live)
         self.view.show_capture(cap)
+        if rec is None:
+            self.math_keeper.show(cap)
+        else:                                           # with the math of now, if it was edited meanwhile
+            self.math_keeper.saved(None, rec, cap, True)
 
     def _update_summary(self, st: dict[str, str]) -> None:
         parts: list[str] = []
@@ -661,7 +688,7 @@ class ScpiScopePanel(QWidget):
     def request_bench_capture(self, tag: object, group: dict, *, captures_dir: Path | None = None) -> None:
         self.stop_live()                    # as Capture does: the next frame would replace what was captured
         self._bench_saving = tag
-        depth = self._selected_depth()
+        depth, math = self._selected_depth(), self.view.math()
 
         def _do(drv: ScpiScopeBase):
             cap, st = drv.capture_with_settings(depth=depth)
@@ -671,6 +698,7 @@ class ScpiScopePanel(QWidget):
                 settings=st,
                 group=group,
                 captures_dir=captures_dir,
+                math=math,
             )
             return cap, st, rec
 
