@@ -141,9 +141,10 @@ class Case:
     def is_safe(self, name: str) -> bool:
         return self.outputs[name].same(self.board.wanted(name), self.outputs[name].safe)
 
-    def sure(self, name: str) -> bool:
-        """MetriDeck knows what it does, and says so. (Told to be safe, but not so: only if nobody can know that.)"""
-        io, view = self.io, self.io.view().output(name)
+    def sure(self, name: str, seen: IoView | None = None) -> bool:
+        """MetriDeck knows what it does, and says so. (Told to be safe, but not so: only if nobody can know that.)
+        `seen`: the view of this very moment, if there is one. It is looked at so often that making it is what takes time."""
+        io, view = self.io, (seen or self.io.view()).output(name)
         out, module = io._outs[name], io._board.module(name) if io._link else None
         in_vain = view.state == "sent" and view.asked == view.safe and not self.is_safe(name) and name not in self.unseen
         says_so = view.state in ("away", "sent") or out.typed and not out.spec.readback         # (that nobody knows)
@@ -159,7 +160,7 @@ class Case:
                 now < max(self.pressed_at, self.mended_at) + 31         # (nobody needs it, or knows that somebody was there)
             if self.is_safe(name):
                 self.by_hand.discard(name)
-            sure = self.sure(name) and not (by_itself and self.board.nobody_watches_over(name))
+            sure = self.sure(name, view) and not (by_itself and self.board.nobody_watches_over(name))
             if self.is_safe(name) or sure or name in self.helpless | self.unseen or self.broken and not by_itself or seldom:
                 self.unsure_since.pop(name, None)
             else:
