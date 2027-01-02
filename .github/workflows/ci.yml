@@ -213,7 +213,7 @@ jobs:
             libegl1 libgl1 libxkbcommon0 libdbus-1-3 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
-            fontconfig
+            fontconfig gdb
 
       - name: Install the oldest version of every package
         run: |
@@ -223,7 +223,23 @@ jobs:
 
       - name: Run non-hardware test suite
         timeout-minutes: 20
-        run: python -m pytest -n auto --dist loadscope --shard=${{ matrix.shard }} --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
+        # A process that crashes leaves a core dump for the step below: Python's own dump cannot say where in Qt it was.
+        run: |
+          mkdir -p "$RUNNER_TEMP/cores"
+          sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/cores/core.%p"
+          ulimit -c unlimited
+          python -m pytest -n auto --dist loadscope --shard=${{ matrix.shard }} --timeout=180 --timeout-method=thread --max-worker-restart=0 -o faulthandler_timeout=240 --ignore=tests/bench_tool --ignore=tests/auxio
+
+      - name: Where it crashed
+        if: failure()
+        timeout-minutes: 3
+        run: |
+          shopt -s nullglob
+          for core in "$RUNNER_TEMP"/cores/core.*; do
+            echo "::group::$core"
+            gdb -batch -ex "info sharedlibrary" -ex "bt 60" -ex "info registers" -ex "x/8i \$pc" -ex "thread apply all bt 25" "$(python -c 'import sys; print(sys.executable)')" "$core" 2>&1 || true
+            echo "::endgroup::"
+          done
 
   io-boards:
     # headless-only install: tests/auxio has zero PySide6 imports, saving ~500 MB per shard
