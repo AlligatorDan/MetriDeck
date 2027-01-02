@@ -10,6 +10,7 @@ import contextlib
 import logging
 import math
 import re
+import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +36,7 @@ def steps_1_2_5(smallest: float, largest: float) -> tuple[float, ...]:
 STEPS_500UV_TO_10V = steps_1_2_5(500e-6, 10.0)
 STEPS_1NS_TO_10S = steps_1_2_5(1e-9, 10.0)
 
+_LIVE_SETTINGS_S = 1.0          # how old the settings of a live frame may be, if the capture shows no change
 _LEVELS = frozenset({"rms", "vpp", "mean", "vmax", "vmin"})     # the metrics that a clipped signal does not have
 
 _TRACE_METRICS: dict[str, str] = {
@@ -155,6 +157,7 @@ class ScpiScopeBase:
     memory_depths: tuple[str, ...] = ()
     probe_choices: tuple[int, ...] = (1, 10, 100)
     max_points: int | None = None
+    has_remote_mode: bool = False       # `set_remote_mode`: faster frames, without traces on its own screen
 
     def __init__(
         self,
@@ -167,6 +170,7 @@ class ScpiScopeBase:
         self._holds = 0                                         # nested `_hold_session`: the link stays the same within
         self._link_lost = False                                 # closed to change over, and the new one did not open
         self._reopen: Callable[[], Transport] | None = None     # opens the same link again
+        self._live_seen: tuple[tuple, dict[str, str], float] | None = None     # see `live_frame`
         self._watch: ServiceWatch | None = None                 # of a direct connection: for a service that has it
         if channel_count is not None:
             self.channel_count = int(channel_count)
@@ -363,8 +367,39 @@ class ScpiScopeBase:
         try:
             return self.settings()
         except DsoError as exc:
-            log.warning("%s: captured, but its settings could not be read: %s", self.display_name, exc)
-            return {"Model": self.display_name, "Settings not read": str(exc)}
+            return self._why_no_settings(exc)
+
+    def _why_no_settings(self, exc: DsoError) -> dict[str, str]:
+        log.warning("%s: captured, but its settings could not be read: %s", self.display_name, exc)
+        return {"Model": self.display_name, "Settings not read": str(exc)}
+
+    def live_frame(self, *, depth: int | None = None, reread: bool = False) -> tuple[Capture, dict[str, str]]:
+        """A capture and its settings, for a program that shows one after the other.
+
+        To read all settings takes longer than the capture. So they are read again if the capture shows a change (of
+        the channels, V/div, offset or time base), with `reread`, and once a second: what the capture does not show,
+        such as the trigger level, can be that old."""
+        with self._hold_session():
+            cap = self.capture(depth=depth)
+            shape = tuple((ch, tr.vdiv, tr.offset, tr.srate, len(tr.volts)) for ch, tr in sorted(cap.traces.items()))
+            seen, self._live_seen = self._live_seen, None
+            if seen is not None and not reread and seen[0] == shape and time.monotonic() - seen[2] < _LIVE_SETTINGS_S:
+                self._live_seen = seen
+                return cap, dict(seen[1])
+            try:
+                settings = self.settings()
+            except DsoError as exc:
+                return cap, self._why_no_settings(exc)
+            self._live_seen = shape, dict(settings), time.monotonic()
+            return cap, settings
+
+    def live_pause_s(self, cap: Capture) -> float:
+        """How long a program that shows one capture after the other leaves the scope alone after this one.
+
+        Several channels are read while the scope is stopped (`_stopped`), so it then needs time for a new record."""
+        if len(cap.traces) < 2:
+            return 0.05
+        return min(0.45, max(0.2, *(len(tr.volts) / tr.srate for tr in cap.traces.values())))
 
     def set_settings(self, changes: dict[str, str]) -> dict[str, str]:
         """Apply standard MetriDeck settings dict keys (`:TIMebase:SCALe`, `:CHANnel{n}:*`, `:TRIGger:*`)

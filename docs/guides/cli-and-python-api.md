@@ -267,7 +267,7 @@ print(imported.format, imported.capture.ch1.vpp(), imported.settings)
 
 ### Hantek 2C/2D handhelds with hantek2xx2-fw
 
-The Hantek 2C42, 2C72, 2D42 and 2D72 work with MetriDeck if they run the open firmware [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), which speaks SCPI over USB. Hantek's own firmware speaks another protocol and is not supported. MetriDeck does not install the firmware: that is up to you, by the instructions of its author. The driver was checked with firmware `v0.1.0` in its author's [simulator](https://github.com/anarsoul/hantek2xx2-fw/blob/main/docs/SIMULATOR.md), which runs the real firmware, but not yet on an instrument.
+The Hantek 2C42, 2C72, 2D42 and 2D72 work with MetriDeck if they run the open firmware [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), which speaks SCPI over USB. Hantek's own firmware speaks another protocol and is not supported. MetriDeck does not install the firmware: that is up to you, by the instructions of its author. The driver was checked with firmware `v0.1.0` in its author's [simulator](https://github.com/anarsoul/hantek2xx2-fw/blob/main/SIMULATOR.md), which runs the real firmware, but not yet on an instrument.
 
 > **USB is not isolated from the inputs.** The probe ground is connected to the ground of the computer. Do not measure a circuit at another ground potential, with the scope or the multimeter, while the cable is connected.
 
@@ -294,6 +294,8 @@ with Hantek2xx2.open("COM7") as scope:          # fake=True: a simulator
 - **Multimeter functions:** `VDC`, `VAC`, `MVDC`, `RES`, `CONT`, `DIODE`, `CAP`, `ADC`, `AAC` (A input), `MADC`, `MAAC` (mA input). In the desktop, choose one in **Meters** and click **Switch to multimeter**.
 - **Live readings and logs never switch the instrument.** While the oscilloscope is selected, the tile in **Meters** is empty, and so is `handheld:primary` in a log. While the multimeter is selected, readings such as `handheld:ch1.vpp` are empty. The journal of the log says why, and in which unit the multimeter measured.
 - **Steps:** V/div and time base only take the steps of the instrument. It would silently round another value, so MetriDeck refuses it.
+- **Live** in the desktop shows up to about 20 captures a second, and fewer from 1 ms/div on, where the capture itself takes longer. In Python, `live_frame()` gives the next capture and its settings in the same way.
+- **Remote mode:** tick it next to **Live** for up to about 60 captures a second. The instrument shows `Remote control is active.` instead of its traces until Live stops. In Python: `set_remote_mode(True)`. It also ends when the program does.
 - **Slow time bases:** a capture is 30.7 divisions long. MetriDeck waits for a whole one, up to 20 s, which is enough up to 500 ms/div. For slower ones, press **Run/Stop** once the capture is there, and capture then.
 - **No trigger:** you get the capture from before with `fresh=False`, as with the LAN scopes. A log writes no value then.
 - **Generator of the 2D models:** MetriDeck does not control it. It would have to go off by itself when a program dies, as the one of the DSO2D15 does.

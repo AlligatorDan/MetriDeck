@@ -732,6 +732,14 @@ class RemoteScpiTransport:
         if "scpi_on_release" in self._remote.features:
             self._scpi({"op": "scpi_on_release", "cmd": cmd})
 
+    def on_leave(self, cmd: str | None) -> bool:
+        """Have the service send `cmd` when this connection ends, however it does (None: not any more). False: the
+        service is too old to know how."""
+        if "scpi_on_leave" not in self._remote.features:
+            return False
+        self._scpi({"op": "scpi_on_leave", "cmd": cmd})
+        return True
+
     def ask_release(self) -> bool:
         """Ask the current holder to let go. True when it listens for release requests."""
         return self._remote.ask_release()

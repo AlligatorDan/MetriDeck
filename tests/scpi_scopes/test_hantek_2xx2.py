@@ -19,7 +19,7 @@ from metrideck.instruments.scpi_scopes.hantek_2xx2 import DMM_FUNCTIONS, FakeHan
 from metrideck.records.report import setup_rows
 from metrideck.transport import FakeScpiTransport, SerialScpiTransport
 
-from test_lan_scope_sharing import start_service  # noqa: F401 - the fixture
+from test_lan_scope_sharing import start_service, wait_until  # noqa: F401 - the fixture
 
 MODEL = "hantek-2xx2"
 
@@ -340,6 +340,98 @@ def test_the_simulator_knows_every_command_of_the_driver_and_no_other(scope, sim
     assert scope.transport.query("CHAN1:SCALLE?") == "NAN" and sim.unknown == ["CHAN1:SCALLE?"]
 
 
+# ---- live
+
+def asked(scope) -> list[str]:
+    return [c for c in sent(scope) if "?" in c]
+
+
+def test_a_live_frame_takes_three_questions_and_is_the_same_as_a_capture(scope):
+    scope.live_frame()
+    before = scope._sequence
+    sent(scope).clear()
+    cap, settings = scope.live_frame()
+    assert len(asked(scope)) == 3 and scope._sequence == before + 1
+    other, others = scope.capture_with_settings()
+    assert settings == others and (cap.fresh, cap.triggered) == (True, True) == (other.fresh, other.triggered)
+    for ch in (1, 2):
+        assert np.array_equal(cap.traces[ch].volts, other.traces[ch].volts)
+        assert cap.traces[ch].vdiv == other.traces[ch].vdiv and cap.traces[ch].srate == other.traces[ch].srate
+
+
+def test_no_line_is_longer_than_the_firmware_takes(scope):
+    scope.capture_with_settings()
+    scope.live_frame()
+    assert max(len(line) for line in sent(scope)) <= 127
+
+
+@pytest.mark.parametrize("turn, key, value", [
+    (lambda sim: sim.ch_state[1].update(vdiv=2.0), ":CHANnel1:SCALe", "2.0"),
+    (lambda sim: sim.ch_state[1].update(coupling="AC"), ":CHANnel1:COUPling", "AC"),
+    (lambda sim: setattr(sim, "timebase", 1e-3), ":TIMebase:SCALe", "0.001"),
+    (lambda sim: sim.ch_state[2].update(on=False), ":CHANnel2:DISPlay", "OFF"),
+])
+def test_a_live_frame_has_the_settings_it_was_made_with(scope, sim, turn, key, value):
+    """The scope turned a knob while the frame that it sends next was already there, with the settings of before."""
+    scope.live_frame()
+    sim.sequence, sim.held = sim.sequence + 1, sim._take()
+    turn(sim)
+    cap, settings = scope.live_frame()
+    assert settings[key] == value
+    assert sorted(cap.traces) == [ch for ch in (1, 2) if settings[f":CHANnel{ch}:DISPlay"] == "ON"]
+    assert cap.ch1.vdiv == float(settings[":CHANnel1:SCALe"])
+    assert cap.ch1.srate == pytest.approx(100 / float(settings[":TIMebase:SCALe"]))
+
+
+def test_live_says_that_a_stopped_scope_has_nothing_new(scope):
+    scope.live_frame()
+    scope.live_frame()
+    scope.stop()
+    assert [scope.live_frame()[0].fresh for _ in range(3)] == [False] * 3
+    scope.run()
+    assert scope.live_frame()[0].fresh
+
+
+def test_live_while_the_scope_waits_for_a_trigger(scope, sim, monkeypatch):
+    scope.set_trigger(mode="NORMAL")
+    scope.live_frame()
+    scope.live_frame()
+    sim.signal = False
+    clock = iter(range(1000))
+    monkeypatch.setattr(hantek_2xx2.time, "monotonic", lambda: next(clock) * 0.5)
+    assert not scope.live_frame()[0].fresh
+    sim.signal = True
+    assert scope.live_frame()[0].fresh
+
+
+def test_live_shows_only_whole_captures(scope, sim):
+    scope.set_timebase(0.1)
+    for _ in range(3):
+        cap, _settings = scope.live_frame()
+        assert len(cap.ch1.volts) == 3072 and cap.fresh
+
+
+def test_live_says_that_the_multimeter_is_selected(scope):
+    scope.live_frame()
+    scope.set_function("VDC")
+    with pytest.raises(DsoError, match="the multimeter is selected"):
+        scope.live_frame()
+
+
+def test_after_a_pause_a_live_frame_is_a_capture_as_any_other(scope, monkeypatch):
+    scope.live_frame()
+    now = hantek_2xx2.time.monotonic()
+    monkeypatch.setattr(hantek_2xx2.time, "monotonic", lambda: now + 60)
+    sent(scope).clear()
+    assert scope.live_frame()[0].fresh and "SYST:MODE?" in sent(scope)
+
+
+def test_fewer_answers_than_questions_are_an_error():
+    scope = Hantek2xx2(FakeScpiTransport(lambda _line: "1;2"))
+    with pytest.raises(ProtocolError, match="2 answers to"):
+        scope.settings()
+
+
 # ---- the ways to reach it
 
 class SerialPort:
@@ -429,6 +521,67 @@ def test_through_the_service(start_service):  # noqa: F811
         scope.auto()
         scope.set_function("VDC")
         assert scope.read_measurement().value == 1.234
+
+
+def test_live_through_the_service(start_service, monkeypatch):  # noqa: F811
+    sim, lines = FakeHantek2xx2(), []
+    start_service(MODEL, lambda line: (lines.append(line), sim.handle(line))[1], port="COM7")
+    with Hantek2xx2.open("com7", instrument_id="bench") as scope:
+        scope.live_frame()
+        del lines[:]
+        cap, settings = scope.live_frame()
+        assert len(lines) == 3 and cap.fresh and settings[":CHANnel2:DISPlay"] == "ON"
+
+
+@pytest.mark.parametrize("how", ["closed", "killed"])
+def test_the_service_ends_the_remote_mode_of_a_program_that_leaves(start_service, how):  # noqa: F811
+    sim = FakeHantek2xx2()
+    start_service(MODEL, sim.handle, port="COM7")
+    scope, other = (Hantek2xx2.open("com7", instrument_id="bench") for _ in range(2))
+    scope.set_remote_mode(True)
+    assert sim.remote and scope.remote_mode and scope.live_frame()[0].fresh
+    other.capture()
+    other.close()
+    assert sim.remote                                       # only the program that turned it on
+    scope.close() if how == "closed" else scope.transport._remote._sock.close()
+    wait_until(lambda: not sim.remote)
+
+
+def test_no_remote_mode_through_a_service_that_cannot_end_it(start_service):  # noqa: F811
+    sim = FakeHantek2xx2()
+    start_service(MODEL, sim.handle, port="COM7")
+    with Hantek2xx2.open("com7", instrument_id="bench") as scope:
+        scope.transport._remote.features.remove("scpi_on_leave")
+        with pytest.raises(DsoError, match="older version"):
+            scope.set_remote_mode(True)
+        assert not sim.remote and not scope.remote_mode
+
+
+def test_a_live_frame_in_the_remote_mode_takes_one_question(scope, sim, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(hantek_2xx2.time, "monotonic", lambda: now[0])
+    scope.set_remote_mode(True)
+    first = scope.live_frame()
+    sent(scope).clear()
+    cap, settings = scope.live_frame()
+    assert asked(scope) == ["WAV:FRAM?"] and cap.fresh and settings == first[1]
+    sim.ch_state[1]["vdiv"] = 2.0                           # by another program: the frame shows it
+    sim.sequence, sim.held = sim.sequence + 1, sim._take()
+    assert float(scope.live_frame()[1][":CHANnel1:SCALe"]) == 2.0
+    sim.trig_level = 0.5                                    # the frame does not show this
+    assert float(scope.live_frame()[1][":TRIGger:EDGE:LEVel"]) != 0.5
+    now[0] += 0.6
+    assert float(scope.live_frame()[1][":TRIGger:EDGE:LEVel"]) == 0.5
+
+
+def test_the_remote_mode(scope, sim):
+    scope.set_remote_mode(True)
+    assert sim.remote and scope.remote_mode
+    scope.transport = FakeScpiTransport(sim.handle)         # as when it goes through a service from now on
+    assert not scope.remote_mode
+    scope.set_remote_mode(True)
+    scope.set_remote_mode(False)
+    assert not sim.remote and not scope.remote_mode and sim.unknown == []
 
 
 def test_the_registry_wants_a_port(tmp_path, monkeypatch):

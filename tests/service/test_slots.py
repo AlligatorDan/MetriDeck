@@ -321,7 +321,7 @@ def test_v2_hello_reply(rig):
     reply, _ = call(s, hello_header(rig.ep, protocol=2, instrument="fluke123-2", share=True))
     assert reply == {"ok": True, "client_id": reply["client_id"], "protocol": 2,
                      "instruments": ["hantek", "fluke123", "fluke123-2"], "instrument": "fluke123-2",
-                     "model": "fluke123", "features": ["single_resend", "scpi_on_release", "bench_safe", "stop_program",
+                     "model": "fluke123", "features": ["single_resend", "scpi_on_release", "scpi_on_leave", "bench_safe", "stop_program",
                                                           "bare_port"],
                      "bench_safe_within_s": 40.0}
     s.close()

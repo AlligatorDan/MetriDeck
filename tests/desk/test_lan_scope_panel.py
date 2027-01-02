@@ -10,7 +10,7 @@ from PySide6.QtCore import QThreadPool, Qt  # noqa: E402
 from PySide6.QtWidgets import QMessageBox  # noqa: E402
 
 from metrideck.records.library import Library  # noqa: E402
-from metrideck.desk import setup_form  # noqa: E402
+from metrideck.desk import scpi_scope_panel, setup_form  # noqa: E402
 from metrideck.desk.plot import WaveformView  # noqa: E402
 from metrideck.desk.scpi_scope_panel import ScpiScopePanel  # noqa: E402
 from metrideck.errors import ScopeTimeout  # noqa: E402
@@ -272,6 +272,97 @@ def test_live_goes_on_without_settings_and_reads_them_again(page, qtbot):
     assert "settings timed out" in panel.last_capture_settings["Settings not read"] and panel.live_button.isChecked()
     broken.clear()
     qtbot.waitUntil(lambda: ":TRIGger:EDGE:LEVel" in panel.last_capture_settings, timeout=5000)
+
+
+def frames_of(panel):
+    shown, show = [], panel._present_capture
+    panel._present_capture = lambda *a, **k: (shown.append(a[0]), show(*a, **k))
+    return shown
+
+
+@pytest.mark.parametrize("kind", ["handheld", "siglent", "rigol"])
+def test_live_goes_on_as_soon_as_the_scope_is_ready(page, qtbot, monkeypatch, kind):
+    monkeypatch.setattr(scpi_scope_panel, "_LIVE_INTERVAL_MS", 60_000)
+    panel, sim, _link = page(kind)
+    for ch in sim.ch_state:
+        sim.ch_state[ch]["on"] = ch == 1
+    shown = frames_of(panel)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) >= 5, timeout=5000)
+    panel.stop_live()
+    idle(qtbot, panel)
+    n = len(shown)
+    qtbot.wait(150)
+    assert len(shown) == n and not panel._live_timer.isActive()
+
+
+@pytest.mark.parametrize("kind", ["handheld", "siglent", "rigol"])
+def test_live_of_a_stopped_scope_takes_its_time(page, qtbot, monkeypatch, kind):
+    monkeypatch.setattr(scpi_scope_panel, "_LIVE_INTERVAL_MS", 60_000)
+    panel, sim, _link = page(kind)
+    sim.running = False
+    shown = frames_of(panel)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) == 1, timeout=5000)
+    qtbot.wait(150)
+    assert len(shown) == 1 and panel._live_timer.isActive()
+
+
+def test_live_goes_on_if_something_else_was_being_done_when_it_started(page, qtbot):
+    panel, _sim, _link = page("handheld")
+    shown = frames_of(panel)
+    panel.request_read_settings()
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) >= 2, timeout=5000)
+
+
+def test_the_remote_mode_lasts_as_long_as_live(page, qtbot):
+    panel, sim, link = page("handheld")
+    assert not panel.remote_box.isHidden() and not panel.remote_box.isChecked()
+    shown = frames_of(panel)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) >= 2, timeout=5000)
+    assert not [c for c in link.commands if "SYST:REM" in c]
+    panel.remote_box.setChecked(True)
+    qtbot.waitUntil(lambda: sim.remote, timeout=5000)
+    panel.remote_box.setChecked(False)
+    qtbot.waitUntil(lambda: not sim.remote, timeout=5000)
+    panel.remote_box.setChecked(True)
+    qtbot.waitUntil(lambda: sim.remote, timeout=5000)
+    panel.live_button.setChecked(False)
+    qtbot.waitUntil(lambda: not sim.remote, timeout=5000)
+    assert panel.remote_box.isChecked()                     # for the next time
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: sim.remote, timeout=5000)
+    panel.request_capture()                                 # ends Live
+    qtbot.waitUntil(lambda: not sim.remote, timeout=5000)
+
+
+def test_live_goes_on_without_a_remote_mode_that_is_refused(page, qtbot):
+    def wrap(sim):
+        return lambda cmd: '-113,"Undefined header"' if "SYST:REM" in cmd else sim.handle(cmd)
+
+    panel, _sim, _link = page("handheld", wrap)
+    shown = frames_of(panel)
+    panel.remote_box.setChecked(True)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) >= 3, timeout=5000)
+    assert panel.live_button.isChecked() and not panel.remote_box.isChecked()
+    assert len([m for m in panel.said if "remote mode" in m]) == 1
+
+
+def test_only_the_handheld_has_a_remote_mode(page):
+    assert page("siglent")[0].remote_box.isHidden() and page("rigol")[0].remote_box.isHidden()
+
+
+def test_a_setting_gets_its_turn_during_live(page, qtbot):
+    panel, sim, _link = page("handheld")
+    shown = frames_of(panel)
+    panel.live_button.setChecked(True)
+    qtbot.waitUntil(lambda: len(shown) >= 3, timeout=5000)
+    leave(panel.vdiv_edits[1], "2 V")
+    qtbot.waitUntil(lambda: sim.ch_state[1]["vdiv"] == 2.0 and shown[-1].ch1.vdiv == 2.0, timeout=5000)
+    assert panel.live_button.isChecked()
 
 
 def test_capture_all_ends_live_and_counts_as_a_capture(page, qtbot):
