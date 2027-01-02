@@ -77,6 +77,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - `metrideck run` on Windows no longer loses its result, and the JUnit file, over an ohm sign in a pipe ([#66](https://github.com/AlligatorDan/MetriDeck/issues/66)).
 - In a test plan, a `wait_until` that is not met in the teardown is no PASS any more ([#67](https://github.com/AlligatorDan/MetriDeck/issues/67)), no reading is taken from a stopped Hantek ([#69](https://github.com/AlligatorDan/MetriDeck/issues/69)), and the run record says what a Safe State could not switch off ([#68](https://github.com/AlligatorDan/MetriDeck/issues/68)).
 - A simulation file that tries to ramp an output of a board is refused by the check, instead of ending the run ([#85](https://github.com/AlligatorDan/MetriDeck/issues/85)).
+- In a simulated run, a guard no longer trips 10 s late if an I/O board stops answering at just the wrong moment.
 
 ## v0.6.0 — Test plans on simulators, reports without the desktop, and the Hantek 2C/2D handhelds
 

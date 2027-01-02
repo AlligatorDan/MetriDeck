@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from ..drivers.protocols import SafeStateResult
@@ -21,12 +21,15 @@ from .types import ErrorEntry, IoStop, IoView, Reading, SetResult, Value
 
 log = logging.getLogger(__name__)
 
+_LOST_FIRST_S = 1.0                 # simulated: for so long a board is only said to be out of reach, before it is tried again
+
 
 class LocalBoard:
     """The same calls as `IoClient`, to the controller of a simulated board."""
 
-    def __init__(self, io: IoController, *, name: str, keep_outputs_on: bool) -> None:
-        self._io, self._name = io, name
+    def __init__(self, io: IoController, *, name: str, keep_outputs_on: bool, clock: Callable[[], float]) -> None:
+        self._io, self._name, self._clock = io, name, clock
+        self._lost_at: float | None = None
         self.session = io.open_session(name, keep_outputs_on=keep_outputs_on)
         self._ended: list[SafeStateResult] | None = None
 
@@ -36,7 +39,17 @@ class LocalBoard:
         return self._io
 
     def view(self) -> IoView:
-        return self._now().view()
+        """To connect again can take 10 s, which in simulated time pass for everybody. A real board's thread does that while
+        others look. So here whoever looks hears first that contact is lost."""
+        known = self._io.view()
+        if known.contact != "lost":
+            self._lost_at = None
+            known = self._now().view()
+        elif self._lost_at is not None and self._clock() - self._lost_at >= _LOST_FIRST_S:
+            return self._now().view()
+        if known.contact == "lost" and self._lost_at is None:
+            self._lost_at = self._clock()
+        return known
 
     def refresh(self) -> IoView:
         return self._now().refresh(self.session)
@@ -195,7 +208,7 @@ def open_io_driver(profile: IoProfile, endpoint: str | None = None, *, fake: boo
         sim = SimBoard(profile, clock=clock)
         io = IoController(profile, lambda: open_link(profile, sim.connect, clock=clock, sleep=clock.sleep),
                           instrument_id=instrument_id or profile.id, clock=clock, sleep=clock.sleep, start=False)
-        return IoDriver(profile, LocalBoard(io, name=name, keep_outputs_on=keep), sim=sim, instrument_id=instrument_id)
+        return IoDriver(profile, LocalBoard(io, name=name, keep_outputs_on=keep, clock=clock), sim=sim, instrument_id=instrument_id)
     from ..instruments.registry import find_instrument, normal_endpoint
 
     tcp = profile.connection.endswith("tcp")
