@@ -285,16 +285,19 @@ def _stop_on_signals(service, started: threading.Event, log) -> Callable[[], Non
     see `collect_garbage_on_gui_thread`.) A signal that is ignored stays so: that is what `nohup` is for."""
     asked: SimpleQueue[int] = SimpleQueue()     # (its `put` is safe in a signal handler, unlike an Event's `set`)
     before: dict = {}
+    writing: list[threading.Thread] = []        # what is on its way to the log
 
     def over() -> None:
         for number, was in before.items():
             signal.signal(number, was)
         asked.put(0)
+        for thread in writing:                  # the log closes next: say why the service ends, unless the disk hangs
+            thread.join(1.0)
 
     if threading.current_thread() is not threading.main_thread():       # (no other may set handlers)
         return over
-    threading.Thread(target=_stop_when_asked, args=(asked, service, started, log), name="service-signals",
-                     daemon=True).start()
+    threading.Thread(target=_stop_when_asked, args=(asked, service, started, log, writing),
+                     name="service-signals", daemon=True).start()
     for name in ("SIGTERM", "SIGHUP"):                                  # (Windows has no SIGHUP)
         number = getattr(signal, name, None)
         if number is not None and signal.getsignal(number) == signal.SIG_DFL:
@@ -302,11 +305,12 @@ def _stop_on_signals(service, started: threading.Event, log) -> Callable[[], Non
     return over
 
 
-def _stop_when_asked(asked: SimpleQueue, service, started: threading.Event, log) -> None:
+def _stop_when_asked(asked: SimpleQueue, service, started: threading.Event, log, writing: list[threading.Thread]) -> None:
     """Whoever sends the signal expects the process to end, so it does, also if the clean-up hangs. The log, whose disk may
     be what hangs, holds up neither."""
     def say(write: Callable[..., None], *what) -> threading.Thread:
         thread = threading.Thread(target=write, args=what, name="service-signal-log", daemon=True)
+        writing.append(thread)
         thread.start()
         return thread
 
@@ -317,8 +321,8 @@ def _stop_when_asked(asked: SimpleQueue, service, started: threading.Event, log)
     signum = asked.get()
     if not signum:
         return
+    say(log.info, "%s: stopping", signal.Signals(signum).name)      # (first, so that `over` knows of it once it has stopped)
     threading.Thread(target=stop, name="service-signal-stop", daemon=True).start()
-    say(log.info, "%s: stopping", signal.Signals(signum).name)
     if not service.wait(_SIGNAL_STOP_LIMIT_S):
         say(log.error, "the service could not stop within %g s and ends now: what was not switched off may still be on",
             _SIGNAL_STOP_LIMIT_S).join(1.0)
