@@ -69,6 +69,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - The plot of an LCR sweep has an axis for each of the two quantities.
 - The **Library** lists saved LCR sweeps and batches, and their times are local time, not UTC, there and in **Report**.
 - **Show in folder**, and opening a log or a report, work on Linux and macOS too. Tested without such a desktop.
+- With PySide6 6.10.2 to 6.11.1, MetriDeck might crash some time after an instrument was closed whose connection had never started. Seen in the tests only.
 
 ### Fixed: command line and test plans
 

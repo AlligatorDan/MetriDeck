@@ -13,7 +13,7 @@ from ..instruments.openlcr import OpenLCR
 from ..instruments.openlcr.protocol import SUPPORTED_FREQUENCIES
 from ..instruments.openlcr.workflows import BatchSession, BatchSpec
 from ..instruments.registry import InstrumentConfig
-from .worker import is_outage
+from .worker import is_outage, runs_on
 
 log = logging.getLogger("metrideck.desk")
 
@@ -149,15 +149,14 @@ class OpenLcrWorker(QObject):
     @Slot()
     def _finish(self) -> None:
         self._cleanup()
-        thread = self.thread()
-        if thread is not None:
-            thread.quit()
+        if self.qthread is not None:
+            self.qthread.quit()
 
     def _cleanup(self) -> None:
         if self._cleaned:
             return
         self._cleaned = True
-        if QThread.currentThread() is self.thread():
+        if runs_on(self.qthread):
             if self._poll_timer is not None:
                 self._poll_timer.stop()
         with self._state_lock:
@@ -263,7 +262,7 @@ class OpenLcrWorker(QObject):
     def read_once(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "read_once", Qt.QueuedConnection)
             return
 
@@ -278,7 +277,7 @@ class OpenLcrWorker(QObject):
     def read_config(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "read_config", Qt.QueuedConnection)
             return
 
@@ -293,7 +292,7 @@ class OpenLcrWorker(QObject):
     def apply_setting(self, kind: str, value: object) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(
                 self,
                 "apply_setting",
@@ -344,7 +343,7 @@ class OpenLcrWorker(QObject):
     def auto_all(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "auto_all", Qt.QueuedConnection)
             return
 
@@ -360,7 +359,7 @@ class OpenLcrWorker(QObject):
     def start_sweep(self, params: dict) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(
                 self,
                 "start_sweep",
@@ -420,7 +419,7 @@ class OpenLcrWorker(QObject):
     def record_batch_manual(self, params: dict) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(
                 self,
                 "record_batch_manual",
@@ -445,7 +444,7 @@ class OpenLcrWorker(QObject):
         with self._state_lock:
             self._batch_running = False
             self._batch_gen += 1
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "_do_reset_batch", Qt.QueuedConnection)
             return
         self._do_reset_batch()
@@ -460,7 +459,7 @@ class OpenLcrWorker(QObject):
         whether it was stopped or failed. Other jobs' `busy(False)` say nothing about it (review finding 10)."""
         if self._stopping.is_set():
             return None
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             with self._state_lock:
                 self._batch_gen += 1
                 self._batch_running = True
@@ -521,7 +520,7 @@ class OpenLcrWorker(QObject):
     def capture_screen(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "capture_screen", Qt.QueuedConnection)
             return
 
@@ -536,7 +535,7 @@ class OpenLcrWorker(QObject):
     def poll_readings(self, interval_s: float = 0.5) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(
                 self,
                 "poll_readings",
@@ -558,7 +557,7 @@ class OpenLcrWorker(QObject):
 
     @Slot()
     def stop_polling(self) -> None:
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "stop_polling", Qt.QueuedConnection)
             return
         self._polling = False
@@ -587,7 +586,7 @@ class OpenLcrWorker(QObject):
     def ask_release(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "ask_release", Qt.QueuedConnection)
             return
 
@@ -606,7 +605,7 @@ class OpenLcrWorker(QObject):
     def override(self) -> None:
         if self._stopping.is_set():
             return
-        if QThread.currentThread() is not self.thread():
+        if not runs_on(self.qthread):
             QMetaObject.invokeMethod(self, "override", Qt.QueuedConnection)
             return
 
