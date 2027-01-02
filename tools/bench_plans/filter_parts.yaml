@@ -1,0 +1,14 @@
+# B3: the two parts of the filter, one after the other in the OpenLCR. After that: examples/rc_filter.yaml.
+metrideck_plan: 1
+name: B3 parts of the filter
+
+roles:
+  lcr: {is: lcr}
+
+steps:
+  - operator: {do: "The capacitor of 100 nF into the OpenLCR"}
+  - id: capacitor
+    lcr_sweep: {role: lcr, freqs: [100, 1k, 10k], func: C, sec: D}
+  - operator: {do: "The resistor of 1 kOhm into the OpenLCR"}
+  - id: resistor
+    lcr_sweep: {role: lcr, freqs: [1k], func: R, sec: X}

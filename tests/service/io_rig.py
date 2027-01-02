@@ -52,6 +52,7 @@ class IoRig:
                                   InstrumentConfig(ident, sim.profile.id, address=f"tcp://127.0.0.1:{5025 + n}")
                                   for n, (ident, sim) in enumerate(self.power.items()))]
         self.clients: list[IoClient] = []
+        self.scope = FakeTransport()        # the same one, however often it is opened
         self._served = served
         self.add_file(ID, yaml.safe_dump(described(text, **changes), sort_keys=False) if changes else text)
         self._add(ID, self.described().id, port="COM7")
@@ -98,10 +99,14 @@ class IoRig:
         load = partial(load_instruments, strict=True) if self._served is None else lambda: list(self.configs)
         clock = Clock()                     # for supplies and loads: their settle times pass at once
         self.service, self.endpoint = self.make_service(
-            lambda _res, _ms: FakeTransport(), idle_s=self.idle_s,
+            lambda _res, _ms: self._the_scope(), idle_s=self.idle_s,
             instruments=load_instruments() if self._served is None else load(), load_registry=load,
             open_fluke_link=None if self._served else lambda config: {**self.boards, **self.power}[config.id].connect(),
             engine_options={"clock": clock, "sleep": clock.sleep})
+
+    def _the_scope(self) -> FakeTransport:
+        self.scope.closed = False
+        return self.scope
 
     def dies(self) -> None:
         """The service dies without cleaning up, its programs with it; what it wrote stays for the next one."""

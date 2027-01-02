@@ -313,15 +313,18 @@ class DriverRegistry:
         return reg.open_driver(endpoint, **kwargs)
 
     def open_for_log(self, model: str, endpoint: str | None, *, instrument_id: str, options: dict, fake: bool,
-                     name: str, kind: str = "client", share: bool = True, cancel=None, on_socket=None):
-        """Carry the log's connection through built-in factories. Plugins keep their own options contract."""
+                     name: str, kind: str = "client", share: bool = True, cancel=None, on_socket=None, wait_s: float | None = None,
+                     on_wait=None):
+        """Only through the service, for a log or a test plan: carry the connection through built-in factories. Plugins keep
+        their own options contract. `share` False: nobody else gets the instrument until it is closed. `wait_s`, `on_wait`: for
+        another program to finish with it."""
         from ..service.launch import LogConnection
 
         reg = self.get(model)
         if not fake and reg and (reg.profile is not None or reg.source == "builtin-scpi-scope"):
             if options.get("direct"):
-                raise DsoError(f"{instrument_id}: the log needs a service connection")
-            options = {**options, "_log_connection": LogConnection(name, kind, share, cancel, on_socket)}
+                raise DsoError(f"{instrument_id}: {name} needs a service connection, and its entry in the instrument list says direct")
+            options = {**options, "_log_connection": LogConnection(name, kind, share, cancel, on_socket, wait_s, on_wait)}
         return self.open_driver(model, endpoint, instrument_id=instrument_id, options=options, fake=fake)
 
     def open_link(self, config: Any):

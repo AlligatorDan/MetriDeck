@@ -54,7 +54,7 @@ def test_faults_besides_those_of_the_file(go, tmp_path):
 
 
 def test_faults_without_a_file(go):
-    run = go(sim=None, faults=[{"after_s": 300, "rail": "ocp_trip"}, {"after_s": 301.5, "run": "abort"}])
+    run = go(sim=None, faults=[{"after_s": 300, "dmm.vdc": 5.01}, {"after_s": 301.5, "run": "abort"}])
     assert run.verdict == "ABORTED" and run.sim == "2 faults from Python" and states(run)["rail.CH1"] == "off"
     assert (run.folder / "sim.yaml").is_file()
 
@@ -107,11 +107,14 @@ def test_a_board(go):
     assert run.verdict == "TRIPPED" and run.trip.reason == "THERMAL_TRIP" and states(run)["rail.CH1"] in ("off", "safe")
 
 
-def test_real_instruments_are_refused(tmp_path):
+def test_without_fake_the_instruments_are_those_of_the_list(tmp_path):
+    """A model will do only for a simulator."""
     path = tmp_path / "small.yaml"
     path.write_text(SMALL, "utf-8")
-    with pytest.raises(DsoError, match="fake=True"):
+    with pytest.raises(PlanError, match="no instrument is called 'rail'"):
         run_plan(path, runs_dir=tmp_path / "runs")
+    with pytest.raises(PlanError, match="no instrument is called 'owon-spe6103'"):
+        run_plan(path, bind={"rail": "owon-spe6103"}, runs_dir=tmp_path / "runs")
     with pytest.raises(ValueError, match="simulated instruments"):
         run_plan(path, sim="good.yaml")
     assert not (tmp_path / "runs").exists()
@@ -124,6 +127,15 @@ def test_somebody_answers(go):
     run = go(text, ask=lambda text, question: asked.append((text, question)))
     assert asked == [("Green?", True)] and run.verdict == "ABORTED"
     assert go(text, ask=lambda *_: False).verdict == "FAIL"
+
+
+def test_nobody_answers_on_a_real_bench(tmp_path):
+    """Only a simulated run answers itself: nobody has looked whether the LED is green."""
+    path = tmp_path / "small.yaml"
+    path.write_text("metrideck_plan: 1\nname: x\nsteps:\n  - operator: {ask: 'Green?'}\n", "utf-8")
+    with pytest.raises(PlanError, match="nobody can answer here.*`ask`"):
+        run_plan(path, runs_dir=tmp_path / "runs")
+    assert run_plan(path, runs_dir=tmp_path / "runs", ask=lambda *_: True).verdict == "PASS"
 
 
 # ---- Ctrl-C ---------------------------------------------------------------------------------------------------------

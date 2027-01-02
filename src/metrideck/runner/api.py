@@ -8,16 +8,17 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..errors import DsoError
 from .bind import load_bench
 from .check import CheckedPlan, check_plan
 from .faults import load_simulation, with_faults
 from .fields import PlanError, Problem
 from .plan import load_plan
-from .run import Runner
+from .run import NotStarted, Runner
 
 if TYPE_CHECKING:
     from ..records.run_record import RunRecord
+
+only_simulated = False                      # `pytest --metrideck-fake`: no plan gets to a real instrument, whatever a test says
 
 
 def run_plan(plan: str | Path, *, uut: str = "", operator: str = "", bind: Mapping[str, str] | None = None,
@@ -25,29 +26,33 @@ def run_plan(plan: str | Path, *, uut: str = "", operator: str = "", bind: Mappi
              faults: Iterable[Mapping[str, Any]] = (), runs_dir: str | Path | None = None,
              ask: Callable[[str, bool], bool | None] | None = None,
              on_event: Callable[[Mapping[str, Any]], None] | None = None) -> RunRecord:
-    """Carry out a test plan and return its record. So far only on simulators: `fake=True`.
+    """Carry out a test plan and return its record: on the instruments of your bench, or with `fake=True` on simulators. It
+    does not ask before it switches something, unlike `metrideck run`. Under `pytest --metrideck-fake` every plan is simulated.
 
     `bind`: role to instrument, before those of the file `bench`. `sim`: a simulation file, and `faults`: more entries for
     its list of faults, like `{"at": "load", "rail": "ocp_trip"}`. `runs_dir`: where the folder of the run goes (default:
     MetriDeck\\runs in the documents folder). `ask(text, question)` answers the plan's `operator` steps: True, False, or None
-    to stop the run; without it a simulated run answers itself. `on_event`: gets each line of the journal as it is written.
+    to stop the run. A plan with such steps needs it, but a simulated run can answer itself. `on_event`: gets each line of the journal as it is written.
 
     However the run ends, it returns (`RunRecord.assert_passed` raises if it did not pass). It raises `PlanError` for mistakes
     in a file and `DsoError` if it cannot start: nothing has been switched then. Ctrl-C ends the run with everything
     switched off, and then raises `KeyboardInterrupt`; a second one is an Emergency Abort."""
-    faults = list(faults)
+    faults, fake = list(faults), fake or only_simulated
     if (sim is not None or faults) and not fake:
         raise ValueError("sim and faults are for simulated instruments: they need fake=True")
-    if not fake:
-        raise DsoError("a plan can only be carried out on simulators so far: it needs fake=True")
-    checked = prepare(plan, bind=bind, bench=bench, fake=fake, can_answer=True)
+    checked = prepare(plan, bind=bind, bench=bench, fake=fake, can_answer=ask is not None)
     simulation = None if sim is None else load_simulation(sim, checked)
     if faults:
         simulation = with_faults(simulation, faults, checked)
     runner = Runner(checked, uut=uut, operator=operator, runs_dir=None if runs_dir is None else Path(runs_dir), ask=ask,
                     on_event=on_event, simulation=simulation)
     with stopped_by_ctrl_c(runner) as pressed:
-        record = runner.run()
+        try:
+            record = runner.run()
+        except NotStarted as exc:
+            if pressed.is_set():
+                raise KeyboardInterrupt(str(exc)) from exc
+            raise
     if pressed.is_set():
         raise KeyboardInterrupt(f"{record.verdict}: {record.why}. Record: {record.folder}")
     return record

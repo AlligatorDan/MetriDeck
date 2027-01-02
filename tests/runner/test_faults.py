@@ -139,9 +139,9 @@ def test_how_a_run_ends(buck, faults, verdict, code, why, teardown):
 
 
 def test_a_supply_that_trips(buck):
-    """The output voltage goes with it, and nobody finds the supply on afterwards."""
+    """The output voltage goes with it. Without its supply, what the board does means nothing: an `ERROR`, not a `FAIL`."""
     record = buck("  - {at: 'load_regulation[i_out=1.0]', rail: ocp_trip}\n")
-    assert record.verdict == "FAIL" and record.step("load_regulation[i_out=1.0].vout").values[0].value == 0.0
+    assert record.verdict == "ERROR" and "rail.CH1 is off, and this run has not switched it off" in record.why
     assert states(record)["rail.CH1"] == "off"
 
 

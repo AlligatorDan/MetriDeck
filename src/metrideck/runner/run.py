@@ -1,7 +1,10 @@
 """Carrying out a plan that has been checked: the steps in order, the end with everything off, the verdict, the record."""
 from __future__ import annotations
 
+import contextlib
 import logging
+import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -12,28 +15,36 @@ from typing import Any
 
 from ..auxio.sim import VirtualClock
 from ..config import DeskConfig
+from ..errors import DsoError
 from ..records.library import Library
 from ..records.run_record import (BENCH, EXIT_CODES, JOURNAL, PLAN, SIM, Journal, OutputRecord, RunRecord, TripRecord, Value,
                                   new_run_folder)
 from ..waveform import Capture
 from .actions import WaitUntil
+from .awake import awake
 from .check import CheckedPlan, CheckedStep
 from .faults import Scene, Simulation
 from .guards import Guards
-from .opened import NAME, Board, OpenBench, SupplyOrLoad
+from .opened import NAME, Board, OpenBench, Opening, SupplyOrLoad
 from .steps import Outcome, StepError, carry_out
 
 log = logging.getLogger(__name__)
 
 _LOOK_EVERY_S = 0.5                         # while it waits: has somebody stopped it, or used Safe State?
+_STILL_ON_EVERY_S = 1.0                     # so often: is what the run has switched on still on?
 _LEAST_S = 1e-6
 _SAFE_WAIT_S = 60.0                         # for the answer to a Safe State
 Ask = Callable[[str, bool], "bool | None"]
+Confirm = Callable[[list[str]], bool]
 Event = Mapping[str, Any]
 
 
 class _RealClock:
+    """It goes on while the PC sleeps, so that a guard that was not read meanwhile is noticed."""
+
     def __call__(self) -> float:
+        if sys.platform == "linux":                         # (there `monotonic` stands still)
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
         return time.monotonic()
 
     def sleep(self, seconds: float) -> None:
@@ -49,18 +60,27 @@ class _Ends(Exception):
         self.code = EXIT_CODES[verdict] if code is None else code
 
 
+class NotStarted(DsoError):
+    """A person has stopped the run before it began: nothing was switched, and there is no record."""
+
+    def __init__(self) -> None:
+        super().__init__("the run was not started: nothing was switched")
+
+
 class Runner:
     """One run. `run` does it all in the thread that calls it; `stop` and `emergency_abort` can be called from any."""
 
     def __init__(self, checked: CheckedPlan, *, uut: str = "", operator: str = "", runs_dir: Path | None = None,
                  ask: Ask | None = None, on_event: Callable[[Event], None] | None = None, simulation: Simulation | None = None,
-                 clock: Any = None) -> None:
+                 clock: Any = None, confirm: Confirm | None = None) -> None:
         """`ask(text, question)`: a person has done it, or says that it is good; None: they want to stop. Without it, a
-        simulated run answers itself. `on_event`: the lines of the journal as they are written, one at a
+        simulated run answers itself. `confirm(what)`: may a run on real instruments switch this, a line for each? It is
+        asked last, and not if the plan only measures. `on_event`: the lines of the journal as they are written, one at a
         time, but not all in the same thread. `simulation`: what simulated instruments read, and what goes wrong. `clock`: to
         carry out a simulated run in real time."""
         if simulation is not None and not checked.simulated:
             raise ValueError("a simulation file is for simulated instruments")
+        self._confirm = None if checked.simulated else confirm
         self.checked, self.uut, self.operator = checked, uut.strip(), operator.strip()
         self._config = DeskConfig.load()
         self._runs_dir = Path(runs_dir) if runs_dir is not None else self._config.runs_dir
@@ -71,9 +91,15 @@ class Runner:
         self._clock: Any = clock or (VirtualClock() if checked.simulated else _RealClock())
         self._began = self._clock()
         self._stop, self._emergency = threading.Event(), threading.Event()
+        self._opening = threading.RLock()                   # (again in its own thread: a signal handler)
+        self._give_up = threading.Event()                   # opening the instruments
+        self._sockets: list[socket.socket] | None = None    # those of the connections that are being made
+        self._begun = False                                 # from here on there is a record
+        self._looked_at = float("-inf")                     # when what is on was last asked whether it is
         self._simulation, self._scene = simulation, None
         self._tripped: TripRecord | None = None
         self._safe: list[threading.Thread] = []             # those that ask for the Safe State
+        self._waited_for: list[threading.Thread] = []       # of those
         self._deciding, self._telling = threading.Lock(), threading.RLock()
         self._ending = False                                # the teardown: a stop does not cut it short
         self.asking = False                                 # a person is being asked
@@ -83,8 +109,16 @@ class Runner:
 
     # ---- from outside -----------------------------------------------------------------------------------------
     def stop(self) -> None:
-        """The run ends after what it is doing just now, and switches everything off as at any other end."""
+        """The run ends after what it is doing just now, and switches everything off as at any other end. A wait for a trigger,
+        or for another program to finish with an instrument, ends at once."""
         self._stop.set()
+        with self._opening:
+            if self._sockets is not None:
+                self._give_up.set()                         # (before they are closed, see `RemoteTransport.connect`)
+                for sock in self._sockets:
+                    with contextlib.suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                    sock.close()
 
     @property
     def stopping(self) -> bool:
@@ -92,7 +126,9 @@ class Runner:
         return self._stop.is_set() or self._ending
 
     def emergency_abort(self) -> None:
-        """The Safe State of the whole bench, now, whatever the run is doing."""
+        """The Safe State of the whole bench, now, whatever the run is doing. Before it has begun, it is only stopped."""
+        if not self._begun:
+            return self.stop()
         with self._deciding:
             if self._emergency.is_set():
                 return
@@ -126,40 +162,45 @@ class Runner:
 
     # ---- the run ----------------------------------------------------------------------------------------------
     def run(self) -> RunRecord:
-        """Raises `DsoError` or `OSError` if it cannot start: nothing has been switched then. From then on it does not
-        raise: what went wrong is in the record."""
-        simulated = self.checked.simulated
-        self.bench = OpenBench(self.checked.roles, simulated=simulated, clock=self._clock if simulated else None)
+        """Raises `DsoError` or `OSError` if it cannot start, `NotStarted` if a person does not want it to: nothing has been
+        switched then. From then on it does not raise: what went wrong is in the record."""
+        with contextlib.nullcontext() if self.checked.simulated else awake():
+            return self._run()
+
+    def _run(self) -> RunRecord:
+        self.bench = self._open()
         try:
             self._get_ready()
             self._begin_record()
+            self._begun = True
         except BaseException:
             list(self.bench.close(clean=True))
             raise
         end = self._ends_with(self._steps)
+        made_safe: _Ends | None = None                      # only after the steps
         try:
             self._ending = True
             if not end.safe:
                 self._shielded(self._teardown)
                 end = self._with_the_teardown(end)
+            if self._safe:
+                self._shielded(self.bench.generators_off)
             self._shielded(self._end_guards)
             self._shielded(self._switch_off)
-            if not end.safe and (made_safe := self._made_safe()) is not None:       # (only now, while it switched off)
-                before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
-                end = _Ends(made_safe.verdict, f"{made_safe.why}. Before that: {before}", code=made_safe.code, safe=True)
-            if self.record.not_safe:
-                why = f"{end.why}. " if end.why else ""
-                end = _Ends(end.verdict, f"{why}The Safe State was not confirmed: {self.record.not_safe}", code=end.code,
-                            safe=end.safe)
-            if left := self.record.not_off:
-                end = _Ends("ERROR", "may still be on: " + "; ".join(f"{o.name} ({o.detail})" for o in left)
-                            + (f". Before that: {end.verdict}{f', {end.why}' if end.why else ''}"), safe=end.safe)
+            made_safe = None if end.safe else self._made_safe()
         finally:
             self._shielded(self._let_go)
+        self._shielded(self._wait_for_safe_state)           # (one that came while the instruments were closed)
+        so_far, waited_for = end, len(self._safe)
+        end = self._judge(so_far, made_safe)
         self._tell("run_ended", verdict=end.verdict, why=end.why, exit_code=end.code)
         self._journal.close()
         if self._journal.error:
             self.record.notes.append(self._journal.error)
+        if len(self._safe) > waited_for:                    # while the disk took the journal: too late for that, not for the record
+            self._shielded(self._wait_for_safe_state)
+            end = self._judge(so_far, made_safe)
+            self.record.verdict, self.record.why, self.record.exit_code = end.verdict, end.why, end.code
         try:
             self.record.save()
         except OSError as exc:
@@ -167,8 +208,45 @@ class Runner:
             self.record.why = f"the record cannot be written: {exc}. Before that: {end.verdict}"
         return self.record
 
+    def _judge(self, end: _Ends, made_safe: _Ends | None) -> _Ends:
+        """What the end of the run adds to what its steps came to. It never makes a verdict better."""
+        if self._safe:
+            made_safe = self._stopped()
+        if not end.safe and made_safe is not None:
+            before = f"{end.verdict}{f', {end.why}' if end.why else ''}"
+            end = _Ends(made_safe.verdict, f"{made_safe.why}. Before that: {before}", code=made_safe.code, safe=True)
+        if self.record.not_safe:
+            why = f"{end.why}. " if end.why else ""
+            end = _Ends(end.verdict, f"{why}The Safe State was not confirmed: {self.record.not_safe}", code=end.code, safe=end.safe)
+        if left := self.record.not_off:
+            end = _Ends("ERROR", "may still be on: " + "; ".join(f"{o.name} ({o.detail})" for o in left)
+                        + (f". Before that: {end.verdict}{f', {end.why}' if end.why else ''}"), safe=end.safe)
+        return end
+
+    def _open(self) -> OpenBench:
+        if self.checked.simulated:
+            return OpenBench(self.checked.roles, simulated=True, clock=self._clock)
+        with self._opening:
+            self._sockets = []
+        try:
+            return OpenBench(self.checked.roles, simulated=False,
+                             way=Opening(self._give_up, self._sockets.append, lambda text: self._say("waiting", text)))
+        except Exception as exc:
+            if self._stop.is_set():
+                raise NotStarted from exc
+            raise
+        finally:
+            with self._opening:
+                self._sockets = None                        # from here on they are the run's, which ends them properly
+
+    def _before_it_begins(self, seconds: float) -> None:
+        """Waits, and raises if a person has stopped it."""
+        if not self.checked.simulated and self._stop.is_set():
+            raise NotStarted
+        self._clock.sleep(seconds)
+
     def _get_ready(self) -> None:
-        """Raises `DsoError` if a guard would end the run at once."""
+        """Raises `DsoError` if a guard would end the run at once, or if a person does not want it to start."""
         if self._simulation is not None:
             self.bench.scene = self._scene = Scene(
                 self._simulation, self.checked, self.bench, elapsed=self.elapsed,
@@ -176,8 +254,30 @@ class Runner:
                 to_the_run={"abort": self.stop, "emergency_abort": self.emergency_abort, "safe_state": self._foreign_safe_state})
         self.guards = Guards(self.checked.guards, self.bench, self._clock, self._trip,
                              threads=not isinstance(self._clock, VirtualClock))
-        self.guards.first_look(self._clock.sleep)
+        self.guards.first_look(self._before_it_begins)
+        if self._confirm is not None and (what := self._would_switch()):
+            self.asking = True
+            try:
+                good = self._confirm(what)
+            finally:
+                self.asking = False
+            if not good:
+                raise NotStarted
+            self.guards.first_look(self._before_it_begins)  # (the answer may have taken its time)
+        self._before_it_begins(0.0)
         self._began = self._clock()
+
+    def _would_switch(self) -> list[str]:
+        """A line for each role: what, on which instrument, and the highest values."""
+        records = {record.name: record for record in self.bench.records}
+        rows = []
+        for role, what in self.checked.switches().items():
+            bound = self.checked.roles[role]
+            rows.append((role, f"{bound.instrument}, {bound.model.display_name}"
+                               f"{f' {records[role].serial}' if records[role].serial else ''}",
+                         what + (" (untested model)" if bound.tested is False else "")))
+        wide = [max((len(row[n]) for row in rows), default=0) for n in (0, 1)]
+        return [f"{role:<{wide[0]}}  {instrument:<{wide[1]}}  {what}" for role, instrument, what in rows]
 
     def _foreign_safe_state(self) -> None:
         """Simulated: somebody else makes the bench safe."""
@@ -235,6 +335,7 @@ class Runner:
         for step in self.checked.steps:
             self._look()
             outcome = self._carry_out(step)
+            self._look(ask=True)                            # (without its supply, what a step has read means nothing)
             if outcome.failed and step.planned.on_fail == "stop":
                 break
         self._look()                                        # (a run that somebody has made safe did not pass)
@@ -293,7 +394,8 @@ class Runner:
             raise self._stopped() from None
         except Exception as exc:  # noqa: BLE001 - as above
             why = str(exc) or type(exc).__name__
-            if (end := self._made_safe()) is not None:
+            end = self._made_safe() or (self._stopped() if self._stop.is_set() and not self._ending else None)
+            if end is not None:                             # (whatever a step says that was broken off)
                 ended("aborted", end.why)
                 raise end from exc
             if not isinstance(exc, (ValueError, OSError)) and type(exc).__module__.partition(".")[0] != "metrideck":
@@ -320,8 +422,8 @@ class Runner:
             return None
         return _Ends("ABORTED", f"a Safe State that this run has not asked for: {why}", code=2, safe=True) if why else None
 
-    def _look(self) -> None:
-        """Raises `_Ends` if the run is to end now."""
+    def _look(self, *, ask: bool = False) -> None:
+        """Raises `_Ends` if the run is to end now. `ask`: whether what is on is still on, even if that was asked just now."""
         if self._scene is not None:
             self._scene.run_due()
         self.guards.look_if_due()
@@ -334,6 +436,12 @@ class Runner:
         if (lost := self.bench.lost()) is not None:
             self.guards.look_at(lost[0])                    # (if that is what they are for, it is a trip)
             raise self._made_safe() or _Ends("ERROR", lost[1])      # (a Safe State from elsewhere may have come just now)
+        if ask or self._clock() - self._looked_at >= _STILL_ON_EVERY_S:
+            gone = self.bench.gone_off()
+            self._looked_at = self._clock()
+            if gone is not None:
+                self.guards.look_at(gone[0])
+                raise self._made_safe() or _Ends("ERROR", gone[1])
 
     # ---- the end ----------------------------------------------------------------------------------------------
     def _shielded(self, what: Callable[[], None]) -> None:
@@ -349,11 +457,16 @@ class Runner:
                 return None
         return None
 
+    def _wait_for_safe_state(self) -> None:
+        while late := [thread for thread in self._safe if thread not in self._waited_for]:
+            for thread in late:
+                thread.join(_SAFE_WAIT_S)
+                self._waited_for.append(thread)
+                if thread.is_alive():
+                    self._tell("not_safe", text=f"it did not answer within {_SAFE_WAIT_S:g} s")
+
     def _switch_off(self) -> None:
-        for thread in self._safe:
-            thread.join(_SAFE_WAIT_S)
-        if any(thread.is_alive() for thread in self._safe):
-            self._tell("not_safe", text=f"it did not answer within {_SAFE_WAIT_S:g} s")
+        self._wait_for_safe_state()
         results = {out.name: out for out in self.bench.switch_off()}
         for name, out in self.record.outputs.items():
             if out.state == "may_be_on" and name not in results:
@@ -428,11 +541,18 @@ class Runner:
                      "at": datetime.now().astimezone().isoformat(timespec="milliseconds"), **more}
             self.record.take(event)
             self._journal.add(event)
-            if self._on_event is not None:
-                try:
-                    self._on_event(event)
-                except Exception:  # noqa: BLE001 - a fault of who looks on is none of the run
-                    log.exception("showing the progress of the run failed")
+            self._show(event)
+
+    def _say(self, kind: str, text: str) -> None:
+        """Before there is a record."""
+        self._show({"event": kind, "text": text})
+
+    def _show(self, event: Event) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:  # noqa: BLE001 - a fault of who looks on is none of the run
+                log.exception("showing the progress of the run failed")
 
 
-__all__ = ["Runner"]
+__all__ = ["NotStarted", "Runner"]

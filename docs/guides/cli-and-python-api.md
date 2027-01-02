@@ -64,7 +64,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck import <file> [--name ...] [--format auto\|csv\|rigol-wfm\|tek-wfm\|siglent-bin\|lecroy-trc] [--storage auto\|npz\|parquet\|hdf5]` | Import external oscilloscope captures into the Library (exit `0` ok, `2` format/parse error) |
 | `metrideck report <record> ... [--group] [--name ...] [--out DIR]` | Excel report of saved captures, LCR sweeps and batches, and logs ([below](#reports-of-saved-records)). `metrideck report --list` shows what there is. With the name or folder of a test run: [its report](test-plans.md#the-report-of-a-run), as HTML and Excel |
 | `metrideck run <plan.yaml> --check [--bind ROLE=INSTRUMENT] [--bench FILE]` | Look for mistakes in a test plan, each with its line. Nothing is opened or switched |
-| `metrideck run <plan.yaml> --fake [--sim FILE] [--uut NAME] [--operator NAME] [--out DIR] [--junit FILE] [--report always\|failed\|never] [--excel]` | Carry out a test plan on simulators; on real instruments it is not possible yet. Exit `0` passed or nothing checked, `1` a limit was not met, `2` something did not work or a guard tripped, `130` stopped by a person. Ctrl-C stops it and switches everything off; a second one is an Emergency Abort. `--sim`: what the simulated instruments read, and which faults happen when ([guide](test-plans.md#a-simulated-board)) |
+| `metrideck run <plan.yaml> [--yes] [--fake [--sim FILE]] [--uut NAME] [--operator NAME] [--out DIR] [--junit FILE] [--report always\|failed\|never] [--excel]` | Carry out a test plan on [your instruments](test-plans.md#on-your-instruments), or with `--fake` on simulators. Before it switches something real it says what, and asks; `--yes` leaves that out, and without a terminal or with `--json` it is needed. Exit `0` passed or nothing checked, `1` a limit was not met, `2` something did not work or a guard tripped, `130` stopped by a person, or not started. Ctrl-C stops it and switches everything off; a second one is an Emergency Abort. `--sim`: what the simulated instruments read, and which faults happen when ([guide](test-plans.md#a-simulated-board)) |
 | `metrideck log --read hantek:ch1.freq --read fixture:t_board --every 8 --duration 30m` | Synchronized logging of scopes, meters, supplies, loads and I/O boards (see [Logging, Storage & Importers](logging-storage-and-importers.md)) |
 
 For Fluke ScopeMeter (`metrideck fluke ...`) and OpenLCR (`metrideck lcr ...`) commands, see the [Fluke & OpenLCR Guide](fluke-and-openlcr.md).
@@ -91,7 +91,7 @@ From Python: `metrideck.records.library.Library`, `metrideck.records.find` and `
 
 ### Test plans
 
-A test plan is a board test as a YAML file. `metrideck run` checks it, carries it out (on simulators so far), and switches everything off however it ends. In Python and `pytest` the same is `metrideck.runner.run_plan`. Everything about it is in the guide [Test plans](test-plans.md).
+A test plan is a board test as a YAML file. `metrideck run` checks it, carries it out on your instruments or on simulators, and switches everything off however it ends. In Python and `pytest` the same is `metrideck.runner.run_plan`. Everything about it is in the guide [Test plans](test-plans.md).
 
 ### Outputs and safe state
 
@@ -399,5 +399,5 @@ python -m pytest path/to/test_board.py -v --metrideck-fake  # built-in simulator
 - On failure, the last (or fresh) capture is saved to `metrideck-artifacts/<test>.npz` (plus `.png` when `[plot]` is installed).
 - With `--metrideck-fake`, `instrument(...)` takes the names in your instrument list, or the name of a model such as `fluke123` or `openlcr`. Any other name is an error.
 - `scope` restores every setting changed during a test, and the test fails if the scope did not take them back; `instrument("fluke123")` does **not** restore meter settings. See [`examples/test_example_board.py`](../../examples/test_example_board.py).
-- A [test plan](test-plans.md#from-python-and-pytest) is a test in one line: `run_plan("buck.yaml", fake=True, sim="good_board.yaml").assert_passed()`.
+- A [test plan](test-plans.md#from-python-and-pytest) is a test in one line: `run_plan("buck.yaml", fake=True, sim="good_board.yaml").assert_passed()`. Without `fake=True` it uses your instruments; with `--metrideck-fake` every plan is simulated.
 - **Speed tip (Hantek USB):** Group related checks in one test and compute multiple items from a single `capture()` rather than taking separate live acquisitions per assertion (~1.5 s per acquisition + ~0.9 s per scope measurement).

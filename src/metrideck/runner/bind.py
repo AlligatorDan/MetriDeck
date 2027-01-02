@@ -54,6 +54,11 @@ class BoundRole:
         return self.model.id in FLUKES
 
     @property
+    def tested(self) -> bool | None:
+        """Has this model been tried with MetriDeck? None: a board of somebody's own, which is no model."""
+        return None if self.board is not None else self.model.tested_firmware is not None
+
+    @property
     def switches(self) -> tuple[str, ...]:
         """What only one role can have: the outputs that this one switches."""
         if self.board is not None:

@@ -352,6 +352,11 @@ class OutputClient(SeenViews):
         return bool(self._remote.lost) or not self._remote.usable
 
     @property
+    def service_lost(self) -> str | None:
+        """Why the connection to the service stopped working, or None while it is there."""
+        return self._remote.lost
+
+    @property
     def client_id(self) -> int | None:
         return self._remote.client_id
 

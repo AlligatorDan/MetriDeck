@@ -115,12 +115,15 @@ def service_entry(instrument_id: str, *, model: str | None = None, endpoint: str
 
 @dataclass(frozen=True)
 class LogConnection:
-    """A registered log source must use the service, including on reconnect."""
+    """A registered instrument that must be used through the service, also when it is connected again: by a log, or a test
+    plan."""
     name: str
     kind: str = "client"
     share: bool = True
     cancel: threading.Event | None = None
     on_socket: Callable[[socket.socket], None] | None = None
+    wait_s: float | None = None                     # for another program to let go of it. None: without end
+    on_wait: Callable[[dict | None], None] | None = None
 
     def tracking(self) -> dict:
         return _watched(self.cancel, self.on_socket)
@@ -136,7 +139,8 @@ class LogConnection:
         from .client import RemoteScpiTransport
 
         return RemoteScpiTransport.connect(self.require(ident, expect), ident, expect=expect, timeout_ms=timeout_ms,
-                                           name=self.name, kind=self.kind, share=self.share, **self.tracking())
+                                           name=self.name, kind=self.kind, share=self.share, wait_s=self.wait_s,
+                                           on_wait=self.on_wait, **self.tracking())
 
 
 class ServiceWatch:

@@ -519,3 +519,24 @@ def test_the_capture_of_one_test_is_no_evidence_for_the_next(pytester):
             assert scope.last_capture is None
     """)
     pytester.runpytest("--metrideck-fake").assert_outcomes(passed=2)
+
+
+def test_under_metrideck_fake_every_plan_is_simulated(pytester):
+    """Whatever the test says: this run has no real instruments."""
+    pytester.makefile(".yaml", plan="""
+        metrideck_plan: 1
+        name: x
+        roles: {scope: {is: scope}}
+        steps:
+          - measure: {read: scope.ch1.vpp, min: 0.1}
+        """)
+    pytester.makepyfile("""
+        from metrideck.runner import run_plan
+
+        def test_board(tmp_path):
+            assert run_plan("plan.yaml", runs_dir=tmp_path).assert_passed().simulated
+    """)
+    pytester.runpytest("--metrideck-fake", "-p", "no:cacheprovider").assert_outcomes(passed=1)
+    from metrideck.runner import api
+
+    assert api.only_simulated is False

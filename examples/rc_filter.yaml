@@ -1,7 +1,9 @@
 # An RC low-pass filter, 1 kΩ and 100 nF, with a Hantek DSO2D15 and its generator: is the corner at 1.59 kHz?
 #
-# So far MetriDeck carries out test plans on simulators only. From this folder:
+# On simulators, from this folder:
 #   metrideck run rc_filter.yaml --fake --sim rc_filter.sim.yaml --uut DEMO
+# On your own scope (here it is called "hantek" in `metrideck instruments list`):
+#   metrideck run rc_filter.yaml --bind gen=hantek --bind scope=hantek --uut SN-001
 #
 # The guide: docs/guides/test-plans.md
 metrideck_plan: 1

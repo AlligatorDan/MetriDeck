@@ -1,8 +1,8 @@
 # MetriDeck release notes
 
-## Unreleased — Bug fixes
+## Unreleased — Test plans on real instruments, and bug fixes
 
-Fixes from a search through the whole code. Everything here was tested with simulators and sample files only, not on a real instrument.
+Everything here was tested with simulators and sample files only, not on a real instrument.
 
 ### Before you update
 
@@ -12,6 +12,15 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - **`metrideck instruments remove` in scripts:** it refuses an I/O board that it has no contact with and that may still have something on. Add `--yes` to remove it all the same ([#31](https://github.com/AlligatorDan/MetriDeck/issues/31)).
 - **Python:** `apply_output(on=...)` and `apply_input(on=...)` take only `True`, `False` or `None`. Text such as `"off"`, which used to switch the output **on**, is a `ValueError` there. `set_output` and `set_input` switch on only for what equals `True` ([#90](https://github.com/AlligatorDan/MetriDeck/issues/90)).
 - **Scripts that measure or capture with a LAN scope:** `measure --enable` switches a channel that was off back off when it ends ([#72](https://github.com/AlligatorDan/MetriDeck/issues/72)), and a clipped signal has no voltage values any more ([#71](https://github.com/AlligatorDan/MetriDeck/issues/71)).
+- **A simulated test plan whose supply trips** ends as `ERROR`, not as `FAIL` or even `PASS`: see below.
+- **`run_plan` in Python** without `fake=True` used to be refused. Now it is a real run, and it does not ask. Under `pytest --metrideck-fake` every plan is simulated.
+
+### New
+
+- **Test plans run on real instruments:** `metrideck run plan.yaml --uut SN-001`. It says what it will switch, on which instrument and with which highest values, names models that nobody has tested with MetriDeck, and asks once (`--yes` leaves that out). The instruments belong to the run while it lasts, captures go into the Library, and everything goes through the MetriDeck service, which switches off what a run that was killed had on. **Not checked on a real bench yet** ([guide](guides/test-plans.md#on-your-instruments)).
+- A run notices within about a second when something it has on goes off by itself, such as a supply in over-current or a generator that somebody switches off. It ends as `ERROR`. Before, such a run could pass if nothing read that instrument.
+- Ctrl-C and guards break off a capture that waits for its trigger.
+- A guard that is not read for 10 s trips, and the record has the longest time between two readings.
 
 ### New: Safe State within reach
 
@@ -77,6 +86,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 - `metrideck fluke` without `-i` checks its arguments against the meter it will reach ([#75](https://github.com/AlligatorDan/MetriDeck/issues/75)), and a failed change of the multimeter mode names the backup and how far it got ([#88](https://github.com/AlligatorDan/MetriDeck/issues/88)).
 - `metrideck run` on Windows no longer loses its result, and the JUnit file, over an ohm sign in a pipe ([#66](https://github.com/AlligatorDan/MetriDeck/issues/66)).
 - In a test plan, a `wait_until` that is not met in the teardown is no PASS any more ([#67](https://github.com/AlligatorDan/MetriDeck/issues/67)), no reading is taken from a stopped Hantek ([#69](https://github.com/AlligatorDan/MetriDeck/issues/69)), and the run record says what a Safe State could not switch off ([#68](https://github.com/AlligatorDan/MetriDeck/issues/68)).
+- An Emergency Abort while the instruments of a run are being closed is waited for, and is in the result ([#99](https://github.com/AlligatorDan/MetriDeck/issues/99)).
 - A simulation file that tries to ramp an output of a board is refused by the check, instead of ending the run ([#85](https://github.com/AlligatorDan/MetriDeck/issues/85)).
 - In a simulated run, a guard no longer trips 10 s late if an I/O board stops answering at just the wrong moment.
 

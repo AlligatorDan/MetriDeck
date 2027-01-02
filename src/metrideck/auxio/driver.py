@@ -102,6 +102,11 @@ class IoDriver:
     def session(self) -> str:
         return self._backend.session
 
+    @property
+    def service_lost(self) -> str | None:
+        """Why the connection to the service stopped working, or None while it is there."""
+        return getattr(self._backend, "service_lost", None)
+
     # ---- reading ----------------------------------------------------------------------------------------------
     def read(self, channel: str) -> Reading:
         """What an input, or an output, says now: a value, or a fault and no value. The board is asked."""

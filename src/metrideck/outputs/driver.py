@@ -214,6 +214,11 @@ class OutputDriver:
         return bool(self._backend.lost)
 
     @property
+    def service_lost(self) -> str | None:
+        """Why the connection to the service stopped working, or None: not if somebody has stopped this program."""
+        return getattr(self._backend, "service_lost", None)
+
+    @property
     def keep_outputs_on(self) -> bool:
         return self._keep
 

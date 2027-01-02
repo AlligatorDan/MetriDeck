@@ -1,0 +1,17 @@
+# B5 and B6: the LED of the Nucleo and the generator are on. Then the wire at D2 is pulled (B5), or the USB cable of the
+# Nucleo (B6).
+metrideck_plan: 1
+name: B5 interlock
+
+roles:
+  box: {is: io, uses: [dut_power, lid]}
+  gen: {is: generator}
+
+guards:
+  - {read: box.lid, must_be: closed, trip: INTERLOCK_OPEN}
+
+steps:
+  - set_io: {role: box, dut_power: on}
+  - set_generator: {role: gen, shape: sine, freq: 1k, amplitude: 1, on: true}
+  - id: pull_it
+    wait: {seconds: 120}

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .actions import ACTIONS, Action, Capture, Walk, fits
+from ..units import format_eng
+from .actions import _MODE_UNITS, ACTIONS, Action, Capture, RunIo, SetGenerator, SetIo, SetLoad, SetOutput, Walk, fits
 from .bind import BoundReading, BoundRole, bind_roles
 from .expand import PlannedStep, expand
 from .fields import PlanError, Problem, Word, Wrong
@@ -45,6 +46,39 @@ class CheckedPlan:
         """Without a limit in it, a run can be done, but never passed."""
         return any(step.action.can_fail for step in self.steps)
 
+    def switches(self) -> dict[str, str]:
+        """What the plan changes that a board under test can feel: role to what, with the highest values. Empty: it only
+        measures. (The settings of a scope are put back.)"""
+        most: dict[str, dict[tuple[str, str], float]] = {}
+        names: dict[str, list[str]] = {}
+        modes: dict[str, str] = {}
+        for step in (*self.steps, *self.teardown):
+            action = step.action
+            if isinstance(action, (SetOutput, SetLoad, SetGenerator)):
+                what, role = action.settings, str(action.role)
+                if isinstance(action, SetOutput):
+                    found = {("", unit): what[key] for key, unit in (("volts", "V"), ("amps", "A")) if key in what}
+                elif isinstance(action, SetLoad):
+                    mode = modes[role] = what.get("mode", modes.get(role, ""))
+                    found = {(f"{mode} ", _MODE_UNITS[mode]): what["level"]} if "level" in what else {}
+                else:
+                    found = {("", "V peak to peak"): what["amplitude"]} if "amplitude" in what else {}
+                    found |= {("offset ", "V"): abs(what["offset"])} if what.get("offset") else {}
+                highest = most.setdefault(role, {})
+                for key, value in found.items():
+                    highest[key] = max(highest.get(key, 0.0), float(value))
+            elif isinstance(action, (SetIo, RunIo)):
+                found_names = [str(name) for name in action.outputs] if isinstance(action, SetIo) else [str(action.action)]
+                listed = names.setdefault(str(action.role), [])
+                listed += [name for name in found_names if name not in listed]
+        said = {role: ", ".join(names_) for role, names_ in names.items()}
+        for role, highest in most.items():
+            bound = self.roles[role]
+            first = bound.channel or {"load": "input", "generator": "generator"}.get(bound.role.kind, "")
+            said[role] = ", ".join(filter(None, (first, *(f"{before}up to {format_eng(value, unit)}"
+                                                          for (before, unit), value in highest.items()))))
+        return {role: said[role] for role in self.roles if role in said}
+
     def to_json(self) -> dict[str, Any]:
         def steps(of: tuple[CheckedStep, ...]) -> list[dict[str, Any]]:
             return [{"name": s.name, "line": s.planned.line, "action": s.action.name, "what": str(s.action),
@@ -52,8 +86,10 @@ class CheckedPlan:
 
         return {"plan": self.plan.name, "file": self.plan.source, "sha256": self.plan.sha256, "simulated": self.simulated,
                 "checks_anything": self.checks_anything,
-                "roles": {name: {"is": r.role.kind, "instrument": r.instrument, "model": r.model.id, "channel": r.channel}
+                "roles": {name: {"is": r.role.kind, "instrument": r.instrument, "model": r.model.id, "channel": r.channel,
+                                 "tested": None if self.simulated else r.tested}
                           for name, r in self.roles.items()},
+                "switches": self.switches(),
                 "guards": [{"read": str(g.guard.read), "limits": str(g.guard.limits), "trip": g.guard.trip,
                             "every_s": g.guard.every_s, "readings": g.guard.readings} for g in self.guards],
                 "steps": steps(self.steps), "teardown": steps(self.teardown)}

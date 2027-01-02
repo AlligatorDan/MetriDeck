@@ -1,6 +1,6 @@
 # A 12 V to 5 V buck converter: does it start, does it hold its voltage under load, how efficient is it, does it stay cool?
 #
-# So far MetriDeck carries out test plans on simulators only. From this folder, in PowerShell:
+# On simulators, from this folder, in PowerShell:
 #   $env:METRIDECK_PROFILES_DIR = "boards"        (or copy boards/buck-fixture.yaml to your own profile folder)
 #   metrideck run buck_board.yaml --fake --bind fixture=buck-fixture --sim buck_board.sim.yaml --uut DEMO
 #
