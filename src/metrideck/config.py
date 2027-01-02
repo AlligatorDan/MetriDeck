@@ -191,12 +191,17 @@ def _replace_with_retry(src: str | Path, dst: Path) -> None:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """UTF-8 bytes to a temp file beside `path`, then os.replace (with Windows sharing-violation retry)."""
+    """`atomic_write_bytes`, in UTF-8."""
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """To a temp file beside `path`, then os.replace (with Windows sharing-violation retry)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(text.encode("utf-8"))
+            fh.write(data)
         _replace_with_retry(tmp, path)
     except BaseException:
         try:

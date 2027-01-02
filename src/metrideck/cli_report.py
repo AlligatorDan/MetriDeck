@@ -1,4 +1,4 @@
-"""`metrideck report`: a report of any saved record, without the desktop app."""
+"""`metrideck report`: a report of any saved record or test run, without the desktop app."""
 from __future__ import annotations
 
 import json
@@ -35,16 +35,19 @@ def _sections(ctx: click.Context, param: click.Parameter, value: tuple[str, ...]
               help="Override the Library captures folder.")
 @click.pass_context
 def report(ctx: click.Context, records, show_list, whole_groups, name, out_dir, include, exclude, captures_dir):
-    """Write an Excel report of saved captures, LCR sweeps and batches, and logs.
+    """Write an Excel report of saved captures, LCR sweeps and batches, and logs, or the report of a test run.
 
     RECORD is a file, or the name of a record in the Library or the logs folder. The log a capture was taken in is
     added by itself. Sections are the ones ticked in the Report tab, changed by --with and --without: details, setup,
     key_numbers, waveform_chart, waveform_overlay, analyses, spectrum_chart, histogram_chart, full_events, generator,
     links.
+
+    If RECORD is the folder of a test run, or its name in the runs folder, its report.html and report.xlsx are written
+    again: into that folder, or with --out into another one. Test runs take none of the other options.
     """
     from .config import DeskConfig
-    from .records.find import (LogRecord, RecordNotFound, file_of, find_record, gather, kind_of, list_records,
-                               report_name)
+    from .records.find import (LogRecord, RecordNotFound, file_of, find_record, find_run, gather, kind_of, list_records,
+                               list_runs, report_name)
     from .records.library import Library, safe_name
     from .records.report import export_report, selection
 
@@ -60,18 +63,34 @@ def report(ctx: click.Context, records, show_list, whole_groups, name, out_dir, 
     config = DeskConfig.load()
     library = Library(captures_dir or config.captures_dir)
     as_json = ctx.obj["json"]
+    runs = [folder for text in records if (folder := find_run(text, config.runs_dir)) is not None]
+    if runs:
+        if len(runs) < len(records):
+            raise click.UsageError("a test run has a report of its own: name either test runs or other records", ctx)
+        if whole_groups or name is not None or include or exclude or captures_dir:
+            raise click.UsageError("the report of a test run takes no option but --out", ctx)
+        _reports_of_runs(runs, out_dir, as_json)
+        return
     try:
         # files need no look through the library, which can be long
         saved = list_records(library, config.logs_dir) if (
             show_list or whole_groups or not all(Path(r).is_file() for r in records)) else []
         if show_list:
+            test_runs, left_out = list_runs(config.runs_dir)
+            for why in left_out:
+                click.echo(f"warning: left out {why}", err=True)
             if as_json:
                 click.echo(json.dumps([{"kind": kind_of(r), "name": r.name, "created": r.created.isoformat(),
-                                        "file": str(file_of(r)), "error": r.error or None} for r in saved], indent=2))
+                                        "file": str(file_of(r)), "error": r.error or None} for r in saved]
+                                      + [{"kind": "run", "name": r.id, "created": r.started, "file": str(r.folder),
+                                          "error": None, "verdict": r.verdict} for r in test_runs], indent=2))
             else:
                 click.echo("\n".join(f"{r.created_label[:19]}  {kind_of(r):<8} {r.name}  ({file_of(r).name})"
                                      + ("  [cannot be read]" if r.error else "") for r in saved)
                            or "no saved records")
+                if test_runs:
+                    click.echo("\nTest runs:\n" + "\n".join(f"{r.id}  {r.verdict}{' (simulated)' if r.simulated else ''}"
+                                                            for r in test_runs))
             return
         chosen = [find_record(text, saved) for text in records]
         contents = gather(chosen, saved, whole_groups=whole_groups)
@@ -101,3 +120,23 @@ def report(ctx: click.Context, records, show_list, whole_groups, name, out_dir, 
         (contents.captures, "capture", "captures"), (contents.sweeps, "LCR sweep", "LCR sweeps"),
         (contents.batches, "LCR batch", "LCR batches"), (contents.logs, "log", "logs")) if items]
     click.echo(f"report of {', '.join(counts)} -> {workbook}")
+
+
+def _reports_of_runs(folders: list[Path], out_dir: Path | None, as_json: bool) -> None:
+    """Into each run's own folder, or into `out_dir`, under the names of the runs."""
+    from .records.run_record import RunRecord
+    from .records.run_report import write_excel, write_html
+
+    answers = []
+    try:
+        for folder in folders:
+            record = RunRecord.load(folder)
+            html, excel = (None, None) if out_dir is None else (out_dir / f"{folder.resolve().name}{end}" for end in (".html", ".xlsx"))
+            answers.append({"run": record.id, "verdict": record.verdict, "folder": str(folder), "html": str(write_html(record, html)),
+                            "workbook": str(write_excel(record, excel))})
+    except (OSError, ValueError) as e:
+        raise CliError(str(e)) from e
+    if as_json:
+        click.echo(json.dumps(answers, indent=2))
+    else:
+        click.echo("\n".join(f"report of {a['run']} ({a['verdict']}) -> {a['html']}, {a['workbook']}" for a in answers))
