@@ -52,6 +52,7 @@ Fixes from a search through the whole code. Everything here was tested with simu
 
 - Tiles of Fluke and OpenLCR meters and of the Hantek are marked as old when their readings stop ([#65](https://github.com/AlligatorDan/MetriDeck/issues/65), [#96](https://github.com/AlligatorDan/MetriDeck/issues/96)).
 - Zooming into a deep capture shows its real samples ([#81](https://github.com/AlligatorDan/MetriDeck/issues/81)), the footer gives the right Vpp for a record of minimum and maximum pairs ([#83](https://github.com/AlligatorDan/MetriDeck/issues/83)), and **Fit signals** works for signals of a few millivolts ([#94](https://github.com/AlligatorDan/MetriDeck/issues/94)).
+- **Analyse** keeps the capture and shows the result if the list of captures is read again at the very moment a run saves its result. Before, the plot could go blank.
 - **Ctrl+E** in the Report tab waits for the list of captures, so none is left out ([#82](https://github.com/AlligatorDan/MetriDeck/issues/82)).
 - The page of a LAN scope reads the settings of the scope when it opens, instead of showing made-up ones ([#95](https://github.com/AlligatorDan/MetriDeck/issues/95)).
 - Live readings of a Fluke no longer overwrite a setting while it is being typed ([#84](https://github.com/AlligatorDan/MetriDeck/issues/84)), and its function box goes back when a change fails ([#97](https://github.com/AlligatorDan/MetriDeck/issues/97)).
