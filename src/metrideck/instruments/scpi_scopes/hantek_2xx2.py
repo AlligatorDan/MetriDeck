@@ -12,10 +12,12 @@ serial port, which is not isolated from the inputs.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, NamedTuple
 
@@ -33,6 +35,9 @@ from .siglent_hd import _ieee_block, _synth_waveform
 log = logging.getLogger(__name__)
 
 POINTS = 3072                   # of a whole capture, per channel
+_LINE = 127                     # the longest line that the firmware takes, without its end
+_REMOTE_SETTINGS_S = 0.5        # how old the settings of a live frame may be in the remote mode, which locks the keys
+_LIVE_AGAIN_S = 2.0             # without a live frame for this long, the next one is asked for as any capture is
 POINTS_PER_DIV = 100
 CODES_PER_DIV = 25
 MAX_WAIT_S = 20.0               # for the rest of a capture that is still being taken
@@ -99,6 +104,13 @@ def _plain(pre: RigolPreamble) -> RigolPreamble:
     return pre
 
 
+class _Live(NamedTuple):
+    replies: list[str]          # its settings
+    read_at: float              # when they were read
+    at: float                   # when the frame was
+    shape: list[tuple]          # what it shows of its settings
+
+
 class Hantek2xx2(ScpiScopeBase):
     """A Hantek 2C42, 2C72, 2D42 or 2D72 that runs `hantek2xx2-fw`, on its USB serial port."""
 
@@ -114,11 +126,15 @@ class Hantek2xx2(ScpiScopeBase):
     max_points = POINTS
     reading_fields = ("primary",)
     functions = tuple(DMM_FUNCTIONS)        # of the multimeter
+    has_remote_mode = True
 
     def __init__(self, transport: Transport, *, channel_count: int = 2, model_id: str | None = None,
                  display_name: str | None = None, verify_idn: bool = False) -> None:
         self.model_id = model_id or self.model_id
         self.display_name = display_name or self.display_name
+        self._sequence: int | None = None                       # of the last frame that was read
+        self._live: _Live | None = None         # the last live frame
+        self._remote_link: Transport | None = None              # the connection that the remote mode was turned on with
         super().__init__(transport, channel_count=channel_count, verify_idn=verify_idn)
 
     @classmethod
@@ -156,6 +172,22 @@ class Hantek2xx2(ScpiScopeBase):
         elif code.strip() == "100":
             words = "no signal found"
         raise DsoError(f"{self.display_name}: {what}: {words.strip().strip(chr(34)) or repr(reply)}")
+
+    def _ask(self, *queries: str) -> list[str]:
+        """The answers to several questions, in as few lines as the firmware takes. Each line costs as much time as
+        a single question: the scope answers between two parts of its screen."""
+        lines: list[list[str]] = [[]]
+        for query in queries:
+            if lines[-1] and len(";".join([*lines[-1], query])) > _LINE:
+                lines.append([])
+            lines[-1].append(query)
+        replies: list[str] = []
+        for line in lines:
+            found = self.transport.query(";".join(line)).split(";")
+            if len(found) != len(line):
+                raise ProtocolError(f"{self.display_name}: {len(found)} answers to {len(line)} questions: {found!r}")
+            replies += found
+        return replies
 
     def _step(self, value: Any, smallest: float, largest: float, unit: str, what: str) -> float:
         """One of the steps of a knob. The scope would round another value, or take the end of its range, and say
@@ -278,25 +310,40 @@ class Hantek2xx2(ScpiScopeBase):
 
     def settings(self) -> dict[str, str]:
         """The settings under the names that MetriDeck uses for every scope."""
-        out = {"Model": self.display_name}
         with self._hold_session():
-            self._read_setting(out, ":TIMebase:SCALe", "TIM:SCAL?", parse_scpi_float)
-            self._read_setting(out, ":ACQuire:MDEPth", "ACQ:MDEP?")
-            out[":TRIGger:TYPE"] = "EDGE"                   # it has no other
-            self._read_setting(out, ":TRIGger:EDGE:SOURce", "TRIG:EDGE:SOUR?")
-            self._read_setting(out, ":TRIGger:EDGE:SLOPe", "TRIG:EDGE:SLOP?")
-            self._read_setting(out, ":TRIGger:EDGE:LEVel", "TRIG:EDGE:LEV?", parse_scpi_float)
-            self._read_setting(out, ":TRIGger:MODE", "TRIG:SWE?")
-            for ch in range(1, self.channel_count + 1):
-                key, name = f":CHANnel{ch}", f"CHAN{ch}"
-                self._read_setting(out, f"{key}:DISPlay", f"{name}:DISP?",
-                                   lambda reply: "ON" if parse_scpi_bool(reply) else "OFF")
-                if out.get(f"{key}:DISPlay") == "ON":
-                    self._read_setting(out, f"{key}:SCALe", f"{name}:SCAL?", parse_scpi_float)
-                    self._read_setting(out, f"{key}:OFFSet", f"{name}:OFFS?", parse_scpi_float)
-                    self._read_setting(out, f"{key}:COUPling", f"{name}:COUP?")
-                    self._read_setting(out, f"{key}:PROBe", f"{name}:PROB?", parse_scpi_float)
-                    self._read_setting(out, f"{key}:BWLimit", f"{name}:BWL?")
+            return self._named_settings(self._setting_replies())
+
+    def _setting_queries(self) -> list[tuple[str, str, Callable[[str], Any]]]:
+        """(our name, the question, how its answer is read)"""
+        found: list[tuple[str, str, Callable[[str], Any]]] = [
+            (":TIMebase:SCALe", "TIM:SCAL?", parse_scpi_float),
+            (":ACQuire:MDEPth", "ACQ:MDEP?", str.strip),
+            (":TRIGger:EDGE:SOURce", "TRIG:EDGE:SOUR?", str.strip),
+            (":TRIGger:EDGE:SLOPe", "TRIG:EDGE:SLOP?", str.strip),
+            (":TRIGger:EDGE:LEVel", "TRIG:EDGE:LEV?", parse_scpi_float),
+            (":TRIGger:MODE", "TRIG:SWE?", str.strip)]
+        for ch in range(1, self.channel_count + 1):
+            key, name = f":CHANnel{ch}", f"CHAN{ch}"
+            found += [(f"{key}:DISPlay", f"{name}:DISP?", lambda reply: "ON" if parse_scpi_bool(reply) else "OFF"),
+                      (f"{key}:SCALe", f"{name}:SCAL?", parse_scpi_float),
+                      (f"{key}:OFFSet", f"{name}:OFFS?", parse_scpi_float),
+                      (f"{key}:COUPling", f"{name}:COUP?", str.strip),
+                      (f"{key}:PROBe", f"{name}:PROB?", parse_scpi_float),
+                      (f"{key}:BWLimit", f"{name}:BWL?", str.strip)]
+        return found
+
+    def _setting_replies(self) -> list[str]:
+        return self._ask(*(query for _key, query, _parse in self._setting_queries()))
+
+    def _named_settings(self, replies: list[str]) -> dict[str, str]:
+        """An answer that makes no sense is left out, and so is what a channel that is off is set to."""
+        out = {"Model": self.display_name, ":TRIGger:TYPE": "EDGE"}         # it has no other trigger
+        for (key, _query, parse), reply in zip(self._setting_queries(), replies, strict=True):
+            channel, _, name = key.rpartition(":")
+            if channel.startswith(":CHANnel") and name != "DISPlay" and out.get(f"{channel}:DISPlay") != "ON":
+                continue
+            with contextlib.suppress(ProtocolError):
+                out[key] = str(parse(reply))
         return out
 
     # ---- waveforms -----------------------------------------------------------------------------------------------
@@ -322,10 +369,72 @@ class Hantek2xx2(ScpiScopeBase):
                 raise NoTrigger(f"{self.display_name}: the scope waits for a trigger, and has no capture from before")
             if missing:
                 raise DsoError(f"{self.display_name}: the scope has no capture of {' and '.join(missing)}")
-            # only a capture with a trigger has times before 0
-            triggered = any(pre.xorig != 0 for pre, _raw in parts.values())
-            return Capture(traces={ch: self._trace(ch, *parts[ch], depth) for ch in wanted}, triggered=triggered,
-                           fresh=fresh)
+            return self._as_capture({ch: parts[ch] for ch in wanted}, depth, fresh)
+
+    def live_frame(self, *, depth: int | None = None, reread: bool = False) -> tuple[Capture, dict[str, str]]:
+        """The next capture and its settings, for a program that shows one after the other.
+
+        `capture` asks about ten things first, to be sure that its capture is new and has the present settings. Here
+        the frame before says that: the settings are read after each frame, and if they are still those of the frame
+        before, this one was made with them. In every other case, and with `reread`, it is a capture as any other.
+
+        In the remote mode nobody can turn a knob, so the settings are read again only twice a second, or if the frame
+        shows a change: what another program has changed and the frame does not show can be that old."""
+        depth = self._check_depth(depth)
+        with self._hold_session():
+            seen, self._live = self._live, None
+            if seen is not None and not reread and time.monotonic() - seen.at < _LIVE_AGAIN_S:
+                with contextlib.suppress(DsoError):             # `capture` finds out what is wrong, and says it
+                    before, frame = self._sequence, self._frame()
+                    # the same number: it was stopped. Fewer samples: a slow capture that is still being taken
+                    if (frame is not None and frame.sequence != before
+                            and all(pre.points == frame.record for pre, _raw in frame.channels.values())):
+                        cap = self._as_capture(frame.channels, depth, True)
+                        now = time.monotonic()
+                        keep = self.remote_mode and now - seen.read_at < _REMOTE_SETTINGS_S
+                        if self._shape(cap) == seen.shape and (keep or self._setting_replies() == seen.replies):
+                            self._live = seen._replace(at=now, read_at=seen.read_at if keep else now)
+                            return cap, self._named_settings(seen.replies)
+            capture = self.capture(depth=depth)
+            try:
+                replies = self._setting_replies()
+            except DsoError as exc:
+                return capture, self._why_no_settings(exc)
+            if capture.fresh:
+                now = time.monotonic()
+                self._live = _Live(replies, now, now, self._shape(capture))
+            return capture, self._named_settings(replies)
+
+    @staticmethod
+    def _shape(cap: Capture) -> list[tuple]:
+        return [(ch, tr.vdiv, tr.offset, tr.srate) for ch, tr in sorted(cap.traces.items())]
+
+    def live_pause_s(self, cap: Capture) -> float:
+        return 0.0                              # a frame stops nothing, and the next one is waited for
+
+    @property
+    def remote_mode(self) -> bool:
+        return self._remote_link is not None and self._remote_link is self._transport
+
+    def set_remote_mode(self, on: bool) -> None:
+        """In the remote mode the scope sends up to about 60 captures a second instead of 20, and does not draw its
+        traces meanwhile. It ends with the connection, also if this program is killed."""
+        with self._hold_session():
+            link = self.transport
+            # the scope ends it when its port is closed; the service keeps the port open
+            on_leave = getattr(link, "on_leave", lambda _cmd: True)
+            if on and not on_leave("SYST:REM OFF"):
+                raise DsoError(f"{self.display_name}: the MetriDeck service that runs is from an older version and "
+                               "cannot end the remote mode by itself. Quit it and start MetriDeck again")
+            self._send(f"SYST:REM {'ON' if on else 'OFF'}", what="remote mode")
+            self._remote_link = link if on else None
+            if not on:
+                on_leave(None)
+
+    def _as_capture(self, parts: dict[int, tuple[RigolPreamble, bytes]], depth: int | None, fresh: bool) -> Capture:
+        # only a capture with a trigger has times before 0
+        return Capture(traces={ch: self._trace(ch, pre, raw, depth) for ch, (pre, raw) in parts.items()},
+                       triggered=any(pre.xorig != 0 for pre, _raw in parts.values()), fresh=fresh)
 
     def _trace(self, ch: int, pre: RigolPreamble, raw: bytes, depth: int | None) -> Trace:
         volts = decode_rigol_samples(raw, pre)
@@ -347,7 +456,9 @@ class Hantek2xx2(ScpiScopeBase):
             if "b'NAN" in str(exc):             # an answer in words, where the samples should be
                 return None
             raise
-        return parse_frame(raw)
+        frame = parse_frame(raw)
+        self._sequence = frame.sequence
+        return frame
 
     def _new_frame(self, channel: int) -> _Frame | None:
         """A whole capture that is newer than this call. None if the scope waits for a trigger.
@@ -472,6 +583,7 @@ class FakeHantek2xx2:
         self.samples = points           # that the capture being taken has so far
         self.sent: tuple[int, int] | None = None        # the last part that `WAV:FRAM?` gave
         self.function, self.reading, self.hold, self.relative = "VOLT:DC", 1.234, False, False
+        self.remote = False
 
     # ---- captures
     def _take(self) -> dict[int, tuple[RigolPreamble, bytes]]:
@@ -490,7 +602,7 @@ class FakeHantek2xx2:
     def _next(self) -> bool:
         """The scope goes on by one capture, or by one part of a slow one, once it has sent what it holds. False: it
         waits for a trigger."""
-        if not self.running or self.samples and self.sent != (self.sequence, self.samples):
+        if not self.running or self.mode != "SCOP" or self.samples and self.sent != (self.sequence, self.samples):
             return self.samples > 0
         if not self.signal and self.trig_sweep != "AUTO":
             return False
@@ -561,6 +673,8 @@ class FakeHantek2xx2:
             self.running, self.samples = True, self.points
         elif head == "STOP":
             self.running = False
+        elif head == "SYST:REM":
+            self.remote = value in ("ON", "1")
         elif head == "TIM:SCAL":
             self.timebase = self._nearest(float(value), *_TIMEBASE)
             if self.running and self.timebase >= 0.0999:        # a slow capture begins again

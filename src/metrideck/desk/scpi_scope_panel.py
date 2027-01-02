@@ -57,7 +57,9 @@ _DEPTH_CHOICES: tuple[tuple[str, int | None], ...] = (
     ("100k", 100_000),
     ("1M", 1_000_000),
 )
-_LIVE_INTERVAL_MS = 450
+_LIVE_INTERVAL_MS = 450         # to the next frame, if this one was not new, as while the scope is stopped
+_LIVE_GAP_MS = 5                # the least, for the window; the driver says what its scope needs (`live_pause_s`)
+_LIVE_AGAIN_MS = 50             # something else is being done at the scope
 
 
 class _ScopeTask(QRunnable):
@@ -119,8 +121,10 @@ class ScpiScopePanel(QWidget):
         self._closed = False
         self._live = False
         self._live_timer = QTimer(self)
-        self._live_timer.setInterval(_LIVE_INTERVAL_MS)
+        self._live_timer.setSingleShot(True)
         self._live_timer.timeout.connect(self._on_live_tick)
+        self._live_reread = True                # something else was done at the scope since the last frame
+        self._remote_asked = False              # Live has asked for the remote mode, and it was not ended yet
 
         self._op_queue: deque[tuple[str, Callable[[], Any], Callable[[Any, str], None]]] = deque()
         self._active_callbacks: dict[object, tuple[str, _ScopeTask, Callable[[Any, str], None]]] = {}
@@ -198,6 +202,11 @@ class ScpiScopePanel(QWidget):
         self.live_button.setCursor(Qt.PointingHandCursor)
         self.live_button.toggled.connect(self._on_live_toggled)
 
+        self.remote_box = QCheckBox("Remote mode")
+        self.remote_box.setToolTip("Live gets up to about 60 captures a second instead of 20.\n"
+                                   "The scope does not draw its own traces meanwhile.")
+        self.remote_box.setVisible(self._scope.has_remote_mode)
+
         self.save_frame_button = QPushButton("Save current frame")
         self.save_frame_button.setEnabled(False)
         self.save_frame_button.clicked.connect(self.request_save_current_frame)
@@ -219,6 +228,8 @@ class ScpiScopePanel(QWidget):
 
         bar.addWidget(self.capture_button)
         bar.addWidget(self.live_button)
+        if self._scope.has_remote_mode:
+            bar.addWidget(self.remote_box)
         bar.addWidget(self.save_frame_button)
         bar.addWidget(QLabel("Depth"))
         bar.addWidget(self.depth_combo)
@@ -439,8 +450,10 @@ class ScpiScopePanel(QWidget):
             return
         kind, fn, on_done = self._op_queue.popleft()
         self._busy = True
+        self._live_reread = self._live_reread or kind not in ("live", "save", "remote")
         self._in_flight_count += 1
-        self._status_label.setText("Working…")
+        if kind != "live" or self._status_label.text() != self._connected_text():       # or it flickers with each frame
+            self._status_label.setText("Working…")
         token = object()
         task = _ScopeTask(token, fn)
         _IN_FLIGHT.add(task)
@@ -484,7 +497,7 @@ class ScpiScopePanel(QWidget):
         else:
             self.last_failure = None
             self._status_label.setToolTip("")
-            self._status_label.setText("Simulated" if self._fake else "Connected")
+            self._status_label.setText(self._connected_text())
 
         if on_done is not None:
             on_done(result, error)
@@ -492,6 +505,9 @@ class ScpiScopePanel(QWidget):
         if self._in_flight_count == 0 and not self._op_queue:
             self.saves_finished.emit()
         self._pump_queue()
+
+    def _connected_text(self) -> str:
+        return "Simulated" if self._fake else "Connected"
 
     def _named(self, error: str) -> str:
         """An error with the name of the scope before it. Most drivers have put it there already."""
@@ -539,20 +555,36 @@ class ScpiScopePanel(QWidget):
         self._live = bool(checked)
         self.live_button.setStyleSheet(live_style(self._dark) if self._live else "")
         if self._live:
-            self._live_timer.start()
             self._on_live_tick()
         else:
             self._live_timer.stop()
+            self._end_remote_mode()
 
     @Slot()
     def _on_live_tick(self) -> None:
         if not self._live or self._closed:
             return
+        if self._busy or self._op_queue:
+            self._live_timer.start(_LIVE_AGAIN_MS)
+            return
+        remote = self.remote_box.isChecked()
+        reread, self._live_reread = self._live_reread, False
+        self._remote_asked = self._remote_asked or remote
+        refused: list[str] = []
 
         def _do(drv: ScpiScopeBase):
-            return drv.capture_with_settings(depth=4000)       # with each frame: somebody may turn a knob
+            if drv.has_remote_mode and drv.remote_mode != remote:
+                try:
+                    drv.set_remote_mode(remote)
+                except DsoError as exc:                         # Live goes on without it
+                    refused.append(str(exc))
+            return drv.live_frame(depth=4000, reread=reread)
 
         def _done(result: Any, error: str) -> None:
+            if refused:
+                self.remote_box.setChecked(False)
+                if not error:
+                    self.message.emit(self._named(refused[0]))
             if error or not isinstance(result, tuple):
                 # Stop Live immediately on error instead of spamming every tick (M5).
                 self.stop_live()
@@ -560,8 +592,17 @@ class ScpiScopePanel(QWidget):
             cap, st = result
             self._present_capture(cap, st, rec=None, live=True)
             self.save_frame_button.setEnabled(True)
+            if self._live:
+                pause = self._driver.live_pause_s(cap) if cap.fresh and self._driver is not None else None
+                self._live_timer.start(_LIVE_INTERVAL_MS if pause is None else max(_LIVE_GAP_MS, round(1000 * pause)))
 
         self._enqueue("live", _do, _done)
+
+    def _end_remote_mode(self) -> None:
+        """The scope draws its traces again. Closing the connection does the same."""
+        if self._remote_asked:
+            self._remote_asked = False
+            self._enqueue("remote", lambda drv: drv.remote_mode and drv.set_remote_mode(False), lambda _res, _err: None)
 
     @Slot()
     def request_save_current_frame(self) -> None:
@@ -892,6 +933,7 @@ class ScpiScopePanel(QWidget):
             self.live_button.setChecked(False)
             self.live_button.blockSignals(False)
             self.live_button.setStyleSheet("")
+        self._end_remote_mode()
 
     def capture_in_progress(self) -> bool:
         return self._capturing or self._bench_saving is not None

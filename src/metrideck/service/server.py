@@ -88,7 +88,7 @@ _SINGLE_RESEND_COMMANDS = ("QW",)
 # What this service offers beyond protocol 2, said in its hello: `fluke_exchange`'s single resend and a LAN scope's
 # command sent when its lock ends, one Safe State for all supplies, loads and I/O boards, stopping a program from the
 # window, a port open as a terminal there. A supply or load's hello adds `protected_outputs`.
-FEATURES = ["single_resend", "scpi_on_release", bench.FEATURE, stopped.FEATURE, bare_port.FEATURE]
+FEATURES = ["single_resend", "scpi_on_release", "scpi_on_leave", bench.FEATURE, stopped.FEATURE, bare_port.FEATURE]
 _ALIVE_EVERY_S = 1.0        # how often it is looked whether a stopped program still runs
 _MAX_TIMEOUT_S = 120
 # The longest a reload waits for retired slots nobody held to close. Closing the port of a meter that has
@@ -312,7 +312,7 @@ class ScopeService:
             "lcr_write": self._op_lcr_write, "lcr_screen": self._op_lcr_screen,
             "scpi_write": self._op_scpi_write, "scpi_query": self._op_scpi_query,
             "scpi_query_binary": self._op_scpi_query_binary,
-            "scpi_on_release": self._op_scpi_on_release,
+            "scpi_on_release": self._op_scpi_on_release, "scpi_on_leave": self._op_scpi_on_leave,
             "out_view": self._op_out_view, "out_status": self._op_out_status, "out_query": self._op_out_query,
             "out_apply": self._op_out_apply, "out_apply_load": self._op_out_apply_load,
             "out_safe_state": self._op_out_safe_state, "out_rearm": self._op_out_rearm,
@@ -1075,6 +1075,7 @@ class ScopeService:
             return
         self._broker_of(conn).drop(conn.client)
         if conn.slot is not None:           # a meter's client never waits for the USB mutex
+            conn.slot.left(conn.client)
             with self._state:
                 if not self._conns and not self._stopping:
                     self._arm_idle_locked()
@@ -1724,6 +1725,12 @@ class ScopeService:
         self._scpi_slot_only(conn)
         cmd = None if h.get("cmd") is None else self._check_lcr_cmd("scpi_on_release", h["cmd"])
         conn.slot.send_on_release(conn.client, cmd)
+        return _OK, b""
+
+    def _op_scpi_on_leave(self, conn: _Conn, h: dict, payload: bytes):
+        self._scpi_slot_only(conn)
+        cmd = None if h.get("cmd") is None else self._check_lcr_cmd("scpi_on_leave", h["cmd"])
+        conn.slot.send_on_leave(conn.client, cmd)
         return _OK, b""
 
     def _op_scpi_query(self, conn: _Conn, h: dict, payload: bytes):

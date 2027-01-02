@@ -80,6 +80,7 @@ def urgent_pool() -> QThreadPool:
 # an output's state while an OFF of it is not confirmed: nothing else is known, or it reads OFF all the same
 _OFF_OWED = "may be ON (OFF not confirmed)"
 _OFF_UNPROVEN = "OFF, not confirmed: may be ON"
+_POLL_LATE_MS = 250      # after a reading that took longer than the time between two
 _BOX_WIDTH = 104        # of a setting: the same in every row
 _LOAD_UNIT_SUFFIX: dict[str, str] = {"CC": " A", "CV": " V", "CR": " Ω", "CP": " W"}
 
@@ -434,6 +435,11 @@ class ScpiInstrumentPanel(QWidget):
         self._active_callbacks: dict[object, tuple[_ScpiTask, Callable[[Any, str], None]]] = {}
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._on_poll_tick)
+        self._poll_missed = False               # it was time for a reading while another one still ran
+        self._poll_late = QTimer(self)
+        self._poll_late.setSingleShot(True)
+        self._poll_late.setInterval(_POLL_LATE_MS)
+        self._poll_late.timeout.connect(self._on_poll_tick)
 
         desc = get_model(config.model)
         reg = REGISTRY.get(config.model)
@@ -1137,7 +1143,9 @@ class ScpiInstrumentPanel(QWidget):
             return
         if kind == "poll":
             if self._pending_safe_state or self._busy or any(queued.kind == "poll" for queued in self._op_queue):
+                self._poll_missed = True
                 return
+            self._poll_missed = False
         self._op_queue.append(_Op(kind, lambda: self._run_with_driver(kind, op), on_done, switching or {}, what))
         if what:
             self.changing.emit()
@@ -1287,6 +1295,8 @@ class ScpiInstrumentPanel(QWidget):
         if self._in_flight_count == 0 and not self._pending_safe_state and not self._op_queue:
             self.saves_finished.emit()
         self._pump_queue()
+        if self._poll_missed and not self._busy and self._poll_timer.isActive():
+            self._poll_late.start()             # not only with the next turn of the timer
 
     def _say_no_reading(self, why: str) -> None:
         """What is shown may be out of date, and why, for as long as that lasts."""
@@ -1810,6 +1820,7 @@ class ScpiInstrumentPanel(QWidget):
         if self._poll_timer.isActive():
             self._resume_polling_after_safe = True
             self._poll_timer.stop()
+            self._poll_late.stop()
         self._drop_queued("cancelled by safe state")
         driver = self._driver
         if isinstance(driver, OutputDriver) and not driver.link_lost:
@@ -1949,6 +1960,7 @@ class ScpiInstrumentPanel(QWidget):
         self._fenced = True
         self._poll_was_active = self._poll_timer.isActive()
         self._poll_timer.stop()
+        self._poll_late.stop()
         self._drop_queued("cancelled: MetriDeck is closing", keep=("off", "assess"))
         if isinstance(self._driver, OutputDriver):
             self._driver.refuse_to_switch_on(True)
@@ -2008,6 +2020,7 @@ class ScpiInstrumentPanel(QWidget):
 
     def stop_polling(self) -> None:
         self._poll_timer.stop()
+        self._poll_late.stop()
 
     def stop_live(self) -> None:
         self.stop_polling()
@@ -2095,6 +2108,7 @@ class ScpiInstrumentPanel(QWidget):
         connection."""
         self._closed = True
         self._poll_timer.stop()
+        self._poll_late.stop()
         offs = [op for op in self._op_queue if op.kind == "off"]
         self._op_queue.clear()
         self._op_queue.extend(offs)

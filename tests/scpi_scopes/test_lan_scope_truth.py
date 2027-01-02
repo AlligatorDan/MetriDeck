@@ -10,6 +10,7 @@ from metrideck.datalog.sources import ScpiScopeSource
 from metrideck import quantities as qty
 from metrideck.records.report import setup_rows
 from metrideck.errors import DsoError, ScopeTimeout, ServiceGone
+from metrideck.instruments.scpi_scopes import base
 from metrideck.instruments.scpi_scopes.rigol_dho import FakeRigolDHO, RigolDHO
 from metrideck.instruments.scpi_scopes.siglent_hd import FakeSiglentHD, SiglentHD
 from metrideck.service import launch
@@ -212,3 +213,58 @@ def test_the_link_that_works_is_kept_until_the_new_one_is_there(beside):
     service.stop()
     scope.set_timebase(5e-3)                        # and without a service it opens the scope again by itself
     assert sim.timebase == 5e-3 and len(links) == 2 and not links[1].closed
+
+
+# ---- Live
+
+def _questions(link) -> int:
+    return sum("?" in c for c in link.commands)
+
+
+@pytest.mark.parametrize("make", MAKES)
+def test_a_live_frame_does_not_read_all_settings_again(make):
+    scope, _sim, link = _open(make)
+    first = scope.live_frame(depth=1000)
+    link.commands.clear()
+    cap, settings = scope.live_frame(depth=1000)
+    live = _questions(link)
+    link.commands.clear()
+    scope.capture(depth=1000)
+    assert live == _questions(link) and cap.fresh and settings == first[1] == scope.settings()
+
+
+@pytest.mark.parametrize("make", MAKES)
+@pytest.mark.parametrize("turn, key, value", [
+    (lambda sim: sim.ch_state[1].update(vdiv=2.0), ":CHANnel1:SCALe", 2.0),
+    (lambda sim: sim.ch_state[1].update(offset=0.5), ":CHANnel1:OFFSet", 0.5),
+    (lambda sim: setattr(sim, "timebase", 2e-3), ":TIMebase:SCALe", 2e-3),
+])
+def test_a_live_frame_that_shows_a_change_has_the_new_settings(make, turn, key, value):
+    scope, sim, _link = _open(make)
+    scope.live_frame(depth=1000)
+    turn(sim)
+    assert float(scope.live_frame(depth=1000)[1][key]) == value
+
+
+@pytest.mark.parametrize("make", MAKES)
+def test_what_a_live_frame_does_not_show_is_read_once_a_second_and_when_asked_for(make, monkeypatch):
+    scope, sim, _link = _open(make)
+    key = ":TRIGger:EDGE:LEVel"
+    scope.live_frame(depth=1000)
+    sim.trig_level = 0.7
+    assert float(scope.live_frame(depth=1000)[1][key]) != 0.7
+    assert float(scope.live_frame(depth=1000, reread=True)[1][key]) == 0.7
+    sim.trig_level = 0.9
+    now = base.time.monotonic()
+    monkeypatch.setattr(base.time, "monotonic", lambda: now + 1.5)
+    assert float(scope.live_frame(depth=1000)[1][key]) == 0.9
+
+
+@pytest.mark.parametrize("make", MAKES)
+def test_live_gives_a_scope_that_it_stops_time_for_a_new_record(make):
+    scope, sim, _link = _open(make)
+    for ch in sim.ch_state:
+        sim.ch_state[ch]["on"] = ch == 1
+    assert scope.live_pause_s(scope.live_frame(depth=1000)[0]) == 0.05
+    sim.ch_state[2]["on"] = True
+    assert 0.2 <= scope.live_pause_s(scope.live_frame(depth=1000)[0]) <= 0.45
