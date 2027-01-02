@@ -53,9 +53,10 @@ def test_a_press_at_the_very_end_is_seen_too(tool, bench, monkeypatch):
 
     def sleep(s):
         time.sleep(s)
-        if len(asked) == 2 and not pressed and tool.now() - asked[1] > 5.5:
+        last_look = asked[1] + 2 * tool.HOLD_S if len(asked) == 2 else float("inf")     # (it may also be a little earlier)
+        if not pressed and tool.now() > last_look - 1.5:        # (on a slow machine a look takes most of a second)
             pressed.append(press("CH1", True))
-            time.sleep(0.7)
+            time.sleep(max(0.0, last_look - tool.now()) + 0.2)
     monkeypatch.setattr(tool, "time", SimpleNamespace(**{**vars(time), "sleep": sleep}))
     code, results = run(tool, b, "front_panel")
     assert code == 1 and pressed and "stopped" not in results["front_panel"]
