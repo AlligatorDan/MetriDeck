@@ -31,6 +31,7 @@ from .cli_fluke import FLUKE_VARIANTS, CliError, _exit_codes, _fake_mode, fluke,
 from .auxio.driver import open_io_driver
 from .cli_io import bench_safe, io
 from .cli_lcr import lcr
+from .cli_mask import mask
 from .cli_report import report
 from .cli_run import run
 from .cli_scpi import SCPI_SCOPE_VARIANTS, drivers, import_cmd, load, meter, psu
@@ -317,7 +318,7 @@ def main(ctx: click.Context, demo, instrument_name, fake, resource, timeout, str
             "--demo launches the desktop app without a command; use --fake for simulated CLI commands", ctx)
     # `log` names the instruments it opens inside its own readings, `service` manages the daemon itself, and `safe` is
     # for all of them, so resolve `-i` only for the commands that act on a single instrument
-    ctx.obj["instrument"] = (HANTEK if ctx.invoked_subcommand in ("log", "safe", "service")
+    ctx.obj["instrument"] = (HANTEK if ctx.invoked_subcommand in ("log", "mask", "safe", "service")
                              else _instrument(ctx, instrument_name))
 
 
@@ -1665,6 +1666,7 @@ main.add_command(load)                           # Generic SCPI ElectronicLoad C
 main.add_command(io)                             # I/O boards by a description file: metrideck io ...
 main.add_command(bench_safe)                     # one Safe State for all of these: metrideck safe
 main.add_command(import_cmd, name="import")      # External waveform importer (.csv/.wfm/.bin)
+main.add_command(mask)                            # A saved capture against a good one
 main.add_command(run)                             # Test plans
 main.add_command(report)                         # Excel report of saved records
 

@@ -30,6 +30,7 @@ from .instruments import registry as _registry
 from .instruments.fluke.profiles import PROFILES as _FLUKES
 from .instruments.openlcr import BatchResult, BatchSession, BatchSpec, FakeLCR, OpenLCR, SweepResult
 from .instruments.scpi_scopes import FakeHantek2xx2, FakeRigolDHO, FakeSiglentHD, Hantek2xx2, RigolDHO, ScpiScopeBase, SiglentHD
+from .mask import MaskResult
 from .names import program_name
 from .scope import Identity, Scope
 from .service.bench import BenchResult, ask_the_service, failure
@@ -107,7 +108,7 @@ __all__ = [
     "DRIVER_REGISTRY",
     "DriverRegistration", "DsoError", "ElectronicLoad", "ExchangeFailed", "FakeHantek2xx2", "FakeLCR", "FakeRigolDHO",
     "FakeScpiTransport", "FakeSiglentHD", "Hantek2xx2", "Identity", "ImportFormatError", "ImportedCapture", "Interrupted", "InvalidMeasurement", "IoDriver",
-    "LcrSweeper", "LoadDriver", "LoadReading", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PlanFailed", "PowerReading", "PowerStimulus", "Preempted",
+    "LcrSweeper", "LoadDriver", "LoadReading", "MaskResult", "Measurement", "NoTrigger", "NotInControl", "OpenLCR", "PlanFailed", "PowerReading", "PowerStimulus", "Preempted",
     "ProtocolError", "Reading", "RemoteScpiTransport", "RigolDHO", "SafeStateError", "SafeStateLatched", "ScalarMeter", "Scope", "ScopeBusy",
     "ScopeNotFound", "ScopeTimeout", "ScpiProfile", "ScpiProfileDriver", "ScpiProfileSource", "ScpiScopeBase",
     "ScpiScopeSource", "SerialScpiTransport", "SettingMismatch", "SiglentHD", "SignalGenerator",

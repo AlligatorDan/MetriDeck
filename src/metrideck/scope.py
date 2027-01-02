@@ -23,6 +23,7 @@ from .parsing import _close, _fmt, _friendly, _parse_source, _source_token, _to_
 from .scpi import canon
 from .errors import (CheckFailed, DsoError, InvalidMeasurement, NoTrigger, Preempted, ProtocolError, ScopeBusy,
                      ServiceGone, SettingMismatch)
+from .mask import CLIPPED as _CLIPPED, MaskResult, compare, load_reference
 from .names import program_name
 from .transport import Transport, VisaTransport
 from .triggers import TriggerModes
@@ -46,7 +47,6 @@ SAMPLE_ITEMS = {**COMPUTED_ITEMS, "fall": "fall_time"}      # what `sample_item`
 
 _VOLTAGE_ITEMS = frozenset({"vmax", "vmin", "vpp", "vtop", "vbase", "vamp", "vavg", "vmid", "vrms",
                             "overshoot", "preshoot"})
-_CLIPPED = "signal clipped (beyond the ADC range at this V/div); increase the scale"
 
 
 def _frame_mismatch(meta, enabled: dict[int, bool], scales: dict[int, float], total: int | None = None,
@@ -707,6 +707,7 @@ class Scope:
         self.gen = Generator(self)
         self.acquire = Acquire(self)
         self.last_capture: Capture | None = None
+        self.last_mask: MaskResult | None = None                 # of `check_mask`
         # the samples of the last frame read, and the channels on with their V/div and offset when it was new
         self._frame_seen: tuple[bytes, dict[int, tuple[float, float]]] | None = None
         self._journals: list[dict[str, str]] = []
@@ -1367,6 +1368,34 @@ class Scope:
                 raise CheckFailed(channel, kind, n, 0, 0,
                                   f"{n} event{'s' if n != 1 else ''}, first at t = {first} from the trigger{where}")
         return CheckResult(channel, kind, 0, 0, 0)
+
+    @_held
+    def check_mask(self, channel: int, reference, *, tol_v: float, tol_t: float | None = None, start: float | None = None,
+                   stop: float | None = None, points: int | None = None, timeout_s: float = 5.0) -> "CheckResult":
+        """Pass/fail: a fresh capture of `channel` stays within `tol_v` and `tol_t` (s; default one sample) of a good one.
+
+            scope.check_mask(1, "golden/startup.npz", tol_v=0.1, tol_t=2e-6)
+
+        `reference`: the file of a saved capture, a Capture or a Trace. Both are laid over each other at the trigger. The value
+        of the result is the margin in volts. Raises CheckFailed when the waveform is outside, clipped or not there, and
+        ValueError when the two cannot be compared. `last_mask` keeps the details, and its `svg()` is the picture."""
+        self.last_mask = None
+        good = load_reference(reference, channel)               # before anything is asked of the scope
+        if not self._is_live():
+            raise DsoError(self._not_live_reason())
+        if not self.channel(channel).enabled:
+            raise ValueError(f"CH{channel} is off; enable it before checking it")
+        try:
+            trace = self.capture(timeout_s=timeout_s, points=points).channel(channel)
+        except NoTrigger as e:
+            raise CheckFailed(channel, "mask margin", None, 0, math.inf, f"no signal / no trigger: {e}") from e
+        result = self.last_mask = compare(trace, good, tol_v=tol_v, tol_t=tol_t, start=start, stop=stop)
+        if not result.passed:
+            auto = "; the trigger is on auto, so this may not be where the signal crosses its level" \
+                if result.margin is not None and self.trigger.sweep == "auto" else ""
+            raise CheckFailed(channel, "mask margin", result.margin, 0, math.inf, result.reason + auto)
+        assert result.margin is not None
+        return CheckResult(channel, "mask margin", result.margin, 0, math.inf)
 
     # ---- write / read back / retry ----
     def _apply(self, cmd: str, value, parse: Callable[[str], object], name: str, send: str | None = None,

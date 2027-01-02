@@ -34,6 +34,7 @@ Every CLI command works headlessly with **zero `PySide6` imports**. Pass `--json
 | `metrideck stats ch1 [periods\|widths\|duty\|histogram]` | Cycle statistics (period jitter) or sample histogram |
 | `... --from rec.npz` (or `.parquet` / `.h5`) | Run `find`, `spectrum`, or `stats` on a saved capture without opening a scope |
 | `metrideck check ch1 freq 990..1010 [--computed] [--enable]` | Pass/fail check |
+| `metrideck mask board7.npz --reference golden.npz --ch 1 --tol-v 100m [--tol-t 2u]` | Does a saved capture look like the one of a good board? ([below](#masks-a-waveform-against-a-good-one)) |
 | `metrideck watch ch1 freq vpp --every 0.5` | Live readout (Ctrl-C to stop) |
 | `metrideck raw ":TIMebase:SCALe?"` | Send any raw SCPI command (see [Troubleshooting & firmware quirks](troubleshooting-and-service.md#5-known-limitations--hantek-firmware-quirks)) |
 
@@ -88,6 +89,45 @@ metrideck report sweep.lcr-sweep.json bench.csv --name "Board 7" --out reports
 - Exit code 2: a record was not found or cannot be read, or the report could not be written. No half-written folder is left behind.
 
 From Python: `metrideck.records.library.Library`, `metrideck.records.find` and `metrideck.records.report.export_report`.
+
+### Masks: a waveform against a good one
+
+Save a capture of a board that is known to be good: that is the reference. Another capture passes if it stays within so many volts
+and so much time around it. That finds what numbers such as `vpp` and `freq` miss: ringing, a dent in a ramp, a missing pulse.
+
+```powershell
+metrideck capture --out golden                        # of the good board
+metrideck capture --out board7                        # of the next one, with the same settings
+metrideck mask board7.npz --reference golden.npz --ch 1 --tol-v 100m --tol-t 2u --svg board7.svg
+```
+
+```text
+FAIL  CH1: outside by up to 385.7 mV (at 300 us from the trigger): 300 us, 515 us to 524 us, 533 us to 549 us
+```
+
+- Both are laid over each other at the trigger, and never shifted to fit. Use the same trigger settings for both, with
+  `sweep=normal`: on `auto`, a signal that does not reach the level is captured at any moment.
+- One sample outside is a fail. If a good board fails because of its noise, take a larger `--tol-v`: at least a few of the scope's
+  steps, which are V/div ÷ 25 on the Hantek bench scopes (80 mV at 2 V/div).
+- `--tol-t` is at least one sample, and that is also its default: a trigger is known no better.
+- A pass shows its **margin**: how far the waveform stays from the edge of the mask, at its closest. Below 0 it is outside.
+- `--from -10u --to 50u` judges only that part, in seconds from the trigger.
+- `--svg FILE` draws the mask, the waveform and what is outside. `--reference-ch` takes another channel of the reference.
+- The captures are files, or names of captures in the Library.
+- Exit code 0: pass, 1: fail (also a clipped signal), 2: the two cannot be compared. That is so if the capture does not cover the
+  whole reference, has fewer samples per second or another unit, or if the reference is clipped or has gaps.
+
+From Python and `pytest`:
+
+```python
+scope.check_mask(1, "golden.npz", tol_v=0.1, tol_t=2e-6)     # a fresh capture; raises CheckFailed, as scope.check does
+scope.last_mask.svg()                                        # the picture of it
+
+result = cap.ch1.mask("golden.npz", tol_v=0.1)               # any capture, also of a LAN scope or a Fluke
+result.passed, result.margin, result.outside                 # .outside: each part with .start, .stop, .by and .at
+```
+
+With the `scope` fixture, a test that fails on a mask saves the picture beside its capture. Masks in test plans come later.
 
 ### Test plans
 

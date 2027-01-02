@@ -400,6 +400,16 @@ class Trace:
             raise ValueError(f"A spectrum (dBV, Vrms or V) is only for voltage traces (this trace is {what})")
         return analysis.spectrum(self.volts, self.srate, window=window, unit=unit)
 
+    def mask(self, reference, *, tol_v: float, tol_t: float | None = None, start: float | None = None,
+             stop: float | None = None):
+        """Does this trace stay within `tol_v` and `tol_t` (s; default one sample) of a good one? `reference`: a trace, a
+        capture or the file of one (then its channel of the same number). Both are laid over each other at the trigger.
+        `start` and `stop`: judge only this part, in s from the trigger. A `mask.MaskResult`, with `passed` and `margin`.
+        ValueError: the two cannot be compared."""
+        from .mask import compare, load_reference
+
+        return compare(self, load_reference(reference, self.channel), tol_v=tol_v, tol_t=tol_t, start=start, stop=stop)
+
     def window(self, at, before: float, after: float) -> "Trace":
         """The part of the trace from `before` s before to `after` s after `at` (an Event, or seconds from the
         trigger). Keeps the sample rate and the trigger reference; clipped to the record."""
