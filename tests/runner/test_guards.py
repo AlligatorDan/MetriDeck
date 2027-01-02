@@ -141,6 +141,17 @@ def test_a_board_that_is_gone(go, fault):
     assert states(record)["rail.CH1"] == "off"
 
 
+@pytest.mark.parametrize("fault", ["cable", "hang"])
+def test_the_moment_at_which_a_board_goes_makes_no_difference(go, fault):
+    """Connecting again to a board that hangs takes 10 s. In simulated time the guards once had to wait for that."""
+    late = {}
+    for at in (50 + n / 20 for n in range(21, 45)):         # (51.1 was the one)
+        trip = go(sim=GOOD + f"faults: [{{after_s: {at}, fixture: {fault}}}]\n").trip
+        if trip.reason != "SENSOR_FAULT" or not 0 < trip.t - at < 3:
+            late[at] = trip.t
+    assert late == {}
+
+
 def test_a_cable_that_is_only_loose_for_a_moment(go):
     record = go(sim=GOOD + "faults: [{after_s: 50, fixture: cable, for_s: 0.3}]\n")
     assert record.trip is None or record.trip.reason == "SENSOR_FAULT"

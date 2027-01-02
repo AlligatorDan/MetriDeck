@@ -21,6 +21,7 @@ Everything here was tested with simulators and sample files only, not on a real 
 - A run notices within about a second when something it has on goes off by itself, such as a supply in over-current or a generator that somebody switches off. It ends as `ERROR`. Before, such a run could pass if nothing read that instrument.
 - Ctrl-C and guards break off a capture that waits for its trigger.
 - A guard that is not read for 10 s trips, and the record has the longest time between two readings.
+- In a simulated run, a guard no longer trips 10 s late if an I/O board stops answering at just the wrong moment.
 
 ### Fixed: supplies, loads and I/O boards
 
