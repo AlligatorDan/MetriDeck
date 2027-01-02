@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QSignalBlocker, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -42,6 +42,7 @@ from .meter_deck import MeterTileConfig, MeterWatchDeck
 from .scpi_panel import ScpiInstrumentPanel
 from .status import StatusView, instrument_view, is_me, view as scope_status_view
 from .supplies_page import is_supply
+from .worker import runs_on
 
 # A reading change asked of a ScopeMeter and not yet answered is not asked again (review finding 6): its settings
 # only update when it lands. Past this long the request is taken as lost (a job cancelled with no answer).
@@ -956,7 +957,7 @@ class MetersPage(QWidget):
         if (
             isinstance(worker, QObject)
             and getattr(worker, "qthread", None) is not None
-            and worker.thread() is not QThread.currentThread()
+            and not runs_on(worker.qthread)
         ):
             QMetaObject.invokeMethod(
                 worker,
@@ -977,7 +978,7 @@ class MetersPage(QWidget):
         if (
             isinstance(worker, QObject)
             and getattr(worker, "qthread", None) is not None
-            and worker.thread() is not QThread.currentThread()
+            and not runs_on(worker.qthread)
         ):
             QMetaObject.invokeMethod(
                 worker,
@@ -1096,7 +1097,7 @@ class MetersPage(QWidget):
         if (
             isinstance(worker, QObject)
             and getattr(worker, "qthread", None) is not None
-            and worker.thread() is not QThread.currentThread()
+            and not runs_on(worker.qthread)
         ):
             QMetaObject.invokeMethod(worker, "poll_readings", Qt.QueuedConnection, Q_ARG(float, interval_s))
         else:
@@ -1114,7 +1115,7 @@ class MetersPage(QWidget):
             if (
                 isinstance(worker, QObject)
                 and getattr(worker, "qthread", None) is not None
-                and worker.thread() is not QThread.currentThread()
+                and not runs_on(worker.qthread)
             ):
                 QMetaObject.invokeMethod(worker, "stop_polling", Qt.QueuedConnection)
             else:

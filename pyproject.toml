@@ -61,7 +61,7 @@ fluke = ["pyserial>=3.5"]
 io = ["pyserial>=3.5"]
 parquet = ["pyarrow>=14.0.1"]
 hdf5 = ["h5py>=3.10"]
-dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.5", "pytest-timeout>=2.3", "openpyxl>=3.1.2",
+dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.6.1", "pytest-timeout>=2.3", "openpyxl>=3.1.2",
        "tzdata; sys_platform == 'win32'",
        "pymodbus>=3.17,<3.18"]   # the plugin uses hookimpl(wrapper=True); Qt, parallel and report tests; Modbus is checked against it (its interface changes with each 3.x); Windows has no time zones of its own for the tests of a clock change
 
